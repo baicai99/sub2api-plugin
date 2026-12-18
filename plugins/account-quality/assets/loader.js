@@ -1,0 +1,9752 @@
+(function () {
+  'use strict';
+
+  var PLUGIN_ID = 'account-quality';
+  var PLUGIN_VERSION = '1.2.0';
+  var API_BASE = '/api/plugins/' + PLUGIN_ID;
+  var SETTINGS_HASH = '#plugin-account-quality';
+
+  /* ========================================================================
+     0. Sub2API v0.2.25 Host DOM & Auth Adapter (Single Coupling Surface)
+     All upstream Vue DOM selectors, attribute contracts, classes, routes,
+     theme hooks, proxy asset markers, and auth storage keys live here so
+     upstream Sub2API upgrades have one documented blast-radius boundary.
+     ======================================================================== */
+  var HOST_DOM = {
+    version: '0.2.25',
+    routes: {
+      accounts: '/admin/accounts',
+      settings: '/admin/settings'
+    },
+    auth: {
+      tokenStorageKey: 'auth_token'
+    },
+    theme: {
+      darkClass: 'dark',
+      darkSelector: 'html.dark'
+    },
+    selectors: {
+      excludeHostAncestor: '[role="dialog"], [data-s2p-plugin]',
+      tableScrollContainer: '.table-scroll-container',
+      tableWrapper: '.table-wrapper',
+      table: 'table',
+      theadRow: 'thead tr',
+      tbody: 'tbody',
+      dataRow: 'tr[data-row-id]',
+      virtualSpacerRow: 'tr[aria-hidden="true"]',
+      colspanCell: 'td[colspan]',
+      busyAncestor: '[aria-busy="true"]',
+      skeletonPulse: '.animate-pulse',
+      rowNameCandidates: 'a, span.font-medium',
+      mobileIdField: '[data-field="id"]',
+      mobileNameField: '[data-field="name"]',
+      settingsTabs: '.settings-tabs',
+      settingsTab: '.settings-tab',
+      settingsForm: 'form'
+    },
+    attrs: {
+      rowId: 'data-row-id',
+      virtualSpacer: 'aria-hidden',
+      virtualSpacerValue: 'true'
+    },
+    classes: {
+      stickyHeaderCell: 'sticky-header-cell',
+      mobileActionsDivider: 'border-t',
+      settingsTabsShell: 'settings-tabs-shell',
+      settingsTab: 'settings-tab',
+      settingsTabIcon: 'settings-tab-icon',
+      settingsTabLabel: 'settings-tab-label',
+      settingsPanelStack: 'space-y-6'
+    },
+    navLinkSelector: function (path) {
+      return 'a[href="' + path + '"]';
+    },
+    rowByIdSelector: function (accountId) {
+      return 'tr[' + HOST_DOM.attrs.rowId + '="' + accountId + '"]';
+    },
+    isVirtualSpacerRow: function (tr) {
+      return !!(tr && tr.getAttribute(HOST_DOM.attrs.virtualSpacer) === HOST_DOM.attrs.virtualSpacerValue);
+    },
+    getRowId: function (tr) {
+      return tr ? tr.getAttribute(HOST_DOM.attrs.rowId) : null;
+    },
+    stylesheetSelector: function (pluginId) {
+      return 'link[rel="stylesheet"][href*="' + pluginId + '/assets/loader.css"]';
+    },
+    proxyCssSelector: function (pluginId) {
+      return 'link[data-s2p-plugin-css="' + pluginId + '"]';
+    },
+    isDarkMode: function () {
+      var el = document && document.documentElement;
+      return !!(el && el.classList && el.classList.contains(HOST_DOM.theme.darkClass));
+    }
+  };
+
+  var MOUNT_ROUTES = [HOST_DOM.routes.accounts, HOST_DOM.routes.settings];
+  var pendingAutoOpenSettingsTab = false;
+  var navigateHashTimer = null;
+  var navigationEpoch = 0;
+
+  function clearPendingNavigation() {
+    navigationEpoch += 1;
+    pendingAutoOpenSettingsTab = false;
+    if (navigateHashTimer) {
+      window.clearTimeout(navigateHashTimer);
+      navigateHashTimer = null;
+    }
+  }
+  var WINDOWS = ['15m', '1h', '6h', '24h', '7d'];
+  var WINDOW_LABELS = {
+    '15m': '近 15 分钟',
+    '1h': '近 1 小时',
+    '6h': '近 6 小时',
+    '24h': '近 24 小时',
+    '7d': '近 7 天'
+  };
+
+  var STORAGE_KEY_WINDOW = 's2p_aq_window';
+  var STORAGE_KEY_FAILOVER = 's2p_aq_include_recovered';
+
+  var DEFAULT_CONFIG = {
+    default_window: '1h',
+    auto_refresh_seconds: 30,
+    include_recovered_failovers: true,
+    auth_error_immediate_unhealthy: true,
+    min_sample_count: 8,
+    thresholds: {
+      ttft_p95_good_ms: 8000,
+      ttft_p95_warn_ms: 20000,
+      error_rate_good_pct: 5.0,
+      error_rate_warn_pct: 15.0
+    }
+  };
+
+  var COL_DEFS = [
+    { key: 'ttft', title: 'TTFT 延迟', sub: 'P50 / P95', thClass: 's2p-aq-th-ttft' },
+    { key: 'tps', title: '输出速度', sub: 'TPS (Tok/s)', thClass: 's2p-aq-th-tps' },
+    { key: 'err', title: '错误率 / 成功率', sub: '错误分布', thClass: 's2p-aq-th-err' },
+    { key: 'cache', title: '缓存命中率', sub: '读 / 总输入', thClass: 's2p-aq-th-cache' },
+    { key: 'status', title: '质量状态', sub: '健康度与最近异常', thClass: 's2p-aq-th-status' }
+  ];
+
+  var MECE_BUCKETS = [
+    { key: 'auth', field: 'error_auth_count', label: 'Auth', chipClass: 's2p-aq-chip-auth', color: '#ef4444' },
+    { key: '5xx', field: 'error_5xx_count', label: '5xx', chipClass: 's2p-aq-chip-5xx', color: '#f87171' },
+    { key: 'timeout', field: 'error_timeout_count', label: '超时', chipClass: 's2p-aq-chip-timeout', color: '#f97316' },
+    { key: '429', field: 'error_429_count', label: '429', chipClass: 's2p-aq-chip-429', color: '#f59e0b' },
+    { key: '4xx', field: 'error_other_4xx_count', label: '4xx', chipClass: 's2p-aq-chip-4xx', color: '#94a3b8' },
+    { key: 'other', field: 'error_other_count', label: '其他', chipClass: 's2p-aq-chip-other', color: '#64748b' }
+  ];
+
+  var SCRIPT_CSS_URL = (function () {
+    try {
+      var cs = document.currentScript;
+      if (cs && cs.src) {
+        var u = new URL(cs.src, window.location.href);
+        u.pathname = u.pathname.replace(/loader\.js$/, 'loader.css');
+        return u.toString();
+      }
+    } catch (_) {}
+    return '/plugins/' + PLUGIN_ID + '/assets/loader.css';
+  })();
+
+  /* ========================================================================
+     1. Utility & Formatting Helpers (100% XSS-Safe)
+     ======================================================================== */
+
+  function escapeHtml(val) {
+    if (val === null || val === undefined) return '';
+    return String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  var DEFAULT_SCORING_CONFIG = {
+    enabled: true,
+    algorithm_version: 'v2',
+    preset: 'balanced',
+    v2: {
+      tiers: {
+        primary: 1,
+        secondary: 10,
+        standby: 50,
+        degraded: 200,
+        quarantine: 600,
+        dead: 950
+      },
+      head_gap_points: 3.5,
+      head_min_score: 75.0,
+      min_proven_samples: 2.0,
+      tier_hysteresis_margin: 2.5,
+      demote_confirm_ticks: 2,
+      promote_confirm_ticks: 5,
+      min_hold_seconds: 600,
+      canary_enabled: true,
+      quarantine_wait_minutes: 30,
+      canary_duration_minutes: 15,
+      canary_backoff_base_minutes: 30,
+      max_canaries_per_group: 1,
+      auth_lock_minutes: 120,
+      ttft_circuit_break_enabled: true,
+      ttft_circuit_break_avg_ms: 15000,
+      ttft_circuit_break_min_samples: 5,
+      ttft_circuit_break_min_slow_count: 3,
+      ttft_circuit_break_min_span_seconds: 180,
+      ttft_circuit_break_confirm_ticks: 3,
+      ttft_circuit_break_max_group_disable_pct: 50,
+      ttft_circuit_break_minutes: 60,
+      ttft_circuit_break_disable_schedulable: true,
+      cold_start_explore_enabled: true,
+      explore_duration_minutes: 10,
+      explore_cooldown_minutes: 120,
+      explore_min_samples: 2
+    },
+    dimensions: {
+      reliability: true,
+      ttft: true,
+      latency: true,
+      stability: true,
+      cache_rate: true
+    },
+    weights: {
+      latency: 0.25,
+      ttft: 0.25,
+      reliability: 0.30,
+      stability: 0.05,
+      cache_rate: 0.20
+    },
+    cache_rate: {
+      good_pct: 90,
+      warn_pct: 80,
+      min_input_tokens: 16384,
+      min_requests: 8
+    },
+    tps: {
+      enabled: true,
+      good_tps: 30,
+      warn_tps: 25,
+      max_penalty: 25,
+      min_samples: 3
+    },
+    ttft_penalty: {
+      enabled: true,
+      warn_ms: 10000,
+      max_penalty: 35,
+      min_samples: 3
+    },
+    windows: {
+      short_minutes: 15,
+      medium_minutes: 60,
+      long_minutes: 360,
+      short_weight: 0.50,
+      medium_weight: 0.30,
+      long_weight: 0.20,
+      window_damp_k: 2.0
+    },
+    latency: {
+      good_ms: 3000,
+      warn_ms: 15000,
+      half_life_hours: 6.0,
+      max_age_hours: 48.0,
+      fail_cap_non_auth: 55.0,
+      fail_cap_auth: 15.0,
+      fail_recent_hours: 2.0,
+      online_recovery_successes: 2,
+      duration_good_ms: 20000,
+      duration_warn_ms: 60000,
+      allow_duration_fallback: true,
+      probe_bayes_k: 0.25
+    },
+    reliability: {
+      prior_score: 72.0,
+      bayes_k: 8.0,
+      weight_auth: 3.0,
+      weight_timeout: 2.0,
+      weight_5xx: 1.5,
+      weight_429: 0.75,
+      weight_4xx: 0.0,
+      weight_other: 0.5,
+      recovered_failover_factor: 0.70,
+      exempt_non_upstream: true,
+      use_explicit_zero_weights: true
+    },
+    ema: {
+      alpha_up: 0.25,
+      alpha_down: 0.55,
+      reset_gap_minutes: 30
+    },
+    curve: {
+      type: 'head_cluster_tail_spread',
+      priority_min: 1,
+      priority_max: 1000,
+      head_score_threshold: 80.0,
+      head_priority_ceil: 20,
+      head_exponent: 1.6,
+      tail_steepness: 2.4,
+      head_bucket_mode: 'tiered',
+      head_tier_hysteresis: 1.5,
+      head_tiers: [
+        { min_score: 92.0, priority: 1 },
+        { min_score: 85.0, priority: 6 },
+        { min_score: 80.0, priority: 15 }
+      ]
+    },
+    hysteresis: {
+      min_score_delta: 3.0,
+      min_priority_delta: 5,
+      cooldown_seconds: 300,
+      max_step_up: 150,
+      emergency_drop_delta: 20.0,
+      emergency_bypass: true
+    },
+    anti_starvation: {
+      enabled: true,
+      demoted_priority_threshold: 500,
+      cooldown_minutes: 30,
+      probe_priority: 180,
+      probe_budget_per_hour: 4,
+      auth_lock_minutes: 120,
+      probe_cooldown_hours: 6
+    },
+    scheduling: {
+      mode: 'dry_run',
+      interval_seconds: 30,
+      max_changes_per_run: 50,
+      only_schedulable: true,
+      pinned_account_ids: [],
+      missing_active_data_policy: 'hold_priority'
+    },
+    daily: {
+      default_timezone: 'Asia/Shanghai',
+      retention_days: 90,
+      today_cache_ttl_seconds: 300,
+      min_requests_for_decision: 20,
+      strong_topup_min_requests: 80,
+      peak_min_requests: 15
+    }
+  };
+
+  var PERIOD_PRESETS = [
+    { key: 'single', label: '单日' },
+    { key: '7d', label: '近7天' },
+    { key: 'this_week', label: '本周' },
+    { key: '30d', label: '近30天' },
+    { key: 'this_month', label: '本月' },
+    { key: 'custom', label: '自定义' }
+  ];
+
+  var RELIABILITY_WEIGHT_FIELDS = [
+    { key: 'weight_429', label: '429 限流', hint: '速率/并发限流' },
+    { key: 'weight_5xx', label: '5xx 故障', hint: '上游服务端异常' },
+    { key: 'weight_timeout', label: '超时(含524)', hint: '408/504/524/超时' },
+    { key: 'weight_auth', label: '真实鉴权/WAF', hint: '401/403 凭证或 WAF' },
+    { key: 'weight_4xx', label: '其他 4xx', hint: '0 = 不扣分' },
+    { key: 'weight_other', label: '其他错误', hint: '未归类上游异常' }
+  ];
+
+  function formatExemptReason(reason) {
+    switch (reason) {
+      case 'balance_insufficient':
+        return '余额/额度不足（非上游线路故障，已豁免不扣分）';
+      case 'model_unsupported':
+        return '模型不支持或未配置（非上游线路故障，已豁免不扣分）';
+      case 'content_policy':
+        return '内容审核/合规策略拦截（非上游线路故障，已豁免不扣分）';
+      case 'client_invalid_request':
+        return '客户端请求参数/协议错误（非上游线路故障，已豁免不扣分）';
+      case 'client_4xx':
+        return '客户端 4xx 请求错误（非上游线路故障，已豁免不扣分）';
+      default:
+        return reason ? (String(reason) + '（已豁免不扣分）') : '非上游故障错误（已豁免不扣分）';
+    }
+  }
+
+  function matchesAccountSearch(acc, query) {
+    var q = String(query || '').trim().toLowerCase();
+    if (!q) return true;
+    var tokens = q.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return true;
+    var hay = (
+      String((acc && acc.name) || '') + ' ' +
+      String((acc && acc.platform) || '') + ' ' +
+      '#' + String((acc && acc.account_id != null) ? acc.account_id : '')
+    ).toLowerCase();
+    for (var i = 0; i < tokens.length; i++) {
+      if (hay.indexOf(tokens[i]) === -1) return false;
+    }
+    return true;
+  }
+
+  function formatLocalDateYmd(d) {
+    var dt = d instanceof Date ? d : new Date();
+    return dt.getFullYear() + '-' + pad2(dt.getMonth() + 1) + '-' + pad2(dt.getDate());
+  }
+
+  function shiftDateYmd(ymd, deltaDays) {
+    var parts = String(ymd || '').split('-');
+    if (parts.length !== 3) return formatLocalDateYmd(new Date());
+    var dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+    if (isNaN(dt.getTime())) return formatLocalDateYmd(new Date());
+    dt.setDate(dt.getDate() + (deltaDays || 0));
+    return formatLocalDateYmd(dt);
+  }
+
+  function formatCompactCount(n) {
+    if (n === null || n === undefined || !isFinite(Number(n))) return '0';
+    var v = Math.max(0, Math.round(Number(n)));
+    if (v < 1000) return String(v);
+    if (v < 10000) return (v / 1000).toFixed(1) + 'k';
+    if (v < 1e6) return Math.round(v / 1000) + 'k';
+    return (v / 1e6).toFixed(1) + 'm';
+  }
+
+  var DIMENSION_DEFS = [
+    { key: 'latency', label: '探针延迟', shortLabel: '测速', fullLabel: '探针延迟 (Sub2API LatencyMS)', color: '#8b5cf6', desc: '定时/手动测速延迟（默认 3s/15s 阈值）；无流量冷组用于初筛，活跃组需配合真实线上表现进 T1' },
+    { key: 'ttft', label: '首字速度', shortLabel: 'TTFT', fullLabel: '首字速度 (TTFT)', color: '#0ea5e9', desc: '流式首字延迟 P50 / P95（0.5x 起连续头部梯度 + >10s 强制扣分与 ≥15s 熔断）' },
+    { key: 'reliability', label: '可靠性', shortLabel: '可靠', fullLabel: '可靠性 (Reliability)', color: '#10b981', desc: '成功率与 MECE 错码加权（V2 头部 0–3% 严重度高敏斜率 + 5m/15m 突发隔离与鉴权致命封顶）' },
+    { key: 'stability', label: '抖动稳定度', shortLabel: '稳定', fullLabel: '抖动稳定度 (Stability)', color: '#f59e0b', desc: 'TTFT P95/P50 抖动比稳定性（低权兜底，可独立关闭）' },
+    { key: 'cache_rate', label: '缓存命中率', shortLabel: '缓存', fullLabel: '缓存命中率 (Cache Rate)', color: '#ec4899', desc: 'Prompt Cache 读命中占比（默认开启，同模型 P75 标杆，无缓存模型自动豁免）' }
+  ];
+
+  var CACHE_RATE_SCENE_PRESETS = [
+    { key: 'coding_agent', label: '编程 / Agent 高缓存（推荐）', good_pct: 90, warn_pct: 80, min_input_tokens: 16384, min_requests: 8 },
+    { key: 'balanced', label: '综合均衡场景', good_pct: 75, warn_pct: 45, min_input_tokens: 8192, min_requests: 5 },
+    { key: 'short_chat', label: '通用短对话 / 低缓存', good_pct: 50, warn_pct: 20, min_input_tokens: 4096, min_requests: 3 }
+  ];
+
+  function detectActiveCachePresetKey(cr) {
+    if (!cr || typeof cr !== 'object') return null;
+    for (var i = 0; i < CACHE_RATE_SCENE_PRESETS.length; i++) {
+      var p = CACHE_RATE_SCENE_PRESETS[i];
+      if (
+        Number(cr.good_pct) === p.good_pct &&
+        Number(cr.warn_pct) === p.warn_pct &&
+        Number(cr.min_input_tokens) === p.min_input_tokens &&
+        Number(cr.min_requests) === p.min_requests
+      ) {
+        return p.key;
+      }
+    }
+    return null;
+  }
+
+  var DIMENSION_PRESETS = [
+    {
+      key: 'all_with_cache',
+      title: '全维均衡（含缓存）',
+      badge: '5 维全开',
+      desc: '综合评估可靠性、TTFT、探针延迟、稳定度与缓存命中率',
+      dims: { reliability: true, ttft: true, latency: true, stability: true, cache_rate: true },
+      allow_duration_fallback: true
+    },
+    {
+      key: 'all',
+      title: '经典 4 维（不含缓存）',
+      badge: '原口径兼容',
+      desc: '综合评估可靠性、TTFT、探针延迟与抖动稳定度',
+      dims: { reliability: true, ttft: true, latency: true, stability: true, cache_rate: false },
+      allow_duration_fallback: true
+    },
+    {
+      key: 'cache_cost_priority',
+      title: '缓存省成本优先',
+      badge: '可靠+TTFT+缓存',
+      desc: '启用可靠性 + TTFT + 缓存命中率，优先调度高缓存优质账号',
+      dims: { reliability: true, ttft: true, latency: false, stability: false, cache_rate: true },
+      allow_duration_fallback: true
+    },
+    {
+      key: 'ttft_reliability_stability',
+      title: '流式主力（无测速）',
+      badge: '可靠+TTFT+稳定',
+      desc: '启用可靠性 + TTFT + 稳定度，关闭探针延迟与缓存维度',
+      dims: { reliability: true, ttft: true, latency: false, stability: true, cache_rate: false },
+      allow_duration_fallback: true
+    },
+    {
+      key: 'latency_reliability',
+      title: '非流式 / 探针稳健',
+      badge: '可靠+测速',
+      desc: '启用可靠性 + 探针延迟，关闭 TTFT、稳定度、缓存与耗时回退',
+      dims: { reliability: true, ttft: false, latency: true, stability: false, cache_rate: false },
+      allow_duration_fallback: false
+    },
+    {
+      key: 'latency_only',
+      title: '纯探针测速优先',
+      badge: '仅 LatencyMS',
+      desc: '仅以探针测速 LatencyMS 排序调权，关闭在线耗时回退',
+      dims: { reliability: false, ttft: false, latency: true, stability: false, cache_rate: false },
+      allow_duration_fallback: false
+    }
+  ];
+
+  var SCORING_PRESETS = {
+    balanced: {
+      title: '均衡推荐',
+      badge: 'balanced',
+      desc: 'v2: 四维严选T1(含缓存, 底线≥75, 聚簇3.5分) / 降2升5防抖 · v1: 头部 [1..20] / γ=2.4',
+      apply: function (sc) {
+        sc.preset = 'balanced';
+        if (!sc.dimensions) sc.dimensions = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.dimensions));
+        sc.dimensions.cache_rate = true;
+        if (!sc.weights) sc.weights = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.weights));
+        sc.weights.latency = 0.25;
+        sc.weights.ttft = 0.25;
+        sc.weights.reliability = 0.30;
+        sc.weights.stability = 0.05;
+        sc.weights.cache_rate = 0.20;
+        if (!sc.latency) sc.latency = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.latency));
+        sc.latency.good_ms = 3000;
+        sc.latency.warn_ms = 15000;
+        sc.ema.alpha_down = 0.55;
+        sc.ema.alpha_up = 0.25;
+        sc.reliability.bayes_k = 8.0;
+        sc.curve.priority_min = 1;
+        sc.curve.priority_max = 1000;
+        sc.curve.head_score_threshold = 80.0;
+        sc.curve.head_priority_ceil = 20;
+        sc.curve.tail_steepness = 2.4;
+        sc.curve.head_tiers = [
+          { min_score: 92.0, priority: 1 },
+          { min_score: 85.0, priority: 6 },
+          { min_score: 80.0, priority: 15 }
+        ];
+        sc.hysteresis.min_priority_delta = 5;
+        sc.hysteresis.cooldown_seconds = 300;
+        sc.hysteresis.max_step_up = 150;
+        sc.anti_starvation.demoted_priority_threshold = 500;
+        sc.anti_starvation.probe_priority = 180;
+        if (!sc.v2) sc.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        sc.v2.head_gap_points = 3.5;
+        sc.v2.head_min_score = 75.0;
+        sc.v2.min_proven_samples = 2.0;
+        sc.v2.tier_hysteresis_margin = 2.5;
+        sc.v2.demote_confirm_ticks = 2;
+        sc.v2.promote_confirm_ticks = 5;
+        sc.v2.min_hold_seconds = 600;
+      }
+    },
+    aggressive: {
+      title: '激进头部集中',
+      badge: 'aggressive',
+      desc: 'v2: 严苛四维T1(含缓存, 底线≥78, 聚簇3分) / 降1升4快速下沉 · v1: 头部 [1..15] / γ=2.8',
+      apply: function (sc) {
+        sc.preset = 'aggressive';
+        if (!sc.dimensions) sc.dimensions = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.dimensions));
+        sc.dimensions.cache_rate = true;
+        if (!sc.weights) sc.weights = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.weights));
+        sc.weights.latency = 0.25;
+        sc.weights.ttft = 0.25;
+        sc.weights.reliability = 0.30;
+        sc.weights.stability = 0.05;
+        sc.weights.cache_rate = 0.20;
+        if (!sc.latency) sc.latency = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.latency));
+        sc.latency.good_ms = 3000;
+        sc.latency.warn_ms = 15000;
+        sc.ema.alpha_down = 0.70;
+        sc.ema.alpha_up = 0.20;
+        sc.reliability.bayes_k = 5.0;
+        sc.curve.priority_min = 1;
+        sc.curve.priority_max = 1000;
+        sc.curve.head_score_threshold = 82.0;
+        sc.curve.head_priority_ceil = 15;
+        sc.curve.tail_steepness = 2.8;
+        sc.curve.head_tiers = [
+          { min_score: 93.0, priority: 1 },
+          { min_score: 87.0, priority: 5 },
+          { min_score: 82.0, priority: 12 }
+        ];
+        sc.hysteresis.min_priority_delta = 3;
+        sc.hysteresis.cooldown_seconds = 180;
+        sc.hysteresis.max_step_up = 200;
+        sc.anti_starvation.demoted_priority_threshold = 500;
+        sc.anti_starvation.probe_priority = 180;
+        if (!sc.v2) sc.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        sc.v2.head_gap_points = 3.0;
+        sc.v2.head_min_score = 78.0;
+        sc.v2.min_proven_samples = 2.0;
+        sc.v2.tier_hysteresis_margin = 2.0;
+        sc.v2.demote_confirm_ticks = 1;
+        sc.v2.promote_confirm_ticks = 4;
+        sc.v2.min_hold_seconds = 300;
+      }
+    },
+    conservative: {
+      title: '稳健平滑',
+      badge: 'conservative',
+      desc: 'v2: 稳健四维T1(含缓存, 底线≥72, 聚簇4.5分) / 降3升6强防抖 · v1: 头部 [1..25] / γ=2.0',
+      apply: function (sc) {
+        sc.preset = 'conservative';
+        if (!sc.dimensions) sc.dimensions = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.dimensions));
+        sc.dimensions.cache_rate = true;
+        if (!sc.weights) sc.weights = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.weights));
+        sc.weights.latency = 0.25;
+        sc.weights.ttft = 0.25;
+        sc.weights.reliability = 0.30;
+        sc.weights.stability = 0.05;
+        sc.weights.cache_rate = 0.20;
+        if (!sc.latency) sc.latency = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.latency));
+        sc.latency.good_ms = 3000;
+        sc.latency.warn_ms = 15000;
+        sc.ema.alpha_down = 0.40;
+        sc.ema.alpha_up = 0.30;
+        sc.reliability.bayes_k = 12.0;
+        sc.curve.priority_min = 1;
+        sc.curve.priority_max = 1000;
+        sc.curve.head_score_threshold = 76.0;
+        sc.curve.head_priority_ceil = 25;
+        sc.curve.tail_steepness = 2.0;
+        sc.curve.head_tiers = [
+          { min_score: 90.0, priority: 1 },
+          { min_score: 83.0, priority: 8 },
+          { min_score: 76.0, priority: 20 }
+        ];
+        sc.hysteresis.min_priority_delta = 10;
+        sc.hysteresis.cooldown_seconds = 600;
+        sc.hysteresis.max_step_up = 100;
+        sc.anti_starvation.demoted_priority_threshold = 500;
+        sc.anti_starvation.probe_priority = 180;
+        if (!sc.v2) sc.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        sc.v2.head_gap_points = 4.5;
+        sc.v2.head_min_score = 72.0;
+        sc.v2.min_proven_samples = 2.0;
+        sc.v2.tier_hysteresis_margin = 3.5;
+        sc.v2.demote_confirm_ticks = 3;
+        sc.v2.promote_confirm_ticks = 6;
+        sc.v2.min_hold_seconds = 900;
+      }
+    }
+  };
+
+  function normalizeDimensionsObj(rawDims) {
+    var d = rawDims && typeof rawDims === 'object' ? rawDims : {};
+    return {
+      reliability: d.reliability !== false,
+      ttft: d.ttft !== false,
+      latency: d.latency !== false,
+      stability: d.stability !== false,
+      cache_rate: d.cache_rate === true
+    };
+  }
+
+  function computeEffectiveWeights(sc) {
+    var dims = normalizeDimensionsObj(sc && sc.dimensions);
+    var weights = (sc && sc.weights) || DEFAULT_SCORING_CONFIG.weights;
+    var activeKeys = [];
+    var sum = 0;
+    for (var i = 0; i < DIMENSION_DEFS.length; i++) {
+      var k = DIMENSION_DEFS[i].key;
+      if (dims[k]) {
+        activeKeys.push(k);
+        var w = Number(weights[k]);
+        if (isFinite(w) && w > 0) sum += w;
+      }
+    }
+    var pct = { reliability: 0, ttft: 0, latency: 0, stability: 0, cache_rate: 0 };
+    for (var j = 0; j < DIMENSION_DEFS.length; j++) {
+      var dk = DIMENSION_DEFS[j].key;
+      if (dims[dk] && sum > 0) {
+        var dw = Number(weights[dk]);
+        pct[dk] = (isFinite(dw) && dw > 0) ? (dw / sum) * 100 : 0;
+      }
+    }
+    return {
+      dims: dims,
+      enabledCount: activeKeys.length,
+      isAllEnabled: activeKeys.length === DIMENSION_DEFS.length,
+      activeKeys: activeKeys,
+      sum: sum,
+      pct: pct
+    };
+  }
+
+  function matchDimensionPreset(sc) {
+    var dims = normalizeDimensionsObj(sc && sc.dimensions);
+    var allowFallback = !sc || !sc.latency || sc.latency.allow_duration_fallback !== false;
+    for (var i = 0; i < DIMENSION_PRESETS.length; i++) {
+      var p = DIMENSION_PRESETS[i];
+      if (
+        dims.reliability === p.dims.reliability &&
+        dims.ttft === p.dims.ttft &&
+        dims.latency === p.dims.latency &&
+        dims.stability === p.dims.stability &&
+        dims.cache_rate === p.dims.cache_rate
+      ) {
+        if (!p.dims.latency || allowFallback === p.allow_duration_fallback) {
+          return p;
+        }
+      }
+    }
+    return null;
+  }
+
+  function getActiveDimensionsSummary(dimsRaw) {
+    var dims = normalizeDimensionsObj(dimsRaw);
+    var enabledDefs = [];
+    for (var i = 0; i < DIMENSION_DEFS.length; i++) {
+      if (dims[DIMENSION_DEFS[i].key]) enabledDefs.push(DIMENSION_DEFS[i]);
+    }
+    if (enabledDefs.length === DIMENSION_DEFS.length) {
+      return { isAll: true, shortText: '5 维全开', activeKeys: enabledDefs.map(function (d) { return d.key; }) };
+    }
+    if (enabledDefs.length === 4 && !dims.cache_rate) {
+      return { isAll: true, shortText: '经典 4 维', activeKeys: enabledDefs.map(function (d) { return d.key; }) };
+    }
+    if (enabledDefs.length === 1) {
+      return { isAll: false, shortText: '仅' + enabledDefs[0].shortLabel, activeKeys: [enabledDefs[0].key] };
+    }
+    return {
+      isAll: false,
+      shortText: enabledDefs.map(function (d) { return d.shortLabel; }).join('+'),
+      activeKeys: enabledDefs.map(function (d) { return d.key; })
+    };
+  }
+
+  function extractDimBreakdownRows(b, scoringCfg) {
+    b = b || {};
+    var cfgDims = normalizeDimensionsObj(scoringCfg && scoringCfg.dimensions);
+    var disabledArr = Array.isArray(b.disabled_dimensions) ? b.disabled_dimensions : null;
+    var activeArr = Array.isArray(b.active_dimensions) ? b.active_dimensions : null;
+    var missingAll = !!b.missing_active_signal;
+    var effWeightsCfg = computeEffectiveWeights(scoringCfg || DEFAULT_SCORING_CONFIG);
+
+    return DIMENSION_DEFS.map(function (def) {
+      var k = def.key;
+      var enabled;
+      if (typeof b[k + '_enabled'] === 'boolean') {
+        enabled = b[k + '_enabled'];
+      } else if (disabledArr) {
+        enabled = disabledArr.indexOf(k) === -1;
+      } else if (activeArr) {
+        enabled = activeArr.indexOf(k) !== -1;
+      } else {
+        enabled = cfgDims[k];
+      }
+
+      var available = true;
+      if (!enabled) {
+        available = false;
+      } else if (missingAll) {
+        available = false;
+      } else if (k === 'latency') {
+        if (typeof b.latency_available === 'boolean') {
+          available = b.latency_available;
+        } else if (typeof b.probe_available === 'boolean' || typeof b.duration_available === 'boolean') {
+          available = !!(b.probe_available || b.duration_available);
+        }
+      } else if (typeof b[k + '_available'] === 'boolean') {
+        available = b[k + '_available'];
+      } else if (k === 'cache_rate') {
+        if (b.cache_rate == null && b.cache_rate_score == null) {
+          available = false;
+        } else if (b.effective_weights && typeof b.effective_weights === 'object' && !(Number(b.effective_weights.cache_rate) > 0)) {
+          available = false;
+        }
+      }
+
+      var rawScore = null;
+      if (k === 'reliability') rawScore = b.reliability != null ? b.reliability : b.reliability_score;
+      else if (k === 'ttft') rawScore = b.ttft != null ? b.ttft : b.ttft_score;
+      else if (k === 'latency') rawScore = b.latency != null ? b.latency : b.latency_combined_score;
+      else if (k === 'stability') rawScore = b.stability != null ? b.stability : b.stability_score;
+      else if (k === 'cache_rate') rawScore = b.cache_rate != null ? b.cache_rate : b.cache_rate_score;
+
+      var weightEff = null;
+      if (k === 'reliability') {
+        weightEff = b.reliability_weight_eff != null ? b.reliability_weight_eff : (b.effective_weights && b.effective_weights.reliability);
+      } else if (k === 'ttft') {
+        weightEff = b.ttft_weight_eff != null ? b.ttft_weight_eff : (b.effective_weights && b.effective_weights.ttft);
+      } else if (k === 'latency') {
+        if (b.latency_weight_eff != null) weightEff = b.latency_weight_eff;
+        else if (b.effective_weights && b.effective_weights.latency != null) weightEff = b.effective_weights.latency;
+        else if (b.probe_weight_eff != null || b.duration_weight_eff != null) {
+          weightEff = (Number(b.probe_weight_eff) || 0) + (Number(b.duration_weight_eff) || 0);
+        }
+      } else if (k === 'stability') {
+        weightEff = b.stability_weight_eff != null ? b.stability_weight_eff : (b.effective_weights && b.effective_weights.stability);
+      } else if (k === 'cache_rate') {
+        weightEff = b.cache_rate_weight_eff != null ? b.cache_rate_weight_eff : (b.effective_weights && b.effective_weights.cache_rate);
+      }
+
+      var weightPct = null;
+      if (enabled && available) {
+        if (weightEff != null && isFinite(Number(weightEff))) {
+          weightPct = Math.round(Number(weightEff) * 100);
+        } else if (effWeightsCfg.pct[k] > 0) {
+          weightPct = Math.round(effWeightsCfg.pct[k]);
+        }
+      }
+
+      return {
+        key: k,
+        label: def.label,
+        shortLabel: def.shortLabel,
+        color: def.color,
+        enabled: enabled,
+        available: available,
+        score: rawScore != null && isFinite(Number(rawScore)) ? Number(rawScore) : null,
+        weightPct: weightPct
+      };
+    });
+  }
+
+  function cloneScoringConfig(raw) {
+    var base = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG));
+    if (!raw || typeof raw !== 'object') return base;
+    if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
+    if (typeof raw.algorithm_version === 'string') {
+      var av = raw.algorithm_version.trim().toLowerCase();
+      if (av === 'v1' || av === 'v2') base.algorithm_version = av;
+    }
+    if (typeof raw.preset === 'string' && raw.preset) base.preset = raw.preset;
+    var subKeys = ['dimensions', 'weights', 'cache_rate', 'tps', 'ttft_penalty', 'windows', 'latency', 'reliability', 'ema', 'curve', 'hysteresis', 'anti_starvation', 'scheduling', 'daily'];
+    for (var i = 0; i < subKeys.length; i++) {
+      var k = subKeys[i];
+      if (raw[k] && typeof raw[k] === 'object') {
+        base[k] = Object.assign({}, base[k], raw[k]);
+      }
+    }
+    if (raw.v2 && typeof raw.v2 === 'object') {
+      var rawTiers = raw.v2.tiers && typeof raw.v2.tiers === 'object' ? raw.v2.tiers : null;
+      base.v2 = Object.assign({}, base.v2, raw.v2);
+      base.v2.tiers = Object.assign({}, DEFAULT_SCORING_CONFIG.v2.tiers, rawTiers || {});
+      if (typeof base.v2.canary_enabled !== 'boolean') {
+        base.v2.canary_enabled = true;
+      }
+      if (typeof base.v2.ttft_circuit_break_enabled !== 'boolean') {
+        base.v2.ttft_circuit_break_enabled = true;
+      }
+      if (typeof base.v2.ttft_circuit_break_disable_schedulable !== 'boolean') {
+        base.v2.ttft_circuit_break_disable_schedulable = true;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_avg_ms)) || Number(base.v2.ttft_circuit_break_avg_ms) <= 0) {
+        base.v2.ttft_circuit_break_avg_ms = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_avg_ms;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_min_samples)) || Number(base.v2.ttft_circuit_break_min_samples) <= 0) {
+        base.v2.ttft_circuit_break_min_samples = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_min_samples;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_min_slow_count)) || Number(base.v2.ttft_circuit_break_min_slow_count) <= 0) {
+        base.v2.ttft_circuit_break_min_slow_count = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_min_slow_count;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_min_span_seconds)) || Number(base.v2.ttft_circuit_break_min_span_seconds) <= 0) {
+        base.v2.ttft_circuit_break_min_span_seconds = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_min_span_seconds;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_confirm_ticks)) || Number(base.v2.ttft_circuit_break_confirm_ticks) <= 0) {
+        base.v2.ttft_circuit_break_confirm_ticks = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_confirm_ticks;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_max_group_disable_pct)) || Number(base.v2.ttft_circuit_break_max_group_disable_pct) <= 0) {
+        base.v2.ttft_circuit_break_max_group_disable_pct = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_max_group_disable_pct;
+      }
+      if (!isFinite(Number(base.v2.ttft_circuit_break_minutes)) || Number(base.v2.ttft_circuit_break_minutes) <= 0) {
+        base.v2.ttft_circuit_break_minutes = DEFAULT_SCORING_CONFIG.v2.ttft_circuit_break_minutes;
+      }
+    }
+    base.dimensions = normalizeDimensionsObj(base.dimensions);
+    if (typeof base.tps.enabled !== 'boolean') {
+      base.tps.enabled = true;
+    }
+    if (!base.ttft_penalty || typeof base.ttft_penalty !== 'object') {
+      base.ttft_penalty = Object.assign({}, DEFAULT_SCORING_CONFIG.ttft_penalty);
+    }
+    if (typeof base.ttft_penalty.enabled !== 'boolean') {
+      base.ttft_penalty.enabled = true;
+    }
+    if (!isFinite(Number(base.ttft_penalty.warn_ms)) || Number(base.ttft_penalty.warn_ms) <= 0) {
+      base.ttft_penalty.warn_ms = DEFAULT_SCORING_CONFIG.ttft_penalty.warn_ms;
+    }
+    if (!isFinite(Number(base.ttft_penalty.max_penalty)) || Number(base.ttft_penalty.max_penalty) < 0) {
+      base.ttft_penalty.max_penalty = DEFAULT_SCORING_CONFIG.ttft_penalty.max_penalty;
+    }
+    if (!isFinite(Number(base.ttft_penalty.min_samples)) || Number(base.ttft_penalty.min_samples) <= 0) {
+      base.ttft_penalty.min_samples = DEFAULT_SCORING_CONFIG.ttft_penalty.min_samples;
+    }
+    if (typeof base.reliability.exempt_non_upstream !== 'boolean') {
+      base.reliability.exempt_non_upstream = true;
+    }
+    base.reliability.use_explicit_zero_weights = true;
+    if (typeof base.latency.allow_duration_fallback !== 'boolean') {
+      base.latency.allow_duration_fallback = true;
+    }
+    if (base.scheduling.missing_active_data_policy !== 'hold_priority' && base.scheduling.missing_active_data_policy !== 'fallback_prior') {
+      base.scheduling.missing_active_data_policy = 'hold_priority';
+    }
+    if (raw.curve && Array.isArray(raw.curve.head_tiers) && raw.curve.head_tiers.length > 0) {
+      base.curve.head_tiers = raw.curve.head_tiers.map(function (t) {
+        return { min_score: Number(t.min_score), priority: Math.round(Number(t.priority)) };
+      });
+    }
+    if (raw.scheduling && Array.isArray(raw.scheduling.pinned_account_ids)) {
+      base.scheduling.pinned_account_ids = raw.scheduling.pinned_account_ids
+        .map(function (id) { return parseInt(id, 10); })
+        .filter(function (id) { return id > 0; });
+    } else if (!Array.isArray(base.scheduling.pinned_account_ids)) {
+      base.scheduling.pinned_account_ids = [];
+    }
+    return base;
+  }
+
+  function cloneDefaultConfig() {
+    return {
+      default_window: DEFAULT_CONFIG.default_window,
+      auto_refresh_seconds: DEFAULT_CONFIG.auto_refresh_seconds,
+      include_recovered_failovers: DEFAULT_CONFIG.include_recovered_failovers,
+      auth_error_immediate_unhealthy: DEFAULT_CONFIG.auth_error_immediate_unhealthy,
+      min_sample_count: DEFAULT_CONFIG.min_sample_count,
+      thresholds: {
+        ttft_p95_good_ms: DEFAULT_CONFIG.thresholds.ttft_p95_good_ms,
+        ttft_p95_warn_ms: DEFAULT_CONFIG.thresholds.ttft_p95_warn_ms,
+        error_rate_good_pct: DEFAULT_CONFIG.thresholds.error_rate_good_pct,
+        error_rate_warn_pct: DEFAULT_CONFIG.thresholds.error_rate_warn_pct
+      },
+      scoring: cloneScoringConfig(null)
+    };
+  }
+
+  function mergeConfig(raw) {
+    var cfg = cloneDefaultConfig();
+    if (!raw || typeof raw !== 'object') return cfg;
+    if (WINDOWS.indexOf(raw.default_window) !== -1) cfg.default_window = raw.default_window;
+    if (typeof raw.auto_refresh_seconds === 'number' && isFinite(raw.auto_refresh_seconds)) {
+      cfg.auto_refresh_seconds = Math.max(0, Math.round(raw.auto_refresh_seconds));
+    }
+    if (typeof raw.include_recovered_failovers === 'boolean') {
+      cfg.include_recovered_failovers = raw.include_recovered_failovers;
+    }
+    if (typeof raw.auth_error_immediate_unhealthy === 'boolean') {
+      cfg.auth_error_immediate_unhealthy = raw.auth_error_immediate_unhealthy;
+    }
+    if (typeof raw.min_sample_count === 'number' && raw.min_sample_count >= 1) {
+      cfg.min_sample_count = Math.round(raw.min_sample_count);
+    }
+    var th = raw.thresholds && typeof raw.thresholds === 'object' ? raw.thresholds : raw;
+    if (typeof th.ttft_p95_good_ms === 'number' && th.ttft_p95_good_ms > 0) {
+      cfg.thresholds.ttft_p95_good_ms = Math.round(th.ttft_p95_good_ms);
+    }
+    if (typeof th.ttft_p95_warn_ms === 'number' && th.ttft_p95_warn_ms > 0) {
+      cfg.thresholds.ttft_p95_warn_ms = Math.round(th.ttft_p95_warn_ms);
+    }
+    if (typeof th.error_rate_good_pct === 'number' && isFinite(th.error_rate_good_pct)) {
+      cfg.thresholds.error_rate_good_pct = Number(th.error_rate_good_pct);
+    }
+    if (typeof th.error_rate_warn_pct === 'number' && isFinite(th.error_rate_warn_pct)) {
+      cfg.thresholds.error_rate_warn_pct = Number(th.error_rate_warn_pct);
+    }
+    if (raw.scoring && typeof raw.scoring === 'object') {
+      cfg.scoring = cloneScoringConfig(raw.scoring);
+    }
+    return cfg;
+  }
+
+  function readStorage(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeStorage(key, val) {
+    try {
+      window.localStorage.setItem(key, String(val));
+    } catch (_) {}
+  }
+
+  function formatLatency(ms) {
+    if (ms === null || ms === undefined || !isFinite(ms)) return '—';
+    var n = Number(ms);
+    if (n < 1000) return Math.round(n) + 'ms';
+    if (n < 10000) return (n / 1000).toFixed(2) + 's';
+    if (n < 60000) return (n / 1000).toFixed(1) + 's';
+    var mins = Math.floor(n / 60000);
+    var secs = Math.round((n % 60000) / 1000);
+    if (secs >= 60) {
+      mins += 1;
+      secs = 0;
+    }
+    return mins + 'm' + secs + 's';
+  }
+
+  function formatRate(pct, exact) {
+    if (pct === null || pct === undefined || !isFinite(pct)) return '—';
+    var n = Number(pct);
+    if (exact) return n.toFixed(2) + '%';
+    if (n === 0) return '0%';
+    if (n >= 100) return '100%';
+    if (n > 0 && n < 0.1) return '<0.1%';
+    return n.toFixed(1) + '%';
+  }
+
+  function formatCompactTokens(n) {
+    if (n === null || n === undefined || !isFinite(Number(n))) return '0';
+    var v = Math.max(0, Number(n));
+    if (v < 1000) return String(Math.round(v));
+    if (v < 1e6) {
+      return v >= 1e5 ? (Math.round(v / 1e3) + 'K') : ((v / 1e3).toFixed(1) + 'K');
+    }
+    if (v < 1e9) return (v / 1e6).toFixed(1) + 'M';
+    return (v / 1e9).toFixed(1) + 'B';
+  }
+
+  function formatRelativeAge(sec) {
+    if (sec === null || sec === undefined || !isFinite(sec)) return '—';
+    var s = Math.max(0, Math.floor(Number(sec)));
+    if (s < 5) return '刚刚';
+    if (s < 60) return s + '秒前';
+    if (s < 3600) return Math.floor(s / 60) + '分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + '小时前';
+    return Math.floor(s / 86400) + '天前';
+  }
+
+  function formatAgeFromIso(isoStr, refIso) {
+    if (!isoStr) return '—';
+    var ts = Date.parse(isoStr);
+    if (isNaN(ts)) return '—';
+    var ref = refIso ? Date.parse(refIso) : Date.now();
+    if (isNaN(ref)) ref = Date.now();
+    return formatRelativeAge(Math.max(0, Math.floor((ref - ts) / 1000)));
+  }
+
+  function formatRecoveryCountdown(recoverAtIso, refIso) {
+    if (!recoverAtIso) return '';
+    var target = Date.parse(recoverAtIso);
+    if (isNaN(target)) return '';
+    var ref = refIso ? Date.parse(refIso) : Date.now();
+    if (isNaN(ref)) ref = Date.now();
+    var sec = Math.round((target - ref) / 1000);
+    if (sec <= 60) return '即将恢复';
+    if (sec < 3600) return '预计 ' + Math.ceil(sec / 60) + ' 分钟后恢复';
+    var h = Math.floor(sec / 3600);
+    var m = Math.ceil((sec % 3600) / 60);
+    return '预计 ' + h + ' 小时 ' + m + ' 分后恢复';
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  function formatClockTime(isoStr, includeSeconds, includeDate) {
+    if (!isoStr) return '—';
+    var d = new Date(isoStr);
+    if (isNaN(d.getTime())) return '—';
+    var time = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + (includeSeconds ? ':' + pad2(d.getSeconds()) : '');
+    if (includeDate) {
+      return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + time;
+    }
+    return time;
+  }
+
+  function getHealthMeta(grade) {
+    switch (grade) {
+      case 'healthy':
+        return { label: '健康', badgeClass: 's2p-aq-badge-healthy', hollow: false, dotColor: 'var(--s2p-healthy-dot)' };
+      case 'degraded':
+        return { label: '降级', badgeClass: 's2p-aq-badge-degraded', hollow: false, dotColor: 'var(--s2p-degraded-dot)' };
+      case 'unhealthy':
+        return { label: '异常', badgeClass: 's2p-aq-badge-unhealthy', hollow: false, dotColor: 'var(--s2p-unhealthy-dot)' };
+      case 'insufficient':
+        return { label: '样本不足', badgeClass: 's2p-aq-badge-insufficient', hollow: true, dotColor: 'var(--s2p-neutral-fg)' };
+      case 'idle':
+      default:
+        return { label: '无流量', badgeClass: 's2p-aq-badge-idle', hollow: true, dotColor: 'var(--s2p-neutral-fg)' };
+    }
+  }
+
+  function getGradeSeverity(grade) {
+    switch (grade) {
+      case 'unhealthy': return 0;
+      case 'degraded': return 1;
+      case 'insufficient': return 2;
+      case 'idle': return 3;
+      case 'healthy': return 4;
+      default: return 5;
+    }
+  }
+
+  function getRuntimeTag(m) {
+    if (!m) return null;
+    if (m.account_runtime_status === 'error') {
+      return { label: '已停摆', cls: 's2p-aq-rt-error' };
+    }
+    if (m.is_rate_limited_now) {
+      return { label: '限流中', cls: 's2p-aq-rt-warn' };
+    }
+    if (m.is_overloaded_now) {
+      return { label: '过载', cls: 's2p-aq-rt-warn' };
+    }
+    if (m.is_temp_unsched_now) {
+      return { label: '暂不可调', cls: 's2p-aq-rt-warn' };
+    }
+    return null;
+  }
+
+  function describeReason(code, m, th) {
+    var goodErr = th ? th.error_rate_good_pct : 5;
+    var warnErr = th ? th.error_rate_warn_pct : 15;
+    var goodTtft = th ? th.ttft_p95_good_ms : 8000;
+    var warnTtft = th ? th.ttft_p95_warn_ms : 20000;
+    var minSample = th && th.min_sample_count ? th.min_sample_count : 8;
+    switch (code) {
+      case 'account_status_error':
+        return { level: 'unhealthy', text: '账号当前处于 error 停摆状态，已被调度器暂停' };
+      case 'auth_error_detected':
+        return { level: 'unhealthy', text: '窗口内检测到 ' + (m.error_auth_count || 1) + ' 次 401/403 或凭证异常，请立即检查凭据/封禁状态' };
+      case 'isolated_auth_error':
+        return { level: 'degraded', text: '窗口内出现 ' + (m.error_auth_count || 1) + ' 次偶发 401/403（占比极低、整体可用率正常），建议顺手核查' };
+      case 'high_error_rate':
+        return { level: 'unhealthy', text: '错误率 ' + formatRate(m.error_rate_pct, true) + ' 达到异常阈值（≥ ' + warnErr + '%）' };
+      case 'high_ttft_p95':
+        return {
+          level: m.health_grade === 'unhealthy' ? 'unhealthy' : 'degraded',
+          text: m.health_grade === 'unhealthy'
+            ? 'TTFT P95 为 ' + formatLatency(m.ttft_p95_ms) + '，出现严重延迟卡顿（≥ ' + formatLatency(warnTtft) + '）'
+            : 'TTFT P95 为 ' + formatLatency(m.ttft_p95_ms) + '，高于预警线（≥ ' + formatLatency(warnTtft) + '），但整体可用率正常'
+        };
+      case 'rate_limited_now':
+        return { level: 'degraded', text: '账号当前正处于上游限流冷却期' };
+      case 'overloaded_now':
+        return { level: 'degraded', text: '账号当前处于过载退避期' };
+      case 'temp_unsched_now':
+        return { level: 'degraded', text: '账号当前处于临时不可调度状态' };
+      case 'elevated_error_rate':
+        return { level: 'degraded', text: '错误率 ' + formatRate(m.error_rate_pct, true) + ' 高于健康阈值（≥ ' + goodErr + '%）' };
+      case 'elevated_ttft_p95':
+        return { level: 'degraded', text: 'TTFT P95 为 ' + formatLatency(m.ttft_p95_ms) + '，高于健康阈值（≥ ' + formatLatency(goodTtft) + '）' };
+      case 'high_ttft_avg':
+      case 'high_ttft_avg_penalty':
+      case 'high_ttft_avg_degraded': {
+        var ttftPenVal = (m && m.score_breakdown && m.score_breakdown.ttft_penalty > 0) ? m.score_breakdown.ttft_penalty : (m && m.ttft_penalty > 0 ? m.ttft_penalty : 0);
+        var ttftAvgDisp = (m && m.score_breakdown && m.score_breakdown.ttft_penalty_avg_ms != null) ? formatLatency(m.score_breakdown.ttft_penalty_avg_ms) : formatLatency(m && m.ttft_avg_ms);
+        return {
+          level: 'degraded',
+          text: '首字 TTFT 均值 ' + ttftAvgDisp + ' 超过强制扣分红线（> 10s）' + (ttftPenVal > 0 ? ('，已强制扣 ' + Number(ttftPenVal).toFixed(1) + ' 分') : '')
+        };
+      }
+      case 'severe_high_ttft_avg':
+      case 'short_15m_severe_ttft_avg_sustained': {
+        var ttftAvgS = (m && m.score_breakdown && m.score_breakdown.ttft_penalty_avg_ms != null) ? formatLatency(m.score_breakdown.ttft_penalty_avg_ms) : formatLatency(m && m.ttft_avg_ms);
+        return {
+          level: 'unhealthy',
+          text: '首字 TTFT 均值持续严重偏慢（' + ttftAvgS + '），已满足防抖动多波次熔断条件'
+        };
+      }
+      case 'ttft_circuit_break_guarded_outlier':
+        return { level: 'degraded', text: '15m TTFT 均值超阈值但仅个别单点慢请求或中位数正常，防误杀护栏已拦截硬熔断（仅按扣分降级）' };
+      case 'ttft_circuit_break_guarded_short_burst':
+        return { level: 'degraded', text: '15m TTFT 慢请求持续跨度不足（疑似瞬时抖动），暂不触发硬熔断，先以 T4 降权避流' };
+      case 'ttft_circuit_break_guarded_recovering_or_stale':
+        return { level: 'degraded', text: '近 5m 首字已回暖或无近期慢样本，跳过陈旧窗口误熔断' };
+      case 'v2_cold_start_equalize':
+      case 'v2_cold_start_equalized':
+        return { level: 'info', text: '未开定时测速且全组暂无近期流量，已归齐健康起跑线等待首批自然分流' };
+      case 'v2_cold_start_explore_started':
+      case 'v2_cold_start_explore_active':
+        return { level: 'info', text: '无定时测速账号冷启动单槽探索中，采满少量真实请求后即刻定级' };
+      case 'v2_cold_start_explore_graduated':
+        return { level: 'healthy', text: '无测速冷启动探索采样达标，已按真实首字与成功率自动定级' };
+      case 'v2_cold_start_explore_expired_idle':
+        return { level: 'info', text: '冷启动探索窗口期满仍无足够流量，已自动释放槽位回 T3 并进入冷却' };
+      case 'v2_cold_start_explore_aborted_backoff':
+      case 'v2_cold_start_explore_aborted_ttft':
+        return { level: 'degraded', text: '冷启动探索期间出现异常或高 TTFT，已立刻中止降级并进入指数退避冷却' };
+      case 't1_unverified_online':
+        return { level: 'info', text: 'T1 实战门控：仅测速无真实流量，待实战验证 TTFT / 报错 / 缓存后再晋升 T1（当前限制在 T2）' };
+      case 't1_shortboard_reliability':
+        return { level: 'degraded', text: 'T1 短板门控：可靠性子分明显落后同组中位数，限制在 T2（不能仅凭延迟占 T1）' };
+      case 't1_shortboard_cache_rate':
+        return { level: 'degraded', text: 'T1 短板门控：缓存命中子分明显落后同组中位数，限制在 T2（不能仅凭延迟占 T1）' };
+      case 't1_shortboard_ttft':
+        return { level: 'degraded', text: 'T1 短板门控：首字 TTFT 子分明显落后同组中位数，限制在 T2' };
+      case 't1_shortboard_latency':
+        return { level: 'degraded', text: 'T1 短板门控：延迟子分明显落后同组中位数，限制在 T2' };
+      case 't1_shortboard_stability':
+        return { level: 'degraded', text: 'T1 短板门控：稳定性子分明显落后同组中位数，限制在 T2' };
+      case 't1_speed_penalty':
+        return { level: 'degraded', text: 'T1 速度门控：存在首字或吞吐扣分，禁止占用 T1 主力档位' };
+      case 't1_below_floor':
+        return { level: 'degraded', text: '综合分低于 T1 主力底线分（head_min_score），不进入 T1' };
+      case 'v2_pool_rank_t1':
+        return { level: 'healthy', text: '同组池头部 25% 且全维无明显短板，评为 T1 主力' };
+      case 'v2_pool_rank_t2':
+        return { level: 'healthy', text: '位于同组池前 50%（或受 T1 多维短板门控限档），评为 T2 次主力' };
+      case 'v2_pool_rank_t3':
+        return { level: 'info', text: '位于同组池中段，评为 T3 备选' };
+      case 'v2_pool_rank_t4':
+        return { level: 'degraded', text: '位于同组池后 25% 且大幅落后组中位数（>15分），评为 T4 降级' };
+      case 'v2_pool_tail_t5':
+        return { level: 'unhealthy', text: '位于同组池最末 15% 且综合分极低（<20），评为 T5 尾部隔离' };
+      case 'v2_ttft_circuit_break_keep_schedulable_group_cap':
+        return { level: 'degraded', text: '触发同组熔断比例上限保护：保持可调度并打入 T5(P600) 垫底，防止同组连片停用' };
+      case 'v2_ttft_circuit_break_keep_schedulable_last_in_group':
+        return { level: 'degraded', text: '同组最后 1 个可用账号保底不关闭调度，仅压至 T5(P600) 垫底' };
+      case 'low_tps':
+      case 'low_tps_penalty': {
+        var warnTps = (th && th.tps_warn > 0) ? th.tps_warn : 25;
+        var tpsValStr = (m && m.tps_effective != null && isFinite(Number(m.tps_effective))) ? (Number(m.tps_effective).toFixed(1) + ' TPS') : '偏低';
+        var penVal = (m && m.score_breakdown && m.score_breakdown.tps_penalty > 0) ? m.score_breakdown.tps_penalty : (m && m.tps_penalty > 0 ? m.tps_penalty : 0);
+        return {
+          level: 'degraded',
+          text: '输出吞吐速度 ' + tpsValStr + ' 低于扣分线（< ' + warnTps + ' TPS）' + (penVal > 0 ? ('，已扣 ' + Number(penVal).toFixed(1) + ' 分') : '')
+        };
+      }
+      case 'severe_low_tps': {
+        var warnTpsS = (th && th.tps_warn > 0) ? th.tps_warn : 25;
+        var tpsValS = (m && m.tps_effective != null && isFinite(Number(m.tps_effective))) ? (Number(m.tps_effective).toFixed(1) + ' TPS') : '极慢';
+        return {
+          level: 'unhealthy',
+          text: '输出吞吐速度严重偏慢（' + tpsValS + ' < ' + (warnTpsS * 0.6).toFixed(0) + ' TPS），存在明显生成卡顿'
+        };
+      }
+      case 'no_traffic':
+        return { level: 'neutral', text: '所选时间窗口内暂无请求记录' };
+      case 'ops_monitoring_disabled':
+        return { level: 'degraded', text: 'Sub2API 已关闭 Ops 监控，错误率数据暂缺，无法判定为健康' };
+      case 'low_sample_count':
+        return { level: 'neutral', text: '窗口内仅 ' + (m.total_requests || 0) + ' 次请求（少于最小样本数 ' + minSample + '），暂不触发阈值告警' };
+      default:
+        return { level: 'neutral', text: String(code) };
+    }
+  }
+
+  function getCategoryBadgeMeta(category) {
+    for (var i = 0; i < MECE_BUCKETS.length; i++) {
+      if (MECE_BUCKETS[i].key === category) return MECE_BUCKETS[i];
+    }
+    return MECE_BUCKETS[MECE_BUCKETS.length - 1];
+  }
+
+  function renderHealthBadgeHtml(grade) {
+    var meta = getHealthMeta(grade);
+    var dot = meta.hollow ? '<span class="s2p-aq-dot-hollow"></span>' : '<span class="s2p-aq-dot"></span>';
+    return '<span class="s2p-aq-badge ' + meta.badgeClass + '">' + dot + '<span>' + escapeHtml(meta.label) + '</span></span>';
+  }
+
+  function copyToClipboard(text, btnEl) {
+    var done = function () {
+      if (!btnEl) return;
+      var orig = btnEl.getAttribute('data-s2p-orig-text') || btnEl.textContent;
+      btnEl.setAttribute('data-s2p-orig-text', orig);
+      btnEl.textContent = '已复制';
+      window.setTimeout(function () {
+        if (btnEl.isConnected) btnEl.textContent = orig;
+      }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        fallbackCopy(text);
+        done();
+      });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  }
+
+  function fallbackCopy(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (_) {}
+  }
+
+  function formatUptime(sec) {
+    if (sec === null || sec === undefined || !isFinite(sec)) return '—';
+    var s = Math.max(0, Math.floor(Number(sec)));
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var r = s % 60;
+    if (d > 0) return d + '天 ' + h + '小时 ' + m + '分';
+    if (h > 0) return h + '小时 ' + m + '分';
+    if (m > 0) return m + '分 ' + r + '秒';
+    return r + '秒';
+  }
+
+  function validateConfigPayload(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return '配置数据无效';
+    }
+    if (WINDOWS.indexOf(payload.default_window) === -1) {
+      return '默认统计窗口无效';
+    }
+    if (isNaN(payload.auto_refresh_seconds) || (payload.auto_refresh_seconds !== 0 && (payload.auto_refresh_seconds < 10 || payload.auto_refresh_seconds > 300))) {
+      return '自动刷新秒数必须为 0（关闭）或 10 ~ 300 之间的整数';
+    }
+    if (isNaN(payload.min_sample_count) || payload.min_sample_count < 1 || payload.min_sample_count > 1000) {
+      return '最小样本数必须在 1 ~ 1000 之间';
+    }
+    var th = payload.thresholds || {};
+    if (isNaN(th.ttft_p95_good_ms) || th.ttft_p95_good_ms < 100 || th.ttft_p95_good_ms > 60000) {
+      return 'TTFT P95 良好上限需在 100 ~ 60000 ms 之间';
+    }
+    if (isNaN(th.ttft_p95_warn_ms) || th.ttft_p95_warn_ms < 200 || th.ttft_p95_warn_ms > 120000) {
+      return 'TTFT P95 异常下限需在 200 ~ 120000 ms 之间';
+    }
+    if (th.ttft_p95_good_ms >= th.ttft_p95_warn_ms) {
+      return 'TTFT P95 良好上限必须小于异常下限';
+    }
+    if (isNaN(th.error_rate_good_pct) || th.error_rate_good_pct < 0 || th.error_rate_good_pct > 100) {
+      return '错误率良好上限需在 0 ~ 100% 之间';
+    }
+    if (isNaN(th.error_rate_warn_pct) || th.error_rate_warn_pct < 0.1 || th.error_rate_warn_pct > 100) {
+      return '错误率异常下限需在 0.1 ~ 100% 之间';
+    }
+    if (th.error_rate_good_pct >= th.error_rate_warn_pct) {
+      return '错误率良好上限必须小于异常下限';
+    }
+    if (payload.scoring) {
+      var scErr = validateScoringConfig(payload.scoring);
+      if (scErr) return scErr;
+    }
+    return null;
+  }
+
+  function validateScoringConfig(sc) {
+    if (!sc || typeof sc !== 'object') return null;
+    var dims = normalizeDimensionsObj(sc.dimensions);
+    var weights = sc.weights || DEFAULT_SCORING_CONFIG.weights;
+    var enabledCount = 0;
+    var activeWeightSum = 0;
+    for (var i = 0; i < DIMENSION_DEFS.length; i++) {
+      var dk = DIMENSION_DEFS[i].key;
+      var wv = Number(weights[dk]);
+      if (!isFinite(wv) || wv < 0 || wv > 1) {
+        return '维度权重 (' + DIMENSION_DEFS[i].label + ') 需在 0 ~ 1 之间';
+      }
+      if (dims[dk]) {
+        enabledCount++;
+        activeWeightSum += wv;
+      }
+    }
+    if (enabledCount < 1) {
+      return '至少需要启用 1 个评分维度';
+    }
+    if (activeWeightSum < 0.01) {
+      return '已启用维度的权重之和不能小于 0.01';
+    }
+    var rel = sc.reliability || DEFAULT_SCORING_CONFIG.reliability;
+    for (var ri = 0; ri < RELIABILITY_WEIGHT_FIELDS.length; ri++) {
+      var rf = RELIABILITY_WEIGHT_FIELDS[ri];
+      var rwv = Number(rel[rf.key]);
+      if (rel[rf.key] === '' || !isFinite(rwv) || rwv < 0 || rwv > 20) {
+        return '错误扣分权重 (' + rf.label + ') 需在 0 ~ 20 之间（0 表示不扣分）';
+      }
+    }
+    if (rel.recovered_failover_factor != null) {
+      var rff = Number(rel.recovered_failover_factor);
+      if (!isFinite(rff) || rff < 0 || rff > 1) {
+        return '切流恢复折算系数需在 0 ~ 1 之间';
+      }
+    }
+    var cr = sc.cache_rate || DEFAULT_SCORING_CONFIG.cache_rate;
+    var crGood = Number(cr.good_pct);
+    var crWarn = Number(cr.warn_pct);
+    var crMinTok = Number(cr.min_input_tokens);
+    var crMinReq = Number(cr.min_requests);
+    if (!isFinite(crGood) || crGood <= 0 || crGood > 100) {
+      return '缓存命中率优秀阈值 (good_pct) 需在 (0, 100]% 之间';
+    }
+    if (!isFinite(crWarn) || crWarn < 0 || crWarn >= crGood) {
+      return '缓存命中率告警阈值 (warn_pct) 需在 [0, good_pct) 之间';
+    }
+    if (!isFinite(crMinTok) || crMinTok < 0 || crMinTok > 100000000) {
+      return '缓存最小总输入 Token 门槛需在 0 ~ 100000000 之间';
+    }
+    if (!isFinite(crMinReq) || crMinReq < 1 || crMinReq > 1000) {
+      return '缓存最小有效请求数需在 1 ~ 1000 之间';
+    }
+    var tps = sc.tps || DEFAULT_SCORING_CONFIG.tps;
+    var tpsGood = Number(tps.good_tps);
+    var tpsWarn = Number(tps.warn_tps);
+    var tpsMaxPen = Number(tps.max_penalty);
+    var tpsMinSamp = Number(tps.min_samples);
+    if (!isFinite(tpsGood) || tpsGood <= 0 || tpsGood > 500) {
+      return 'TPS 正常基线 (good_tps) 需在 (0, 500] 之间';
+    }
+    if (!isFinite(tpsWarn) || tpsWarn <= 0 || tpsWarn > tpsGood) {
+      return 'TPS 扣分触发线 (warn_tps) 需大于 0 且不大于正常基线 (good_tps)';
+    }
+    if (!isFinite(tpsMaxPen) || tpsMaxPen < 0 || tpsMaxPen > 50) {
+      return '低 TPS 最大扣分上限 (max_penalty) 需在 0 ~ 50 分之间';
+    }
+    if (!isFinite(tpsMinSamp) || tpsMinSamp < 1 || tpsMinSamp > 100) {
+      return 'TPS 最少生效样本数 (min_samples) 需在 1 ~ 100 之间';
+    }
+    var ttftPen = sc.ttft_penalty || DEFAULT_SCORING_CONFIG.ttft_penalty;
+    var tpWarn = Number(ttftPen.warn_ms);
+    var tpMaxPen = Number(ttftPen.max_penalty);
+    var tpMinSamp = Number(ttftPen.min_samples);
+    if (!isFinite(tpWarn) || tpWarn < 2000 || tpWarn > 60000) {
+      return '高 TTFT 强制扣分阈值 (warn_ms) 需在 2000 ~ 60000 ms 之间';
+    }
+    if (!isFinite(tpMaxPen) || tpMaxPen < 0 || tpMaxPen > 60) {
+      return '高 TTFT 最大扣分上限 (max_penalty) 需在 0 ~ 60 分之间';
+    }
+    if (!isFinite(tpMinSamp) || tpMinSamp < 1 || tpMinSamp > 100) {
+      return '高 TTFT 扣分最少样本数 (min_samples) 需在 1 ~ 100 之间';
+    }
+    var c = sc.curve || {};
+    if (isNaN(c.priority_min) || c.priority_min < 1 || c.priority_min > 999) {
+      return '最高优先级 (priority_min) 需在 1 ~ 999 之间';
+    }
+    if (isNaN(c.priority_max) || c.priority_max < 2 || c.priority_max > 1000) {
+      return '最低优先级 (priority_max) 需在 2 ~ 1000 之间';
+    }
+    if (c.priority_min >= c.priority_max) {
+      return 'priority_min 必须小于 priority_max';
+    }
+    if (isNaN(c.head_score_threshold) || c.head_score_threshold <= 0 || c.head_score_threshold >= 100) {
+      return '头部切分阈值需在 (0, 100) 之间';
+    }
+    if (isNaN(c.head_priority_ceil) || c.head_priority_ceil <= c.priority_min || c.head_priority_ceil >= c.priority_max) {
+      return '头部优先级上界需严格在 priority_min 与 priority_max 之间';
+    }
+    if (isNaN(c.tail_steepness) || c.tail_steepness < 1.0 || c.tail_steepness > 5.0) {
+      return '尾部陡峭指数 γ 需在 1.0 ~ 5.0 之间';
+    }
+    if (c.head_bucket_mode !== 'tiered' && c.head_bucket_mode !== 'continuous') {
+      return '头部映射模式必须为 tiered 或 continuous';
+    }
+    var h = sc.hysteresis || {};
+    if (isNaN(h.cooldown_seconds) || h.cooldown_seconds < 0 || h.cooldown_seconds > 86400) {
+      return '变更冷却时间需在 0 ~ 86400 秒之间';
+    }
+    if (isNaN(h.max_step_up) || h.max_step_up < 1 || h.max_step_up > 1000) {
+      return '单次最大提权步长需在 1 ~ 1000 之间';
+    }
+    var as = sc.anti_starvation || {};
+    if (isNaN(as.probe_priority) || as.probe_priority < c.priority_min || as.probe_priority > c.priority_max) {
+      return '反饥饿探测优先级需在 [' + c.priority_min + ', ' + c.priority_max + '] 之间';
+    }
+    var algVer = (sc.algorithm_version || 'v2').toLowerCase();
+    if (algVer !== 'v1' && algVer !== 'v2') {
+      return '调度算法版本必须为 v1 或 v2';
+    }
+    if (sc.v2 && typeof sc.v2 === 'object') {
+      var v2 = sc.v2;
+      var vt = v2.tiers || DEFAULT_SCORING_CONFIG.v2.tiers;
+      var tKeys = ['primary', 'secondary', 'standby', 'degraded', 'quarantine', 'dead'];
+      var prevP = 0;
+      for (var ti = 0; ti < tKeys.length; ti++) {
+        var pv = Number(vt[tKeys[ti]]);
+        if (!isFinite(pv) || pv < 1 || pv > 1000) {
+          return 'v2 离散档位优先级 (' + tKeys[ti] + ') 需在 1 ~ 1000 之间';
+        }
+        if (pv <= prevP) {
+          return 'v2 离散档位优先级必须严格递增 (T1 < T2 < T3 < T4 < T5 < T6)';
+        }
+        prevP = pv;
+      }
+      if (!isFinite(Number(v2.head_gap_points)) || Number(v2.head_gap_points) < 1 || Number(v2.head_gap_points) > 25) {
+        return '组内头部聚簇分差 (head_gap_points) 需在 1 ~ 25 之间';
+      }
+      if (!isFinite(Number(v2.head_min_score)) || Number(v2.head_min_score) < 50 || Number(v2.head_min_score) > 98) {
+        return '头部主力门槛分 (head_min_score) 需在 50 ~ 98 之间';
+      }
+      if (!isFinite(Number(v2.min_proven_samples)) || Number(v2.min_proven_samples) < 1 || Number(v2.min_proven_samples) > 100) {
+        return '主力最少有效样本数 (min_proven_samples) 需在 1 ~ 100 之间';
+      }
+      if (!isFinite(Number(v2.tier_hysteresis_margin)) || Number(v2.tier_hysteresis_margin) < 0 || Number(v2.tier_hysteresis_margin) > 15) {
+        return '跨档滞回余量 (tier_hysteresis_margin) 需在 0 ~ 15 之间';
+      }
+      if (!isFinite(Number(v2.demote_confirm_ticks)) || Number(v2.demote_confirm_ticks) < 1 || Number(v2.demote_confirm_ticks) > 20) {
+        return '降级确认周期 (demote_confirm_ticks) 需在 1 ~ 20 之间';
+      }
+      if (!isFinite(Number(v2.promote_confirm_ticks)) || Number(v2.promote_confirm_ticks) < 1 || Number(v2.promote_confirm_ticks) > 30) {
+        return '升级确认周期 (promote_confirm_ticks) 需在 1 ~ 30 之间';
+      }
+      if (!isFinite(Number(v2.min_hold_seconds)) || Number(v2.min_hold_seconds) < 0 || Number(v2.min_hold_seconds) > 86400) {
+        return '最小稳定保持时间 (min_hold_seconds) 需在 0 ~ 86400 秒之间';
+      }
+      if (!isFinite(Number(v2.quarantine_wait_minutes)) || Number(v2.quarantine_wait_minutes) < 5 || Number(v2.quarantine_wait_minutes) > 1440) {
+        return '隔离冷却等待期 (quarantine_wait_minutes) 需在 5 ~ 1440 分钟之间';
+      }
+      if (!isFinite(Number(v2.canary_duration_minutes)) || Number(v2.canary_duration_minutes) < 5 || Number(v2.canary_duration_minutes) > 120) {
+        return '金丝雀探活窗口 (canary_duration_minutes) 需在 5 ~ 120 分钟之间';
+      }
+      if (!isFinite(Number(v2.max_canaries_per_group)) || Number(v2.max_canaries_per_group) < 1 || Number(v2.max_canaries_per_group) > 5) {
+        return '每组同时金丝雀上限 (max_canaries_per_group) 需在 1 ~ 5 之间';
+      }
+      if (v2.ttft_circuit_break_avg_ms != null && v2.ttft_circuit_break_avg_ms !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_avg_ms)) || Number(v2.ttft_circuit_break_avg_ms) < 3000 || Number(v2.ttft_circuit_break_avg_ms) > 120000) {
+          return '高 TTFT 均值熔断阈值 (ttft_circuit_break_avg_ms) 需在 3000 ~ 120000 ms 之间';
+        }
+      }
+      if (v2.ttft_circuit_break_min_samples != null && v2.ttft_circuit_break_min_samples !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_min_samples)) || Number(v2.ttft_circuit_break_min_samples) < 2 || Number(v2.ttft_circuit_break_min_samples) > 100) {
+          return '高 TTFT 熔断最小样本数 (ttft_circuit_break_min_samples) 需在 2 ~ 100 之间';
+        }
+      }
+      if (v2.ttft_circuit_break_min_slow_count != null && v2.ttft_circuit_break_min_slow_count !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_min_slow_count)) || Number(v2.ttft_circuit_break_min_slow_count) < 1 || Number(v2.ttft_circuit_break_min_slow_count) > 50) {
+          return '高 TTFT 熔断最少慢请求数 (ttft_circuit_break_min_slow_count) 需在 1 ~ 50 之间';
+        }
+        if (v2.ttft_circuit_break_min_samples != null && Number(v2.ttft_circuit_break_min_samples) > 0 && Number(v2.ttft_circuit_break_min_slow_count) > Number(v2.ttft_circuit_break_min_samples)) {
+          return '最少慢请求数 (ttft_circuit_break_min_slow_count) 不能大于最小触发样本数';
+        }
+      }
+      if (v2.ttft_circuit_break_min_span_seconds != null && v2.ttft_circuit_break_min_span_seconds !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_min_span_seconds)) || Number(v2.ttft_circuit_break_min_span_seconds) < 30 || Number(v2.ttft_circuit_break_min_span_seconds) > 900) {
+          return '高 TTFT 熔断慢请求最小跨度 (ttft_circuit_break_min_span_seconds) 需在 30 ~ 900 秒之间';
+        }
+      }
+      if (v2.ttft_circuit_break_confirm_ticks != null && v2.ttft_circuit_break_confirm_ticks !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_confirm_ticks)) || Number(v2.ttft_circuit_break_confirm_ticks) < 1 || Number(v2.ttft_circuit_break_confirm_ticks) > 20) {
+          return '高 TTFT 熔断连续确认周期 (ttft_circuit_break_confirm_ticks) 需在 1 ~ 20 之间';
+        }
+      }
+      if (v2.ttft_circuit_break_max_group_disable_pct != null && v2.ttft_circuit_break_max_group_disable_pct !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_max_group_disable_pct)) || Number(v2.ttft_circuit_break_max_group_disable_pct) < 10 || Number(v2.ttft_circuit_break_max_group_disable_pct) > 80) {
+          return '同组最大熔断禁用比例 (ttft_circuit_break_max_group_disable_pct) 需在 10 ~ 80% 之间';
+        }
+      }
+      if (v2.ttft_circuit_break_minutes != null && v2.ttft_circuit_break_minutes !== 0) {
+        if (!isFinite(Number(v2.ttft_circuit_break_minutes)) || Number(v2.ttft_circuit_break_minutes) < 5 || Number(v2.ttft_circuit_break_minutes) > 1440) {
+          return '高 TTFT 熔断隔离时长 (ttft_circuit_break_minutes) 需在 5 ~ 1440 分钟之间';
+        }
+      }
+      if (v2.explore_duration_minutes != null && v2.explore_duration_minutes !== 0) {
+        if (!isFinite(Number(v2.explore_duration_minutes)) || Number(v2.explore_duration_minutes) < 2 || Number(v2.explore_duration_minutes) > 60) {
+          return '冷启动探索窗口 (explore_duration_minutes) 需在 2 ~ 60 分钟之间';
+        }
+      }
+      if (v2.explore_cooldown_minutes != null && v2.explore_cooldown_minutes !== 0) {
+        if (!isFinite(Number(v2.explore_cooldown_minutes)) || Number(v2.explore_cooldown_minutes) < 10 || Number(v2.explore_cooldown_minutes) > 1440) {
+          return '冷启动探索冷却期 (explore_cooldown_minutes) 需在 10 ~ 1440 分钟之间';
+        }
+      }
+      if (v2.explore_min_samples != null && v2.explore_min_samples !== 0) {
+        if (!isFinite(Number(v2.explore_min_samples)) || Number(v2.explore_min_samples) < 1 || Number(v2.explore_min_samples) > 20) {
+          return '冷启动探索目标样本数 (explore_min_samples) 需在 1 ~ 20 之间';
+        }
+      }
+    }
+    return null;
+  }
+
+  function getV2TierMeta(tier) {
+    switch (String(tier || '').toUpperCase()) {
+      case 'T1': return { code: 'T1', label: 'T1 主力', cls: 's2p-aq-v2-tier-t1' };
+      case 'T2': return { code: 'T2', label: 'T2 备选', cls: 's2p-aq-v2-tier-t2' };
+      case 'T3': return { code: 'T3', label: 'T3 候补', cls: 's2p-aq-v2-tier-t3' };
+      case 'T4': return { code: 'T4', label: 'T4 降级', cls: 's2p-aq-v2-tier-t4' };
+      case 'T5': return { code: 'T5', label: 'T5 隔离', cls: 's2p-aq-v2-tier-t5' };
+      case 'T6': return { code: 'T6', label: 'T6 熔断', cls: 's2p-aq-v2-tier-t6' };
+      default: return null;
+    }
+  }
+
+  function getV2HealthStateMeta(hs) {
+    switch (String(hs || '').toUpperCase()) {
+      case 'HEALTHY': return { label: '健康', cls: 's2p-aq-v2-hs-healthy' };
+      case 'IDLE': return { label: '空闲', cls: 's2p-aq-v2-hs-idle' };
+      case 'DEGRADED': return { label: '降级', cls: 's2p-aq-v2-hs-degraded' };
+      case 'QUARANTINED': return { label: '隔离', cls: 's2p-aq-v2-hs-quarantined' };
+      case 'DEAD': return { label: '熔断', cls: 's2p-aq-v2-hs-dead' };
+      default: return null;
+    }
+  }
+
+  function formatLatencySource(src) {
+    switch (src) {
+      case 'scheduled_test': return '定时测速';
+      case 'manual_sample': return '手动探针';
+      case 'duration_proxy': return '耗时估算';
+      case 'ttft_proxy': return 'TTFT 估算';
+      case 'none':
+      default: return '无测速';
+    }
+  }
+
+  function formatHysteresisStatus(st, cooldownSec, dwellProgress) {
+    switch (st) {
+      case 'insufficient_data':
+        return { label: '缺信号跳过', cls: 's2p-aq-chip-missing' };
+      case 'pinned':
+        return { label: '已固定', cls: 's2p-aq-chip-other' };
+      case 'dwell_confirming':
+        return { label: '确认中' + (dwellProgress ? ' ' + dwellProgress : ''), cls: 's2p-aq-chip-dwell' };
+      case 'canary_probing':
+        return { label: '金丝雀探活', cls: 's2p-aq-chip-canary' };
+      case 'cooldown':
+        return { label: '冷却中' + (cooldownSec > 0 ? ' ' + Math.ceil(cooldownSec / 60) + 'm' : ''), cls: 's2p-aq-chip-429' };
+      case 'pending_change':
+        return { label: '待变更', cls: 's2p-aq-chip-promote' };
+      case 'emergency_bypass':
+        return { label: '紧急降权', cls: 's2p-aq-chip-auth' };
+      case 'circuit_broken':
+        return { label: 'TTFT熔断' + (cooldownSec > 0 ? ' ' + Math.ceil(cooldownSec / 60) + 'm' : ''), cls: 's2p-aq-chip-auth' };
+      case 'starvation_probe':
+        return { label: '反饥饿探测', cls: 's2p-aq-chip-timeout' };
+      case 'deadband':
+        return { label: '死区保持', cls: 's2p-aq-chip-other' };
+      case 'stable':
+      default:
+        return { label: '稳定', cls: 's2p-aq-chip-other' };
+    }
+  }
+
+  function getRechargeTierMeta(tier) {
+    switch (tier) {
+      case 'strong_topup':
+        return { label: '强烈推荐加仓', short: '强烈推荐加仓', cls: 's2p-aq-tier-strong' };
+      case 'maintain':
+        return { label: '正常维持', short: '正常维持', cls: 's2p-aq-tier-maintain' };
+      case 'reduce_observe':
+        return { label: '降额观察', short: '降额观察', cls: 's2p-aq-tier-observe' };
+      case 'stop_topup':
+        return { label: '建议停充', short: '建议停充', cls: 's2p-aq-tier-stop' };
+      case 'excluded_disabled':
+        return { label: '已停用不参评', short: '已停用', cls: 's2p-aq-tier-insuff' };
+      case 'insufficient_data':
+      default:
+        return { label: '样本不足暂不评估', short: '样本不足', cls: 's2p-aq-tier-insuff' };
+    }
+  }
+
+  function formatPriorityProjHtml(curr, proj, delta) {
+    if (proj === null || proj === undefined) return '';
+    var d = delta != null ? delta : (curr != null ? proj - curr : 0);
+    if (curr === null || curr === undefined || d === 0) {
+      return '<span class="s2p-aq-prio-same">P' + escapeHtml(proj) + '</span>';
+    }
+    if (d < 0) {
+      return '<span class="s2p-aq-prio-promote">P' + escapeHtml(curr) + '→P' + escapeHtml(proj) + ' ↑</span>';
+    }
+    var cls = d >= 100 ? 's2p-aq-prio-demote-hard' : 's2p-aq-prio-demote';
+    return '<span class="' + cls + '">P' + escapeHtml(curr) + '→P' + escapeHtml(proj) + ' ↓</span>';
+  }
+
+  function getScoreColor(score) {
+    if (score === null || score === undefined || !isFinite(score)) return '#94a3b8';
+    if (score >= 80) return '#10b981';
+    if (score >= 60) return '#f59e0b';
+    return '#ef4444';
+  }
+
+  function parsePinnedIds(str) {
+    if (!str) return [];
+    var parts = String(str).split(/[\s,，;；]+/);
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var n = parseInt(parts[i], 10);
+      if (n > 0 && !seen[n]) {
+        seen[n] = true;
+        out.push(n);
+      }
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+
+  function formatPinnedIds(arr) {
+    if (!Array.isArray(arr) || arr.length === 0) return '';
+    return arr.join(', ');
+  }
+
+  function computeLocalCurvePoints(curve) {
+    var pMin = Math.max(1, Number(curve.priority_min) || 1);
+    var pMax = Math.max(pMin + 1, Number(curve.priority_max) || 1000);
+    var sHead = Math.max(1, Math.min(99, Number(curve.head_score_threshold) || 80));
+    var pHead = Math.max(pMin + 1, Math.min(pMax - 1, Number(curve.head_priority_ceil) || 20));
+    var headExp = Math.max(0.5, Math.min(4.0, Number(curve.head_exponent) || 1.6));
+    var gamma = Math.max(1.0, Math.min(5.0, Number(curve.tail_steepness) || 2.4));
+    var tiered = curve.head_bucket_mode === 'tiered';
+    var tiers = Array.isArray(curve.head_tiers) ? curve.head_tiers.slice().sort(function (a, b) { return b.min_score - a.min_score; }) : [];
+    var pts = [];
+    for (var s = 0; s <= 100; s += 2) {
+      var rawP;
+      if (s >= sHead) {
+        rawP = pMin + (pHead - pMin) * Math.pow((100 - s) / Math.max(1, 100 - sHead), headExp);
+      } else {
+        rawP = pHead + (pMax - pHead) * (1 - Math.pow(s / Math.max(1, sHead), gamma));
+      }
+      var contP = Math.max(pMin, Math.min(pMax, Math.round(rawP)));
+      var finalP = contP;
+      if (tiered && s >= sHead && tiers.length > 0) {
+        for (var t = 0; t < tiers.length; t++) {
+          if (s >= tiers[t].min_score) {
+            finalP = Math.max(pMin, Math.min(pMax, Math.round(tiers[t].priority)));
+            break;
+          }
+        }
+      }
+      pts.push({ score: s, priority: finalP, continuous_priority: contP });
+    }
+    return pts;
+  }
+
+  function computeLocalV2CurvePoints(v2Cfg) {
+    var v2 = v2Cfg || DEFAULT_SCORING_CONFIG.v2;
+    var t = (v2 && v2.tiers) ? v2.tiers : DEFAULT_SCORING_CONFIG.v2.tiers;
+    var headMin = Math.max(50, Math.min(95, Number(v2.head_min_score) || 60));
+    var t3Ref = Math.max(40, headMin);
+    var t1Ref = Math.min(95, Math.max(t3Ref + 20, 80));
+    var t2Ref = Math.min(t1Ref - 5, Math.max(t3Ref + 10, 70));
+    var pts = [];
+    for (var s = 0; s <= 100; s += 2) {
+      var p;
+      if (s >= t1Ref) p = Number(t.primary) || 1;
+      else if (s >= t2Ref) p = Number(t.secondary) || 10;
+      else if (s >= t3Ref) p = Number(t.standby) || 50;
+      else if (s >= 20) p = Number(t.degraded) || 200;
+      else if (s >= 10) p = Number(t.quarantine) || 600;
+      else p = Number(t.dead) || 950;
+      pts.push({ score: s, priority: p, continuous_priority: p });
+    }
+    return pts;
+  }
+
+  function navigateToRoute(path, hash) {
+    clearPendingNavigation();
+    var navEpoch = navigationEpoch;
+    if (path === HOST_DOM.routes.settings && hash === SETTINGS_HASH) {
+      pendingAutoOpenSettingsTab = true;
+    }
+    var links = document.querySelectorAll(HOST_DOM.navLinkSelector(path));
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      if (!a.closest('[data-s2p-plugin]')) {
+        a.click();
+        if (hash && navEpoch === navigationEpoch) {
+          navigateHashTimer = window.setTimeout(function () {
+            navigateHashTimer = null;
+            if (navEpoch !== navigationEpoch) return;
+            if (window.location.pathname.indexOf(path) === 0 && window.location.hash !== hash) {
+              try {
+                window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + hash);
+              } catch (_) {}
+            }
+          }, 120);
+        }
+        return;
+      }
+    }
+    window.location.assign(path + (hash || ''));
+  }
+
+  /* ========================================================================
+     2. Plugin Instance Implementation
+     ======================================================================== */
+
+  function createAccountQualityPlugin() {
+    var state = {
+      mounted: false,
+      config: cloneDefaultConfig(),
+      configLoaded: false,
+      window: '1h',
+      includeRecovered: true,
+      focusGrade: null, // null | 'unhealthy' | 'degraded' | 'healthy' | 'other'
+      thresholds: {
+        min_sample_count: DEFAULT_CONFIG.min_sample_count,
+        auth_error_immediate_unhealthy: DEFAULT_CONFIG.auth_error_immediate_unhealthy,
+        ttft_p95_good_ms: DEFAULT_CONFIG.thresholds.ttft_p95_good_ms,
+        ttft_p95_warn_ms: DEFAULT_CONFIG.thresholds.ttft_p95_warn_ms,
+        error_rate_good_pct: DEFAULT_CONFIG.thresholds.error_rate_good_pct,
+        error_rate_warn_pct: DEFAULT_CONFIG.thresholds.error_rate_warn_pct,
+        cache_rate_good_pct: DEFAULT_SCORING_CONFIG.cache_rate.good_pct,
+        cache_rate_warn_pct: DEFAULT_SCORING_CONFIG.cache_rate.warn_pct,
+        cache_rate_min_input_tokens: DEFAULT_SCORING_CONFIG.cache_rate.min_input_tokens
+      },
+      batchThresholds: null,
+      dataCompleteness: { ops_monitoring_enabled: true, warning: '' },
+      generatedAt: null,
+      metricsCache: new Map(),
+      failedIds: new Map(),
+      inFlightIds: new Map(),
+      accountNames: new Map(),
+      cacheEpoch: 0,
+      batchSeq: 0,
+      lastSummaryKey: '',
+      visibleIds: [],
+      isFetching: false,
+      authPaused: false,
+      lastError: null,
+      backoffActive: false,
+      nextRefreshAt: 0,
+
+      // DOM refs
+      toolbarEl: null,
+      portalEl: null,
+      tooltipEl: null,
+      popoverEl: null,
+      drawerEl: null,
+      modalEl: null,
+      styleLinkEl: null,
+
+      // UI overlay states
+      popoverOpen: false,
+      popoverTab: 'severity', // 'severity' | 'ttft' | 'cache'
+      popoverCacheOrder: 'asc', // 'asc' | 'desc'
+      popoverTpsOrder: 'asc',   // 'asc' (slowest first) | 'desc'
+      drawerAccountId: null,
+      drawerData: null,
+      drawerLoading: false,
+      drawerError: null,
+      drawerChartMode: 'dual', // 'dual' | 'requests' | 'ttft' | 'cache'
+      modalOpen: false,
+
+      // Handles & listeners
+      observer: null,
+      rafId: null,
+      fetchTimer: null,
+      tickTimer: null,
+      tooltipShowTimer: null,
+      tooltipHideTimer: null,
+      rowFlashTimer: null,
+      tooltipTarget: null,
+      configController: null,
+      batchController: null,
+      detailController: null
+    };
+
+    /* -------------------- Stylesheet Management -------------------- */
+
+    function ensureStylesheet() {
+      var existing = document.querySelector(HOST_DOM.stylesheetSelector(PLUGIN_ID));
+      if (existing) {
+        if (existing.getAttribute('data-s2p-plugin') === PLUGIN_ID) {
+          state.styleLinkEl = existing;
+        }
+        return;
+      }
+      var link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = SCRIPT_CSS_URL;
+      link.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      document.head.appendChild(link);
+      state.styleLinkEl = link;
+    }
+
+    function removeProxyStylesheet() {
+      var proxyLinks = document.querySelectorAll(HOST_DOM.proxyCssSelector(PLUGIN_ID));
+      for (var i = 0; i < proxyLinks.length; i++) {
+        proxyLinks[i].remove();
+      }
+    }
+
+    function teardownPermanent() {
+      if (window.__SUB2API_PLUGINS__ && typeof window.__SUB2API_PLUGINS__.unmount === 'function') {
+        window.__SUB2API_PLUGINS__.unmount(PLUGIN_ID);
+      } else {
+        unmount();
+      }
+      removeProxyStylesheet();
+    }
+
+    /* -------------------- Auth & API Client -------------------- */
+
+    function getAuthHeaders(hasBody) {
+      var headers = { Accept: 'application/json' };
+      if (hasBody) headers['Content-Type'] = 'application/json';
+      var token = readStorage(HOST_DOM.auth.tokenStorageKey);
+      if (token) headers.Authorization = 'Bearer ' + token;
+      return headers;
+    }
+
+    function apiFetchRaw(fullUrl, opts) {
+      opts = opts || {};
+      var fetchOpts = {
+        method: opts.method || 'GET',
+        headers: opts.noAuth ? { Accept: 'application/json' } : getAuthHeaders(!!opts.body),
+        credentials: 'same-origin'
+      };
+      if (opts.body !== undefined) {
+        fetchOpts.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      }
+
+      var timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 15000;
+      var internalCtrl = (timeoutMs > 0 && typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timeoutId = null;
+      var timedOut = false;
+      var extSignal = opts.signal;
+      var onExtAbort = null;
+
+      if (internalCtrl) {
+        fetchOpts.signal = internalCtrl.signal;
+        if (extSignal) {
+          if (extSignal.aborted) {
+            try { internalCtrl.abort(); } catch (_) {}
+          } else {
+            onExtAbort = function () {
+              try { internalCtrl.abort(); } catch (_) {}
+            };
+            extSignal.addEventListener('abort', onExtAbort, { once: true });
+          }
+        }
+        timeoutId = window.setTimeout(function () {
+          timedOut = true;
+          try { internalCtrl.abort(); } catch (_) {}
+        }, timeoutMs);
+      } else if (extSignal) {
+        fetchOpts.signal = extSignal;
+      }
+
+      function cleanupSignal() {
+        if (timeoutId) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (extSignal && onExtAbort) {
+          extSignal.removeEventListener('abort', onExtAbort);
+          onExtAbort = null;
+        }
+      }
+
+      return window.fetch(fullUrl, fetchOpts).then(function (res) {
+        if (res.status === 404 && !opts.ignore404) {
+          teardownPermanent();
+          var err404 = new Error('PLUGIN_DISABLED');
+          err404.code = 404;
+          throw err404;
+        }
+        if ((res.status === 401 || res.status === 403) && !opts.noAuth) {
+          state.authPaused = true;
+          stopCountdownTimer();
+          var errAuth = new Error('AUTH_REQUIRED');
+          errAuth.code = res.status;
+          throw errAuth;
+        }
+        return res.text().then(function (text) {
+          var parsed = null;
+          if (text) {
+            try {
+              parsed = JSON.parse(text);
+            } catch (_) {
+              parsed = null;
+            }
+          }
+          if (!res.ok) {
+            var msg = (parsed && parsed.message) ? parsed.message : ('HTTP ' + res.status);
+            var errHttp = new Error(msg);
+            errHttp.code = res.status;
+            throw errHttp;
+          }
+          if (parsed && typeof parsed === 'object' && 'data' in parsed) {
+            if (typeof parsed.code === 'number' && parsed.code !== 0) {
+              var errBiz = new Error(parsed.message || 'API error');
+              errBiz.code = parsed.code;
+              throw errBiz;
+            }
+            return parsed.data;
+          }
+          return parsed;
+        });
+      }).catch(function (err) {
+        if (timedOut) {
+          var errTimeout = new Error('REQUEST_TIMEOUT');
+          errTimeout.code = 'TIMEOUT';
+          errTimeout.isTimeout = true;
+          throw errTimeout;
+        }
+        throw err;
+      }).then(function (val) {
+        cleanupSignal();
+        return val;
+      }, function (err) {
+        cleanupSignal();
+        throw err;
+      });
+    }
+
+    function apiFetch(path, opts) {
+      return apiFetchRaw(API_BASE + path, opts);
+    }
+
+    function loadInitialConfig() {
+      var savedWin = readStorage(STORAGE_KEY_WINDOW);
+      var savedFailover = readStorage(STORAGE_KEY_FAILOVER);
+
+      if (state.configController) {
+        try { state.configController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.configController = controller;
+
+      return apiFetch('/config', {
+        signal: controller ? controller.signal : undefined
+      }).then(function (data) {
+        if (!state.mounted) return;
+        state.config = mergeConfig(data);
+        state.configLoaded = true;
+        applyThresholdsFromConfig(state.config);
+        state.window = (savedWin && WINDOWS.indexOf(savedWin) !== -1) ? savedWin : state.config.default_window;
+        state.includeRecovered = (savedFailover === 'true' || savedFailover === 'false')
+          ? savedFailover === 'true'
+          : state.config.include_recovered_failovers;
+        resetAutoRefreshSchedule();
+        renderToolbar();
+        triggerBatchFetch(true);
+      }).catch(function (err) {
+        if (!state.mounted) return;
+        if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) return;
+        if (savedWin && WINDOWS.indexOf(savedWin) !== -1) state.window = savedWin;
+        if (savedFailover === 'true' || savedFailover === 'false') state.includeRecovered = savedFailover === 'true';
+        resetAutoRefreshSchedule();
+        renderToolbar();
+        triggerBatchFetch(true);
+      });
+    }
+
+    function applyThresholdsFromConfig(cfg) {
+      var cr = (cfg && cfg.scoring && cfg.scoring.cache_rate) || DEFAULT_SCORING_CONFIG.cache_rate;
+      var tps = (cfg && cfg.scoring && cfg.scoring.tps) || DEFAULT_SCORING_CONFIG.tps;
+      state.thresholds = {
+        min_sample_count: cfg.min_sample_count,
+        auth_error_immediate_unhealthy: cfg.auth_error_immediate_unhealthy,
+        ttft_p95_good_ms: cfg.thresholds.ttft_p95_good_ms,
+        ttft_p95_warn_ms: cfg.thresholds.ttft_p95_warn_ms,
+        error_rate_good_pct: cfg.thresholds.error_rate_good_pct,
+        error_rate_warn_pct: cfg.thresholds.error_rate_warn_pct,
+        cache_rate_good_pct: cr.good_pct,
+        cache_rate_warn_pct: cr.warn_pct,
+        cache_rate_min_input_tokens: cr.min_input_tokens,
+        tps_enabled: tps.enabled !== false,
+        tps_good: tps.good_tps,
+        tps_warn: tps.warn_tps,
+        tps_max_penalty: tps.max_penalty,
+        tps_min_samples: tps.min_samples
+      };
+      state.batchThresholds = Object.assign({}, state.batchThresholds || {}, {
+        cache_rate_good_pct: cr.good_pct,
+        cache_rate_warn_pct: cr.warn_pct,
+        cache_rate_min_input_tokens: cr.min_input_tokens,
+        tps_enabled: tps.enabled !== false,
+        tps_good: tps.good_tps,
+        tps_warn: tps.warn_tps,
+        tps_max_penalty: tps.max_penalty,
+        tps_min_samples: tps.min_samples
+      });
+    }
+
+    function getTPSThresholds() {
+      var bt = state.batchThresholds || state.thresholds || {};
+      var cfgTps = (state.config && state.config.scoring && state.config.scoring.tps) || DEFAULT_SCORING_CONFIG.tps;
+      var goodVal = (bt.tps_good != null && isFinite(Number(bt.tps_good)) && Number(bt.tps_good) > 0)
+        ? Number(bt.tps_good)
+        : (cfgTps.good_tps != null && isFinite(Number(cfgTps.good_tps)) && Number(cfgTps.good_tps) > 0 ? Number(cfgTps.good_tps) : 30);
+      var warnVal = (bt.tps_warn != null && isFinite(Number(bt.tps_warn)) && Number(bt.tps_warn) > 0)
+        ? Number(bt.tps_warn)
+        : (cfgTps.warn_tps != null && isFinite(Number(cfgTps.warn_tps)) && Number(cfgTps.warn_tps) > 0 ? Number(cfgTps.warn_tps) : 25);
+      var maxPen = (bt.tps_max_penalty != null && isFinite(Number(bt.tps_max_penalty)))
+        ? Number(bt.tps_max_penalty)
+        : (cfgTps.max_penalty != null && isFinite(Number(cfgTps.max_penalty)) ? Number(cfgTps.max_penalty) : 25);
+      var minSamp = (bt.tps_min_samples != null && isFinite(Number(bt.tps_min_samples)) && Number(bt.tps_min_samples) >= 1)
+        ? Math.round(Number(bt.tps_min_samples))
+        : (cfgTps.min_samples != null && isFinite(Number(cfgTps.min_samples)) && Number(cfgTps.min_samples) >= 1 ? Math.round(Number(cfgTps.min_samples)) : 3);
+      var enabled = bt.tps_enabled !== undefined ? !!bt.tps_enabled : (cfgTps.enabled !== false);
+      return {
+        enabled: enabled,
+        good_tps: goodVal,
+        warn_tps: warnVal,
+        max_penalty: maxPen,
+        min_samples: minSamp
+      };
+    }
+
+    function computeLocalTPSPenalty(tps, warnTps, maxPenalty) {
+      var v = Number(tps);
+      var w = Number(warnTps) > 0 ? Number(warnTps) : 25;
+      var mp = Number(maxPenalty) >= 0 ? Number(maxPenalty) : 25;
+      if (!isFinite(v) || v < 0 || v >= w || mp <= 0) return 0;
+      var deficit = Math.max(0, Math.min(1, (w - v) / w));
+      var frac = 0;
+      if (deficit <= 0.40) frac = 1.30 * deficit;
+      else if (deficit <= 0.80) frac = 0.52 + 1.00 * (deficit - 0.40);
+      else frac = 0.92 + 0.40 * (deficit - 0.80);
+      return Math.round(Math.max(0, Math.min(mp, mp * frac)) * 10) / 10;
+    }
+
+    function formatTPS(val, withUnit) {
+      if (val === null || val === undefined || !isFinite(Number(val))) return '—';
+      return Number(val).toFixed(1) + (withUnit === false ? '' : ' t/s');
+    }
+
+    function formatTPSSource(src) {
+      if (src === 'decode') return '纯生成 (Decode)';
+      if (src === 'e2e_fallback') return '端到端估算 (E2E)';
+      return '—';
+    }
+
+    function getTPSVisualTier(tpsVal, sampleCount, th) {
+      var t = th || getTPSThresholds();
+      var n = Number(sampleCount) || 0;
+      if (tpsVal === null || tpsVal === undefined || !isFinite(Number(tpsVal)) || n <= 0) {
+        return { tier: 'none', valCls: 's2p-aq-val-muted', hex: '#94a3b8', pillTone: 's2p-aq-pill-other', badgeText: '', badgeCls: '', lowSample: false };
+      }
+      var v = Number(tpsVal);
+      if (n < t.min_samples) {
+        return { tier: 'low_sample', valCls: 's2p-aq-val-muted', hex: '#94a3b8', pillTone: 's2p-aq-pill-other', badgeText: '低样本', badgeCls: 's2p-aq-cgrade-lowvol', lowSample: true };
+      }
+      if (v >= t.good_tps) {
+        return { tier: 'good', valCls: 's2p-aq-val-healthy', hex: '#10b981', pillTone: 's2p-aq-pill-healthy', badgeText: '正常', badgeCls: 's2p-aq-cgrade-a', lowSample: false };
+      }
+      if (v >= t.warn_tps) {
+        return { tier: 'observe', valCls: 's2p-aq-val-normal', hex: '#0ea5e9', pillTone: 's2p-aq-pill-other', badgeText: '观察', badgeCls: 's2p-aq-cgrade-b', lowSample: false };
+      }
+      if (v >= t.warn_tps * 0.6) {
+        return { tier: 'slow', valCls: 's2p-aq-val-degraded', hex: '#f59e0b', pillTone: 's2p-aq-pill-degraded', badgeText: t.enabled ? '偏慢扣分' : '偏慢', badgeCls: 's2p-aq-cgrade-c', lowSample: false };
+      }
+      return { tier: 'severe', valCls: 's2p-aq-val-unhealthy', hex: '#ef4444', pillTone: 's2p-aq-pill-unhealthy', badgeText: t.enabled ? '严重偏慢' : '极慢', badgeCls: 's2p-aq-cgrade-f', lowSample: false };
+    }
+
+    function getEffectiveMetricTPSPenalty(m) {
+      if (!m) return 0;
+      if (m.score_breakdown && m.score_breakdown.tps_penalty != null && Number(m.score_breakdown.tps_penalty) > 0) {
+        return Number(m.score_breakdown.tps_penalty);
+      }
+      return (m.tps_penalty != null && Number(m.tps_penalty) > 0) ? Number(m.tps_penalty) : 0;
+    }
+
+    function getCacheThresholds() {
+      var bt = state.batchThresholds || state.thresholds || {};
+      var cfgCr = (state.config && state.config.scoring && state.config.scoring.cache_rate) || DEFAULT_SCORING_CONFIG.cache_rate;
+      return {
+        good_pct: (bt.cache_rate_good_pct != null && isFinite(Number(bt.cache_rate_good_pct)))
+          ? Number(bt.cache_rate_good_pct)
+          : (cfgCr.good_pct != null && isFinite(Number(cfgCr.good_pct)) ? Number(cfgCr.good_pct) : 90),
+        warn_pct: (bt.cache_rate_warn_pct != null && isFinite(Number(bt.cache_rate_warn_pct)))
+          ? Number(bt.cache_rate_warn_pct)
+          : (cfgCr.warn_pct != null && isFinite(Number(cfgCr.warn_pct)) ? Number(cfgCr.warn_pct) : 80),
+        min_input_tokens: (bt.cache_rate_min_input_tokens != null && isFinite(Number(bt.cache_rate_min_input_tokens)))
+          ? Number(bt.cache_rate_min_input_tokens)
+          : (cfgCr.min_input_tokens != null && isFinite(Number(cfgCr.min_input_tokens)) ? Number(cfgCr.min_input_tokens) : 16384),
+        min_requests: (cfgCr.min_requests != null && isFinite(Number(cfgCr.min_requests)))
+          ? Number(cfgCr.min_requests)
+          : 8
+      };
+    }
+
+    /* -------------------- Batch Telemetry Fetching -------------------- */
+
+    function createIdleMetricFallback(accountId) {
+      return {
+        account_id: parseInt(accountId, 10) || 0,
+        health_grade: 'idle',
+        health_score: null,
+        health_reasons: ['no_traffic'],
+        total_requests: 0,
+        success_count: 0,
+        error_count: 0,
+        recovered_failover_count: 0,
+        client_visible_error_count: 0,
+        error_rate_pct: null,
+        success_rate_pct: null,
+        error_429_count: 0,
+        error_auth_count: 0,
+        error_5xx_count: 0,
+        error_timeout_count: 0,
+        error_other_4xx_count: 0,
+        error_other_count: 0,
+        ttft_sample_count: 0,
+        ttft_avg_ms: null,
+        ttft_p50_ms: null,
+        ttft_p95_ms: null,
+        ttft_p99_ms: null,
+        duration_p50_ms: null,
+        duration_p95_ms: null,
+        output_tokens: 0,
+        tps_sample_count: 0,
+        tps_avg: null,
+        tps_p50: null,
+        tps_effective: null,
+        tps_source: '',
+        tps_penalty: 0,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_total_input_tokens: 0,
+        cache_eligible_requests: 0,
+        cache_eligible_input_tokens: 0,
+        cache_hit_rate_pct: null,
+        cache_eligible_hit_rate_pct: null,
+        cache_creation_rate_pct: null,
+        last_error_at: null,
+        last_error_age_sec: null,
+        last_error_status: null,
+        last_error_type: '',
+        last_error_recovered: false,
+        last_error_summary: '',
+        account_runtime_status: 'active',
+        is_rate_limited_now: false,
+        is_overloaded_now: false,
+        is_temp_unsched_now: false,
+        runtime_recover_at: null
+      };
+    }
+
+    function scheduleDebouncedFetch(missingIds) {
+      if (!state.mounted || state.authPaused || !missingIds || missingIds.length === 0) return;
+      var hasActionable = false;
+      for (var i = 0; i < missingIds.length; i++) {
+        var id = missingIds[i];
+        if (!state.metricsCache.has(id) && !state.inFlightIds.has(id) && !state.failedIds.has(id)) {
+          hasActionable = true;
+          break;
+        }
+      }
+      if (!hasActionable) return;
+      // Starvation-proof coalesce: if a timer is already armed, let it fire on schedule
+      // instead of resetting it on every MutationObserver / rAF tick.
+      if (state.fetchTimer) return;
+      state.fetchTimer = window.setTimeout(function () {
+        state.fetchTimer = null;
+        if (!state.mounted || state.authPaused) return;
+        var toFetch = [];
+        for (var j = 0; j < state.visibleIds.length; j++) {
+          var vid = state.visibleIds[j];
+          if (!state.metricsCache.has(vid) && !state.inFlightIds.has(vid) && !state.failedIds.has(vid)) {
+            toFetch.push(vid);
+          }
+        }
+        if (toFetch.length > 0) {
+          fetchBatchIds(toFetch, false);
+        }
+      }, 80);
+    }
+
+    function triggerBatchFetch(forceAll) {
+      if (!state.mounted) return;
+      if (state.fetchTimer) {
+        window.clearTimeout(state.fetchTimer);
+        state.fetchTimer = null;
+      }
+      if (state.visibleIds.length === 0) return;
+      if (forceAll) {
+        state.failedIds.clear();
+      }
+      var ids = forceAll ? state.visibleIds.slice() : state.visibleIds.filter(function (id) {
+        return !state.metricsCache.has(id) && !state.inFlightIds.has(id);
+      });
+      if (ids.length === 0) return;
+      fetchBatchIds(ids, !!forceAll);
+    }
+
+    function fetchBatchIds(idStrings, abortPrevious) {
+      if (!state.mounted || !idStrings || idStrings.length === 0) return;
+      var numericIds = [];
+      var requestedKeyStrings = [];
+      var seen = Object.create(null);
+      for (var i = 0; i < idStrings.length; i++) {
+        var n = parseInt(idStrings[i], 10);
+        if (n > 0 && !seen[n]) {
+          seen[n] = true;
+          numericIds.push(n);
+          requestedKeyStrings.push(String(n));
+        }
+      }
+      if (numericIds.length === 0) return;
+
+      if (abortPrevious && state.batchController) {
+        try { state.batchController.abort(); } catch (_) {}
+        state.inFlightIds.clear();
+      }
+      var seq = ++state.batchSeq;
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.batchController = controller;
+
+      for (var m = 0; m < requestedKeyStrings.length; m++) {
+        state.failedIds.delete(requestedKeyStrings[m]);
+        state.inFlightIds.set(requestedKeyStrings[m], seq);
+      }
+
+      state.isFetching = true;
+      updateRefreshButtonUI();
+
+      // Chunk at 200 IDs max per backend contract
+      var chunks = [];
+      for (var c = 0; c < numericIds.length; c += 200) {
+        chunks.push(numericIds.slice(c, c + 200));
+      }
+
+      var reqWindow = state.window;
+      var reqFailover = state.includeRecovered;
+
+      function releaseInFlight() {
+        for (var idx = 0; idx < requestedKeyStrings.length; idx++) {
+          var k = requestedKeyStrings[idx];
+          if (state.inFlightIds.get(k) === seq) {
+            state.inFlightIds.delete(k);
+          }
+        }
+      }
+
+      Promise.all(chunks.map(function (chunk) {
+        return apiFetch('/metrics/batch', {
+          method: 'POST',
+          body: {
+            account_ids: chunk,
+            window: reqWindow,
+            include_recovered_failovers: reqFailover
+          },
+          signal: controller ? controller.signal : undefined,
+          timeoutMs: 15000
+        });
+      })).then(function (results) {
+        releaseInFlight();
+        if (!state.mounted) return;
+        if (reqWindow !== state.window || reqFailover !== state.includeRecovered) {
+          if (state.inFlightIds.size === 0) {
+            state.isFetching = false;
+            updateRefreshButtonUI();
+          }
+          return;
+        }
+        if (abortPrevious && seq !== state.batchSeq) {
+          if (state.inFlightIds.size === 0) {
+            state.isFetching = false;
+            updateRefreshButtonUI();
+          }
+          return;
+        }
+
+        state.isFetching = state.inFlightIds.size > 0;
+        state.lastError = null;
+        state.backoffActive = false;
+        state.authPaused = false;
+
+        var returnedKeys = Object.create(null);
+        for (var r = 0; r < results.length; r++) {
+          var data = results[r];
+          if (!data || typeof data !== 'object') continue;
+          if (data.data_completeness) {
+            state.dataCompleteness = {
+              ops_monitoring_enabled: data.data_completeness.ops_monitoring_enabled !== false,
+              warning: data.data_completeness.warning || ''
+            };
+          }
+          if (data.thresholds && typeof data.thresholds === 'object') {
+            state.thresholds = Object.assign({}, state.thresholds, data.thresholds);
+            state.batchThresholds = Object.assign({}, state.batchThresholds || {}, data.thresholds);
+          }
+          if (data.generated_at) {
+            state.generatedAt = data.generated_at;
+          }
+          if (data.items && typeof data.items === 'object') {
+            var keys = Object.keys(data.items);
+            for (var k = 0; k < keys.length; k++) {
+              var key = String(keys[k]);
+              var item = data.items[keys[k]];
+              if (item && typeof item === 'object') {
+                state.metricsCache.set(key, item);
+                state.failedIds.delete(key);
+                returnedKeys[key] = true;
+              }
+            }
+          }
+        }
+
+        // Guarantee every requested ID exits skeleton even if backend omitted it from items
+        for (var q = 0; q < requestedKeyStrings.length; q++) {
+          var reqKey = requestedKeyStrings[q];
+          if (!returnedKeys[reqKey] && !state.metricsCache.has(reqKey)) {
+            state.metricsCache.set(reqKey, createIdleMetricFallback(reqKey));
+            state.failedIds.delete(reqKey);
+          }
+        }
+
+        state.cacheEpoch += 1;
+        resetAutoRefreshSchedule();
+        renderToolbar();
+        syncDOM();
+        if (state.popoverOpen) renderPopover();
+      }).catch(function (err) {
+        releaseInFlight();
+        if (!state.mounted) return;
+        if (err && err.name === 'AbortError' && !err.isTimeout) {
+          if (state.inFlightIds.size === 0) {
+            state.isFetching = false;
+            updateRefreshButtonUI();
+          }
+          return;
+        }
+        if (reqWindow !== state.window || reqFailover !== state.includeRecovered) {
+          if (state.inFlightIds.size === 0) {
+            state.isFetching = false;
+            updateRefreshButtonUI();
+          }
+          return;
+        }
+        if (seq !== state.batchSeq && state.inFlightIds.size > 0) {
+          return;
+        }
+
+        try {
+          if (typeof console !== 'undefined' && console.warn) {
+            console.warn('[account-quality] batch metrics fetch failed:', err && err.message ? err.message : err, {
+              code: err && err.code,
+              window: reqWindow,
+              includeRecovered: reqFailover,
+              count: requestedKeyStrings.length
+            });
+          }
+        } catch (_) {}
+
+        state.isFetching = state.inFlightIds.size > 0;
+        if (err && err.code === 404) {
+          updateRefreshButtonUI();
+          return;
+        }
+
+        var isAuthErr = !!(err && (err.code === 401 || err.code === 403));
+        var isTimeout = !!(err && err.isTimeout);
+        var cellErrMsg = isAuthErr ? '登录已过期' : (isTimeout ? '请求超时' : '加载失败');
+        for (var f = 0; f < requestedKeyStrings.length; f++) {
+          var fk = requestedKeyStrings[f];
+          if (!state.metricsCache.has(fk)) {
+            state.failedIds.set(fk, cellErrMsg);
+          }
+        }
+
+        state.lastError = isAuthErr ? '管理员凭证已过期' : (isTimeout ? '遥测请求超时' : '遥测加载失败');
+        state.backoffActive = !isAuthErr;
+        state.cacheEpoch += 1;
+        if (!isAuthErr) {
+          resetAutoRefreshSchedule();
+        }
+        renderToolbar();
+        syncDOM();
+      });
+    }
+
+    /* -------------------- Auto-Refresh Countdown -------------------- */
+
+    function getEffectiveRefreshSeconds() {
+      var base = state.config.auto_refresh_seconds;
+      if (!base || base <= 0) return 0;
+      return state.backoffActive ? Math.max(base, 60) : base;
+    }
+
+    function resetAutoRefreshSchedule() {
+      var secs = getEffectiveRefreshSeconds();
+      if (secs <= 0) {
+        state.nextRefreshAt = 0;
+        stopCountdownTimer();
+        updateRefreshButtonUI();
+        return;
+      }
+      state.nextRefreshAt = Date.now() + secs * 1000;
+      startCountdownTimer();
+      updateRefreshButtonUI();
+    }
+
+    function startCountdownTimer() {
+      stopCountdownTimer();
+      if (!state.mounted || state.authPaused) return;
+      var secs = getEffectiveRefreshSeconds();
+      if (secs <= 0) return;
+      state.tickTimer = window.setInterval(function () {
+        if (!state.mounted || state.authPaused) return;
+        if (document.hidden) return;
+        if (state.nextRefreshAt > 0 && Date.now() >= state.nextRefreshAt) {
+          state.nextRefreshAt = Date.now() + getEffectiveRefreshSeconds() * 1000;
+          triggerBatchFetch(true);
+        }
+        updateRefreshButtonUI();
+      }, 1000);
+    }
+
+    function stopCountdownTimer() {
+      if (state.tickTimer) {
+        window.clearInterval(state.tickTimer);
+        state.tickTimer = null;
+      }
+    }
+
+    function onVisibilityChange() {
+      if (!state.mounted || state.authPaused) return;
+      if (!document.hidden && state.nextRefreshAt > 0 && Date.now() >= state.nextRefreshAt) {
+        triggerBatchFetch(true);
+      }
+      updateRefreshButtonUI();
+    }
+
+    /* -------------------- DOM Anchors & Reconciliation -------------------- */
+
+    function findScrollContainer() {
+      var containers = document.querySelectorAll(HOST_DOM.selectors.tableScrollContainer);
+      for (var i = 0; i < containers.length; i++) {
+        var el = containers[i];
+        if (!el.closest(HOST_DOM.selectors.excludeHostAncestor)) return el;
+      }
+      return null;
+    }
+
+    function findAccountsTable(container) {
+      var scope = container || document;
+      var tables = scope.querySelectorAll(HOST_DOM.selectors.table);
+      for (var i = 0; i < tables.length; i++) {
+        var t = tables[i];
+        if (t.closest(HOST_DOM.selectors.excludeHostAncestor)) continue;
+        if (t.querySelector(HOST_DOM.selectors.theadRow) && t.querySelector(HOST_DOM.selectors.tbody)) {
+          return t;
+        }
+      }
+      return null;
+    }
+
+    function isInitialSkeletonTable(table) {
+      var tbody = table.querySelector(HOST_DOM.selectors.tbody);
+      if (!tbody) return true;
+      var hasDataRows = !!tbody.querySelector(HOST_DOM.selectors.dataRow);
+      if (hasDataRows) return false;
+      var hasColspanRow = !!tbody.querySelector(HOST_DOM.selectors.colspanCell);
+      if (hasColspanRow) return false;
+      var busyHost = table.closest(HOST_DOM.selectors.busyAncestor);
+      if (busyHost) return true;
+      // Loading skeletons in DataTable.vue have animate-pulse inside tr without data-row-id
+      var firstTr = tbody.querySelector('tr');
+      if (firstTr && firstTr.querySelector(HOST_DOM.selectors.skeletonPulse)) return true;
+      return false;
+    }
+
+    function extractRowAccountName(tr, accountId) {
+      var tds = tr.children;
+      for (var i = 0; i < tds.length; i++) {
+        var td = tds[i];
+        if (td.getAttribute('data-s2p-plugin') === PLUGIN_ID) continue;
+        var nameNode = td.querySelector(HOST_DOM.selectors.rowNameCandidates);
+        if (nameNode) {
+          var txt = (nameNode.textContent || '').trim();
+          if (txt && txt !== '#' + accountId && !/^\d+$/.test(txt)) {
+            return txt;
+          }
+        }
+      }
+      return state.accountNames.get(accountId) || ('账号 #' + accountId);
+    }
+
+    function extractCardAccountName(cardEl, accountId) {
+      var nameField = cardEl.querySelector(HOST_DOM.selectors.mobileNameField);
+      if (nameField) {
+        var valEl = nameField.lastElementChild;
+        var txt = valEl ? (valEl.textContent || '').trim().split('\n')[0].trim() : '';
+        if (txt) return txt;
+      }
+      return state.accountNames.get(accountId) || ('账号 #' + accountId);
+    }
+
+    function getNativeActionsCell(tr) {
+      var child = tr.lastElementChild;
+      while (child && child.getAttribute('data-s2p-plugin') === PLUGIN_ID) {
+        child = child.previousElementSibling;
+      }
+      return child;
+    }
+
+    function scheduleSync() {
+      if (!state.mounted || state.rafId) return;
+      state.rafId = window.requestAnimationFrame(function () {
+        state.rafId = null;
+        if (state.mounted) syncDOM();
+      });
+    }
+
+    function syncDOM() {
+      if (!state.mounted) return;
+      var container = findScrollContainer();
+      var table = findAccountsTable(container);
+
+      // 1. Mount or verify Toolbar
+      if (container) {
+        ensureToolbarAttached(container, true);
+      } else if (table) {
+        var wrapper = table.closest(HOST_DOM.selectors.tableWrapper) || table;
+        if (wrapper.parentElement) {
+          ensureToolbarAttached(wrapper.parentElement, false, wrapper);
+        }
+      }
+
+      var newVisibleIds = [];
+      var missingIds = [];
+
+      // 2. Desktop Table Mode
+      if (table) {
+        if (!isInitialSkeletonTable(table)) {
+          var nativeColCount = syncTableHeader(table);
+          syncTableBody(table, nativeColCount, newVisibleIds, missingIds);
+        }
+      } else if (container) {
+        // 3. Mobile (<768px) Card View Mode
+        syncMobileCards(container, newVisibleIds, missingIds);
+      }
+
+      state.visibleIds = newVisibleIds;
+      updateToolbarSummaryPills();
+
+      if (missingIds.length > 0 && !state.authPaused) {
+        scheduleDebouncedFetch(missingIds);
+      }
+    }
+
+    function ensureToolbarAttached(parentEl, prependMode, beforeEl) {
+      if (!state.toolbarEl) {
+        state.toolbarEl = createToolbarElement();
+        renderToolbar();
+      }
+      if (!state.toolbarEl.isConnected || state.toolbarEl.parentElement !== parentEl) {
+        if (prependMode) {
+          parentEl.insertBefore(state.toolbarEl, parentEl.firstChild);
+        } else if (beforeEl && beforeEl.parentElement === parentEl) {
+          parentEl.insertBefore(state.toolbarEl, beforeEl);
+        } else {
+          parentEl.insertBefore(state.toolbarEl, parentEl.firstChild);
+        }
+      }
+    }
+
+    function syncTableHeader(table) {
+      var theadTr = table.querySelector(HOST_DOM.selectors.theadRow);
+      if (!theadTr) return 0;
+
+      var actionsTh = getNativeActionsCell(theadTr);
+      var existing = theadTr.querySelectorAll('th[data-s2p-plugin="' + PLUGIN_ID + '"]');
+      var needsBuild = existing.length !== COL_DEFS.length;
+
+      if (!needsBuild && actionsTh) {
+        // Verify our 3 headers remain strictly before actionsTh
+        var expectedPrev = actionsTh.previousElementSibling;
+        if (!expectedPrev || expectedPrev.getAttribute('data-s2p-col') !== COL_DEFS[COL_DEFS.length - 1].key) {
+          needsBuild = true;
+        }
+      }
+
+      if (needsBuild) {
+        for (var i = 0; i < existing.length; i++) {
+          existing[i].remove();
+        }
+        var frag = document.createDocumentFragment();
+        for (var c = 0; c < COL_DEFS.length; c++) {
+          var def = COL_DEFS[c];
+          var th = document.createElement('th');
+          th.scope = 'col';
+          th.className = HOST_DOM.classes.stickyHeaderCell + ' s2p-aq-th ' + def.thClass;
+          th.setAttribute('data-s2p-plugin', PLUGIN_ID);
+          th.setAttribute('data-s2p-col', def.key);
+          th.innerHTML =
+            '<div class="s2p-aq-th-inner">' +
+              '<span class="s2p-aq-th-title">' + escapeHtml(def.title) + '</span>' +
+              '<span class="s2p-aq-th-sub">' + escapeHtml(def.sub) + '</span>' +
+            '</div>';
+          frag.appendChild(th);
+        }
+        if (actionsTh) {
+          theadTr.insertBefore(frag, actionsTh);
+        } else {
+          theadTr.appendChild(frag);
+        }
+      }
+
+      return Math.max(1, theadTr.children.length - COL_DEFS.length);
+    }
+
+    function syncTableBody(table, nativeColCount, visibleIds, missingIds) {
+      var tbody = table.querySelector(HOST_DOM.selectors.tbody);
+      if (!tbody) return;
+
+      var rows = tbody.children;
+      for (var i = 0; i < rows.length; i++) {
+        var tr = rows[i];
+        if (tr.tagName !== 'TR') continue;
+
+        var isVirtualSpacer = HOST_DOM.isVirtualSpacerRow(tr);
+        var rawRowId = HOST_DOM.getRowId(tr);
+
+        if (isVirtualSpacer || !rawRowId) {
+          // Handle virtual scroll padding row & empty-state colspan row
+          var spanTd = tr.querySelector(HOST_DOM.selectors.colspanCell);
+          if (spanTd) {
+            var currentSpan = parseInt(spanTd.getAttribute('colspan'), 10) || nativeColCount;
+            var expectedSpan = nativeColCount + COL_DEFS.length;
+            if (!spanTd.hasAttribute('data-s2p-orig-colspan')) {
+              spanTd.setAttribute('data-s2p-orig-colspan', String(currentSpan));
+              spanTd.setAttribute('colspan', String(currentSpan + COL_DEFS.length));
+            } else if (currentSpan !== expectedSpan) {
+              // Vue updated colspan reactively (e.g. hiddenColumns toggled)
+              spanTd.setAttribute('data-s2p-orig-colspan', String(nativeColCount));
+              spanTd.setAttribute('colspan', String(expectedSpan));
+            }
+          }
+          continue;
+        }
+
+        var numId = parseInt(rawRowId, 10);
+        if (!numId || numId <= 0) continue;
+        var accountId = String(numId);
+        visibleIds.push(accountId);
+
+        var name = extractRowAccountName(tr, accountId);
+        if (name) state.accountNames.set(accountId, name);
+
+        var actionsTd = getNativeActionsCell(tr);
+        var injectedTds = tr.querySelectorAll('td[data-s2p-plugin="' + PLUGIN_ID + '"]');
+        var needCells = injectedTds.length !== COL_DEFS.length;
+
+        if (!needCells && actionsTd) {
+          var prev = actionsTd.previousElementSibling;
+          if (!prev || prev.getAttribute('data-s2p-col') !== COL_DEFS[COL_DEFS.length - 1].key) {
+            needCells = true;
+          }
+        }
+
+        var cellMap = Object.create(null);
+        if (needCells) {
+          for (var j = 0; j < injectedTds.length; j++) injectedTds[j].remove();
+          var frag = document.createDocumentFragment();
+          for (var c = 0; c < COL_DEFS.length; c++) {
+            var td = document.createElement('td');
+            td.className = 's2p-aq-td';
+            td.setAttribute('data-s2p-plugin', PLUGIN_ID);
+            td.setAttribute('data-s2p-col', COL_DEFS[c].key);
+            td.setAttribute('data-s2p-account-id', accountId);
+            td.setAttribute('title', '');
+            frag.appendChild(td);
+            cellMap[COL_DEFS[c].key] = td;
+          }
+          if (actionsTd) {
+            tr.insertBefore(frag, actionsTd);
+          } else {
+            tr.appendChild(frag);
+          }
+          tr.removeAttribute('data-s2p-render-key');
+        } else {
+          for (var k = 0; k < injectedTds.length; k++) {
+            var cell = injectedTds[k];
+            cell.setAttribute('data-s2p-account-id', accountId);
+            cellMap[cell.getAttribute('data-s2p-col')] = cell;
+          }
+        }
+
+        var metric = state.metricsCache.get(accountId) || null;
+        var failedMsg = metric ? null : (state.failedIds.get(accountId) || null);
+        if (!metric && !failedMsg && !state.inFlightIds.has(accountId)) {
+          missingIds.push(accountId);
+        }
+
+        var cellStateTag = metric
+          ? ('ok:' + state.cacheEpoch)
+          : (failedMsg ? ('err:' + failedMsg + ':' + state.cacheEpoch) : 'sk');
+        var renderKey = accountId + '|' + cellStateTag + '|' + (state.focusGrade || '') + '|' + (state.dataCompleteness.ops_monitoring_enabled ? '1' : '0');
+        if (tr.getAttribute('data-s2p-render-key') !== renderKey) {
+          if (metric) {
+            renderDesktopCells(cellMap, metric);
+          } else if (failedMsg) {
+            renderErrorCells(cellMap, failedMsg);
+          } else {
+            renderSkeletonCells(cellMap);
+          }
+          applyRowVisualClasses(tr, metric, false);
+          tr.setAttribute('data-s2p-render-key', renderKey);
+        }
+      }
+    }
+
+    function syncMobileCards(container, visibleIds, missingIds) {
+      var idFields = container.querySelectorAll(HOST_DOM.selectors.mobileIdField);
+      for (var i = 0; i < idFields.length; i++) {
+        var fieldEl = idFields[i];
+        var match = (fieldEl.textContent || '').match(/#?(\d+)/);
+        if (!match) continue;
+        var accountId = String(parseInt(match[1], 10));
+        if (!accountId || accountId === '0') continue;
+
+        var innerStack = fieldEl.parentElement;
+        if (!innerStack) continue;
+        var cardEl = innerStack.parentElement || innerStack;
+        visibleIds.push(accountId);
+
+        var name = extractCardAccountName(cardEl, accountId);
+        if (name) state.accountNames.set(accountId, name);
+
+        var bar = innerStack.querySelector('.s2p-aq-mobile-bar[data-s2p-plugin="' + PLUGIN_ID + '"]');
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.className = 's2p-aq-mobile-bar';
+          bar.setAttribute('data-s2p-plugin', PLUGIN_ID);
+          bar.setAttribute('data-s2p-account-id', accountId);
+          var lastChild = innerStack.lastElementChild;
+          if (lastChild && lastChild.className && lastChild.className.indexOf(HOST_DOM.classes.mobileActionsDivider) !== -1) {
+            innerStack.insertBefore(bar, lastChild);
+          } else {
+            innerStack.appendChild(bar);
+          }
+        } else {
+          bar.setAttribute('data-s2p-account-id', accountId);
+        }
+
+        var metric = state.metricsCache.get(accountId) || null;
+        var failedMsg = metric ? null : (state.failedIds.get(accountId) || null);
+        if (!metric && !failedMsg && !state.inFlightIds.has(accountId)) {
+          missingIds.push(accountId);
+        }
+
+        var barStateTag = metric
+          ? ('ok:' + state.cacheEpoch)
+          : (failedMsg ? ('err:' + failedMsg + ':' + state.cacheEpoch) : 'sk');
+        var renderKey = accountId + '|' + barStateTag + '|' + (state.focusGrade || '');
+        if (bar.getAttribute('data-s2p-render-key') !== renderKey) {
+          renderMobileBar(bar, metric, failedMsg);
+          applyRowVisualClasses(cardEl, metric, true);
+          bar.setAttribute('data-s2p-render-key', renderKey);
+        }
+      }
+    }
+
+    /* -------------------- Cell & Mobile Bar Renderers -------------------- */
+
+    function renderSkeletonCells(cellMap) {
+      var skHtml =
+        '<div class="s2p-aq-cell" data-s2p-state="loading">' +
+          '<span class="s2p-aq-skeleton s2p-aq-sk-main"></span>' +
+          '<span class="s2p-aq-skeleton s2p-aq-sk-sub"></span>' +
+        '</div>';
+      cellMap.ttft.innerHTML = skHtml;
+      if (cellMap.tps) cellMap.tps.innerHTML = skHtml;
+      cellMap.err.innerHTML = skHtml;
+      if (cellMap.cache) cellMap.cache.innerHTML = skHtml;
+      cellMap.status.innerHTML = skHtml;
+      cellMap.ttft.removeAttribute('data-s2p-has-data');
+      if (cellMap.tps) cellMap.tps.removeAttribute('data-s2p-has-data');
+      cellMap.err.removeAttribute('data-s2p-has-data');
+      if (cellMap.cache) cellMap.cache.removeAttribute('data-s2p-has-data');
+      cellMap.status.removeAttribute('data-s2p-has-data');
+    }
+
+    function renderErrorCells(cellMap, errMsg) {
+      var msg = errMsg || '加载失败';
+      var dashHtml =
+        '<div class="s2p-aq-cell" data-s2p-state="error">' +
+          '<div class="s2p-aq-cell-main"><span class="s2p-aq-val-muted">—</span></div>' +
+          '<div class="s2p-aq-cell-sub">' + escapeHtml(msg) + '</div>' +
+        '</div>';
+      cellMap.ttft.innerHTML = dashHtml;
+      if (cellMap.tps) cellMap.tps.innerHTML = dashHtml;
+      cellMap.err.innerHTML = dashHtml;
+      if (cellMap.cache) cellMap.cache.innerHTML = dashHtml;
+      cellMap.status.innerHTML =
+        '<div class="s2p-aq-cell" data-s2p-state="error">' +
+          '<div class="s2p-aq-cell-main"><span class="s2p-aq-val-unhealthy">⚠ ' + escapeHtml(msg) + '</span></div>' +
+          '<div class="s2p-aq-cell-sub"><button type="button" class="s2p-aq-cell-retry-btn" data-s2p-cell-retry="1">点击重试</button></div>' +
+        '</div>';
+      cellMap.ttft.removeAttribute('data-s2p-has-data');
+      if (cellMap.tps) cellMap.tps.removeAttribute('data-s2p-has-data');
+      cellMap.err.removeAttribute('data-s2p-has-data');
+      if (cellMap.cache) cellMap.cache.removeAttribute('data-s2p-has-data');
+      cellMap.status.removeAttribute('data-s2p-has-data');
+    }
+
+    function getTtftColorClass(m) {
+      var minSample = state.thresholds.min_sample_count || 8;
+      if (!m || m.ttft_p95_ms === null || m.ttft_p95_ms === undefined) return 's2p-aq-val-muted';
+      if ((m.ttft_sample_count || 0) < minSample) return 's2p-aq-val-normal';
+      if (m.ttft_p95_ms >= state.thresholds.ttft_p95_warn_ms) return 's2p-aq-val-unhealthy';
+      if (m.ttft_p95_ms >= state.thresholds.ttft_p95_good_ms) return 's2p-aq-val-degraded';
+      return 's2p-aq-val-normal';
+    }
+
+    function getErrorRateColorClass(m) {
+      var minSample = state.thresholds.min_sample_count || 8;
+      if (!m || m.error_rate_pct === null || m.error_rate_pct === undefined) return 's2p-aq-val-muted';
+      if ((m.total_requests || 0) < minSample) return 's2p-aq-val-normal';
+      if (m.error_rate_pct >= state.thresholds.error_rate_warn_pct) return 's2p-aq-val-unhealthy';
+      if (m.error_rate_pct >= state.thresholds.error_rate_good_pct) return 's2p-aq-val-degraded';
+      return 's2p-aq-val-normal';
+    }
+
+    function getCacheVisualTier(ratePct, totalInputTokens, th) {
+      var t = th || getCacheThresholds();
+      var tot = Number(totalInputTokens) || 0;
+      if (ratePct === null || ratePct === undefined || !isFinite(Number(ratePct)) || !(tot > 0)) {
+        return {
+          tier: 'none',
+          valCls: 's2p-aq-val-muted',
+          hex: '#94a3b8',
+          pillTone: 's2p-aq-pill-other',
+          badgeText: '',
+          badgeCls: '',
+          lowVol: false
+        };
+      }
+      if (tot < t.min_input_tokens) {
+        return {
+          tier: 'low_vol',
+          valCls: 's2p-aq-val-normal',
+          hex: '#64748b',
+          pillTone: 's2p-aq-pill-other',
+          badgeText: '低量',
+          badgeCls: 's2p-aq-cgrade-low',
+          lowVol: true
+        };
+      }
+      var good = Number(t.good_pct);
+      var warn = Number(t.warn_pct);
+      var eliteCutoff = (good + 100) / 2;
+      var midWarnCutoff = (good + warn) / 2;
+      var rate = Number(ratePct);
+      if (rate >= eliteCutoff) {
+        return {
+          tier: 'elite',
+          valCls: 's2p-aq-val-cache-elite',
+          hex: '#059669',
+          pillTone: 's2p-aq-pill-healthy',
+          badgeText: '极佳 (S)',
+          badgeCls: 's2p-aq-cgrade-s',
+          lowVol: false
+        };
+      }
+      if (rate >= good) {
+        return {
+          tier: 'good',
+          valCls: 's2p-aq-val-healthy',
+          hex: '#14b8a6',
+          pillTone: 's2p-aq-pill-healthy',
+          badgeText: '优良 (A)',
+          badgeCls: 's2p-aq-cgrade-a',
+          lowVol: false
+        };
+      }
+      if (rate >= midWarnCutoff) {
+        return {
+          tier: 'fair_b',
+          valCls: 's2p-aq-val-degraded',
+          hex: '#f59e0b',
+          pillTone: 's2p-aq-pill-degraded',
+          badgeText: '良好 (B)',
+          badgeCls: 's2p-aq-cgrade-b',
+          lowVol: false
+        };
+      }
+      if (rate >= warn) {
+        return {
+          tier: 'fair_c',
+          valCls: 's2p-aq-val-degraded',
+          hex: '#f59e0b',
+          pillTone: 's2p-aq-pill-degraded',
+          badgeText: '临界 (C)',
+          badgeCls: 's2p-aq-cgrade-c',
+          lowVol: false
+        };
+      }
+      return {
+        tier: 'low',
+        valCls: 's2p-aq-val-unhealthy',
+        hex: '#ef4444',
+        pillTone: 's2p-aq-pill-unhealthy',
+        badgeText: '偏低',
+        badgeCls: 's2p-aq-cgrade-f',
+        lowVol: false
+      };
+    }
+
+    function buildCacheDiagnosticHint(ratePct, createTokens, totalInputTokens, th) {
+      var t = th || getCacheThresholds();
+      var tot = Number(totalInputTokens) || 0;
+      if (ratePct === null || ratePct === undefined || !isFinite(Number(ratePct)) || tot < t.min_input_tokens) {
+        return '';
+      }
+      var rate = Number(ratePct);
+      if (rate >= t.warn_pct) return '';
+      var createRatio = (Number(createTokens) || 0) / tot;
+      var createPct = (createRatio * 100).toFixed(1);
+      if (createRatio > 0.20) {
+        return '缓存写入占比偏高（' + createPct + '%），可能处于新会话预热或近期发生切流';
+      }
+      if (createRatio < 0.05) {
+        return '几乎无缓存写入（' + createPct + '%），疑似上游未透传/剥离 Prompt Cache 或以单轮短请求为主';
+      }
+      return '缓存读取命中低于告警阈值，建议排查粘性会话稳定性与前缀变动';
+    }
+
+    function getCacheRateColorClassRaw(ratePct, totalInputTokens, th) {
+      return getCacheVisualTier(ratePct, totalInputTokens, th).valCls;
+    }
+
+    function getCacheRateColorClass(m) {
+      if (!m) return 's2p-aq-val-muted';
+      return getCacheVisualTier(m.cache_hit_rate_pct, m.cache_total_input_tokens, getCacheThresholds()).valCls;
+    }
+
+    function getCacheRateHexColor(ratePct, totalInputTokens, th) {
+      return getCacheVisualTier(ratePct, totalInputTokens, th).hex;
+    }
+
+    function renderCacheStackBarHtml(readTok, createTok, uncachedTok, totalTok, extraCls) {
+      var tot = Number(totalTok) || 0;
+      if (tot <= 0) {
+        return '<div class="s2p-aq-cache-stack-bar' + (extraCls ? ' ' + extraCls : '') + '"></div>';
+      }
+      var rPct = Math.max(0, Math.min(100, (Number(readTok) || 0) * 100 / tot));
+      var cPct = Math.max(0, Math.min(100 - rPct, (Number(createTok) || 0) * 100 / tot));
+      var uPct = Math.max(0, 100 - rPct - cPct);
+      var segs = [];
+      if (rPct > 0) segs.push('<div class="s2p-aq-cache-seg" style="width:' + rPct.toFixed(2) + '%;background-color:#10b981" title="缓存读: ' + escapeHtml(formatCompactTokens(readTok)) + ' (' + rPct.toFixed(1) + '%)"></div>');
+      if (cPct > 0) segs.push('<div class="s2p-aq-cache-seg" style="width:' + cPct.toFixed(2) + '%;background-color:#0ea5e9" title="缓存写: ' + escapeHtml(formatCompactTokens(createTok)) + ' (' + cPct.toFixed(1) + '%)"></div>');
+      if (uPct > 0) segs.push('<div class="s2p-aq-cache-seg" style="width:' + uPct.toFixed(2) + '%;background-color:#94a3b8" title="未命中输入: ' + escapeHtml(formatCompactTokens(uncachedTok)) + ' (' + uPct.toFixed(1) + '%)"></div>');
+      return '<div class="s2p-aq-cache-stack-bar' + (extraCls ? ' ' + extraCls : '') + '">' + segs.join('') + '</div>';
+    }
+
+    function renderMeceChipsHtml(m, maxChips) {
+      var nonZero = [];
+      for (var i = 0; i < MECE_BUCKETS.length; i++) {
+        var b = MECE_BUCKETS[i];
+        var cnt = m[b.field] || 0;
+        if (cnt > 0) nonZero.push({ bucket: b, count: cnt });
+      }
+      if (nonZero.length === 0) return '';
+      var limit = maxChips || 2;
+      var parts = [];
+      for (var j = 0; j < Math.min(nonZero.length, limit); j++) {
+        var item = nonZero[j];
+        var dot = item.bucket.key === 'auth' ? '<span class="s2p-aq-chip-auth-dot"></span>' : '';
+        parts.push(
+          '<span class="s2p-aq-chip ' + item.bucket.chipClass + '">' +
+            dot + escapeHtml(item.bucket.label + ':' + item.count) +
+          '</span>'
+        );
+      }
+      if (nonZero.length > limit) {
+        parts.push('<span class="s2p-aq-chip s2p-aq-chip-other">+' + (nonZero.length - limit) + '</span>');
+      }
+      return parts.join('');
+    }
+
+    function renderDesktopCells(cellMap, m) {
+      var opsEnabled = state.dataCompleteness.ops_monitoring_enabled !== false;
+
+      // ---- Col 1: TTFT 延迟 ----
+      var ttftMain = '';
+      var ttftSub = '';
+      if ((m.total_requests || 0) === 0) {
+        ttftMain = '<span class="s2p-aq-val-muted">—</span>';
+        ttftSub = '窗口内无请求';
+      } else if ((m.ttft_sample_count || 0) > 0) {
+        var p95Cls = getTtftColorClass(m);
+        ttftMain =
+          '<span class="s2p-aq-val-normal">' + escapeHtml(formatLatency(m.ttft_p50_ms)) + '</span>' +
+          '<span class="s2p-aq-slash">/</span>' +
+          '<span class="' + p95Cls + '">' + escapeHtml(formatLatency(m.ttft_p95_ms)) + '</span>';
+        ttftSub = '均值 ' + formatLatency(m.ttft_avg_ms) + ' · ' + m.ttft_sample_count + '样本';
+      } else if ((m.success_count || 0) > 0) {
+        ttftMain = '<span class="s2p-aq-val-muted">非流式</span>';
+        ttftSub = m.duration_p50_ms != null
+          ? ('总耗时 P50 ' + formatLatency(m.duration_p50_ms))
+          : ('共 ' + m.success_count + ' 次成功');
+      } else {
+        ttftMain = '<span class="s2p-aq-val-muted">—</span>';
+        ttftSub = '无成功样本';
+      }
+
+      cellMap.ttft.innerHTML =
+        '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
+          '<div class="s2p-aq-cell-main">' + ttftMain + '</div>' +
+          '<div class="s2p-aq-cell-sub">' + escapeHtml(ttftSub) + '</div>' +
+        '</div>';
+      cellMap.ttft.setAttribute('data-s2p-has-data', '1');
+
+      // ---- Col 1b: 输出速度 TPS ----
+      if (cellMap.tps) {
+        var tpsTh = getTPSThresholds();
+        var tpsN = Number(m.tps_sample_count) || 0;
+        var tpsEff = m.tps_effective;
+        var tpsMain = '';
+        var tpsSub = '';
+        var tpsPen = getEffectiveMetricTPSPenalty(m);
+        if ((m.total_requests || 0) === 0) {
+          tpsMain = '<span class="s2p-aq-val-muted">—</span>';
+          tpsSub = '窗口内无请求';
+        } else if (tpsN <= 0 || tpsEff === null || tpsEff === undefined || !isFinite(Number(tpsEff))) {
+          tpsMain = '<span class="s2p-aq-val-muted">—</span>';
+          tpsSub = (m.success_count || 0) > 0 ? '无有效文本样本' : '无成功样本';
+        } else {
+          var tpsTier = getTPSVisualTier(tpsEff, tpsN, tpsTh);
+          var penTag = (tpsTh.enabled && tpsPen > 0)
+            ? '<span class="s2p-aq-tps-pen-tag" title="TPS 低于 ' + escapeHtml(tpsTh.warn_tps) + ' 触发低速扣分">-' + escapeHtml(tpsPen.toFixed(1)) + '分</span>'
+            : '';
+          tpsMain =
+            '<span class="s2p-aq-metric-val ' + tpsTier.valCls + '">' + escapeHtml(formatTPS(tpsEff)) + '</span>' +
+            penTag;
+          var subBits = [];
+          if (m.tps_p50 != null && isFinite(Number(m.tps_p50))) {
+            subBits.push('P50 ' + Number(m.tps_p50).toFixed(1));
+          } else if (m.tps_source === 'e2e_fallback') {
+            subBits.push('E2E');
+          }
+          subBits.push(tpsN + '样本' + (tpsTier.lowSample ? '·低量' : ''));
+          tpsSub = subBits.join(' · ');
+        }
+        cellMap.tps.innerHTML =
+          '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
+            '<div class="s2p-aq-cell-main">' + tpsMain + '</div>' +
+            '<div class="s2p-aq-cell-sub">' + escapeHtml(tpsSub) + '</div>' +
+          '</div>';
+        cellMap.tps.setAttribute('data-s2p-has-data', '1');
+      }
+
+      // ---- Col 2: 错误率 / 成功率 ----
+      var errMain = '';
+      var errSub = '';
+      if (!opsEnabled) {
+        errMain =
+          '<span class="s2p-aq-val-degraded">监控未开</span>' +
+          '<span class="s2p-aq-qmark" title="Sub2API Ops 监控未开启，错误率暂缺">?</span>';
+        errSub = (m.success_count || 0) > 0 ? (m.success_count + ' 次成功') : '错误率暂缺';
+      } else if ((m.total_requests || 0) === 0) {
+        errMain = '<span class="s2p-aq-val-muted">—</span>';
+        errSub = '0 次请求';
+      } else {
+        var errCls = getErrorRateColorClass(m);
+        errMain =
+          '<span class="' + errCls + '">' + escapeHtml(formatRate(m.error_rate_pct, false)) + '</span>' +
+          '<span class="s2p-aq-rate-sub">(' + escapeHtml(formatRate(m.success_rate_pct, false)) + ')</span>';
+        if ((m.error_count || 0) === 0) {
+          errSub = escapeHtml('0/' + m.total_requests + ' · 零错误');
+        } else {
+          errSub =
+            '<span>' + escapeHtml(m.error_count + '/' + m.total_requests) + '</span>' +
+            renderMeceChipsHtml(m, 2);
+        }
+      }
+
+      cellMap.err.innerHTML =
+        '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
+          '<div class="s2p-aq-cell-main">' + errMain + '</div>' +
+          '<div class="s2p-aq-cell-sub">' + errSub + '</div>' +
+        '</div>';
+      cellMap.err.setAttribute('data-s2p-has-data', '1');
+
+      // ---- Col 3: 缓存命中率 ----
+      if (cellMap.cache) {
+        var cTh = getCacheThresholds();
+        var cacheTot = Number(m.cache_total_input_tokens) || 0;
+        var cacheRead = Number(m.cache_read_tokens) || 0;
+        var cacheCreate = Number(m.cache_creation_tokens) || 0;
+        var cacheRate = m.cache_hit_rate_pct;
+        var cacheMain = '';
+        var cacheSub = '';
+        var cacheState = (m.total_requests || 0) === 0 ? 'idle' : 'ready';
+
+        if ((m.total_requests || 0) === 0) {
+          cacheMain = '<span class="s2p-aq-val-muted">—</span>';
+          cacheSub = '窗口内无请求';
+        } else if (cacheTot <= 0 || cacheRate === null || cacheRate === undefined || !isFinite(Number(cacheRate))) {
+          cacheMain = '<span class="s2p-aq-val-muted">—</span>';
+          cacheSub = '无缓存数据';
+        } else {
+          var rateNum = Math.max(0, Math.min(100, Number(cacheRate)));
+          var cacheCls = getCacheRateColorClass(m);
+          var barHex = getCacheRateHexColor(rateNum, cacheTot, cTh);
+          cacheMain =
+            '<span class="s2p-aq-metric-val ' + cacheCls + '">' + escapeHtml(rateNum.toFixed(1) + '%') + '</span>' +
+            '<span class="s2p-aq-cache-bar"><span class="s2p-aq-cache-bar-fill" style="width:' + rateNum.toFixed(1) + '%;background-color:' + barHex + '"></span></span>';
+          if (cacheTot < cTh.min_input_tokens) {
+            cacheSub = formatCompactTokens(cacheRead) + ' / ' + formatCompactTokens(cacheTot) + ' · 低量';
+          } else if (rateNum < cTh.warn_pct && cacheCreate > cacheRead * 2) {
+            cacheSub = '写 ' + formatCompactTokens(cacheCreate) + ' · 读 ' + formatCompactTokens(cacheRead);
+          } else {
+            cacheSub = formatCompactTokens(cacheRead) + ' / ' + formatCompactTokens(cacheTot);
+          }
+        }
+
+        cellMap.cache.innerHTML =
+          '<div class="s2p-aq-cell" data-s2p-state="' + cacheState + '">' +
+            '<div class="s2p-aq-cell-main">' + cacheMain + '</div>' +
+            '<div class="s2p-aq-cell-sub">' + escapeHtml(cacheSub) + '</div>' +
+          '</div>';
+        cellMap.cache.setAttribute('data-s2p-has-data', '1');
+      }
+
+      // ---- Col 4: 质量状态 ----
+      var rtTag = getRuntimeTag(m);
+      var statusMain = renderHealthBadgeHtml(m.health_grade) +
+        (rtTag ? '<span class="s2p-aq-rt-tag ' + rtTag.cls + '">' + escapeHtml(rtTag.label) + '</span>' : '');
+
+      var statusSubHtml = '';
+      if (m.runtime_recover_at) {
+        statusSubHtml = '<span class="s2p-aq-val-degraded s2p-aq-sub-truncate">' +
+          escapeHtml(formatRecoveryCountdown(m.runtime_recover_at, state.generatedAt)) + '</span>';
+      } else if (m.last_error_at) {
+        var ageStr = m.last_error_age_sec != null
+          ? formatRelativeAge(m.last_error_age_sec)
+          : formatAgeFromIso(m.last_error_at, state.generatedAt);
+        var isAuthLast = m.last_error_status === 401 || m.last_error_status === 403 ||
+          m.last_error_type === 'authentication_error' || m.last_error_type === 'permission_error';
+        var codeLabel = (m.last_error_status && m.last_error_status > 0)
+          ? String(m.last_error_status)
+          : (m.last_error_type || '错误');
+        var textCls = isAuthLast ? 's2p-aq-val-unhealthy' : '';
+        var extraTag = isAuthLast ? ' 鉴权' : '';
+        var recTag = m.last_error_recovered ? ' <span class="s2p-aq-failover-tag">(切流)</span>' : '';
+        statusSubHtml = '<span class="s2p-aq-sub-truncate ' + textCls + '">' +
+          escapeHtml(ageStr + ' · ' + codeLabel + extraTag) + recTag + '</span>';
+      } else if (m.health_grade === 'healthy') {
+        statusSubHtml = escapeHtml(m.health_score != null ? ('评分 ' + m.health_score + ' · 稳定') : '窗口内无异常');
+      } else if (m.health_grade === 'insufficient') {
+        statusSubHtml = escapeHtml(!opsEnabled ? 'Ops 监控未开' : ('仅 ' + (m.total_requests || 0) + ' 次请求'));
+      } else if (m.health_grade === 'idle') {
+        statusSubHtml = escapeHtml(!opsEnabled ? 'Ops 监控未开' : '窗口内无请求');
+      } else if (m.account_runtime_status === 'error') {
+        statusSubHtml = '<span class="s2p-aq-val-unhealthy">账号已暂停调度</span>';
+      } else {
+        statusSubHtml = '—';
+      }
+
+      var dynLineHtml = '';
+      var probeHtml = m.probe_recommended
+        ? '<span class="s2p-aq-probe-pill" title="低优长时间无流量或测速陈旧，建议复检"><span class="s2p-aq-probe-dot"></span>待复检</span>'
+        : '';
+      if (m.hysteresis_status === 'insufficient_data') {
+        var holdP = m.current_priority != null ? m.current_priority : m.projected_priority;
+        dynLineHtml =
+          '<div class="s2p-aq-dyn-line">' +
+            '<span class="s2p-aq-chip s2p-aq-chip-missing" title="所选激活评分维度暂无有效数据，按策略保持原优先级">缺信号 · 保持' + (holdP != null ? (' P' + escapeHtml(holdP)) : '') + '</span>' +
+            probeHtml +
+          '</div>';
+      } else if (m.dynamic_score != null && m.projected_priority != null) {
+        var projHtml = formatPriorityProjHtml(m.current_priority, m.projected_priority, m.priority_delta);
+        var tierBadgeHtml = '';
+        var mTierMeta = getV2TierMeta(m.assigned_tier || (m.score_breakdown && m.score_breakdown.assigned_tier));
+        if (mTierMeta) {
+          var mHsMeta = getV2HealthStateMeta(m.health_state || (m.score_breakdown && m.score_breakdown.health_state));
+          var mTierTip = 'Engine v2 离散档位: ' + mTierMeta.label + (mHsMeta ? (' · 健康态: ' + mHsMeta.label) : '');
+          tierBadgeHtml = '<span class="s2p-aq-v2-tier-chip ' + mTierMeta.cls + '" title="' + escapeHtml(mTierTip) + '">' + escapeHtml(mTierMeta.code) + '</span>';
+        }
+        dynLineHtml =
+          '<div class="s2p-aq-dyn-line">' +
+            tierBadgeHtml +
+            '<span class="s2p-aq-dyn-score">动态 ' + escapeHtml(Math.round(m.dynamic_score)) + '</span>' +
+            '<span class="s2p-aq-slash">·</span>' +
+            projHtml +
+            probeHtml +
+          '</div>';
+      }
+
+      cellMap.status.innerHTML =
+        '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
+          '<div class="s2p-aq-cell-main">' + statusMain + '</div>' +
+          '<div class="s2p-aq-cell-sub">' + statusSubHtml + '</div>' +
+          dynLineHtml +
+        '</div>';
+      cellMap.status.setAttribute('data-s2p-has-data', '1');
+    }
+
+    function renderMobileBar(bar, m, failedMsg) {
+      if (!m) {
+        bar.className = 's2p-aq-mobile-bar';
+        if (failedMsg) {
+          bar.innerHTML =
+            '<div class="s2p-aq-mobile-top" data-s2p-state="error">' +
+              '<span class="s2p-aq-val-unhealthy">⚠ ' + escapeHtml(failedMsg) + '</span>' +
+              '<button type="button" class="s2p-aq-cell-retry-btn" data-s2p-cell-retry="1">点击重试</button>' +
+            '</div>';
+          return;
+        }
+        bar.innerHTML =
+          '<div class="s2p-aq-mobile-top" data-s2p-state="loading">' +
+            '<span class="s2p-aq-skeleton s2p-aq-sk-main"></span>' +
+            '<span class="s2p-aq-mobile-detail-link">质量详情 ›</span>' +
+          '</div>';
+        return;
+      }
+
+      var opsEnabled = state.dataCompleteness.ops_monitoring_enabled !== false;
+      bar.className = 's2p-aq-mobile-bar' + (m.health_grade === 'unhealthy' ? ' s2p-aq-mobile-unhealthy' : '');
+
+      var scorePart = m.health_score != null ? ' (' + m.health_score + ')' : '';
+      var ttftStr = (m.ttft_sample_count || 0) > 0
+        ? (formatLatency(m.ttft_p50_ms) + '/' + formatLatency(m.ttft_p95_ms))
+        : ((m.success_count || 0) > 0 ? '非流式' : '—');
+      var errStr = !opsEnabled ? '监控未开' : formatRate(m.error_rate_pct, false);
+      var errCls = !opsEnabled ? 's2p-aq-val-degraded' : getErrorRateColorClass(m);
+      var mCacheTot = Number(m.cache_total_input_tokens) || 0;
+      var mCacheRead = Number(m.cache_read_tokens) || 0;
+      var mCacheStr = (mCacheTot > 0 && m.cache_hit_rate_pct != null && isFinite(Number(m.cache_hit_rate_pct)))
+        ? (Number(m.cache_hit_rate_pct).toFixed(1) + '%')
+        : '—';
+      var mCacheCls = getCacheRateColorClass(m);
+      var mTpsTh = getTPSThresholds();
+      var mTpsN = Number(m.tps_sample_count) || 0;
+      var mHasTps = mTpsN > 0 && m.tps_effective != null && isFinite(Number(m.tps_effective));
+      var mTpsTier = getTPSVisualTier(m.tps_effective, mTpsN, mTpsTh);
+      var mTpsStr = mHasTps ? (Number(m.tps_effective).toFixed(1) + 't/s') : '—';
+
+      var bottomParts = [];
+      if ((m.total_requests || 0) > 0) {
+        bottomParts.push('<span>' + escapeHtml((m.error_count || 0) + '/' + m.total_requests) + '</span>');
+        var chips = renderMeceChipsHtml(m, 3);
+        if (chips) bottomParts.push(chips);
+      } else {
+        bottomParts.push('<span>窗口内无请求</span>');
+      }
+      if (mCacheTot > 0) {
+        bottomParts.push('<span>缓存读 ' + escapeHtml(formatCompactTokens(mCacheRead) + '/' + formatCompactTokens(mCacheTot)) + '</span>');
+      }
+      if (m.runtime_recover_at) {
+        bottomParts.push('<span class="s2p-aq-val-degraded">' + escapeHtml(formatRecoveryCountdown(m.runtime_recover_at, state.generatedAt)) + '</span>');
+      } else if (m.last_error_at) {
+        var age = m.last_error_age_sec != null ? formatRelativeAge(m.last_error_age_sec) : formatAgeFromIso(m.last_error_at, state.generatedAt);
+        bottomParts.push('<span>最近 ' + escapeHtml(age + (m.last_error_status ? ' ' + m.last_error_status : '')) + '</span>');
+      }
+
+      bar.innerHTML =
+        '<div class="s2p-aq-mobile-top">' +
+          '<div class="s2p-aq-mobile-metrics">' +
+            renderHealthBadgeHtml(m.health_grade) +
+            (scorePart ? '<span class="s2p-aq-rate-sub">' + escapeHtml(scorePart) + '</span>' : '') +
+            '<span>TTFT ' + escapeHtml(ttftStr) + '</span>' +
+            '<span class="' + mTpsTier.valCls + '">TPS ' + escapeHtml(mTpsStr) + '</span>' +
+            '<span class="' + errCls + '">错率 ' + escapeHtml(errStr) + '</span>' +
+            '<span class="' + mCacheCls + '">缓存 ' + escapeHtml(mCacheStr) + '</span>' +
+          '</div>' +
+          '<span class="s2p-aq-mobile-detail-link">详情 ›</span>' +
+        '</div>' +
+        '<div class="s2p-aq-mobile-bottom">' + bottomParts.join('') + '</div>';
+    }
+
+    function applyRowVisualClasses(el, m, isCard) {
+      var dimClass = isCard ? 's2p-aq-card-dimmed' : 's2p-aq-row-dimmed';
+      if (!isCard) {
+        var isUnhealthy = !!(m && (m.health_grade === 'unhealthy' || (m.error_auth_count || 0) >= 1));
+        el.classList.toggle('s2p-aq-row-unhealthy', isUnhealthy);
+      }
+
+      if (!state.focusGrade) {
+        el.classList.remove(dimClass);
+        return;
+      }
+      if (!m) {
+        el.classList.add(dimClass);
+        return;
+      }
+      var match = false;
+      if (state.focusGrade === 'other') {
+        match = (m.health_grade === 'idle' || m.health_grade === 'insufficient');
+      } else {
+        match = (m.health_grade === state.focusGrade);
+      }
+      el.classList.toggle(dimClass, !match);
+    }
+
+    /* -------------------- Top Toolbar -------------------- */
+
+    function createToolbarElement() {
+      var el = document.createElement('div');
+      el.className = 's2p-aq-toolbar';
+      el.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      el.setAttribute('data-s2p-role', 'toolbar');
+
+      el.addEventListener('click', function (e) {
+        var target = e.target;
+        var winBtn = target.closest('[data-s2p-win]');
+        if (winBtn) {
+          var w = winBtn.getAttribute('data-s2p-win');
+          if (w && WINDOWS.indexOf(w) !== -1 && w !== state.window) {
+            onWindowChange(w);
+          }
+          return;
+        }
+        var pillBtn = target.closest('[data-s2p-focus]');
+        if (pillBtn && !pillBtn.disabled) {
+          var g = pillBtn.getAttribute('data-s2p-focus');
+          state.focusGrade = state.focusGrade === g ? null : g;
+          renderToolbar();
+          syncDOM();
+          return;
+        }
+        var actionBtn = target.closest('[data-s2p-action]');
+        if (actionBtn) {
+          var act = actionBtn.getAttribute('data-s2p-action');
+          if (act === 'refresh' || act === 'retry') {
+            state.authPaused = false;
+            state.lastError = null;
+            state.failedIds.clear();
+            state.cacheEpoch += 1;
+            renderToolbar();
+            syncDOM();
+            triggerBatchFetch(true);
+          } else if (act === 'ranking') {
+            toggleRankingPopover(actionBtn);
+          } else if (act === 'ranking-cache') {
+            if (state.popoverOpen && state.popoverTab === 'cache') {
+              closePopover();
+            } else {
+              state.popoverTab = 'cache';
+              state.popoverOpen = true;
+              renderToolbar();
+              renderPopover(actionBtn);
+            }
+          } else if (act === 'ranking-tps') {
+            if (state.popoverOpen && state.popoverTab === 'tps') {
+              closePopover();
+            } else {
+              state.popoverTab = 'tps';
+              state.popoverOpen = true;
+              renderToolbar();
+              renderPopover(actionBtn);
+            }
+          } else if (act === 'sched-panel') {
+            openSchedPanel('daily');
+          } else if (act === 'open-dim-settings') {
+            navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+          } else if (act === 'config') {
+            openConfigModal();
+          }
+        }
+      });
+
+      el.addEventListener('change', function (e) {
+        var target = e.target;
+        if (target && target.getAttribute('data-s2p-toggle') === 'failover') {
+          state.includeRecovered = !!target.checked;
+          writeStorage(STORAGE_KEY_FAILOVER, state.includeRecovered ? 'true' : 'false');
+          state.metricsCache.clear();
+          state.failedIds.clear();
+          state.inFlightIds.clear();
+          state.cacheEpoch += 1;
+          renderToolbar();
+          syncDOM();
+          triggerBatchFetch(true);
+          if (state.drawerAccountId) {
+            fetchDrawerDetail(state.drawerAccountId);
+          }
+        }
+      });
+
+      return el;
+    }
+
+    function onWindowChange(newWin) {
+      state.window = newWin;
+      writeStorage(STORAGE_KEY_WINDOW, newWin);
+      state.metricsCache.clear();
+      state.failedIds.clear();
+      state.inFlightIds.clear();
+      state.cacheEpoch += 1;
+      renderToolbar();
+      syncDOM();
+      triggerBatchFetch(true);
+      if (state.drawerAccountId) {
+        fetchDrawerDetail(state.drawerAccountId);
+      }
+    }
+
+    function computeVisibleSummary() {
+      var counts = {
+        unhealthy: 0,
+        degraded: 0,
+        healthy: 0,
+        other: 0,
+        cacheReadSum: 0,
+        cacheTotalSum: 0,
+        cacheAvgPct: null,
+        tpsWeightedSum: 0,
+        tpsSampleSum: 0,
+        tpsAvg: null,
+        lowTpsCount: 0
+      };
+      var tpsTh = getTPSThresholds();
+      for (var i = 0; i < state.visibleIds.length; i++) {
+        var m = state.metricsCache.get(state.visibleIds[i]);
+        if (!m) continue;
+        if (m.health_grade === 'unhealthy') counts.unhealthy++;
+        else if (m.health_grade === 'degraded') counts.degraded++;
+        else if (m.health_grade === 'healthy') counts.healthy++;
+        else counts.other++;
+        var cTot = Number(m.cache_total_input_tokens) || 0;
+        if (cTot > 0) {
+          counts.cacheReadSum += Number(m.cache_read_tokens) || 0;
+          counts.cacheTotalSum += cTot;
+        }
+        var tN = Number(m.tps_sample_count) || 0;
+        if (tN > 0 && m.tps_effective != null && isFinite(Number(m.tps_effective))) {
+          var tv = Number(m.tps_effective);
+          counts.tpsWeightedSum += tv * tN;
+          counts.tpsSampleSum += tN;
+          if (tN >= tpsTh.min_samples && tv < tpsTh.warn_tps) {
+            counts.lowTpsCount++;
+          }
+        }
+      }
+      if (counts.cacheTotalSum > 0) {
+        counts.cacheAvgPct = (counts.cacheReadSum / counts.cacheTotalSum) * 100;
+      }
+      if (counts.tpsSampleSum > 0) {
+        counts.tpsAvg = counts.tpsWeightedSum / counts.tpsSampleSum;
+      }
+      return counts;
+    }
+
+    function buildSummaryKey(counts) {
+      var cacheTag = (counts.cacheTotalSum > 0 && counts.cacheAvgPct != null)
+        ? (counts.cacheAvgPct.toFixed(1) + ':' + counts.cacheTotalSum + ':' + ((state.popoverOpen && state.popoverTab === 'cache') ? '1' : '0'))
+        : 'none';
+      var tpsTag = (counts.tpsSampleSum > 0 && counts.tpsAvg != null)
+        ? (counts.tpsAvg.toFixed(1) + ':' + counts.lowTpsCount + ':' + ((state.popoverOpen && state.popoverTab === 'tps') ? '1' : '0'))
+        : 'none';
+      return counts.unhealthy + '|' + counts.degraded + '|' + counts.healthy + '|' + counts.other + '|' + (state.focusGrade || '') + '|' + cacheTag + '|' + tpsTag;
+    }
+
+    function renderTPSAvgPillHtml(counts) {
+      if (!counts || !(counts.tpsSampleSum > 0) || counts.tpsAvg === null || counts.tpsAvg === undefined) {
+        return '';
+      }
+      var th = getTPSThresholds();
+      var pillTone = getTPSVisualTier(counts.tpsAvg, counts.tpsSampleSum, th).pillTone;
+      var activeCls = (state.popoverOpen && state.popoverTab === 'tps') ? ' s2p-aq-pill-active' : '';
+      var lowNote = counts.lowTpsCount > 0 ? (' · ' + counts.lowTpsCount + ' 个低于 ' + th.warn_tps + ' TPS') : '';
+      var tip = '本页样本加权平均输出速度（有效样本 ' + counts.tpsSampleSum + ' 条' + lowNote + '），点击打开本页 TPS 速度排行';
+      return '<button type="button" class="s2p-aq-pill s2p-aq-tps-avg-pill ' + pillTone + activeCls + '" data-s2p-action="ranking-tps" title="' + escapeHtml(tip) + '">' +
+        'TPS ' + escapeHtml(counts.tpsAvg.toFixed(1)) + (counts.lowTpsCount > 0 ? (' (慢' + counts.lowTpsCount + ')') : '') +
+      '</button>';
+    }
+
+    function renderCacheAvgPillHtml(counts) {
+      if (!counts || !(counts.cacheTotalSum > 0) || counts.cacheAvgPct === null || counts.cacheAvgPct === undefined) {
+        return '';
+      }
+      var th = getCacheThresholds();
+      var pillTone = getCacheVisualTier(counts.cacheAvgPct, counts.cacheTotalSum, th).pillTone;
+      var activeCls = (state.popoverOpen && state.popoverTab === 'cache') ? ' s2p-aq-pill-active' : '';
+      var tip = '本页按输入 Token 加权的平均缓存命中率（缓存读 ' + formatCompactTokens(counts.cacheReadSum) + ' / 总输入 ' + formatCompactTokens(counts.cacheTotalSum) + '），点击打开本页缓存率排行';
+      return '<button type="button" class="s2p-aq-pill s2p-aq-cache-avg-pill ' + pillTone + activeCls + '" data-s2p-action="ranking-cache" title="' + escapeHtml(tip) + '">' +
+        '缓存 ' + escapeHtml(counts.cacheAvgPct.toFixed(1) + '%') +
+      '</button>';
+    }
+
+    function getRefreshLabelText() {
+      if (state.isFetching) return '刷新中';
+      var secs = getEffectiveRefreshSeconds();
+      if (secs <= 0 || state.authPaused) return '刷新';
+      var remain = Math.max(0, Math.ceil((state.nextRefreshAt - Date.now()) / 1000));
+      return remain + 's';
+    }
+
+    function renderToolbar() {
+      if (!state.toolbarEl) return;
+      var counts = computeVisibleSummary();
+      state.lastSummaryKey = buildSummaryKey(counts);
+      var opsEnabled = state.dataCompleteness.ops_monitoring_enabled !== false;
+
+      var winHtml = WINDOWS.map(function (w) {
+        var active = w === state.window ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-seg-btn' + active + '" data-s2p-win="' + w + '">' + w + '</button>';
+      }).join('');
+
+      var pillsHtml =
+        renderSummaryPill('unhealthy', '异常', counts.unhealthy, 's2p-aq-pill-unhealthy') +
+        renderSummaryPill('degraded', '降级', counts.degraded, 's2p-aq-pill-degraded') +
+        renderSummaryPill('healthy', '健康', counts.healthy, 's2p-aq-pill-healthy') +
+        renderSummaryPill('other', '空闲/样本不足', counts.other, 's2p-aq-pill-other') +
+        renderTPSAvgPillHtml(counts) +
+        renderCacheAvgPillHtml(counts);
+
+      var errChipHtml = state.lastError
+        ? '<button type="button" class="s2p-aq-err-chip" data-s2p-action="retry">⚠ ' + escapeHtml(state.lastError) + ' · 点击重试</button>'
+        : '';
+
+      var opsBannerHtml = !opsEnabled
+        ? '<div class="s2p-aq-ops-banner">' +
+            '<span class="s2p-aq-ops-banner-icon">⚠</span>' +
+            '<span>' + escapeHtml(state.dataCompleteness.warning || 'Sub2API 当前已关闭 Ops 监控，错误率数据暂缺（TTFT 延迟仍正常统计）。请前往「系统设置 → 运维监控」开启。') + '</span>' +
+          '</div>'
+        : '';
+
+      var spinCls = state.isFetching ? ' s2p-aq-spin' : '';
+      var dimModePillHtml = '';
+      if (state.config && state.config.scoring && state.config.scoring.enabled) {
+        var dimSum = getActiveDimensionsSummary(state.config.scoring.dimensions);
+        if (!dimSum.isAll) {
+          dimModePillHtml =
+            '<button type="button" class="s2p-aq-dim-mode-pill" data-s2p-action="open-dim-settings" title="当前实时动态调度仅启用部分评分维度（硬护栏与每日充值评估仍保持全维），点击前往系统设置调整">' +
+              '调度: ' + escapeHtml(dimSum.shortText) +
+            '</button>';
+        }
+      }
+
+      state.toolbarEl.innerHTML =
+        '<div class="s2p-aq-toolbar-main">' +
+          '<div class="s2p-aq-toolbar-left">' +
+            '<span class="s2p-aq-brand"><span class="s2p-aq-brand-dot"></span><span>账号质量</span></span>' +
+            '<div class="s2p-aq-seg" role="group" aria-label="统计时间窗口">' + winHtml + '</div>' +
+            '<label class="s2p-aq-toggle" title="开启后将账号触发 Failover 切流后已恢复的失败也计入错误率，便于发现隐性故障账号">' +
+              '<input type="checkbox" data-s2p-toggle="failover"' + (state.includeRecovered ? ' checked' : '') + ' />' +
+              '<span>含切流失败</span>' +
+            '</label>' +
+          '</div>' +
+          '<div class="s2p-aq-toolbar-right">' +
+            errChipHtml +
+            '<div class="s2p-aq-summary-group" data-s2p-summary-group="1">' +
+              '<span class="s2p-aq-summary-label">本页:</span>' +
+              pillsHtml +
+            '</div>' +
+            '<span class="s2p-aq-divider"></span>' +
+            '<button type="button" class="s2p-aq-btn' + (state.popoverOpen ? ' s2p-aq-btn-active' : '') + '" data-s2p-action="ranking" title="查看本页账号质量排行">本页排行</button>' +
+            dimModePillHtml +
+            '<button type="button" class="s2p-aq-btn' + (sched.open ? ' s2p-aq-btn-active' : '') + '" data-s2p-action="sched-panel" title="打开智能动态评分调度与周期质量评估面板">智能调度 / 周期评估</button>' +
+            '<button type="button" class="s2p-aq-btn s2p-aq-btn-icon" data-s2p-action="config" title="质量阈值与刷新设置">⚙</button>' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-action="refresh" data-s2p-refresh-btn="1" title="立即刷新本页账号质量">' +
+              '<span class="s2p-aq-refresh-ico' + spinCls + '">↻</span>' +
+              '<span data-s2p-refresh-label="1">' + escapeHtml(getRefreshLabelText()) + '</span>' +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+        opsBannerHtml;
+    }
+
+    function renderSummaryPill(key, label, count, cls) {
+      var active = state.focusGrade === key ? ' s2p-aq-pill-active' : '';
+      var disabled = (count === 0 && state.focusGrade !== key) ? ' disabled' : '';
+      return '<button type="button" class="s2p-aq-pill ' + cls + active + '" data-s2p-focus="' + key + '"' + disabled + '>' +
+        escapeHtml(label + ' ' + count) +
+      '</button>';
+    }
+
+    function updateToolbarSummaryPills() {
+      if (!state.toolbarEl) return;
+      var group = state.toolbarEl.querySelector('[data-s2p-summary-group="1"]');
+      if (!group) return;
+      var counts = computeVisibleSummary();
+      var summaryKey = buildSummaryKey(counts);
+      if (summaryKey === state.lastSummaryKey) return;
+      state.lastSummaryKey = summaryKey;
+      group.innerHTML =
+        '<span class="s2p-aq-summary-label">本页:</span>' +
+        renderSummaryPill('unhealthy', '异常', counts.unhealthy, 's2p-aq-pill-unhealthy') +
+        renderSummaryPill('degraded', '降级', counts.degraded, 's2p-aq-pill-degraded') +
+        renderSummaryPill('healthy', '健康', counts.healthy, 's2p-aq-pill-healthy') +
+        renderSummaryPill('other', '空闲/样本不足', counts.other, 's2p-aq-pill-other') +
+        renderTPSAvgPillHtml(counts) +
+        renderCacheAvgPillHtml(counts);
+    }
+
+    function updateRefreshButtonUI() {
+      if (!state.toolbarEl) return;
+      var btn = state.toolbarEl.querySelector('[data-s2p-refresh-btn="1"]');
+      if (!btn) return;
+      var ico = btn.querySelector('.s2p-aq-refresh-ico');
+      var lbl = btn.querySelector('[data-s2p-refresh-label="1"]');
+      if (ico) ico.classList.toggle('s2p-aq-spin', !!state.isFetching);
+      if (lbl) lbl.textContent = getRefreshLabelText();
+    }
+
+    /* -------------------- Portal Container -------------------- */
+
+    function ensurePortal() {
+      if (state.portalEl && state.portalEl.isConnected) return state.portalEl;
+      var portal = document.createElement('div');
+      portal.id = 's2p-aq-portal';
+      portal.className = 's2p-aq-portal';
+      portal.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      document.body.appendChild(portal);
+      state.portalEl = portal;
+      return portal;
+    }
+
+    /* -------------------- Hover Tooltip -------------------- */
+
+    function showTooltipForCell(cellEl) {
+      var accountId = cellEl.getAttribute('data-s2p-account-id');
+      if (!accountId) return;
+      var m = state.metricsCache.get(accountId);
+      if (!m) return;
+
+      var portal = ensurePortal();
+      if (!state.tooltipEl || !state.tooltipEl.isConnected) {
+        state.tooltipEl = document.createElement('div');
+        state.tooltipEl.className = 's2p-aq-tooltip';
+        state.tooltipEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        portal.appendChild(state.tooltipEl);
+      }
+
+      var opsEnabled = state.dataCompleteness.ops_monitoring_enabled !== false;
+      var reasons = Array.isArray(m.health_reasons) ? m.health_reasons : [];
+      var reasonsHtml = '';
+      if (reasons.length > 0) {
+        reasonsHtml = '<div class="s2p-aq-tt-section"><div class="s2p-aq-tt-reasons">' +
+          reasons.map(function (code) {
+            var r = describeReason(code, m, state.thresholds);
+            var dotColor = r.level === 'unhealthy'
+              ? 'var(--s2p-unhealthy-dot)'
+              : (r.level === 'degraded' ? 'var(--s2p-degraded-dot)' : 'var(--s2p-neutral-fg)');
+            return '<div class="s2p-aq-tt-reason">' +
+              '<span class="s2p-aq-tt-reason-dot" style="background-color:' + dotColor + '"></span>' +
+              '<span>' + escapeHtml(r.text) + '</span>' +
+            '</div>';
+          }).join('') +
+        '</div></div>';
+      }
+
+      var streamNote = (m.success_count || 0) > 0
+        ? ('流式样本 ' + (m.ttft_sample_count || 0) + ' / ' + m.success_count)
+        : '无成功样本';
+
+      var chipsHtml = renderMeceChipsHtml(m, 6);
+
+      var lastErrHtml = '';
+      if (m.last_error_at) {
+        var age = m.last_error_age_sec != null
+          ? formatRelativeAge(m.last_error_age_sec)
+          : formatAgeFromIso(m.last_error_at, state.generatedAt);
+        lastErrHtml =
+          '<div class="s2p-aq-tt-section">' +
+            '<div class="s2p-aq-tt-err-box">' +
+              '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+                '<strong>最近异常 · ' + escapeHtml(age) + '</strong>' +
+                '<span>' + escapeHtml((m.last_error_status ? 'HTTP ' + m.last_error_status : (m.last_error_type || '错误')) + (m.last_error_recovered ? ' (切流恢复)' : '')) + '</span>' +
+              '</div>' +
+              (m.last_error_summary ? '<div class="s2p-aq-tt-err-msg">' + escapeHtml(m.last_error_summary) + '</div>' : '') +
+            '</div>' +
+          '</div>';
+      }
+
+      var dynSectionHtml = '';
+      if (m.dynamic_score != null || m.hysteresis_status === 'insufficient_data') {
+        var latSrcText = formatLatencySource(m.latency_source);
+        var latValText = m.latency_ms_latest != null
+          ? (formatLatency(m.latency_ms_latest) + ' (' + latSrcText + (m.latency_ms_age_sec != null ? ' · ' + formatRelativeAge(m.latency_ms_age_sec) : '') + ')')
+          : latSrcText;
+        var bdHtml = '';
+        if (m.score_breakdown) {
+          var ttRows = extractDimBreakdownRows(m.score_breakdown, state.config && state.config.scoring);
+          bdHtml =
+            '<div class="s2p-aq-tt-grid s2p-aq-tt-dim-grid" style="margin-top:5px">' +
+              ttRows.map(function (r) {
+                if (!r.enabled) {
+                  return '<div class="s2p-aq-tt-kv s2p-aq-tt-kv-disabled">' +
+                    '<span class="s2p-aq-tt-k">' + escapeHtml(r.shortLabel) + '</span>' +
+                    '<span class="s2p-aq-dim-off-txt">关闭</span>' +
+                  '</div>';
+                }
+                if (!r.available) {
+                  return '<div class="s2p-aq-tt-kv s2p-aq-tt-kv-nodata">' +
+                    '<span class="s2p-aq-tt-k">' + escapeHtml(r.shortLabel) + '</span>' +
+                    '<span class="s2p-aq-dim-nodata-txt">无数据</span>' +
+                  '</div>';
+                }
+                var valStr = r.score != null ? String(Math.round(r.score)) : '—';
+                var wTag = r.weightPct != null ? (' <span class="s2p-aq-tt-dim-w">' + r.weightPct + '%</span>') : '';
+                return '<div class="s2p-aq-tt-kv">' +
+                  '<span class="s2p-aq-tt-k">' + escapeHtml(r.shortLabel) + '</span>' +
+                  '<span class="s2p-aq-tt-v">' + escapeHtml(valStr) + wTag + '</span>' +
+                '</div>';
+              }).join('') +
+            '</div>';
+        }
+        var ttPrioHtml = m.hysteresis_status === 'insufficient_data'
+          ? ('<span class="s2p-aq-chip s2p-aq-chip-missing">缺信号 · 保持' + (m.current_priority != null ? (' P' + escapeHtml(m.current_priority)) : '') + '</span>')
+          : ('<span>优先级 ' + formatPriorityProjHtml(m.current_priority, m.projected_priority, m.priority_delta) + '</span>');
+        var ttScoreHtml = m.hysteresis_status === 'insufficient_data'
+          ? '<span>动态评分 <strong class="s2p-aq-val-muted">缺信号</strong></span>'
+          : ('<span>动态评分 <strong>' + escapeHtml(Number(m.dynamic_score).toFixed(1)) + '</strong></span>');
+        dynSectionHtml =
+          '<div class="s2p-aq-tt-section">' +
+            '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+              ttScoreHtml +
+              ttPrioHtml +
+            '</div>' +
+            '<div class="s2p-aq-tt-row">' +
+              '<span class="s2p-aq-tt-k">测速 LatencyMS: ' + escapeHtml(latValText) + '</span>' +
+              (m.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>待复检</span>' : '') +
+            '</div>' +
+            bdHtml +
+          '</div>';
+      }
+
+      var ttTpsSectionHtml = '';
+      var ttTpsTh = getTPSThresholds();
+      var ttTpsN = Number(m.tps_sample_count) || 0;
+      var ttTpsEff = m.tps_effective;
+      var ttTpsPen = getEffectiveMetricTPSPenalty(m);
+      if (ttTpsN > 0 && ttTpsEff != null && isFinite(Number(ttTpsEff))) {
+        var ttTpsTier = getTPSVisualTier(ttTpsEff, ttTpsN, ttTpsTh);
+        var ttTpsBadge = ttTpsTier.badgeText
+          ? ' <span class="s2p-aq-cgrade ' + ttTpsTier.badgeCls + '">' + escapeHtml(ttTpsTier.badgeText) + '</span>'
+          : '';
+        var ttTpsPenHtml = (ttTpsTh.enabled && ttTpsPen > 0)
+          ? '<div class="s2p-aq-tt-row"><span class="s2p-aq-val-unhealthy" style="font-weight:600">低速扣分: -' + escapeHtml(ttTpsPen.toFixed(1)) + ' 分</span><span class="s2p-aq-tt-k">扣分线 &lt; ' + escapeHtml(ttTpsTh.warn_tps) + ' TPS</span></div>'
+          : '';
+        ttTpsSectionHtml =
+          '<div class="s2p-aq-tt-section">' +
+            '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+              '<span>输出速度 (TPS) <span class="s2p-aq-tt-dim-w">正常 ≥' + escapeHtml(ttTpsTh.good_tps) + ' · 扣分 &lt;' + escapeHtml(ttTpsTh.warn_tps) + '</span></span>' +
+              '<span><strong class="' + ttTpsTier.valCls + '">' + escapeHtml(formatTPS(ttTpsEff)) + '</strong>' + ttTpsBadge + '</span>' +
+            '</div>' +
+            '<div class="s2p-aq-tt-grid s2p-aq-tt-grid-3" style="margin-top:4px">' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">P50</span><span class="s2p-aq-tt-v">' + escapeHtml(formatTPS(m.tps_p50, false)) + '</span></div>' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">加权均值</span><span class="s2p-aq-tt-v">' + escapeHtml(formatTPS(m.tps_avg, false)) + '</span></div>' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">样本/输出</span><span class="s2p-aq-tt-v">' + escapeHtml(ttTpsN + ' · ' + formatCompactTokens(m.output_tokens || 0)) + '</span></div>' +
+            '</div>' +
+            '<div class="s2p-aq-tt-row"><span class="s2p-aq-tt-k">统计口径: ' + escapeHtml(formatTPSSource(m.tps_source)) + '</span></div>' +
+            ttTpsPenHtml +
+          '</div>';
+      }
+
+      var ttCacheSectionHtml = '';
+      var ttCacheTh = getCacheThresholds();
+      var ttCacheTot = Number(m.cache_total_input_tokens) || 0;
+      var ttCacheRead = Number(m.cache_read_tokens) || 0;
+      var ttCacheCreate = Number(m.cache_creation_tokens) || 0;
+      var ttCacheUncached = Number(m.input_tokens) || Math.max(0, ttCacheTot - ttCacheRead - ttCacheCreate);
+      if (ttCacheTot > 0 && m.cache_hit_rate_pct != null && isFinite(Number(m.cache_hit_rate_pct))) {
+        var ttReadPct = (ttCacheRead * 100 / ttCacheTot);
+        var ttCreatePct = (ttCacheCreate * 100 / ttCacheTot);
+        var ttUncachedPct = Math.max(0, 100 - ttReadPct - ttCreatePct);
+        var ttCacheTier = getCacheVisualTier(m.cache_hit_rate_pct, ttCacheTot, ttCacheTh);
+        var ttGradeBadge = ttCacheTier.badgeText
+          ? ' <span class="s2p-aq-cgrade ' + ttCacheTier.badgeCls + '">' + escapeHtml(ttCacheTier.badgeText) + '</span>'
+          : '';
+        var ttHasElig = m.cache_eligible_hit_rate_pct != null && isFinite(Number(m.cache_eligible_hit_rate_pct));
+        var ttEligRowHtml = ttHasElig
+          ? '<div class="s2p-aq-tt-row">' +
+              '<span class="s2p-aq-tt-k">全量口径 ' + escapeHtml(Number(m.cache_hit_rate_pct).toFixed(2) + '%') + ' · 可缓存口径 (评分基准) <strong class="' + getCacheRateColorClassRaw(m.cache_eligible_hit_rate_pct, m.cache_eligible_input_tokens || ttCacheTot, ttCacheTh) + '">' + escapeHtml(Number(m.cache_eligible_hit_rate_pct).toFixed(2) + '%') + '</strong></span>' +
+            '</div>'
+          : '';
+        var ttDiagHint = buildCacheDiagnosticHint(m.cache_hit_rate_pct, ttCacheCreate, ttCacheTot, ttCacheTh);
+        var ttDiagHtml = ttDiagHint ? '<div class="s2p-aq-cache-diag-hint">' + escapeHtml(ttDiagHint) + '</div>' : '';
+        ttCacheSectionHtml =
+          '<div class="s2p-aq-tt-section">' +
+            '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+              '<span>缓存命中率 <span class="s2p-aq-tt-dim-w">阈值 ' + escapeHtml(ttCacheTh.good_pct + '% / ' + ttCacheTh.warn_pct + '%') + '</span></span>' +
+              '<span><strong class="' + ttCacheTier.valCls + '">' + escapeHtml(Number(m.cache_hit_rate_pct).toFixed(2) + '%') + '</strong>' + ttGradeBadge + '</span>' +
+            '</div>' +
+            ttEligRowHtml +
+            renderCacheStackBarHtml(ttCacheRead, ttCacheCreate, ttCacheUncached, ttCacheTot, 's2p-aq-tt-cache-bar') +
+            '<div class="s2p-aq-tt-grid s2p-aq-tt-grid-3" style="margin-top:5px">' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k"><span class="s2p-aq-cache-dot" style="background:#10b981"></span>缓存读</span><span class="s2p-aq-tt-v">' + escapeHtml(formatCompactTokens(ttCacheRead)) + ' <span class="s2p-aq-tt-dim-w">' + ttReadPct.toFixed(0) + '%</span></span></div>' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k"><span class="s2p-aq-cache-dot" style="background:#0ea5e9"></span>缓存写</span><span class="s2p-aq-tt-v">' + escapeHtml(formatCompactTokens(ttCacheCreate)) + ' <span class="s2p-aq-tt-dim-w">' + ttCreatePct.toFixed(0) + '%</span></span></div>' +
+              '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k"><span class="s2p-aq-cache-dot" style="background:#94a3b8"></span>未命中输入</span><span class="s2p-aq-tt-v">' + escapeHtml(formatCompactTokens(ttCacheUncached)) + ' <span class="s2p-aq-tt-dim-w">' + ttUncachedPct.toFixed(0) + '%</span></span></div>' +
+            '</div>' +
+            ttDiagHtml +
+          '</div>';
+      } else {
+        ttCacheSectionHtml =
+          '<div class="s2p-aq-tt-section">' +
+            '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+              '<span>缓存命中率</span>' +
+              '<span class="s2p-aq-val-muted">无缓存数据</span>' +
+            '</div>' +
+          '</div>';
+      }
+
+      state.tooltipEl.innerHTML =
+        '<div class="s2p-aq-tt-head">' +
+          '<div class="s2p-aq-tt-head-left">' +
+            renderHealthBadgeHtml(m.health_grade) +
+            (m.health_score != null ? '<span class="s2p-aq-tt-score">' + m.health_score + ' 分</span>' : '') +
+          '</div>' +
+          '<span class="s2p-aq-tt-win">' + escapeHtml(WINDOW_LABELS[state.window] || state.window) + '</span>' +
+        '</div>' +
+        reasonsHtml +
+        dynSectionHtml +
+        '<div class="s2p-aq-tt-section">' +
+          '<div class="s2p-aq-tt-grid">' +
+            '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">TTFT Avg</span><span class="s2p-aq-tt-v">' + escapeHtml(formatLatency(m.ttft_avg_ms)) + '</span></div>' +
+            '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">TTFT P50</span><span class="s2p-aq-tt-v">' + escapeHtml(formatLatency(m.ttft_p50_ms)) + '</span></div>' +
+            '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">TTFT P95</span><span class="s2p-aq-tt-v ' + getTtftColorClass(m) + '">' + escapeHtml(formatLatency(m.ttft_p95_ms)) + '</span></div>' +
+            '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k">TTFT P99</span><span class="s2p-aq-tt-v">' + escapeHtml(formatLatency(m.ttft_p99_ms)) + '</span></div>' +
+          '</div>' +
+          '<div class="s2p-aq-tt-row">' +
+            '<span class="s2p-aq-tt-k">总耗时 P50 / P95: ' + escapeHtml(formatLatency(m.duration_p50_ms) + ' / ' + formatLatency(m.duration_p95_ms)) + '</span>' +
+            '<span class="s2p-aq-tt-k">' + escapeHtml(streamNote) + '</span>' +
+          '</div>' +
+        '</div>' +
+        ttTpsSectionHtml +
+        ttCacheSectionHtml +
+        '<div class="s2p-aq-tt-section">' +
+          '<div class="s2p-aq-tt-row" style="margin-top:0">' +
+            '<span>总尝试 <strong>' + (m.total_requests || 0) + '</strong> · 成功 <strong>' + (m.success_count || 0) + '</strong></span>' +
+            '<span>错误率 <strong class="' + (opsEnabled ? getErrorRateColorClass(m) : 's2p-aq-val-degraded') + '">' +
+              escapeHtml(opsEnabled ? formatRate(m.error_rate_pct, true) : '监控未开') + '</strong></span>' +
+          '</div>' +
+          '<div class="s2p-aq-tt-row">' +
+            '<span class="s2p-aq-tt-k">客户端可见错误: ' + (m.client_visible_error_count || 0) + '</span>' +
+            '<span class="s2p-aq-tt-k">已恢复 Failover: ' + (m.recovered_failover_count || 0) + '</span>' +
+          '</div>' +
+          (chipsHtml ? '<div class="s2p-aq-tt-chips">' + chipsHtml + '</div>' : '') +
+        '</div>' +
+        lastErrHtml +
+        '<div class="s2p-aq-tt-foot">点击单元格查看完整趋势、模型拆分与错误日志 →</div>';
+
+      // Position with Smart Flip
+      state.tooltipEl.classList.remove('s2p-aq-visible');
+      state.tooltipEl.style.left = '-9999px';
+      state.tooltipEl.style.top = '-9999px';
+      var rect = cellEl.getBoundingClientRect();
+      var ttRect = state.tooltipEl.getBoundingClientRect();
+      var vw = window.innerWidth;
+      var vh = window.innerHeight;
+      var margin = 10;
+
+      var left = rect.right + margin;
+      if (left + ttRect.width > vw - margin) {
+        left = rect.left - ttRect.width - margin;
+      }
+      if (left < margin) {
+        left = Math.max(margin, vw - ttRect.width - margin);
+      }
+
+      var top = rect.top - 8;
+      if (top + ttRect.height > vh - margin) {
+        top = vh - ttRect.height - margin;
+      }
+      if (top < margin) top = margin;
+
+      state.tooltipEl.style.left = Math.round(left) + 'px';
+      state.tooltipEl.style.top = Math.round(top) + 'px';
+      state.tooltipEl.classList.add('s2p-aq-visible');
+    }
+
+    function hideTooltip() {
+      if (state.tooltipShowTimer) {
+        window.clearTimeout(state.tooltipShowTimer);
+        state.tooltipShowTimer = null;
+      }
+      if (state.tooltipHideTimer) {
+        window.clearTimeout(state.tooltipHideTimer);
+        state.tooltipHideTimer = null;
+      }
+      state.tooltipTarget = null;
+      if (state.tooltipEl) {
+        state.tooltipEl.classList.remove('s2p-aq-visible');
+        state.tooltipEl.style.left = '-9999px';
+      }
+    }
+
+    /* -------------------- Page Ranking Popover -------------------- */
+
+    function toggleRankingPopover(anchorBtn) {
+      if (state.popoverOpen) {
+        closePopover();
+        return;
+      }
+      state.popoverOpen = true;
+      renderToolbar();
+      renderPopover(anchorBtn);
+    }
+
+    function closePopover() {
+      state.popoverOpen = false;
+      if (state.popoverEl) {
+        state.popoverEl.remove();
+        state.popoverEl = null;
+      }
+      renderToolbar();
+    }
+
+    function renderPopover(anchorBtn) {
+      var portal = ensurePortal();
+      if (!state.popoverEl || !state.popoverEl.isConnected) {
+        state.popoverEl = document.createElement('div');
+        state.popoverEl.className = 's2p-aq-popover';
+        state.popoverEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        state.popoverEl.addEventListener('click', function (e) {
+          var tab = e.target.closest('[data-s2p-pop-tab]');
+          if (tab) {
+            state.popoverTab = tab.getAttribute('data-s2p-pop-tab');
+            renderToolbar();
+            renderPopover();
+            return;
+          }
+          var orderBtn = e.target.closest('[data-s2p-pop-cache-order]');
+          if (orderBtn) {
+            state.popoverCacheOrder = state.popoverCacheOrder === 'asc' ? 'desc' : 'asc';
+            renderPopover();
+            return;
+          }
+          var tpsOrderBtn = e.target.closest('[data-s2p-pop-tps-order]');
+          if (tpsOrderBtn) {
+            state.popoverTpsOrder = state.popoverTpsOrder === 'asc' ? 'desc' : 'asc';
+            renderPopover();
+            return;
+          }
+          if (e.target.closest('[data-s2p-pop-close]')) {
+            closePopover();
+            return;
+          }
+          var item = e.target.closest('[data-s2p-pop-id]');
+          if (item) {
+            var id = item.getAttribute('data-s2p-pop-id');
+            closePopover();
+            focusAccountRow(id);
+            openDiagnosticDrawer(id);
+          }
+        });
+        portal.appendChild(state.popoverEl);
+      }
+
+      var rows = [];
+      for (var i = 0; i < state.visibleIds.length; i++) {
+        var id = state.visibleIds[i];
+        var m = state.metricsCache.get(id);
+        if (!m) continue;
+        rows.push({ id: id, name: state.accountNames.get(id) || ('账号 #' + id), m: m });
+      }
+
+      var popCacheTh = getCacheThresholds();
+      var popTpsTh = getTPSThresholds();
+      function getCacheSortTier(mObj) {
+        var tot = Number(mObj.cache_total_input_tokens) || 0;
+        if (tot <= 0 || mObj.cache_hit_rate_pct === null || mObj.cache_hit_rate_pct === undefined || !isFinite(Number(mObj.cache_hit_rate_pct))) {
+          return 2;
+        }
+        return tot >= popCacheTh.min_input_tokens ? 0 : 1;
+      }
+      function getTpsSortTier(mObj) {
+        var n = Number(mObj.tps_sample_count) || 0;
+        if (n <= 0 || mObj.tps_effective === null || mObj.tps_effective === undefined || !isFinite(Number(mObj.tps_effective))) {
+          return 2;
+        }
+        return n >= popTpsTh.min_samples ? 0 : 1;
+      }
+
+      rows.sort(function (a, b) {
+        if (state.popoverTab === 'tps') {
+          var tTierA = getTpsSortTier(a.m);
+          var tTierB = getTpsSortTier(b.m);
+          if (tTierA !== tTierB) return tTierA - tTierB;
+          if (tTierA < 2) {
+            var va = Number(a.m.tps_effective);
+            var vb = Number(b.m.tps_effective);
+            if (va !== vb) {
+              return state.popoverTpsOrder === 'asc' ? (va - vb) : (vb - va);
+            }
+          }
+          var snA = Number(a.m.tps_sample_count) || 0;
+          var snB = Number(b.m.tps_sample_count) || 0;
+          if (snB !== snA) return snB - snA;
+          return Number(a.id) - Number(b.id);
+        }
+        if (state.popoverTab === 'cache') {
+          var tierA = getCacheSortTier(a.m);
+          var tierB = getCacheSortTier(b.m);
+          if (tierA !== tierB) return tierA - tierB;
+          if (tierA < 2) {
+            var ra = Number(a.m.cache_hit_rate_pct);
+            var rb = Number(b.m.cache_hit_rate_pct);
+            if (ra !== rb) {
+              return state.popoverCacheOrder === 'asc' ? (ra - rb) : (rb - ra);
+            }
+          }
+          var tokA = Number(a.m.cache_total_input_tokens) || 0;
+          var tokB = Number(b.m.cache_total_input_tokens) || 0;
+          if (tokB !== tokA) return tokB - tokA;
+          return Number(a.id) - Number(b.id);
+        }
+        if (state.popoverTab === 'ttft') {
+          var ta = a.m.ttft_p95_ms != null ? a.m.ttft_p95_ms : -1;
+          var tb = b.m.ttft_p95_ms != null ? b.m.ttft_p95_ms : -1;
+          if (tb !== ta) return tb - ta;
+          var ea1 = a.m.error_rate_pct != null ? a.m.error_rate_pct : -1;
+          var eb1 = b.m.error_rate_pct != null ? b.m.error_rate_pct : -1;
+          return eb1 - ea1;
+        }
+        var sa = getGradeSeverity(a.m.health_grade);
+        var sb = getGradeSeverity(b.m.health_grade);
+        if (sa !== sb) return sa - sb;
+        var ea = a.m.error_rate_pct != null ? a.m.error_rate_pct : -1;
+        var eb = b.m.error_rate_pct != null ? b.m.error_rate_pct : -1;
+        if (eb !== ea) return eb - ea;
+        var pa = a.m.ttft_p95_ms != null ? a.m.ttft_p95_ms : -1;
+        var pb = b.m.ttft_p95_ms != null ? b.m.ttft_p95_ms : -1;
+        return pb - pa;
+      });
+
+      var listHtml = rows.length === 0
+        ? '<div class="s2p-aq-pop-empty">当前页暂无可排行数据</div>'
+        : rows.map(function (r) {
+            var meta = getHealthMeta(r.m.health_grade);
+            var dot = meta.hollow
+              ? '<span class="s2p-aq-dot-hollow" style="color:' + meta.dotColor + '"></span>'
+              : '<span class="s2p-aq-dot" style="background-color:' + meta.dotColor + '"></span>';
+            var metricsHtml = '';
+            if (state.popoverTab === 'tps') {
+              var pTpsN = Number(r.m.tps_sample_count) || 0;
+              var pHasTps = pTpsN > 0 && r.m.tps_effective != null && isFinite(Number(r.m.tps_effective));
+              var pTpsTier = getTPSVisualTier(r.m.tps_effective, pTpsN, popTpsTh);
+              var pTpsPen = getEffectiveMetricTPSPenalty(r.m);
+              var pTpsStr = pHasTps ? formatTPS(r.m.tps_effective) : '—';
+              var pTpsSub = pHasTps
+                ? (pTpsN + '样本' + (pTpsTier.lowSample ? '·低量' : (popTpsTh.enabled && pTpsPen > 0 ? (' · -' + pTpsPen.toFixed(1) + '分') : '')))
+                : '无样本';
+              metricsHtml =
+                '<span class="' + pTpsTier.valCls + '">' + escapeHtml(pTpsStr) + '</span>' +
+                '<span class="s2p-aq-pop-sub-metric">' + escapeHtml(pTpsSub) + '</span>';
+            } else if (state.popoverTab === 'cache') {
+              var cTot = Number(r.m.cache_total_input_tokens) || 0;
+              var cRead = Number(r.m.cache_read_tokens) || 0;
+              var hasCache = cTot > 0 && r.m.cache_hit_rate_pct != null && isFinite(Number(r.m.cache_hit_rate_pct));
+              var cRateStr = hasCache ? (Number(r.m.cache_hit_rate_pct).toFixed(1) + '%') : '—';
+              var cVolStr = hasCache
+                ? (formatCompactTokens(cRead) + '/' + formatCompactTokens(cTot) + (cTot < popCacheTh.min_input_tokens ? '·低量' : ''))
+                : '无数据';
+              metricsHtml =
+                '<span class="' + getCacheRateColorClass(r.m) + '">' + escapeHtml(cRateStr) + '</span>' +
+                '<span class="s2p-aq-pop-sub-metric">' + escapeHtml(cVolStr) + '</span>';
+            } else {
+              metricsHtml =
+                '<span class="' + getErrorRateColorClass(r.m) + '">' + escapeHtml(formatRate(r.m.error_rate_pct, false)) + '</span>' +
+                '<span class="' + getTtftColorClass(r.m) + '">' + escapeHtml(formatLatency(r.m.ttft_p95_ms)) + '</span>';
+            }
+            return '<button type="button" class="s2p-aq-pop-item" data-s2p-pop-id="' + escapeHtml(r.id) + '">' +
+              '<span class="s2p-aq-pop-item-left">' +
+                dot +
+                '<span class="s2p-aq-pop-name">' + escapeHtml(r.name) + '</span>' +
+                '<span class="s2p-aq-pop-id">#' + escapeHtml(r.id) + '</span>' +
+              '</span>' +
+              '<span class="s2p-aq-pop-metrics">' + metricsHtml + '</span>' +
+            '</button>';
+          }).join('');
+
+      var cacheOrderBtnHtml = state.popoverTab === 'cache'
+        ? '<button type="button" class="s2p-aq-pop-order-btn" data-s2p-pop-cache-order="1" title="切换缓存命中率排序方向">' +
+            (state.popoverCacheOrder === 'asc' ? '低→高' : '高→低') +
+          '</button>'
+        : (state.popoverTab === 'tps'
+            ? '<button type="button" class="s2p-aq-pop-order-btn" data-s2p-pop-tps-order="1" title="切换 TPS 速度排序方向">' +
+                (state.popoverTpsOrder === 'asc' ? '慢→快' : '快→慢') +
+              '</button>'
+            : '');
+
+      state.popoverEl.innerHTML =
+        '<div class="s2p-aq-pop-head">' +
+          '<span class="s2p-aq-pop-title">本页账号质量排行 (' + rows.length + ')</span>' +
+          '<button type="button" class="s2p-aq-close-btn" data-s2p-pop-close="1" aria-label="关闭">×</button>' +
+        '</div>' +
+        '<div class="s2p-aq-pop-tabs">' +
+          '<button type="button" class="s2p-aq-pop-tab' + (state.popoverTab === 'severity' ? ' s2p-aq-active' : '') + '" data-s2p-pop-tab="severity">按异常</button>' +
+          '<button type="button" class="s2p-aq-pop-tab' + (state.popoverTab === 'ttft' ? ' s2p-aq-active' : '') + '" data-s2p-pop-tab="ttft">按 TTFT</button>' +
+          '<button type="button" class="s2p-aq-pop-tab' + (state.popoverTab === 'tps' ? ' s2p-aq-active' : '') + '" data-s2p-pop-tab="tps">按 TPS</button>' +
+          '<button type="button" class="s2p-aq-pop-tab' + (state.popoverTab === 'cache' ? ' s2p-aq-active' : '') + '" data-s2p-pop-tab="cache">按缓存率</button>' +
+          cacheOrderBtnHtml +
+        '</div>' +
+        '<div class="s2p-aq-pop-list">' + listHtml + '</div>';
+
+      // Position near ranking button
+      var btn = anchorBtn || (state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking"]'));
+      if (btn) {
+        var rect = btn.getBoundingClientRect();
+        var pw = state.popoverEl.offsetWidth || 404;
+        var left = Math.min(window.innerWidth - pw - 12, Math.max(12, rect.right - pw));
+        var top = Math.min(window.innerHeight - 120, rect.bottom + 6);
+        state.popoverEl.style.left = Math.round(left) + 'px';
+        state.popoverEl.style.top = Math.round(top) + 'px';
+      }
+    }
+
+    function focusAccountRow(accountId) {
+      var tr = document.querySelector(HOST_DOM.rowByIdSelector(accountId));
+      if (tr) {
+        try { tr.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+        tr.classList.add('s2p-aq-row-flash');
+        if (state.rowFlashTimer) {
+          window.clearTimeout(state.rowFlashTimer);
+          state.rowFlashTimer = null;
+        }
+        state.rowFlashTimer = window.setTimeout(function () {
+          state.rowFlashTimer = null;
+          if (tr.isConnected) tr.classList.remove('s2p-aq-row-flash');
+        }, 1600);
+      }
+    }
+
+    /* -------------------- 560px Account Quality Diagnostic Drawer -------------------- */
+
+    function openDiagnosticDrawer(accountId) {
+      hideTooltip();
+      closePopover();
+      state.drawerAccountId = String(accountId);
+      state.drawerData = null;
+      state.drawerLoading = true;
+      state.drawerError = null;
+      renderDrawer();
+      fetchDrawerDetail(state.drawerAccountId);
+    }
+
+    function closeDiagnosticDrawer() {
+      if (state.detailController) {
+        try { state.detailController.abort(); } catch (_) {}
+        state.detailController = null;
+      }
+      state.drawerAccountId = null;
+      state.drawerData = null;
+      state.drawerLoading = false;
+      state.drawerError = null;
+      if (state.drawerEl) {
+        state.drawerEl.remove();
+        state.drawerEl = null;
+      }
+    }
+
+    function fetchDrawerDetail(accountId) {
+      if (!state.mounted || !accountId) return;
+      if (state.detailController) {
+        try { state.detailController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.detailController = controller;
+      state.drawerLoading = true;
+      state.drawerError = null;
+      renderDrawer();
+
+      var qs = '?window=' + encodeURIComponent(state.window) +
+        '&include_recovered_failovers=' + (state.includeRecovered ? 'true' : 'false');
+
+      apiFetch('/accounts/' + encodeURIComponent(accountId) + '/detail' + qs, {
+        signal: controller ? controller.signal : undefined
+      }).then(function (data) {
+        if (!state.mounted || state.drawerAccountId !== String(accountId)) return;
+        state.drawerLoading = false;
+        state.drawerData = data;
+        if (data && data.account_meta && data.account_meta.name) {
+          state.accountNames.set(String(accountId), data.account_meta.name);
+        }
+        renderDrawer();
+      }).catch(function (err) {
+        if (!state.mounted) return;
+        if (err && err.name === 'AbortError') return;
+        if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
+        state.drawerLoading = false;
+        state.drawerError = (err && err.message) ? err.message : '加载账号诊断详情失败';
+        renderDrawer();
+      });
+    }
+
+    function renderDrawer() {
+      if (!state.drawerAccountId) return;
+      var portal = ensurePortal();
+      if (!state.drawerEl || !state.drawerEl.isConnected) {
+        state.drawerEl = document.createElement('div');
+        state.drawerEl.className = 's2p-aq-drawer-backdrop';
+        state.drawerEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        state.drawerEl.addEventListener('click', onDrawerClick);
+        state.drawerEl.addEventListener('mousemove', onDrawerChartHover);
+        state.drawerEl.addEventListener('mouseleave', onDrawerChartLeave);
+        portal.appendChild(state.drawerEl);
+      }
+
+      var id = state.drawerAccountId;
+      var data = state.drawerData;
+      var meta = (data && data.account_meta) || null;
+      var summary = (data && data.summary) || state.metricsCache.get(id) || null;
+      var name = (meta && meta.name) || state.accountNames.get(id) || ('账号 #' + id);
+      var opsEnabled = data && data.data_completeness
+        ? data.data_completeness.ops_monitoring_enabled !== false
+        : state.dataCompleteness.ops_monitoring_enabled !== false;
+
+      var winBtns = WINDOWS.map(function (w) {
+        var active = w === state.window ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-seg-btn' + active + '" data-s2p-drawer-win="' + w + '">' + w + '</button>';
+      }).join('');
+
+      var platformTag = meta && (meta.platform || meta.type)
+        ? '<span class="s2p-aq-drawer-meta-tag">' + escapeHtml([meta.platform, meta.type].filter(Boolean).join(' · ')) + '</span>'
+        : '';
+
+      var headerBadge = summary
+        ? renderHealthBadgeHtml(summary.health_grade) +
+          (summary.health_score != null ? '<span class="s2p-aq-tt-score">' + summary.health_score + ' 分</span>' : '')
+        : '';
+
+      // Live Runtime Restriction Banner
+      var runtimeBannerHtml = renderRuntimeBannerHtml(meta, summary, data && data.generated_at);
+
+      var bodyHtml = '';
+      if (state.drawerLoading && !data) {
+        bodyHtml =
+          '<div class="s2p-aq-kpi-grid">' +
+            '<div class="s2p-aq-kpi-card"><span class="s2p-aq-skeleton s2p-aq-sk-sub"></span><span class="s2p-aq-skeleton s2p-aq-sk-main" style="height:22px;width:96px"></span></div>' +
+            '<div class="s2p-aq-kpi-card"><span class="s2p-aq-skeleton s2p-aq-sk-sub"></span><span class="s2p-aq-skeleton s2p-aq-sk-main" style="height:22px;width:96px"></span></div>' +
+            '<div class="s2p-aq-kpi-card"><span class="s2p-aq-skeleton s2p-aq-sk-sub"></span><span class="s2p-aq-skeleton s2p-aq-sk-main" style="height:22px;width:96px"></span></div>' +
+            '<div class="s2p-aq-kpi-card"><span class="s2p-aq-skeleton s2p-aq-sk-sub"></span><span class="s2p-aq-skeleton s2p-aq-sk-main" style="height:22px;width:96px"></span></div>' +
+            '<div class="s2p-aq-kpi-card s2p-aq-kpi-card-wide"><span class="s2p-aq-skeleton s2p-aq-sk-sub"></span><span class="s2p-aq-skeleton s2p-aq-sk-main" style="height:22px;width:140px"></span></div>' +
+          '</div>' +
+          '<div class="s2p-aq-empty-box">正在加载时序趋势与错误明细...</div>';
+      } else if (state.drawerError && !data) {
+        bodyHtml =
+          '<div class="s2p-aq-empty-box">' +
+            '<div style="margin-bottom:8px">' + escapeHtml(state.drawerError) + '</div>' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-drawer-retry="1">重新加载</button>' +
+          '</div>';
+      } else if (data) {
+        bodyHtml =
+          renderDrawerKpisHtml(summary, meta, opsEnabled, data.generated_at) +
+          renderDrawerScoreBreakdownHtml(summary) +
+          renderDrawerTimeseriesHtml(data.timeseries || []) +
+          renderDrawerErrorBreakdownHtml(summary, data.error_breakdown || [], opsEnabled) +
+          renderDrawerModelBreakdownHtml(data.model_breakdown || []) +
+          renderDrawerRecentErrorsHtml(data.recent_errors || [], data.generated_at);
+      }
+
+      state.drawerEl.innerHTML =
+        '<div class="s2p-aq-drawer" role="dialog" aria-label="账号质量诊断">' +
+          '<div class="s2p-aq-drawer-header">' +
+            '<div class="s2p-aq-drawer-head-top">' +
+              '<div class="s2p-aq-drawer-title-wrap">' +
+                '<div class="s2p-aq-drawer-title-row">' +
+                  '<span class="s2p-aq-drawer-name">' + escapeHtml(name) + '</span>' +
+                  '<span class="s2p-aq-drawer-meta-tag">#' + escapeHtml(id) + '</span>' +
+                  platformTag +
+                '</div>' +
+                '<div class="s2p-aq-drawer-title-row">' + headerBadge + '</div>' +
+              '</div>' +
+              '<button type="button" class="s2p-aq-close-btn" data-s2p-drawer-close="1" aria-label="关闭">×</button>' +
+            '</div>' +
+            '<div class="s2p-aq-drawer-controls">' +
+              '<div class="s2p-aq-seg">' + winBtns + '</div>' +
+              '<span class="s2p-aq-section-hint">' +
+                (state.drawerLoading ? '刷新中...' : ('口径: ' + (state.includeRecovered ? '含已恢复切流' : '仅客户端可见错误'))) +
+              '</span>' +
+            '</div>' +
+          '</div>' +
+          runtimeBannerHtml +
+          '<div class="s2p-aq-drawer-body">' + bodyHtml + '</div>' +
+        '</div>';
+    }
+
+    function renderRuntimeBannerHtml(meta, summary, genAt) {
+      var isErr = (meta && meta.status === 'error') || (summary && summary.account_runtime_status === 'error');
+      var isLimited = !!(summary && (summary.is_rate_limited_now || summary.is_overloaded_now || summary.is_temp_unsched_now));
+      if (!isErr && !isLimited) return '';
+
+      var titleParts = [];
+      if (isErr) titleParts.push('账号停摆 (error)');
+      if (summary && summary.is_rate_limited_now) titleParts.push('上游限流冷却中');
+      if (summary && summary.is_overloaded_now) titleParts.push('过载退避中');
+      if (summary && summary.is_temp_unsched_now) titleParts.push('临时不可调度');
+
+      var recoverText = summary && summary.runtime_recover_at
+        ? formatRecoveryCountdown(summary.runtime_recover_at, genAt || state.generatedAt)
+        : '';
+      var reasonMsg = (meta && (meta.error_message || meta.temp_unschedulable_reason)) || '';
+      var cls = isErr ? 's2p-aq-runtime-banner-error' : 's2p-aq-runtime-banner-warn';
+
+      return '<div class="s2p-aq-runtime-banner ' + cls + '">' +
+        '<div class="s2p-aq-runtime-banner-title">' +
+          '<span>⚠ ' + escapeHtml(titleParts.join(' · ')) + '</span>' +
+          (recoverText ? '<span>' + escapeHtml(recoverText) + '</span>' : '') +
+        '</div>' +
+        (reasonMsg ? '<div class="s2p-aq-runtime-banner-msg">' + escapeHtml(reasonMsg) + '</div>' : '') +
+      '</div>';
+    }
+
+    function renderDrawerKpisHtml(s, meta, opsEnabled, genAt) {
+      s = s || {};
+      var rateVal = !opsEnabled
+        ? '<span class="s2p-aq-val-degraded">监控未开</span>'
+        : ((s.total_requests || 0) === 0
+            ? '—'
+            : escapeHtml(formatRate(s.success_rate_pct, true)) +
+              ' <span style="font-size:12px;font-weight:500" class="' + getErrorRateColorClass(s) + '">(错率 ' + escapeHtml(formatRate(s.error_rate_pct, true)) + ')</span>');
+
+      var ttftPrimary = (s.ttft_sample_count || 0) > 0
+        ? ('P95 ' + formatLatency(s.ttft_p95_ms))
+        : ((s.success_count || 0) > 0 ? '非流式' : '—');
+      var ttftSub = (s.ttft_sample_count || 0) > 0
+        ? ('P50 ' + formatLatency(s.ttft_p50_ms) + ' · 均值 ' + formatLatency(s.ttft_avg_ms) + ' · P99 ' + formatLatency(s.ttft_p99_ms))
+        : ('总耗时 P50 ' + formatLatency(s.duration_p50_ms) + ' · P95 ' + formatLatency(s.duration_p95_ms));
+
+      var statusText = meta ? (meta.status || 'active') : (s.account_runtime_status || 'active');
+      var schedText = meta ? (meta.schedulable ? '可调度' : '已暂停调度') : '—';
+      var lastUsed = meta && meta.last_used_at ? formatAgeFromIso(meta.last_used_at, genAt) : '暂无记录';
+
+      var cTh = getCacheThresholds();
+      var cTot = Number(s.cache_total_input_tokens) || 0;
+      var cRead = Number(s.cache_read_tokens) || 0;
+      var cCreate = Number(s.cache_creation_tokens) || 0;
+      var cUncached = Number(s.input_tokens) || Math.max(0, cTot - cRead - cCreate);
+      var hasCache = cTot > 0 && s.cache_hit_rate_pct != null && isFinite(Number(s.cache_hit_rate_pct));
+      var cTier = getCacheVisualTier(s.cache_hit_rate_pct, cTot, cTh);
+      var cGradeBadge = (hasCache && cTier.badgeText)
+        ? ' <span class="s2p-aq-cgrade ' + cTier.badgeCls + '">' + escapeHtml(cTier.badgeText) + '</span>'
+        : '';
+      var cValHtml = hasCache
+        ? ('<span class="' + cTier.valCls + '">' + escapeHtml(Number(s.cache_hit_rate_pct).toFixed(2) + '%') + '</span>' +
+           cGradeBadge +
+           (cTot < cTh.min_input_tokens ? ' <span class="s2p-aq-kpi-sub">(&lt;' + escapeHtml(formatCompactTokens(cTh.min_input_tokens)) + ')</span>' : ''))
+        : '<span class="s2p-aq-val-muted">—</span>';
+      var cRightHint = '';
+      if (hasCache) {
+        var extraParts = ['阈值 ' + cTh.good_pct + '% / ' + cTh.warn_pct + '%', '全量口径 ' + Number(s.cache_hit_rate_pct).toFixed(1) + '%'];
+        if (s.cache_eligible_hit_rate_pct != null && isFinite(Number(s.cache_eligible_hit_rate_pct))) {
+          extraParts.push('可缓存口径 (评分基准) ' + Number(s.cache_eligible_hit_rate_pct).toFixed(1) + '%');
+        }
+        extraParts.push('总输入 ' + formatCompactTokens(cTot));
+        cRightHint = '<span class="s2p-aq-kpi-sub">' + escapeHtml(extraParts.join(' · ')) + '</span>';
+      }
+      var cSubText = '当前窗口内暂无 Prompt Cache Token 记录';
+      var cDiagHtml = '';
+      if (hasCache) {
+        var rPct = (cRead * 100 / cTot).toFixed(1);
+        var crPct = (cCreate * 100 / cTot).toFixed(1);
+        var uPct = Math.max(0, 100 - Number(rPct) - Number(crPct)).toFixed(1);
+        cSubText =
+          '读 ' + formatCompactTokens(cRead) + ' (' + rPct + '%) · ' +
+          '写 ' + formatCompactTokens(cCreate) + ' (' + crPct + '%) · ' +
+          '未命中 ' + formatCompactTokens(cUncached) + ' (' + uPct + '%)';
+        var cDiagHint = buildCacheDiagnosticHint(s.cache_hit_rate_pct, cCreate, cTot, cTh);
+        if (cDiagHint) {
+          cDiagHtml = '<div class="s2p-aq-cache-diag-hint">' + escapeHtml(cDiagHint) + '</div>';
+        }
+      }
+
+      var tpsTh = getTPSThresholds();
+      var tpsN = Number(s.tps_sample_count) || 0;
+      var hasTps = tpsN > 0 && s.tps_effective != null && isFinite(Number(s.tps_effective));
+      var tpsTier = getTPSVisualTier(s.tps_effective, tpsN, tpsTh);
+      var tpsPen = getEffectiveMetricTPSPenalty(s);
+      var tpsBadge = (hasTps && tpsTier.badgeText)
+        ? ' <span class="s2p-aq-cgrade ' + tpsTier.badgeCls + '">' + escapeHtml(tpsTier.badgeText) + '</span>'
+        : '';
+      var tpsValHtml = hasTps
+        ? ('<span class="' + tpsTier.valCls + '">' + escapeHtml(formatTPS(s.tps_effective)) + '</span>' +
+           tpsBadge +
+           (tpsTh.enabled && tpsPen > 0 ? '<span class="s2p-aq-tps-pen-tag">-' + escapeHtml(tpsPen.toFixed(1)) + '分</span>' : ''))
+        : '<span class="s2p-aq-val-muted">—</span>';
+      var tpsRightHint = hasTps
+        ? '<span class="s2p-aq-kpi-sub">' + escapeHtml('正常 ≥' + tpsTh.good_tps + ' · 扣分 <' + tpsTh.warn_tps + ' · 口径 ' + formatTPSSource(s.tps_source)) + '</span>'
+        : '<span class="s2p-aq-kpi-sub">' + escapeHtml('正常 ≥' + tpsTh.good_tps + ' · 扣分 <' + tpsTh.warn_tps + ' TPS') + '</span>';
+      var tpsSubText = hasTps
+        ? ('P50 ' + formatTPS(s.tps_p50, false) + ' · 加权均值 ' + formatTPS(s.tps_avg, false) + ' · ' + tpsN + ' 条有效样本 · 总输出 ' + formatCompactTokens(s.output_tokens || 0) + ' tok')
+        : '当前窗口内暂无满足门槛（≥32 output tokens）的文本输出样本';
+
+      var exemptCount = Number(s.exempt_error_count) || 0;
+      var exemptKpiHintHtml = exemptCount > 0
+        ? '<span class="s2p-aq-exempt-hint" title="余额不足、404模型不支持、客户端参数错及内容审计拦截已自动豁免">已豁免 ' + escapeHtml(exemptCount) + ' 条非上游错误，不扣分</span>'
+        : '';
+
+      return '<div class="s2p-aq-kpi-grid">' +
+        '<div class="s2p-aq-kpi-card">' +
+          '<span class="s2p-aq-kpi-label">成功率 / 请求构成</span>' +
+          '<div class="s2p-aq-kpi-val">' + rateVal + '</div>' +
+          '<span class="s2p-aq-kpi-sub">成功 ' + (s.success_count || 0) + ' / 错误 ' + (s.error_count || 0) + ' / 总计 ' + (s.total_requests || 0) + '</span>' +
+          exemptKpiHintHtml +
+        '</div>' +
+        '<div class="s2p-aq-kpi-card">' +
+          '<span class="s2p-aq-kpi-label">TTFT 首字延迟分位</span>' +
+          '<div class="s2p-aq-kpi-val ' + getTtftColorClass(s) + '">' + escapeHtml(ttftPrimary) + '</div>' +
+          '<span class="s2p-aq-kpi-sub">' + escapeHtml(ttftSub) + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-kpi-card">' +
+          '<span class="s2p-aq-kpi-label">Failover 与终端影响面</span>' +
+          '<div class="s2p-aq-kpi-val">客户端可见 ' + (s.client_visible_error_count || 0) + '</div>' +
+          '<span class="s2p-aq-kpi-sub">切流已恢复 ' + (s.recovered_failover_count || 0) + ' 次</span>' +
+        '</div>' +
+        '<div class="s2p-aq-kpi-card">' +
+          '<span class="s2p-aq-kpi-label">实时调度态</span>' +
+          '<div class="s2p-aq-kpi-val">' + escapeHtml(statusText + ' · ' + schedText) + '</div>' +
+          '<span class="s2p-aq-kpi-sub">最近使用: ' + escapeHtml(lastUsed) + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-kpi-card s2p-aq-kpi-card-wide">' +
+          '<div class="s2p-aq-kpi-wide-top">' +
+            '<span class="s2p-aq-kpi-label">输出吞吐速度 (TPS · Tokens/s)</span>' +
+            tpsRightHint +
+          '</div>' +
+          '<div class="s2p-aq-kpi-val">' + tpsValHtml + '</div>' +
+          '<span class="s2p-aq-kpi-sub">' + escapeHtml(tpsSubText) + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-kpi-card s2p-aq-kpi-card-wide">' +
+          '<div class="s2p-aq-kpi-wide-top">' +
+            '<span class="s2p-aq-kpi-label">Prompt Cache 缓存命中率</span>' +
+            cRightHint +
+          '</div>' +
+          '<div class="s2p-aq-kpi-val">' + cValHtml + '</div>' +
+          (hasCache ? renderCacheStackBarHtml(cRead, cCreate, cUncached, cTot, 's2p-aq-cache-stack-bar-lg') : '') +
+          '<span class="s2p-aq-kpi-sub">' + escapeHtml(cSubText) + '</span>' +
+          cDiagHtml +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderDrawerScoreBreakdownHtml(s) {
+      if (!s || !s.score_breakdown) return '';
+      var b = s.score_breakdown;
+      var dimRows = extractDimBreakdownRows(b, state.config && state.config.scoring);
+      var barsHtml = dimRows.map(function (d) {
+        if (!d.enabled) {
+          return '<div class="s2p-aq-bar-row s2p-aq-bar-row-disabled">' +
+            '<div class="s2p-aq-bar-meta"><span>' + escapeHtml(d.label) + '</span><span class="s2p-aq-dim-tag-off">未参与评分</span></div>' +
+            '<div class="s2p-aq-bar-track"><div class="s2p-aq-bar-fill" style="width:0%"></div></div>' +
+          '</div>';
+        }
+        if (!d.available) {
+          return '<div class="s2p-aq-bar-row s2p-aq-bar-row-nodata">' +
+            '<div class="s2p-aq-bar-meta"><span>' + escapeHtml(d.label) + '</span><span class="s2p-aq-dim-tag-nodata">无数据</span></div>' +
+            '<div class="s2p-aq-bar-track s2p-aq-bar-track-nodata"><div class="s2p-aq-bar-fill" style="width:0%"></div></div>' +
+          '</div>';
+        }
+        var v = Math.max(0, Math.min(100, Number(d.score) || 0));
+        var col = getScoreColor(v);
+        var wBadge = d.weightPct != null ? (' <span class="s2p-aq-dim-weight-tag">权重 ' + d.weightPct + '%</span>') : '';
+        return '<div class="s2p-aq-bar-row">' +
+          '<div class="s2p-aq-bar-meta"><span>' + escapeHtml(d.label) + wBadge + '</span><strong>' + escapeHtml(v.toFixed(1)) + '</strong></div>' +
+          '<div class="s2p-aq-bar-track"><div class="s2p-aq-bar-fill" style="width:' + v.toFixed(1) + '%;background:' + col + '"></div></div>' +
+        '</div>';
+      }).join('');
+
+      var latText = s.latency_ms_latest != null
+        ? (formatLatency(s.latency_ms_latest) + ' · ' + formatLatencySource(s.latency_source) + (s.latency_ms_age_sec != null ? ' (' + formatRelativeAge(s.latency_ms_age_sec) + ')' : ''))
+        : formatLatencySource(s.latency_source);
+
+      var confPct = b.confidence != null ? Math.round(Number(b.confidence) * 100) + '%' : '—';
+      var penText = b.penalty && b.penalty > 0 ? (' · 实时罚分 -' + Number(b.penalty).toFixed(0)) : '';
+      var tpsPenVal = b.tps_penalty && Number(b.tps_penalty) > 0 ? Number(b.tps_penalty) : 0;
+      if (tpsPenVal > 0) {
+        penText += ' · 低TPS罚分 -' + tpsPenVal.toFixed(1);
+      }
+      var ttftPenVal = b.ttft_penalty && Number(b.ttft_penalty) > 0 ? Number(b.ttft_penalty) : (s.ttft_penalty && Number(s.ttft_penalty) > 0 ? Number(s.ttft_penalty) : 0);
+      if (ttftPenVal > 0) {
+        penText += ' · 高TTFT罚分 -' + ttftPenVal.toFixed(1);
+      }
+      var tpsAlertHtml = '';
+      if (tpsPenVal > 0) {
+        var bTpsVal = b.tps_value != null && isFinite(Number(b.tps_value)) ? formatTPS(b.tps_value) : formatTPS(s.tps_effective);
+        var bTpsTh = getTPSThresholds();
+        tpsAlertHtml +=
+          '<div class="s2p-aq-tps-row-alert">' +
+            '<span><strong>TPS 低速扣分已触发：</strong>实测 ' + escapeHtml(bTpsVal) + '（低于扣分线 ' + escapeHtml(bTpsTh.warn_tps) + ' TPS）</span>' +
+            '<strong>-' + escapeHtml(tpsPenVal.toFixed(1)) + ' 分</strong>' +
+          '</div>';
+      }
+      if (ttftPenVal > 0) {
+        var bTtftAvg = b.ttft_penalty_avg_ms != null ? formatLatency(b.ttft_penalty_avg_ms) : formatLatency(s.ttft_avg_ms);
+        var bTtftWarn = (state.config && state.config.scoring && state.config.scoring.ttft_penalty && Number(state.config.scoring.ttft_penalty.warn_ms) > 0)
+          ? Number(state.config.scoring.ttft_penalty.warn_ms) : 10000;
+        tpsAlertHtml +=
+          '<div class="s2p-aq-tps-row-alert">' +
+            '<span><strong>首字 TTFT 强制扣分已触发：</strong>实测均值 ' + escapeHtml(bTtftAvg) + '（高于绝对红线 ' + escapeHtml(formatLatency(bTtftWarn)) + '）</span>' +
+            '<strong>-' + escapeHtml(ttftPenVal.toFixed(1)) + ' 分</strong>' +
+          '</div>';
+      }
+      var isHoldMissing = s.hysteresis_status === 'insufficient_data';
+      var headHintHtml = isHoldMissing
+        ? ('<span class="s2p-aq-chip s2p-aq-chip-missing">缺信号 · 保持' + (s.current_priority != null ? (' P' + escapeHtml(s.current_priority)) : '') + '</span>')
+        : ((s.dynamic_score != null ? ('动态分 ' + Number(s.dynamic_score).toFixed(1)) : '') +
+           (s.projected_priority != null ? (' · ' + formatPriorityProjHtml(s.current_priority, s.projected_priority, s.priority_delta)) : ''));
+
+      var cacheHeadHtml = '';
+      if ((Number(s.cache_total_input_tokens) || 0) > 0 && s.cache_hit_rate_pct != null && isFinite(Number(s.cache_hit_rate_pct))) {
+        cacheHeadHtml =
+          '<span class="s2p-aq-section-hint">缓存命中: <strong class="' + getCacheRateColorClass(s) + '">' +
+            escapeHtml(Number(s.cache_hit_rate_pct).toFixed(1) + '%') +
+          '</strong> (' + escapeHtml(formatCompactTokens(s.cache_read_tokens) + '/' + formatCompactTokens(s.cache_total_input_tokens)) + ')</span>';
+      }
+
+      var drawerTierMeta = getV2TierMeta(b.assigned_tier || s.assigned_tier);
+      var drawerHsMeta = getV2HealthStateMeta(b.health_state || s.health_state);
+      var drawerV2BadgesHtml = '';
+      if (drawerTierMeta || drawerHsMeta) {
+        drawerV2BadgesHtml =
+          (drawerTierMeta ? '<span class="s2p-aq-v2-tier-chip ' + drawerTierMeta.cls + '">' + escapeHtml(drawerTierMeta.label) + '</span>' : '') +
+          (drawerHsMeta ? '<span class="s2p-aq-v2-hs-chip ' + drawerHsMeta.cls + '">' + escapeHtml(drawerHsMeta.label) + '</span>' : '');
+      }
+
+      return '<div class="s2p-aq-section">' +
+        '<div class="s2p-aq-section-head">' +
+          '<span class="s2p-aq-section-title">动态评分与优先级拆解 ' + drawerV2BadgesHtml + '</span>' +
+          '<span class="s2p-aq-section-hint">' + headHintHtml + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-breakdown-card">' +
+          '<div class="s2p-aq-breakdown-head">' +
+            '<span class="s2p-aq-section-hint">测速 LatencyMS: <strong>' + escapeHtml(latText) + '</strong></span>' +
+            cacheHeadHtml +
+            (s.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>建议复检</span>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-breakdown-bars">' + barsHtml + '</div>' +
+          tpsAlertHtml +
+          '<div class="s2p-aq-breakdown-foot">' +
+            '<span>原始分 ' + escapeHtml(Number(b.raw_score || 0).toFixed(1)) + ' · EMA ' + escapeHtml(Number(b.ema_score || 0).toFixed(1)) + penText + '</span>' +
+            '<span>置信度 ' + escapeHtml(confPct) + '</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderDrawerTimeseriesHtml(series) {
+      var mode = state.drawerChartMode;
+      var modeBtns = [
+        { k: 'dual', l: '双轨' },
+        { k: 'requests', l: '请求量' },
+        { k: 'ttft', l: 'TTFT' },
+        { k: 'tps', l: 'TPS' },
+        { k: 'cache', l: '缓存率' }
+      ].map(function (t) {
+        return '<button type="button" class="s2p-aq-seg-btn' + (mode === t.k ? ' s2p-aq-active' : '') + '" data-s2p-chart-mode="' + t.k + '">' + t.l + '</button>';
+      }).join('');
+
+      if (!series || series.length === 0) {
+        return '<div class="s2p-aq-section">' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">窗口内时序趋势</span></div>' +
+          '<div class="s2p-aq-empty-box">暂无时序数据</div>' +
+        '</div>';
+      }
+
+      var svgHtml = buildDualTrackSvg(series, mode);
+      var cTh = getCacheThresholds();
+      var tTh = getTPSThresholds();
+      var legendHtml = '';
+      if (mode === 'tps') {
+        legendHtml =
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="background:#0ea5e9"></span>TPS P50</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #6366f1"></span>加权均值</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #10b981"></span>正常线 (' + escapeHtml(tTh.good_tps) + ')</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #ef4444"></span>扣分线 (' + escapeHtml(tTh.warn_tps) + ')</span>';
+      } else if (mode === 'cache') {
+        legendHtml =
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="background:#ec4899"></span>缓存命中率</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #10b981"></span>优秀线 (' + escapeHtml(cTh.good_pct) + '%)</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #ef4444"></span>告警线 (' + escapeHtml(cTh.warn_pct) + '%)</span>' +
+          '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-swatch" style="background:rgba(236,72,153,0.22)"></span>输入 Token 量</span>';
+      } else {
+        legendHtml =
+          (mode !== 'ttft'
+            ? '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-swatch" style="background:#10b981"></span>成功</span>' +
+              '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-swatch" style="background:#f59e0b"></span>切流恢复</span>' +
+              '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-swatch" style="background:#ef4444"></span>客户端错误</span>'
+            : '') +
+          (mode !== 'requests'
+            ? '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="background:#14b8a6"></span>TTFT P95</span>' +
+              '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="border-top:2px dashed #64748b"></span>TTFT P50</span>'
+            : '');
+      }
+
+      return '<div class="s2p-aq-section">' +
+        '<div class="s2p-aq-section-head">' +
+          '<span class="s2p-aq-section-title">窗口内时序趋势</span>' +
+          '<div class="s2p-aq-seg">' + modeBtns + '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-chart-box" data-s2p-chart-box="1">' +
+          '<div class="s2p-aq-chart-legend">' + legendHtml + '</div>' +
+          svgHtml +
+          '<div class="s2p-aq-chart-hover-tip" data-s2p-chart-tip="1" style="display:none"></div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function buildDualTrackSvg(series, mode) {
+      var W = 500;
+      var padL = 38;
+      var padR = 10;
+      var plotW = W - padL - padR;
+      var n = series.length;
+      var step = plotW / Math.max(1, n);
+      var barW = Math.max(4, Math.min(20, step * 0.62));
+      var includeDate = state.window === '7d';
+
+      if (mode === 'tps') {
+        var tTop = 10;
+        var tH = 138;
+        var tAxisY = tTop + tH + 16;
+        var tTotalH = tAxisY + 8;
+        var tTh = getTPSThresholds();
+        var maxTps = Math.max(tTh.good_tps * 1.4, 50);
+        var maxOutTok = 0;
+        for (var ti = 0; ti < n; ti++) {
+          var tp50 = series[ti].tps_p50;
+          var tavg = series[ti].tps_avg;
+          if (tp50 != null && isFinite(Number(tp50)) && Number(tp50) > maxTps) maxTps = Number(tp50);
+          if (tavg != null && isFinite(Number(tavg)) && Number(tavg) > maxTps) maxTps = Number(tavg);
+          var ot = Number(series[ti].output_tokens) || 0;
+          if (ot > maxOutTok) maxOutTok = ot;
+        }
+        maxTps = Math.ceil(maxTps / 10) * 10;
+        var tParts = [];
+        tParts.push('<svg class="s2p-aq-svg" viewBox="0 0 ' + W + ' ' + tTotalH + '" preserveAspectRatio="xMidYMid meet">');
+        var tMidY = tTop + tH * 0.5;
+        tParts.push('<line x1="' + padL + '" y1="' + tTop + '" x2="' + (W - padR) + '" y2="' + tTop + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        tParts.push('<line x1="' + padL + '" y1="' + tMidY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + tMidY.toFixed(1) + '" stroke="var(--s2p-chart-grid)" stroke-width="1" stroke-dasharray="2,3"/>');
+        tParts.push('<line x1="' + padL + '" y1="' + (tTop + tH) + '" x2="' + (W - padR) + '" y2="' + (tTop + tH) + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        tParts.push('<text x="' + (padL - 5) + '" y="' + (tTop + 8) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">' + maxTps + '</text>');
+        tParts.push('<text x="' + (padL - 5) + '" y="' + (tMidY + 3).toFixed(1) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">' + Math.round(maxTps / 2) + '</text>');
+        tParts.push('<text x="' + (padL - 5) + '" y="' + (tTop + tH) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">0</text>');
+
+        if (maxOutTok > 0) {
+          var tVolH = tH * 0.28;
+          for (var tvb = 0; tvb < n; tvb++) {
+            var otok = Number(series[tvb].output_tokens) || 0;
+            if (otok > 0) {
+              var tvh = Math.max(2, (otok / maxOutTok) * tVolH);
+              var tvx = padL + tvb * step + (step - barW) / 2;
+              var tvy = tTop + tH - tvh;
+              tParts.push('<rect x="' + tvx.toFixed(1) + '" y="' + tvy.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + tvh.toFixed(1) + '" rx="1.5" fill="#0ea5e9" opacity="0.16"/>');
+            }
+          }
+        }
+
+        var tGoodY = tTop + tH - (Math.min(maxTps, tTh.good_tps) / maxTps) * tH;
+        tParts.push('<line x1="' + padL + '" y1="' + tGoodY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + tGoodY.toFixed(1) + '" stroke="#10b981" stroke-width="1" stroke-dasharray="3,3" opacity="0.72"/>');
+        var tWarnY = tTop + tH - (Math.min(maxTps, tTh.warn_tps) / maxTps) * tH;
+        tParts.push('<line x1="' + padL + '" y1="' + tWarnY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + tWarnY.toFixed(1) + '" stroke="#ef4444" stroke-width="1" stroke-dasharray="3,3" opacity="0.78"/>');
+
+        var tAvgPath = buildLinePath(series, 'tps_avg', padL, step, tTop, tH, maxTps);
+        if (tAvgPath) {
+          tParts.push('<path d="' + tAvgPath + '" fill="none" stroke="#6366f1" stroke-width="1.5" stroke-dasharray="3,2" stroke-linejoin="round"/>');
+        }
+        var tP50Path = buildLinePath(series, 'tps_p50', padL, step, tTop, tH, maxTps);
+        if (tP50Path) {
+          tParts.push('<path d="' + tP50Path + '" fill="none" stroke="#0ea5e9" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>');
+        }
+
+        for (var td = 0; td < n; td++) {
+          var vDot = series[td].tps_p50 != null ? series[td].tps_p50 : series[td].tps_avg;
+          if (vDot !== null && vDot !== undefined && isFinite(Number(vDot))) {
+            var vClamped = Math.max(0, Math.min(maxTps, Number(vDot)));
+            var tpx = padL + td * step + step / 2;
+            var tpy = tTop + tH - (vClamped / maxTps) * tH;
+            var tDotFill = getTPSVisualTier(vClamped, Math.max(tTh.min_samples, 1), tTh).hex;
+            tParts.push('<circle cx="' + tpx.toFixed(1) + '" cy="' + tpy.toFixed(1) + '" r="2.8" fill="' + tDotFill + '"/>');
+          }
+        }
+
+        var tLabelIdx = [0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1];
+        var tUsed = Object.create(null);
+        for (var tl = 0; tl < tLabelIdx.length; tl++) {
+          var tidx = tLabelIdx[tl];
+          if (tidx < 0 || tidx >= n || tUsed[tidx]) continue;
+          tUsed[tidx] = true;
+          var tlx = padL + tidx * step + step / 2;
+          var tanch = tidx === 0 ? 'start' : (tidx === n - 1 ? 'end' : 'middle');
+          tParts.push('<text x="' + tlx.toFixed(1) + '" y="' + tAxisY + '" text-anchor="' + tanch + '" fill="var(--s2p-text-muted)" font-size="9.5">' +
+            escapeHtml(formatClockTime(series[tidx].bucket, false, includeDate)) + '</text>');
+        }
+        for (var thIdx = 0; thIdx < n; thIdx++) {
+          var thx = padL + thIdx * step;
+          tParts.push('<rect x="' + thx.toFixed(1) + '" y="0" width="' + step.toFixed(1) + '" height="' + (tAxisY - 8) + '" fill="transparent" data-s2p-bucket-idx="' + thIdx + '"/>');
+        }
+        tParts.push('</svg>');
+        return tParts.join('');
+      }
+
+      if (mode === 'cache') {
+        var cTop = 10;
+        var cH = 138;
+        var cAxisY = cTop + cH + 16;
+        var cTotalH = cAxisY + 8;
+        var cTh = getCacheThresholds();
+        var cParts = [];
+        cParts.push('<svg class="s2p-aq-svg" viewBox="0 0 ' + W + ' ' + cTotalH + '" preserveAspectRatio="xMidYMid meet">');
+
+        // Gridlines at 100%, 50%, 0%
+        var midY = cTop + cH * 0.5;
+        cParts.push('<line x1="' + padL + '" y1="' + cTop + '" x2="' + (W - padR) + '" y2="' + cTop + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        cParts.push('<line x1="' + padL + '" y1="' + midY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + midY.toFixed(1) + '" stroke="var(--s2p-chart-grid)" stroke-width="1" stroke-dasharray="2,3"/>');
+        cParts.push('<line x1="' + padL + '" y1="' + (cTop + cH) + '" x2="' + (W - padR) + '" y2="' + (cTop + cH) + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        cParts.push('<text x="' + (padL - 5) + '" y="' + (cTop + 8) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">100%</text>');
+        cParts.push('<text x="' + (padL - 5) + '" y="' + (midY + 3).toFixed(1) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">50%</text>');
+        cParts.push('<text x="' + (padL - 5) + '" y="' + (cTop + cH) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">0%</text>');
+
+        // Subtle bottom token-volume bars
+        var maxTok = 0;
+        for (var mt = 0; mt < n; mt++) {
+          var bt = Number(series[mt].cache_total_input_tokens) || 0;
+          if (bt > maxTok) maxTok = bt;
+        }
+        if (maxTok > 0) {
+          var volMaxH = cH * 0.32;
+          for (var vb = 0; vb < n; vb++) {
+            var tok = Number(series[vb].cache_total_input_tokens) || 0;
+            if (tok > 0) {
+              var vh = Math.max(2, (tok / maxTok) * volMaxH);
+              var vx = padL + vb * step + (step - barW) / 2;
+              var vy = cTop + cH - vh;
+              cParts.push('<rect x="' + vx.toFixed(1) + '" y="' + vy.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + vh.toFixed(1) + '" rx="1.5" fill="#ec4899" opacity="0.16"/>');
+            }
+          }
+        }
+
+        // Good & Warn dashed reference lines
+        var cGoodY = cTop + cH - (Math.max(0, Math.min(100, cTh.good_pct)) / 100) * cH;
+        cParts.push('<line x1="' + padL + '" y1="' + cGoodY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + cGoodY.toFixed(1) + '" stroke="#10b981" stroke-width="1" stroke-dasharray="3,3" opacity="0.72"/>');
+        var cWarnY = cTop + cH - (Math.max(0, Math.min(100, cTh.warn_pct)) / 100) * cH;
+        cParts.push('<line x1="' + padL + '" y1="' + cWarnY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + cWarnY.toFixed(1) + '" stroke="#ef4444" stroke-width="1" stroke-dasharray="3,3" opacity="0.72"/>');
+
+        // Rose-pink cache hit rate line
+        var cachePath = buildLinePath(series, 'cache_hit_rate_pct', padL, step, cTop, cH, 100);
+        if (cachePath) {
+          cParts.push('<path d="' + cachePath + '" fill="none" stroke="#ec4899" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>');
+        }
+
+        // Colored points
+        for (var cd = 0; cd < n; cd++) {
+          var crVal = series[cd].cache_hit_rate_pct;
+          if (crVal !== null && crVal !== undefined && isFinite(Number(crVal))) {
+            var rClamped = Math.max(0, Math.min(100, Number(crVal)));
+            var cpx = padL + cd * step + step / 2;
+            var cpy = cTop + cH - (rClamped / 100) * cH;
+            var cDotFill = getCacheVisualTier(rClamped, Math.max(cTh.min_input_tokens, 1), cTh).hex;
+            cParts.push('<circle cx="' + cpx.toFixed(1) + '" cy="' + cpy.toFixed(1) + '" r="2.8" fill="' + cDotFill + '"/>');
+          }
+        }
+
+        // X-axis tick labels
+        var cLabelIdx = [0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1];
+        var cUsed = Object.create(null);
+        for (var cl = 0; cl < cLabelIdx.length; cl++) {
+          var cidx = cLabelIdx[cl];
+          if (cidx < 0 || cidx >= n || cUsed[cidx]) continue;
+          cUsed[cidx] = true;
+          var clx = padL + cidx * step + step / 2;
+          var canch = cidx === 0 ? 'start' : (cidx === n - 1 ? 'end' : 'middle');
+          cParts.push('<text x="' + clx.toFixed(1) + '" y="' + cAxisY + '" text-anchor="' + canch + '" fill="var(--s2p-text-muted)" font-size="9.5">' +
+            escapeHtml(formatClockTime(series[cidx].bucket, false, includeDate)) + '</text>');
+        }
+
+        // Hover hit targets
+        for (var ch = 0; ch < n; ch++) {
+          var chx = padL + ch * step;
+          cParts.push('<rect x="' + chx.toFixed(1) + '" y="0" width="' + step.toFixed(1) + '" height="' + (cAxisY - 8) + '" fill="transparent" data-s2p-bucket-idx="' + ch + '"/>');
+        }
+
+        cParts.push('</svg>');
+        return cParts.join('');
+      }
+
+      var showReq = mode !== 'ttft';
+      var showTtft = mode !== 'requests';
+
+      var reqTop = 8;
+      var reqH = showTtft ? 74 : 132;
+      var ttftTop = showReq ? (reqTop + reqH + 24) : 10;
+      var ttftH = showReq ? 82 : 138;
+      var axisY = (showTtft ? (ttftTop + ttftH) : (reqTop + reqH)) + 16;
+      var totalH = axisY + 8;
+
+      var parts = [];
+      parts.push('<svg class="s2p-aq-svg" viewBox="0 0 ' + W + ' ' + totalH + '" preserveAspectRatio="xMidYMid meet">');
+
+      // ---- Upper Track: Stacked Request / Error Bars ----
+      if (showReq) {
+        var maxReq = 1;
+        for (var i = 0; i < n; i++) {
+          var tot = (series[i].success_count || 0) + (series[i].error_count || 0);
+          if (tot > maxReq) maxReq = tot;
+        }
+        // Gridlines
+        parts.push('<line x1="' + padL + '" y1="' + reqTop + '" x2="' + (W - padR) + '" y2="' + reqTop + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        parts.push('<line x1="' + padL + '" y1="' + (reqTop + reqH) + '" x2="' + (W - padR) + '" y2="' + (reqTop + reqH) + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        parts.push('<text x="' + (padL - 5) + '" y="' + (reqTop + 8) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">' + maxReq + '</text>');
+        parts.push('<text x="' + (padL - 5) + '" y="' + (reqTop + reqH) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">0</text>');
+
+        for (var b = 0; b < n; b++) {
+          var pt = series[b];
+          var succ = pt.success_count || 0;
+          var errTot = pt.error_count || 0;
+          var rec = Math.min(errTot, pt.recovered_failover_count || 0);
+          var cliErr = Math.max(0, errTot - rec);
+          var cx = padL + b * step + (step - barW) / 2;
+          var curY = reqTop + reqH;
+
+          if (succ > 0) {
+            var hSucc = Math.max(1.5, (succ / maxReq) * reqH);
+            curY -= hSucc;
+            parts.push('<rect x="' + cx.toFixed(1) + '" y="' + curY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + hSucc.toFixed(1) + '" rx="1.5" fill="#10b981" opacity="0.82"/>');
+          }
+          if (rec > 0) {
+            var hRec = Math.max(2, (rec / maxReq) * reqH);
+            curY -= hRec;
+            parts.push('<rect x="' + cx.toFixed(1) + '" y="' + curY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + hRec.toFixed(1) + '" rx="1" fill="#f59e0b"/>');
+          }
+          if (cliErr > 0) {
+            var hCli = Math.max(2, (cliErr / maxReq) * reqH);
+            curY -= hCli;
+            parts.push('<rect x="' + cx.toFixed(1) + '" y="' + curY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + hCli.toFixed(1) + '" rx="1" fill="#ef4444"/>');
+          }
+        }
+      }
+
+      // ---- Lower Track: TTFT P95 & P50 Lines + Threshold Guides ----
+      if (showTtft) {
+        var maxMs = state.thresholds.ttft_p95_good_ms || 8000;
+        for (var t = 0; t < n; t++) {
+          if (series[t].ttft_p95_ms != null && series[t].ttft_p95_ms > maxMs) maxMs = series[t].ttft_p95_ms;
+          if (series[t].ttft_p50_ms != null && series[t].ttft_p50_ms > maxMs) maxMs = series[t].ttft_p50_ms;
+        }
+        maxMs = Math.ceil(maxMs * 1.15);
+
+        parts.push('<line x1="' + padL + '" y1="' + ttftTop + '" x2="' + (W - padR) + '" y2="' + ttftTop + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        parts.push('<line x1="' + padL + '" y1="' + (ttftTop + ttftH) + '" x2="' + (W - padR) + '" y2="' + (ttftTop + ttftH) + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        parts.push('<text x="' + (padL - 5) + '" y="' + (ttftTop + 8) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">' + escapeHtml(formatLatency(maxMs)) + '</text>');
+        parts.push('<text x="' + (padL - 5) + '" y="' + (ttftTop + ttftH) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9.5">0</text>');
+
+        // Threshold reference lines
+        var goodY = ttftTop + ttftH - (state.thresholds.ttft_p95_good_ms / maxMs) * ttftH;
+        if (goodY >= ttftTop && goodY <= ttftTop + ttftH) {
+          parts.push('<line x1="' + padL + '" y1="' + goodY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + goodY.toFixed(1) + '" stroke="#f59e0b" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>');
+        }
+        var warnY = ttftTop + ttftH - (state.thresholds.ttft_p95_warn_ms / maxMs) * ttftH;
+        if (warnY >= ttftTop && warnY <= ttftTop + ttftH) {
+          parts.push('<line x1="' + padL + '" y1="' + warnY.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + warnY.toFixed(1) + '" stroke="#ef4444" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>');
+        }
+
+        // Build discontinuous SVG paths cleanly (break on null buckets!)
+        var p50Path = buildLinePath(series, 'ttft_p50_ms', padL, step, ttftTop, ttftH, maxMs);
+        var p95Path = buildLinePath(series, 'ttft_p95_ms', padL, step, ttftTop, ttftH, maxMs);
+        if (p50Path) {
+          parts.push('<path d="' + p50Path + '" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4,3"/>');
+        }
+        if (p95Path) {
+          parts.push('<path d="' + p95Path + '" fill="none" stroke="#14b8a6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>');
+        }
+        // Dots for P95 points
+        for (var d = 0; d < n; d++) {
+          var v95 = series[d].ttft_p95_ms;
+          if (v95 !== null && v95 !== undefined) {
+            var px = padL + d * step + step / 2;
+            var py = ttftTop + ttftH - (v95 / maxMs) * ttftH;
+            var dotFill = v95 >= state.thresholds.ttft_p95_warn_ms
+              ? '#ef4444'
+              : (v95 >= state.thresholds.ttft_p95_good_ms ? '#f59e0b' : '#14b8a6');
+            parts.push('<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="2.6" fill="' + dotFill + '"/>');
+          }
+        }
+      }
+
+      // X-axis tick labels (max 5 evenly spaced)
+      var labelIndices = [0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1];
+      var usedIdx = Object.create(null);
+      for (var l = 0; l < labelIndices.length; l++) {
+        var idx = labelIndices[l];
+        if (idx < 0 || idx >= n || usedIdx[idx]) continue;
+        usedIdx[idx] = true;
+        var lx = padL + idx * step + step / 2;
+        var anchor = idx === 0 ? 'start' : (idx === n - 1 ? 'end' : 'middle');
+        parts.push('<text x="' + lx.toFixed(1) + '" y="' + axisY + '" text-anchor="' + anchor + '" fill="var(--s2p-text-muted)" font-size="9.5">' +
+          escapeHtml(formatClockTime(series[idx].bucket, false, includeDate)) + '</text>');
+      }
+
+      // Interactive hover hit targets
+      for (var h = 0; h < n; h++) {
+        var hx = padL + h * step;
+        parts.push('<rect x="' + hx.toFixed(1) + '" y="0" width="' + step.toFixed(1) + '" height="' + (axisY - 8) + '" fill="transparent" data-s2p-bucket-idx="' + h + '"/>');
+      }
+
+      parts.push('</svg>');
+      return parts.join('');
+    }
+
+    function buildLinePath(series, field, padL, step, topY, height, maxVal) {
+      var d = [];
+      var inSeg = false;
+      for (var i = 0; i < series.length; i++) {
+        var val = series[i][field];
+        if (val === null || val === undefined) {
+          inSeg = false;
+          continue;
+        }
+        var x = padL + i * step + step / 2;
+        var y = topY + height - (val / maxVal) * height;
+        d.push((inSeg ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1));
+        inSeg = true;
+      }
+      return d.join(' ');
+    }
+
+    function onDrawerChartHover(e) {
+      var target = e.target;
+      var tip = state.drawerEl && state.drawerEl.querySelector('[data-s2p-chart-tip="1"]');
+      if (!target || typeof target.getAttribute !== 'function') {
+        if (tip) tip.style.display = 'none';
+        return;
+      }
+      var idxStr = target.getAttribute('data-s2p-bucket-idx');
+      if (idxStr === null) {
+        if (tip) tip.style.display = 'none';
+        return;
+      }
+      var idx = parseInt(idxStr, 10);
+      var series = state.drawerData && state.drawerData.timeseries;
+      if (!series || !series[idx] || !tip) return;
+      var pt = series[idx];
+      var includeDate = state.window === '7d';
+      var ptTot = Number(pt.cache_total_input_tokens) || 0;
+      var ptCacheStr = (ptTot > 0 && pt.cache_hit_rate_pct != null && isFinite(Number(pt.cache_hit_rate_pct)))
+        ? (Number(pt.cache_hit_rate_pct).toFixed(1) + '% (读 ' + formatCompactTokens(pt.cache_read_tokens) + ' / 总 ' + formatCompactTokens(ptTot) + ')')
+        : '—';
+      var ptTpsStr = ((Number(pt.tps_sample_count) || 0) > 0 && (pt.tps_p50 != null || pt.tps_avg != null))
+        ? ('P50 ' + formatTPS(pt.tps_p50, false) + ' / 均值 ' + formatTPS(pt.tps_avg, false) + ' t/s (' + pt.tps_sample_count + '样本)')
+        : '—';
+      tip.innerHTML =
+        '<div style="font-weight:600;margin-bottom:3px">' + escapeHtml(formatClockTime(pt.bucket, false, includeDate)) + '</div>' +
+        '<div>成功: <strong>' + (pt.success_count || 0) + '</strong> · 错误: <strong>' + (pt.error_count || 0) + '</strong>' +
+          ((pt.recovered_failover_count || 0) > 0 ? (' (切流 ' + pt.recovered_failover_count + ')') : '') + '</div>' +
+        '<div>错误率: <strong>' + escapeHtml(formatRate(pt.error_rate_pct, true)) + '</strong></div>' +
+        '<div>TTFT P50/P95: <strong>' + escapeHtml(formatLatency(pt.ttft_p50_ms) + ' / ' + formatLatency(pt.ttft_p95_ms)) + '</strong></div>' +
+        '<div>输出 TPS: <strong>' + escapeHtml(ptTpsStr) + '</strong></div>' +
+        '<div>缓存率: <strong>' + escapeHtml(ptCacheStr) + '</strong></div>';
+      tip.style.display = 'block';
+    }
+
+    function onDrawerChartLeave() {
+      var tip = state.drawerEl && state.drawerEl.querySelector('[data-s2p-chart-tip="1"]');
+      if (tip) tip.style.display = 'none';
+    }
+
+    function renderDrawerErrorBreakdownHtml(summary, breakdown, opsEnabled) {
+      if (!opsEnabled) {
+        return '<div class="s2p-aq-section">' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">错误状态码分布</span></div>' +
+          '<div class="s2p-aq-empty-box">Sub2API Ops 监控未开启，暂无错误分类记录</div>' +
+        '</div>';
+      }
+
+      var totalErr = (summary && summary.error_count) || 0;
+      var exemptCnt = (summary && Number(summary.exempt_error_count)) || 0;
+      if (totalErr === 0 && exemptCnt === 0 && (!breakdown || breakdown.length === 0)) {
+        return '<div class="s2p-aq-section">' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">错误状态码分布</span></div>' +
+          '<div class="s2p-aq-empty-box s2p-aq-empty-ok">✓ 当前时间窗口内无错误记录</div>' +
+        '</div>';
+      }
+
+      var barSegs = [];
+      var legendItems = [];
+      var sumForBar = Math.max(1, totalErr);
+      for (var i = 0; i < MECE_BUCKETS.length; i++) {
+        var b = MECE_BUCKETS[i];
+        var cnt = summary ? (summary[b.field] || 0) : 0;
+        if (cnt > 0) {
+          var pct = (cnt * 100 / sumForBar);
+          barSegs.push('<div class="s2p-aq-mece-seg" style="width:' + pct.toFixed(2) + '%;background-color:' + b.color + '" title="' + escapeHtml(b.label + ': ' + cnt) + '"></div>');
+          legendItems.push(
+            '<span class="s2p-aq-legend-item">' +
+              '<span class="s2p-aq-legend-swatch" style="background:' + b.color + '"></span>' +
+              '<span>' + escapeHtml(b.label) + ': <strong>' + cnt + '</strong> (' + pct.toFixed(0) + '%)</span>' +
+            '</span>'
+          );
+        }
+      }
+
+      var tableHtml = '';
+      if (breakdown && breakdown.length > 0) {
+        tableHtml =
+          '<table class="s2p-aq-mini-table">' +
+            '<thead><tr><th>状态码</th><th>类别</th><th>错误类型</th><th class="s2p-aq-num">次数</th><th class="s2p-aq-num">切流恢复</th></tr></thead>' +
+            '<tbody>' +
+              breakdown.map(function (row) {
+                var bm = getCategoryBadgeMeta(row.category);
+                var isExempt = !!row.exempt;
+                var exemptBadge = isExempt
+                  ? ' <span class="s2p-aq-exempt-badge" title="' + escapeHtml(formatExemptReason(row.exempt_reason)) + '">不扣分</span>'
+                  : '';
+                return '<tr' + (isExempt ? ' class="s2p-aq-row-exempt"' : '') + '>' +
+                  '<td><strong>' + escapeHtml(row.status_code != null ? String(row.status_code) : '—') + '</strong></td>' +
+                  '<td><span class="s2p-aq-chip ' + bm.chipClass + '">' + escapeHtml(bm.label) + '</span>' + exemptBadge + '</td>' +
+                  '<td><span class="s2p-aq-model-name" title="' + escapeHtml(row.error_type || '') + '">' + escapeHtml(row.error_type || '—') + '</span></td>' +
+                  '<td class="s2p-aq-num"><strong>' + (row.count || 0) + '</strong></td>' +
+                  '<td class="s2p-aq-num">' + (row.recovered_count || 0) + '</td>' +
+                '</tr>';
+              }).join('') +
+            '</tbody>' +
+          '</table>';
+      }
+
+      var headHintText = '总计 ' + totalErr + ' 次' + (exemptCnt > 0 ? (' · 已豁免 ' + exemptCnt + ' 条非上游错误，不扣分') : '');
+      var onlyExemptNoteHtml = (totalErr === 0 && exemptCnt > 0)
+        ? '<div class="s2p-aq-empty-box s2p-aq-empty-ok">✓ 窗口内无扣分上游错误（已豁免 ' + escapeHtml(exemptCnt) + ' 条非上游错误，不扣分）</div>'
+        : '';
+
+      return '<div class="s2p-aq-section">' +
+        '<div class="s2p-aq-section-head">' +
+          '<span class="s2p-aq-section-title">错误状态码分布</span>' +
+          '<span class="s2p-aq-section-hint">' + escapeHtml(headHintText) + '</span>' +
+        '</div>' +
+        onlyExemptNoteHtml +
+        (barSegs.length ? '<div class="s2p-aq-mece-bar">' + barSegs.join('') + '</div>' : '') +
+        (legendItems.length ? '<div class="s2p-aq-mece-legend">' + legendItems.join('') + '</div>' : '') +
+        tableHtml +
+      '</div>';
+    }
+
+    function renderDrawerModelBreakdownHtml(models) {
+      if (!models || models.length === 0) {
+        return '<div class="s2p-aq-section">' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">按模型质量下钻 (Top 10)</span></div>' +
+          '<div class="s2p-aq-empty-box">窗口内暂无模型请求数据</div>' +
+        '</div>';
+      }
+
+      var mTh = getCacheThresholds();
+      var mTpsTh = getTPSThresholds();
+      return '<div class="s2p-aq-section">' +
+        '<div class="s2p-aq-section-head">' +
+          '<span class="s2p-aq-section-title">按模型质量下钻 (Top 10)</span>' +
+          '<span class="s2p-aq-section-hint">按请求量降序</span>' +
+        '</div>' +
+        '<table class="s2p-aq-mini-table s2p-aq-model-table">' +
+          '<thead><tr><th>模型</th><th class="s2p-aq-num">请求</th><th class="s2p-aq-num">错误率</th><th class="s2p-aq-num">P50</th><th class="s2p-aq-num">P95</th><th class="s2p-aq-num">TPS</th><th class="s2p-aq-num">缓存率</th></tr></thead>' +
+          '<tbody>' +
+            models.map(function (m) {
+              var mTot = Number(m.cache_total_input_tokens) || 0;
+              var mRead = Number(m.cache_read_tokens) || 0;
+              var mCreate = Number(m.cache_creation_tokens) || 0;
+              var mUncached = Number(m.input_tokens) || Math.max(0, mTot - mRead - mCreate);
+              var hasMCache = mTot > 0 && m.cache_hit_rate_pct != null && isFinite(Number(m.cache_hit_rate_pct));
+              var mCacheCls = getCacheRateColorClassRaw(m.cache_hit_rate_pct, mTot, mTh);
+              var mCacheStr = hasMCache ? (Number(m.cache_hit_rate_pct).toFixed(1) + '%') : '—';
+              var mCacheTip = hasMCache
+                ? ('读 ' + formatCompactTokens(mRead) + ' / 写 ' + formatCompactTokens(mCreate) + ' / 未命中 ' + formatCompactTokens(mUncached) + ' (总 ' + formatCompactTokens(mTot) + ')')
+                : '无缓存数据';
+              var mTpsN = Number(m.tps_sample_count) || 0;
+              var mHasTps = mTpsN > 0 && m.tps_effective != null && isFinite(Number(m.tps_effective));
+              var mTpsTier = getTPSVisualTier(m.tps_effective, mTpsN, mTpsTh);
+              var mTpsStr = mHasTps ? Number(m.tps_effective).toFixed(1) : '—';
+              var mTpsTip = mHasTps
+                ? ('有效 ' + formatTPS(m.tps_effective) + ' · P50 ' + formatTPS(m.tps_p50, false) + ' · 均值 ' + formatTPS(m.tps_avg, false) + ' · ' + mTpsN + '样本 · 输出 ' + formatCompactTokens(m.output_tokens || 0))
+                : '无有效文本输出样本';
+              return '<tr>' +
+                '<td><span class="s2p-aq-model-name" title="' + escapeHtml(m.model || '') + '">' + escapeHtml(m.model || 'unknown') + '</span></td>' +
+                '<td class="s2p-aq-num">' + (m.total_requests || 0) + '</td>' +
+                '<td class="s2p-aq-num ' + getErrorRateColorClass(m) + '">' + escapeHtml(formatRate(m.error_rate_pct, false)) + '</td>' +
+                '<td class="s2p-aq-num">' + escapeHtml(formatLatency(m.ttft_p50_ms)) + '</td>' +
+                '<td class="s2p-aq-num ' + getTtftColorClass(m) + '">' + escapeHtml(formatLatency(m.ttft_p95_ms)) + '</td>' +
+                '<td class="s2p-aq-num ' + mTpsTier.valCls + '" title="' + escapeHtml(mTpsTip) + '">' + escapeHtml(mTpsStr) + '</td>' +
+                '<td class="s2p-aq-num ' + mCacheCls + '" title="' + escapeHtml(mCacheTip) + '">' + escapeHtml(mCacheStr) + '</td>' +
+              '</tr>';
+            }).join('') +
+          '</tbody>' +
+        '</table>' +
+      '</div>';
+    }
+
+    function renderDrawerRecentErrorsHtml(errors, genAt) {
+      if (!errors || errors.length === 0) {
+        return '<div class="s2p-aq-section">' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">最近错误明细 (最多 20 条)</span></div>' +
+          '<div class="s2p-aq-empty-box">当前窗口内暂无错误日志</div>' +
+        '</div>';
+      }
+
+      var cards = errors.map(function (err) {
+        var bm = getCategoryBadgeMeta(err.error_category);
+        var isExempt = !!err.exempt;
+        var exemptBadge = isExempt
+          ? '<span class="s2p-aq-exempt-badge" title="' + escapeHtml(formatExemptReason(err.exempt_reason)) + '">不扣分</span>'
+          : '';
+        var recBadge = err.recovered_by_failover
+          ? '<span class="s2p-aq-rt-tag s2p-aq-rt-warn">Failover 已恢复</span>'
+          : '<span class="s2p-aq-rt-tag s2p-aq-rt-error">客户端可见</span>';
+        var timeAbs = formatClockTime(err.occurred_at, true, state.window === '7d');
+        var timeRel = formatAgeFromIso(err.occurred_at, genAt);
+        var reqBtn = err.request_id
+          ? '<button type="button" class="s2p-aq-copy-btn" data-s2p-copy-req="' + escapeHtml(err.request_id) + '" title="点击复制 Request ID">' +
+              escapeHtml(err.request_id.length > 16 ? (err.request_id.slice(0, 14) + '…') : err.request_id) +
+            '</button>'
+          : '';
+
+        return '<div class="s2p-aq-err-card' + (isExempt ? ' s2p-aq-err-card-exempt' : '') + '">' +
+          '<div class="s2p-aq-err-card-top">' +
+            '<div class="s2p-aq-err-card-left">' +
+              '<span>' + escapeHtml(timeAbs + ' (' + timeRel + ')') + '</span>' +
+              '<span class="s2p-aq-chip ' + bm.chipClass + '">' + escapeHtml((err.status_code ? err.status_code + ' ' : '') + bm.label) + '</span>' +
+              exemptBadge +
+              recBadge +
+              (err.model ? '<span class="s2p-aq-drawer-meta-tag">' + escapeHtml(err.model) + '</span>' : '') +
+            '</div>' +
+            reqBtn +
+          '</div>' +
+          '<div class="s2p-aq-err-msg" data-s2p-expand-msg="1" title="点击展开/收起">' +
+            escapeHtml(err.message || err.error_type || '无详细错误信息') +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      return '<div class="s2p-aq-section">' +
+        '<div class="s2p-aq-section-head">' +
+          '<span class="s2p-aq-section-title">最近错误明细 (' + errors.length + ')</span>' +
+          '<span class="s2p-aq-section-hint">点击摘要可展开全文</span>' +
+        '</div>' +
+        '<div class="s2p-aq-err-list">' + cards + '</div>' +
+      '</div>';
+    }
+
+    function onDrawerClick(e) {
+      var target = e.target;
+      if (target === state.drawerEl || target.closest('[data-s2p-drawer-close]')) {
+        closeDiagnosticDrawer();
+        return;
+      }
+      var winBtn = target.closest('[data-s2p-drawer-win]');
+      if (winBtn) {
+        var w = winBtn.getAttribute('data-s2p-drawer-win');
+        if (w && WINDOWS.indexOf(w) !== -1 && w !== state.window) {
+          onWindowChange(w);
+        }
+        return;
+      }
+      var modeBtn = target.closest('[data-s2p-chart-mode]');
+      if (modeBtn) {
+        state.drawerChartMode = modeBtn.getAttribute('data-s2p-chart-mode');
+        renderDrawer();
+        return;
+      }
+      if (target.closest('[data-s2p-drawer-retry]')) {
+        fetchDrawerDetail(state.drawerAccountId);
+        return;
+      }
+      var copyBtn = target.closest('[data-s2p-copy-req]');
+      if (copyBtn) {
+        copyToClipboard(copyBtn.getAttribute('data-s2p-copy-req'), copyBtn);
+        return;
+      }
+      var msgEl = target.closest('[data-s2p-expand-msg]');
+      if (msgEl) {
+        msgEl.classList.toggle('s2p-aq-expanded');
+      }
+    }
+
+    /* -------------------- 860px Smart Scheduling & Unified Period Evaluation Panel -------------------- */
+
+    var sched = {
+      open: false,
+      tab: 'daily', // 'daily' | 'overview'
+      el: null,
+      periodPreset: 'single', // 'single' | '7d' | 'this_week' | '30d' | 'this_month' | 'custom'
+      periodStartDate: '',
+      periodEndDate: '',
+      periodData: null,
+      periodLoading: false,
+      periodError: null,
+      periodExpandedIds: Object.create(null),
+      dailyDate: '',
+      dailyDates: [],
+      dailyTierFilter: 'all', // 'all' | strong_topup | maintain | reduce_observe | stop_topup | insufficient_data
+      dailySearch: '',
+      dailyData: null,
+      dailyLoading: false,
+      dailyError: null,
+      overviewSearch: '',
+      overviewData: null,
+      overviewLoading: false,
+      overviewError: null,
+      applying: false,
+      confirmApplyLive: false,
+      applyResult: null,
+      applyError: null,
+      abortController: null,
+      reqSeq: 0
+    };
+
+    function clearSchedLoadingFlags() {
+      sched.dailyLoading = false;
+      sched.periodLoading = false;
+      sched.overviewLoading = false;
+    }
+
+    function invalidateSchedCachesAndRefresh() {
+      sched.dailyData = null;
+      sched.periodData = null;
+      sched.overviewData = null;
+      sched.dailyError = null;
+      sched.periodError = null;
+      sched.overviewError = null;
+      if (sched.open) {
+        if (sched.tab === 'daily') {
+          loadActiveEvalReport(false);
+        } else {
+          loadScoringOverview(false);
+        }
+      }
+    }
+
+    function loadActiveEvalReport(forceRefresh) {
+      if (sched.periodPreset === 'single') {
+        loadDailyDatesAndReport(forceRefresh);
+      } else {
+        loadPeriodReport(forceRefresh);
+      }
+    }
+
+    function openSchedPanel(initialTab) {
+      hideTooltip();
+      closePopover();
+      sched.open = true;
+      if (initialTab) sched.tab = initialTab;
+      sched.confirmApplyLive = false;
+      renderToolbar();
+      renderSchedPanel();
+      if (sched.tab === 'daily') {
+        loadActiveEvalReport(false);
+      } else {
+        loadScoringOverview(false);
+      }
+    }
+
+    function closeSchedPanel() {
+      sched.reqSeq += 1;
+      if (sched.abortController) {
+        try { sched.abortController.abort(); } catch (_) {}
+        sched.abortController = null;
+      }
+      clearSchedLoadingFlags();
+      sched.open = false;
+      sched.confirmApplyLive = false;
+      if (sched.el) {
+        sched.el.remove();
+        sched.el = null;
+      }
+      renderToolbar();
+    }
+
+    function loadDailyDatesAndReport(forceRefresh) {
+      if (!state.mounted || !sched.open) return;
+      var seq = ++sched.reqSeq;
+      if (sched.abortController) {
+        try { sched.abortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.abortController = controller;
+      clearSchedLoadingFlags();
+      sched.dailyLoading = true;
+      sched.dailyError = null;
+      renderSchedPanel();
+
+      var sig = controller ? controller.signal : undefined;
+      var qs = [];
+      if (sched.dailyDate) qs.push('date=' + encodeURIComponent(sched.dailyDate));
+      if (forceRefresh) qs.push('refresh=true');
+      var dailyPath = '/daily' + (qs.length ? '?' + qs.join('&') : '');
+
+      var datesReq = apiFetch('/daily/dates', { signal: sig, ignore404: true }).catch(function () { return null; });
+      var reportReq = apiFetch(dailyPath, { signal: sig });
+
+      Promise.all([datesReq, reportReq]).then(function (res) {
+        if (!state.mounted || !sched.open || seq !== sched.reqSeq || sched.periodPreset !== 'single') return;
+        sched.dailyLoading = false;
+        if (res[0] && Array.isArray(res[0].dates)) {
+          sched.dailyDates = res[0].dates;
+        }
+        sched.dailyData = res[1];
+        if (res[1] && res[1].date && !sched.dailyDate) {
+          sched.dailyDate = res[1].date;
+        }
+        renderSchedPanel();
+      }).catch(function (err) {
+        if (seq !== sched.reqSeq) return;
+        sched.dailyLoading = false;
+        if (!state.mounted || !sched.open) return;
+        if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) {
+          renderSchedPanel();
+          return;
+        }
+        sched.dailyError = (err && err.message) ? err.message : '加载每日充值评估报告失败';
+        renderSchedPanel();
+      });
+    }
+
+    function loadPeriodReport(forceRefresh) {
+      if (!state.mounted || !sched.open) return;
+      var preset = sched.periodPreset;
+      if (preset === 'single') {
+        loadDailyDatesAndReport(forceRefresh);
+        return;
+      }
+      if (preset === 'custom') {
+        var sd = String(sched.periodStartDate || '').trim();
+        var ed = String(sched.periodEndDate || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(sd) || !/^\d{4}-\d{2}-\d{2}$/.test(ed) || sd > ed) {
+          sched.reqSeq += 1;
+          if (sched.abortController) {
+            try { sched.abortController.abort(); } catch (_) {}
+            sched.abortController = null;
+          }
+          clearSchedLoadingFlags();
+          sched.periodError = '请选择有效的起止日期（开始日期不能晚于结束日期）';
+          renderSchedPanel();
+          return;
+        }
+      }
+      var seq = ++sched.reqSeq;
+      if (sched.abortController) {
+        try { sched.abortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.abortController = controller;
+      clearSchedLoadingFlags();
+      sched.periodLoading = true;
+      sched.periodError = null;
+      renderSchedPanel();
+
+      var sig = controller ? controller.signal : undefined;
+      var qs = ['preset=' + encodeURIComponent(preset)];
+      if (preset === 'custom') {
+        qs.push('start_date=' + encodeURIComponent(sched.periodStartDate));
+        qs.push('end_date=' + encodeURIComponent(sched.periodEndDate));
+      }
+      if (forceRefresh) qs.push('refresh=true');
+
+      apiFetch('/period?' + qs.join('&'), { signal: sig }).then(function (data) {
+        if (!state.mounted || !sched.open || seq !== sched.reqSeq || sched.periodPreset !== preset) return;
+        sched.periodLoading = false;
+        sched.periodData = data;
+        if (data) {
+          if (data.start_date && (!sched.periodStartDate || preset !== 'custom')) {
+            sched.periodStartDate = data.start_date;
+          }
+          if (data.end_date && (!sched.periodEndDate || preset !== 'custom')) {
+            sched.periodEndDate = data.end_date;
+          }
+        }
+        renderSchedPanel();
+      }).catch(function (err) {
+        if (seq !== sched.reqSeq) return;
+        sched.periodLoading = false;
+        if (!state.mounted || !sched.open) return;
+        if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) {
+          renderSchedPanel();
+          return;
+        }
+        sched.periodError = (err && err.message) ? err.message : '加载周期质量评估报告失败';
+        renderSchedPanel();
+      });
+    }
+
+    function loadScoringOverview(forceRefresh) {
+      if (!state.mounted || !sched.open) return;
+      var seq = ++sched.reqSeq;
+      if (sched.abortController) {
+        try { sched.abortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.abortController = controller;
+      clearSchedLoadingFlags();
+      sched.overviewLoading = true;
+      sched.overviewError = null;
+      renderSchedPanel();
+
+      var path = '/scoring/overview' + (forceRefresh ? '?refresh=true' : '');
+      apiFetch(path, { signal: controller ? controller.signal : undefined }).then(function (data) {
+        if (!state.mounted || !sched.open || seq !== sched.reqSeq) return;
+        sched.overviewLoading = false;
+        sched.overviewData = data;
+        renderSchedPanel();
+      }).catch(function (err) {
+        if (seq !== sched.reqSeq) return;
+        sched.overviewLoading = false;
+        if (!state.mounted || !sched.open) return;
+        if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) {
+          renderSchedPanel();
+          return;
+        }
+        sched.overviewError = (err && err.message) ? err.message : '加载动态评分概览失败';
+        renderSchedPanel();
+      });
+    }
+
+    function runSchedulingApply(dryRun) {
+      if (!state.mounted || sched.applying) return;
+      sched.applying = true;
+      sched.confirmApplyLive = false;
+      sched.applyError = null;
+      sched.applyResult = null;
+      renderSchedPanel();
+
+      apiFetch('/scheduling/apply', {
+        method: 'POST',
+        body: {
+          dry_run: !!dryRun,
+          account_ids: [],
+          force_ignore_cooldown: false,
+          reason: dryRun ? 'dry-run preview from admin UI' : 'manual sync from admin UI'
+        }
+      }).then(function (record) {
+        if (!state.mounted || !sched.open) return;
+        sched.applying = false;
+        sched.applyResult = record;
+        if (!dryRun) {
+          state.metricsCache.clear();
+          triggerBatchFetch(true);
+          loadScoringOverview(true);
+        } else {
+          renderSchedPanel();
+        }
+      }).catch(function (err) {
+        if (!state.mounted || !sched.open) return;
+        if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
+        sched.applying = false;
+        sched.applyError = (err && err.message) ? err.message : '优先级同步请求失败';
+        renderSchedPanel();
+      });
+    }
+
+    function computeFilteredEvalStats(accounts, isPeriod, opsEnabled) {
+      var list = Array.isArray(accounts) ? accounts : [];
+      var opsOn = opsEnabled !== false;
+      var totalAccounts = list.length;
+      var activeAccounts = 0;
+      var totalReqs = 0;
+      var totalSuccess = 0;
+      var totalErrors = 0;
+      var totalExempt = 0;
+      var cacheRead = 0;
+      var cacheInput = 0;
+      var scoreSum = 0;
+      var scoreCnt = 0;
+      var tierCounts = {
+        strong_topup: 0,
+        maintain: 0,
+        reduce_observe: 0,
+        stop_topup: 0,
+        insufficient_data: 0,
+        excluded_disabled: 0
+      };
+
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i];
+        var tot = a.totals || {};
+        var reqs = Number(tot.total_requests) || 0;
+        var succ = Number(tot.success_count) || 0;
+        var errs = Number(tot.error_count) || 0;
+        var ex = Number(tot.exempt_error_count) || 0;
+        if (reqs > 0) activeAccounts++;
+        totalReqs += reqs;
+        totalSuccess += succ;
+        totalErrors += errs;
+        totalExempt += ex;
+        cacheRead += Number(tot.cache_read_tokens) || 0;
+        cacheInput += Number(tot.cache_total_input_tokens) || 0;
+        var rawScore = isPeriod ? a.period_score : a.daily_score;
+        if (rawScore != null && isFinite(Number(rawScore))) {
+          scoreSum += Number(rawScore);
+          scoreCnt++;
+        }
+        var tier = (a.recharge_recommendation && a.recharge_recommendation.tier) || 'insufficient_data';
+        tierCounts[tier] = (tierCounts[tier] || 0) + 1;
+      }
+
+      return {
+        total_accounts: totalAccounts,
+        active_accounts_with_usage: activeAccounts,
+        total_requests: totalReqs,
+        total_success: totalSuccess,
+        total_errors: totalErrors,
+        total_exempt_errors: totalExempt,
+        overall_success_rate_pct: (opsOn && totalReqs > 0) ? (totalSuccess * 100 / totalReqs) : null,
+        overall_error_rate_pct: (opsOn && totalReqs > 0) ? (totalErrors * 100 / totalReqs) : null,
+        overall_cache_hit_rate_pct: cacheInput > 0 ? (cacheRead * 100 / cacheInput) : null,
+        total_cache_read_tokens: cacheRead,
+        total_cache_input_tokens: cacheInput,
+        avg_score: scoreCnt > 0 ? (scoreSum / scoreCnt) : null,
+        tier_counts: tierCounts
+      };
+    }
+
+    function isOverviewAccountMissingSignal(a) {
+      if (!a) return false;
+      if (a.hysteresis_status === 'insufficient_data') return true;
+      if (a.score_breakdown && a.score_breakdown.has_active_evidence === false) return true;
+      return !!a.missing_active_signal;
+    }
+
+    function computeFilteredOverviewSummary(accounts, ovCfg) {
+      var list = Array.isArray(accounts) ? accounts : [];
+      var dims = normalizeDimensionsObj(ovCfg && ovCfg.dimensions);
+      var latencyEnabled = dims.latency;
+      var halfLifeHours = (ovCfg && ovCfg.latency && Number(ovCfg.latency.half_life_hours)) || 6.0;
+      var staleCutoffSec = halfLifeHours * 3600;
+      var sum = {
+        total_accounts: list.length,
+        scored_accounts: 0,
+        avg_dynamic_score: 0,
+        pending_changes_count: 0,
+        promote_count: 0,
+        demote_count: 0,
+        pinned_count: 0,
+        probe_recommended_count: 0,
+        starvation_probe_count: 0,
+        stale_latency_count: 0,
+        missing_active_signal_count: 0
+      };
+      var scoreSum = 0;
+      for (var i = 0; i < list.length; i++) {
+        var a = list[i];
+        var isMissingHold = isOverviewAccountMissingSignal(a);
+        if (isMissingHold) {
+          sum.missing_active_signal_count++;
+        }
+        if (a.dynamic_score != null && isFinite(Number(a.dynamic_score))) {
+          sum.scored_accounts++;
+          scoreSum += Number(a.dynamic_score);
+        }
+        if (a.pinned) sum.pinned_count++;
+        if (a.probe_recommended) sum.probe_recommended_count++;
+        if (a.hysteresis_status === 'starvation_probe') sum.starvation_probe_count++;
+        if (latencyEnabled && (a.latency_source === 'none' || (a.latency_ms_age_sec != null && staleCutoffSec > 0 && Number(a.latency_ms_age_sec) > staleCutoffSec))) {
+          sum.stale_latency_count++;
+        }
+        if (!a.pinned && a.hysteresis_status !== 'insufficient_data' && a.projected_priority != null && a.current_priority != null && a.projected_priority !== a.current_priority) {
+          sum.pending_changes_count++;
+          var delta = a.priority_delta != null ? a.priority_delta : (a.projected_priority - a.current_priority);
+          if (delta < 0) sum.promote_count++;
+          else if (delta > 0) sum.demote_count++;
+        }
+      }
+      if (sum.scored_accounts > 0) {
+        sum.avg_dynamic_score = scoreSum / sum.scored_accounts;
+      }
+      return sum;
+    }
+
+    function renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount) {
+      var hasQuery = String(query || '').trim().length > 0;
+      if (!hasQuery) return '';
+      return '<button type="button" class="s2p-aq-search-clear" data-s2p-sched-search-clear="' + tabKey + '" title="清除过滤" aria-label="清除过滤">×</button>' +
+        '<span class="s2p-aq-filter-badge" data-s2p-filter-badge="' + tabKey + '">' +
+          '筛选命中 <strong>' + escapeHtml(matchedCount) + '</strong> / ' + escapeHtml(totalCount) + ' 个账号' +
+          '<button type="button" class="s2p-aq-filter-reset" data-s2p-sched-search-clear="' + tabKey + '">重置</button>' +
+        '</span>';
+    }
+
+    function renderSchedSearchBarHtml(tabKey, query, matchedCount, totalCount) {
+      return '<div class="s2p-aq-search-bar" data-s2p-sched-search-bar="' + tabKey + '">' +
+        '<div class="s2p-aq-search-input-wrap">' +
+          '<span class="s2p-aq-search-ico" aria-hidden="true">⌕</span>' +
+          '<input type="text" class="s2p-aq-search-input" data-s2p-sched-search="' + tabKey + '" autocomplete="off" spellcheck="false" placeholder="按账号名 / 平台 / #ID 过滤..." value="' + escapeHtml(query || '') + '" />' +
+        '</div>' +
+        '<div class="s2p-aq-search-meta" data-s2p-search-meta="' + tabKey + '">' +
+          renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount) +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSchedPanel() {
+      if (!sched.open) return;
+      var portal = ensurePortal();
+      if (!sched.el || !sched.el.isConnected) {
+        sched.el = document.createElement('div');
+        sched.el.className = 's2p-aq-drawer-backdrop';
+        sched.el.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        sched.el.addEventListener('click', onSchedPanelClick);
+        sched.el.addEventListener('change', onSchedPanelChange);
+        sched.el.addEventListener('input', onSchedPanelInput);
+        portal.appendChild(sched.el);
+      }
+
+      // Preserve search focus & selection if a full panel re-render occurs while typing
+      var activeSearchTab = null;
+      var selStart = null;
+      var selEnd = null;
+      try {
+        var ae = document.activeElement;
+        if (ae && sched.el.contains(ae) && typeof ae.getAttribute === 'function') {
+          var st = ae.getAttribute('data-s2p-sched-search');
+          if (st) {
+            activeSearchTab = st;
+            selStart = ae.selectionStart;
+            selEnd = ae.selectionEnd;
+          }
+        }
+      } catch (_) {}
+
+      var tabBodyHtml = sched.tab === 'daily' ? renderSchedDailyTabHtml() : renderSchedOverviewTabHtml();
+
+      sched.el.innerHTML =
+        '<div class="s2p-aq-sched-drawer" role="dialog" aria-label="智能调度与周期质量评估">' +
+          '<div class="s2p-aq-drawer-header">' +
+            '<div class="s2p-aq-drawer-head-top">' +
+              '<div class="s2p-aq-drawer-title-wrap">' +
+                '<div class="s2p-aq-drawer-title-row">' +
+                  '<span class="s2p-aq-drawer-name">智能调度与周期质量评估</span>' +
+                  '<span class="s2p-aq-sp-ver-badge">v' + escapeHtml(PLUGIN_VERSION) + '</span>' +
+                '</div>' +
+                '<span class="s2p-aq-section-hint">只读遥测聚合 · 非线性优先级投影 · 日 / 周 / 月周期稳定性与充值决策</span>' +
+              '</div>' +
+              '<button type="button" class="s2p-aq-close-btn" data-s2p-sched-close="1" aria-label="关闭">×</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="s2p-aq-sched-tabs" role="tablist">' +
+            '<button type="button" role="tab" class="s2p-aq-sched-tab' + (sched.tab === 'daily' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="daily">周期评估（日 / 周 / 月）</button>' +
+            '<button type="button" role="tab" class="s2p-aq-sched-tab' + (sched.tab === 'overview' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="overview">实时动态评分与优先级调度</button>' +
+          '</div>' +
+          '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
+        '</div>';
+
+      if (activeSearchTab) {
+        try {
+          var nextInput = sched.el.querySelector('[data-s2p-sched-search="' + activeSearchTab + '"]');
+          if (nextInput && typeof nextInput.focus === 'function') {
+            nextInput.focus();
+            if (selStart != null && typeof nextInput.setSelectionRange === 'function') {
+              nextInput.setSelectionRange(selStart, selEnd != null ? selEnd : selStart);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    function updateSchedResultsInPlace(tabKey) {
+      if (!sched.el) return;
+      var resultsEl = sched.el.querySelector('[data-s2p-sched-results="' + tabKey + '"]');
+      var metaEl = sched.el.querySelector('[data-s2p-search-meta="' + tabKey + '"]');
+      if (!resultsEl) {
+        renderSchedPanel();
+        return;
+      }
+      if (tabKey === 'daily') {
+        var isPeriod = sched.periodPreset !== 'single';
+        var rep = isPeriod ? sched.periodData : sched.dailyData;
+        if (!rep) return;
+        var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
+        var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
+        if (metaEl) {
+          metaEl.innerHTML = renderSchedSearchMetaHtml('daily', sched.dailySearch, nameFiltered.length, allAccounts.length);
+        }
+        resultsEl.innerHTML = renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered);
+      } else if (tabKey === 'overview') {
+        var ov = sched.overviewData;
+        if (!ov) return;
+        var allAccs = Array.isArray(ov.accounts) ? ov.accounts : [];
+        var filteredAccs = allAccs.filter(function (a) { return matchesAccountSearch(a, sched.overviewSearch); });
+        if (metaEl) {
+          metaEl.innerHTML = renderSchedSearchMetaHtml('overview', sched.overviewSearch, filteredAccs.length, allAccs.length);
+        }
+        resultsEl.innerHTML = renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs);
+      }
+    }
+
+    function renderPeriodPoolTrendStripHtml(dailyTrend) {
+      var days = Array.isArray(dailyTrend) ? dailyTrend : [];
+      if (days.length === 0) return '';
+
+      var barsHtml = days.map(function (d) {
+        var scoreVal = d.avg_daily_score != null && isFinite(Number(d.avg_daily_score)) ? Number(d.avg_daily_score) : null;
+        var barH = scoreVal != null ? Math.max(5, Math.round((Math.max(0, Math.min(100, scoreVal)) / 100) * 42)) : 3;
+        var barCol = scoreVal != null ? getScoreColor(scoreVal) : 'var(--s2p-border)';
+        var shortDate = d.date ? String(d.date).slice(5) : '—';
+        var exemptCnt = Number(d.exempt_error_count) || 0;
+        var tipLines = [
+          '日期: ' + (d.date || '—') + (d.is_partial_day ? ' (进行中)' : ''),
+          '均分: ' + (scoreVal != null ? scoreVal.toFixed(1) : '—'),
+          '请求数: ' + (d.total_requests || 0),
+          '扣分错率: ' + formatRate(d.error_rate_pct, false),
+          '已豁免错: ' + exemptCnt,
+          'TTFT P95: ' + formatLatency(d.ttft_p95_ms),
+          '活跃账号: ' + (d.active_accounts || 0)
+        ];
+        var scoreLabel = scoreVal != null ? String(Math.round(scoreVal)) : '—';
+        return '<button type="button" class="s2p-aq-trend-day' + (d.is_partial_day ? ' s2p-aq-trend-day-partial' : '') + '" data-s2p-jump-date="' + escapeHtml(d.date || '') + '" title="' + escapeHtml(tipLines.join(' | ')) + '">' +
+          '<span class="s2p-aq-trend-score" style="color:' + barCol + '">' + escapeHtml(scoreLabel) + '</span>' +
+          '<span class="s2p-aq-trend-bar-track"><span class="s2p-aq-trend-bar-fill" style="height:' + barH + 'px;background:' + barCol + '"></span></span>' +
+          '<span class="s2p-aq-trend-date">' + escapeHtml(shortDate) + '</span>' +
+          '<span class="s2p-aq-trend-reqs">' + escapeHtml(formatCompactCount(d.total_requests || 0)) + '</span>' +
+        '</button>';
+      }).join('');
+
+      return '<div class="s2p-aq-trend-strip-box" data-s2p-pool-trend="1">' +
+        '<div class="s2p-aq-trend-strip-head">' +
+          '<span class="s2p-aq-trend-strip-title">按自然天聚合走势（共 ' + escapeHtml(days.length) + ' 天）</span>' +
+          '<span class="s2p-aq-trend-strip-hint">点击任意日期柱跳转至单日详情</span>' +
+        '</div>' +
+        '<div class="s2p-aq-trend-bars">' + barsHtml + '</div>' +
+      '</div>';
+    }
+
+    function formatTrendBadgeHtml(stab) {
+      if (!stab) return '';
+      var dir = stab.trend_direction || 'stable';
+      var delta = stab.trend_delta != null && isFinite(Number(stab.trend_delta)) ? Number(stab.trend_delta) : null;
+      var deltaStr = delta != null ? ((delta > 0 ? '+' : '') + delta.toFixed(1) + '分') : '';
+      if (dir === 'improving') {
+        return '<span class="s2p-aq-trend-badge s2p-aq-trend-up" title="' + escapeHtml('后半周期较前半周期改善 ' + deltaStr) + '">↑</span>';
+      }
+      if (dir === 'declining') {
+        return '<span class="s2p-aq-trend-badge s2p-aq-trend-down" title="' + escapeHtml('后半周期较前半周期下滑 ' + deltaStr) + '">↓</span>';
+      }
+      return '<span class="s2p-aq-trend-badge s2p-aq-trend-flat" title="' + escapeHtml('周期走势平稳' + (deltaStr ? ' (' + deltaStr + ')' : '')) + '">→</span>';
+    }
+
+    function renderAccountDailySeriesSubrowHtml(a, cacheTh) {
+      var series = Array.isArray(a.daily_series) ? a.daily_series : [];
+      var stab = a.cross_day_stability || {};
+      var metaBits = [];
+      if (stab.stability_score != null && isFinite(Number(stab.stability_score))) {
+        metaBits.push('稳定分 ' + Number(stab.stability_score).toFixed(1));
+      }
+      if (stab.score_mean != null && isFinite(Number(stab.score_mean))) {
+        metaBits.push('均分 ' + Number(stab.score_mean).toFixed(1) + (stab.score_stddev != null ? (' ± ' + Number(stab.score_stddev).toFixed(1)) : ''));
+      }
+      if (stab.best_day) {
+        metaBits.push('最佳 ' + stab.best_day.slice(5) + (stab.best_day_score != null ? (' (' + Number(stab.best_day_score).toFixed(0) + ')') : ''));
+      }
+      if (stab.worst_day) {
+        metaBits.push('最差 ' + stab.worst_day.slice(5) + (stab.worst_day_score != null ? (' (' + Number(stab.worst_day_score).toFixed(0) + ')') : ''));
+      }
+
+      var rowsHtml = series.length === 0
+        ? '<tr><td colspan="9" style="text-align:center;color:var(--s2p-text-muted);padding:10px">暂无逐日明细数据</td></tr>'
+        : series.map(function (pt) {
+            var dScore = pt.daily_score != null && isFinite(Number(pt.daily_score)) ? Number(pt.daily_score) : null;
+            var dCol = getScoreColor(dScore);
+            var dTier = getRechargeTierMeta(pt.tier);
+            var exCnt = Number(pt.exempt_error_count) || 0;
+            var cRate = pt.cache_hit_rate_pct != null && isFinite(Number(pt.cache_hit_rate_pct)) ? Number(pt.cache_hit_rate_pct) : null;
+            var dTps = pt.tps_avg != null && isFinite(Number(pt.tps_avg)) ? Number(pt.tps_avg) : null;
+            var dTpsTh = getTPSThresholds();
+            var dTpsCls = dTps != null ? getTPSVisualTier(dTps, dTpsTh.min_samples, dTpsTh).valCls : 's2p-aq-val-muted';
+            var err429Str = (pt.error_429_count || 0) > 0 ? (' · 429:' + pt.error_429_count) : '';
+            var errCell = formatRate(pt.error_rate_pct, false) + err429Str;
+            var gradeTag = pt.daily_grade ? (' <span class="s2p-aq-day-grade">' + escapeHtml(pt.daily_grade) + '</span>') : '';
+            var cCls = cRate != null ? getCacheRateColorClassRaw(cRate, cacheTh.min_input_tokens, cacheTh) : 's2p-aq-val-muted';
+            return '<tr>' +
+              '<td><button type="button" class="s2p-aq-day-jump-btn" data-s2p-jump-date="' + escapeHtml(pt.date || '') + '" title="点击跳转至 ' + escapeHtml(pt.date || '') + ' 单日评估">' + escapeHtml(pt.date || '—') + ' →</button></td>' +
+              '<td><strong style="color:' + dCol + '">' + escapeHtml(dScore != null ? dScore.toFixed(1) : '—') + '</strong>' + gradeTag + '</td>' +
+              '<td class="s2p-aq-num">' + escapeHtml(String(pt.total_requests || 0)) + '</td>' +
+              '<td class="s2p-aq-num">' + escapeHtml(errCell) + '</td>' +
+              '<td class="s2p-aq-num">' + (exCnt > 0 ? '<span class="s2p-aq-exempt-inline">' + escapeHtml(exCnt) + '</span>' : '<span class="s2p-aq-val-muted">0</span>') + '</td>' +
+              '<td class="s2p-aq-num">' + escapeHtml(formatLatency(pt.ttft_p95_ms)) + '</td>' +
+              '<td class="s2p-aq-num ' + dTpsCls + '">' + escapeHtml(dTps != null ? dTps.toFixed(1) : '—') + '</td>' +
+              '<td class="s2p-aq-num ' + cCls + '">' + escapeHtml(cRate != null ? (cRate.toFixed(1) + '%') : '—') + '</td>' +
+              '<td><span class="s2p-aq-tier-badge ' + dTier.cls + '">' + escapeHtml(dTier.short) + '</span></td>' +
+            '</tr>';
+          }).join('');
+
+      return '<tr class="s2p-aq-period-subrow" data-s2p-period-subrow="' + escapeHtml(a.account_id) + '">' +
+        '<td colspan="6">' +
+          '<div class="s2p-aq-subrow-box">' +
+            '<div class="s2p-aq-subrow-head">' +
+              '<span class="s2p-aq-subrow-title">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + ' · 逐日明细走势</span>' +
+              (metaBits.length ? '<span class="s2p-aq-subrow-meta">' + escapeHtml(metaBits.join(' · ')) + '</span>' : '') +
+            '</div>' +
+            '<table class="s2p-aq-mini-table s2p-aq-series-table">' +
+              '<thead><tr><th>日期</th><th>日分 / 等级</th><th class="s2p-aq-num">请求</th><th class="s2p-aq-num">扣分错率 / 429</th><th class="s2p-aq-num">已豁免错</th><th class="s2p-aq-num">TTFT P95</th><th class="s2p-aq-num">TPS</th><th class="s2p-aq-num">缓存率</th><th>当日建议</th></tr></thead>' +
+              '<tbody>' + rowsHtml + '</tbody>' +
+            '</table>' +
+          '</div>' +
+        '</td>' +
+      '</tr>';
+    }
+
+    function renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered) {
+      var hasNameFilter = String(sched.dailySearch || '').trim().length > 0;
+      var opsEnabled = !rep.data_completeness || rep.data_completeness.ops_monitoring_enabled !== false;
+      var computed = hasNameFilter ? computeFilteredEvalStats(nameFiltered, isPeriod, opsEnabled) : null;
+      var ps = rep.pool_summary || {};
+      var tc = hasNameFilter ? computed.tier_counts : (ps.tier_counts || {});
+
+      var avgScore = hasNameFilter ? computed.avg_score : (isPeriod ? ps.avg_period_score : ps.avg_daily_score);
+      var totalReqs = hasNameFilter ? computed.total_requests : (ps.total_requests || 0);
+      var totalErrors = hasNameFilter ? computed.total_errors : (ps.total_errors || 0);
+      var totalExempt = hasNameFilter
+        ? computed.total_exempt_errors
+        : (Number(ps.total_exempt_errors != null ? ps.total_exempt_errors : ps.exempt_error_count) || 0);
+      var activeUsage = hasNameFilter ? computed.active_accounts_with_usage : (ps.active_accounts_with_usage || 0);
+      var totalAccs = hasNameFilter ? computed.total_accounts : (ps.total_accounts || allAccounts.length);
+      var successRate = !opsEnabled ? null : (hasNameFilter ? computed.overall_success_rate_pct : ps.overall_success_rate_pct);
+      var errRate = !opsEnabled
+        ? null
+        : (hasNameFilter
+            ? computed.overall_error_rate_pct
+            : (ps.overall_error_rate_pct != null ? ps.overall_error_rate_pct : (totalReqs > 0 ? (totalErrors * 100 / totalReqs) : null)));
+
+      var dailyCacheTh = getCacheThresholds();
+      var poolCacheTot = hasNameFilter ? computed.total_cache_input_tokens : (Number(ps.total_cache_input_tokens) || 0);
+      var poolCacheRead = hasNameFilter ? computed.total_cache_read_tokens : (Number(ps.total_cache_read_tokens) || 0);
+      var poolCacheRate = hasNameFilter ? computed.overall_cache_hit_rate_pct : ps.overall_cache_hit_rate_pct;
+      var hasPoolCache = poolCacheTot > 0 && poolCacheRate != null && isFinite(Number(poolCacheRate));
+      var poolCacheCls = getCacheRateColorClassRaw(poolCacheRate, poolCacheTot, dailyCacheTh);
+      var poolCacheVal = hasPoolCache ? (Number(poolCacheRate).toFixed(1) + '%') : '—';
+      var poolCacheSub = hasPoolCache
+        ? ('读 ' + formatCompactTokens(poolCacheRead) + ' / 总 ' + formatCompactTokens(poolCacheTot))
+        : (isPeriod ? '周期内无缓存数据' : '当日无缓存数据');
+
+      var scoreLabel = isPeriod ? (hasNameFilter ? '筛选周期均分' : '周期均分') : (hasNameFilter ? '筛选日均分' : '日均综合分');
+      var scoreSub = isPeriod
+        ? ((rep.start_date && rep.end_date) ? (rep.start_date.slice(5) + ' ~ ' + rep.end_date.slice(5) + ' (' + (rep.days_count || (rep.daily_trend ? rep.daily_trend.length : 0)) + '天)') : '多日聚合评估')
+        : (rep.is_finalized ? '已固化快照' : (rep.is_partial_day ? '当日实时进行中' : '最新评估'));
+
+      var errSubText = !opsEnabled
+        ? 'Ops 监控未开（错误率暂缺）'
+        : ('扣分错 ' + totalErrors + ' (' + formatRate(errRate, false) + ')' +
+            (totalExempt > 0 ? (' · 已豁免 ' + totalExempt) : ''));
+
+      var kpiHtml =
+        '<div class="s2p-aq-kpi-strip" data-s2p-eval-kpis="1">' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">' + escapeHtml(scoreLabel) + '</span><span class="s2p-aq-kpi-mini-v">' +
+            escapeHtml(avgScore != null ? Number(avgScore).toFixed(1) : '—') + '</span><span class="s2p-aq-kpi-mini-sub">' +
+            escapeHtml(scoreSub) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">可用率 / 扣分错率</span><span class="s2p-aq-kpi-mini-v">' +
+            escapeHtml(formatRate(successRate, true)) + '</span><span class="s2p-aq-kpi-mini-sub" title="' + escapeHtml(totalExempt > 0 ? ('已自动豁免 ' + totalExempt + ' 条非上游错误，不计入扣分错率') : '') + '">' + escapeHtml(errSubText) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">' + (isPeriod ? '周期总请求' : '当日总请求') + '</span><span class="s2p-aq-kpi-mini-v">' +
+            escapeHtml(String(totalReqs)) + '</span><span class="s2p-aq-kpi-mini-sub">有流量账号 ' + activeUsage + '/' + totalAccs + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">' + (hasNameFilter ? '筛选缓存命中率' : '全池缓存命中率') + '</span><span class="s2p-aq-kpi-mini-v ' + poolCacheCls + '">' +
+            escapeHtml(poolCacheVal) + '</span><span class="s2p-aq-kpi-mini-sub">' + escapeHtml(poolCacheSub) + '</span></div>' +
+        '</div>';
+
+      // 6 clickable tier filter pills (linked to name-filtered set!)
+      var tierOrder = [
+        { k: 'all', l: '全部', cnt: nameFiltered.length, cls: 's2p-aq-tier-insuff' },
+        { k: 'strong_topup', l: '强烈推荐加仓', cnt: tc.strong_topup || 0, cls: 's2p-aq-tier-strong' },
+        { k: 'maintain', l: '正常维持', cnt: tc.maintain || 0, cls: 's2p-aq-tier-maintain' },
+        { k: 'reduce_observe', l: '降额观察', cnt: tc.reduce_observe || 0, cls: 's2p-aq-tier-observe' },
+        { k: 'stop_topup', l: '建议停充', cnt: tc.stop_topup || 0, cls: 's2p-aq-tier-stop' },
+        { k: 'insufficient_data', l: '样本不足', cnt: tc.insufficient_data || 0, cls: 's2p-aq-tier-insuff' }
+      ];
+      var pillsHtml = '<div class="s2p-aq-tier-filters" data-s2p-tier-filters="1">' +
+        tierOrder.map(function (t) {
+          var active = sched.dailyTierFilter === t.k ? ' s2p-aq-pill-active' : '';
+          return '<button type="button" class="s2p-aq-tier-badge s2p-aq-tier-pill ' + t.cls + active + '" data-s2p-daily-tier="' + t.k + '">' +
+            escapeHtml(t.l + ' ' + t.cnt) +
+          '</button>';
+        }).join('') +
+      '</div>';
+
+      // Strip: single-day shows 4-period pool stability strip; multi-day shows Pool Daily Trend Strip
+      var middleStripHtml = '';
+      if (isPeriod) {
+        middleStripHtml = renderPeriodPoolTrendStripHtml(rep.daily_trend);
+      } else {
+        var periods = Array.isArray(rep.period_summary) ? rep.period_summary : [];
+        if (periods.length > 0) {
+          middleStripHtml = '<div class="s2p-aq-period-strip">' + periods.map(function (p) {
+            var pScore = p.period_score != null ? Number(p.period_score).toFixed(0) + '分' : '—';
+            var pCol = getScoreColor(p.period_score);
+            return '<div class="s2p-aq-period-card">' +
+              '<div class="s2p-aq-period-card-top"><span>' + escapeHtml(p.label || p.period) + '</span><span style="color:' + pCol + '">' + escapeHtml(pScore) + '</span></div>' +
+              '<div class="s2p-aq-period-card-sub">请求 ' + (p.total_requests || 0) + ' · 错率 ' + escapeHtml(formatRate(p.error_rate_pct, false)) + '</div>' +
+            '</div>';
+          }).join('') + '</div>';
+        }
+      }
+
+      var filtered = nameFiltered.filter(function (a) {
+        if (sched.dailyTierFilter === 'all') return true;
+        return a.recharge_recommendation && a.recharge_recommendation.tier === sched.dailyTierFilter;
+      });
+
+      var rowsHtml = filtered.length === 0
+        ? '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">当前筛选条件下无账号记录</td></tr>'
+        : filtered.map(function (a) {
+            var rec = a.recharge_recommendation || {};
+            var tierMeta = getRechargeTierMeta(rec.tier);
+            var tot = a.totals || {};
+            var attr = a.anomaly_attribution || {};
+            var rankText = a.rank_overall != null
+              ? ('#' + a.rank_overall + (a.rank_in_platform != null ? (' · 同平台 #' + a.rank_in_platform) : ''))
+              : '未排名';
+            var scoreVal = isPeriod ? a.period_score : a.daily_score;
+            var scoreText = scoreVal != null ? Number(scoreVal).toFixed(1) : '—';
+            var scoreCol = getScoreColor(scoreVal);
+
+            var reasonsTip = Array.isArray(rec.reasons) && rec.reasons.length > 0
+              ? rec.reasons.join('；')
+              : (attr.summary || '');
+
+            var dTot = Number(tot.cache_total_input_tokens) || 0;
+            var dRead = Number(tot.cache_read_tokens) || 0;
+            var dCreate = Number(tot.cache_creation_tokens) || 0;
+            var dUncached = Number(tot.input_tokens) || Math.max(0, dTot - dRead - dCreate);
+            var hasDElig = tot.cache_eligible_hit_rate_pct != null && isFinite(Number(tot.cache_eligible_hit_rate_pct));
+            var hasDTotRate = dTot > 0 && tot.cache_hit_rate_pct != null && isFinite(Number(tot.cache_hit_rate_pct));
+            var dDisplayRate = hasDElig ? Number(tot.cache_eligible_hit_rate_pct) : (hasDTotRate ? Number(tot.cache_hit_rate_pct) : null);
+            var dColorVol = hasDElig && (Number(tot.cache_eligible_input_tokens) || 0) > 0 ? Number(tot.cache_eligible_input_tokens) : dTot;
+            var dCacheInline = '';
+            if (dDisplayRate !== null && dTot > 0) {
+              var dCacheCls = getCacheRateColorClassRaw(dDisplayRate, dColorVol, dailyCacheTh);
+              var dTipParts = [];
+              if (hasDElig) dTipParts.push('可缓存口径 (评分基准) ' + Number(tot.cache_eligible_hit_rate_pct).toFixed(1) + '%');
+              if (hasDTotRate) dTipParts.push('全量口径 ' + Number(tot.cache_hit_rate_pct).toFixed(1) + '%');
+              dTipParts.push('读 ' + formatCompactTokens(dRead) + ' / 写 ' + formatCompactTokens(dCreate) + ' / 未命中 ' + formatCompactTokens(dUncached) + ' (总 ' + formatCompactTokens(dTot) + ')');
+              dCacheInline = ' · <span class="' + dCacheCls + '" style="font-weight:600" title="' + escapeHtml(dTipParts.join(' · ')) + '">缓存 ' + escapeHtml(dDisplayRate.toFixed(1) + '%') + '</span>';
+            }
+
+            var dTpsInline = '';
+            var dTpsN = Number(tot.tps_sample_count) || 0;
+            var dTpsVal = tot.tps_effective != null ? tot.tps_effective : tot.tps_avg;
+            var dTpsPen = Number(tot.tps_penalty) || 0;
+            if (dTpsN > 0 && dTpsVal != null && isFinite(Number(dTpsVal))) {
+              var dTpsThRow = getTPSThresholds();
+              var dTpsTierRow = getTPSVisualTier(dTpsVal, dTpsN, dTpsThRow);
+              var dTpsTip = '输出速度 ' + formatTPS(dTpsVal) + ' · P50 ' + formatTPS(tot.tps_p50, false) + ' · 均值 ' + formatTPS(tot.tps_avg, false) + ' · ' + dTpsN + '样本' +
+                (dTpsPen > 0 ? (' · 低速扣分 -' + dTpsPen.toFixed(1) + ' 分（<25 阻断加仓，<18 触发降额观察）') : '');
+              var dTpsPenTag = dTpsPen > 0
+                ? '<span class="s2p-aq-tps-pen-tag" title="' + escapeHtml(dTpsTip) + '">-' + escapeHtml(dTpsPen.toFixed(1)) + '分</span>'
+                : '';
+              dTpsInline = ' · <span class="' + dTpsTierRow.valCls + '" style="font-weight:600" title="' + escapeHtml(dTpsTip) + '">TPS ' + escapeHtml(Number(dTpsVal).toFixed(1)) + '</span>' + dTpsPenTag;
+            }
+
+            var dModelRatioInline = '';
+            if (tot.model_ttft_ratio != null && isFinite(Number(tot.model_ttft_ratio)) && Number(tot.model_ttft_ratio) > 0) {
+              var mRatioVal = Number(tot.model_ttft_ratio);
+              var mRatioCls = mRatioVal > 1.35 ? 's2p-aq-model-ratio-slow' : 's2p-aq-model-ratio-ok';
+              var mRatioTip = '同模型 TTFT 相对比值 ' + mRatioVal.toFixed(2) + 'x（≤1.35x 满足强加仓标准，自动消除思考模型绝对耗时偏置）';
+              dModelRatioInline = ' <span class="s2p-aq-model-ratio-tag ' + mRatioCls + '" title="' + escapeHtml(mRatioTip) + '">' + escapeHtml(mRatioVal.toFixed(2) + 'x') + '</span>';
+            }
+            var dTtftPen = Number(tot.ttft_penalty) || 0;
+            if (dTtftPen > 0) {
+              var dTtftPenTip = '首字 TTFT 均值 ' + formatLatency(tot.ttft_avg_ms) + ' 超过 10s 红线，已强制扣分 -' + dTtftPen.toFixed(1) + ' 分并阻断强烈加仓';
+              dModelRatioInline += ' <span class="s2p-aq-tps-pen-tag" title="' + escapeHtml(dTtftPenTip) + '">TTFT -' + escapeHtml(dTtftPen.toFixed(1)) + '分</span>';
+            }
+
+            var exemptCnt = Number(tot.exempt_error_count) || 0;
+            var exemptInlineHtml = exemptCnt > 0
+              ? ' <span class="s2p-aq-exempt-inline" title="' + escapeHtml('已豁免 ' + exemptCnt + ' 条非上游错误，不计入扣分错率') + '">已豁免 ' + escapeHtml(exemptCnt) + '</span>'
+              : '';
+
+            var metricsHtml = '';
+            var col4Html = '';
+            var expandBtnHtml = '';
+            var subrowHtml = '';
+
+            if (isPeriod) {
+              var errParts = ['扣分错 ' + formatRate(tot.error_rate_pct, false)];
+              if (tot.rate_429_pct != null && Number(tot.rate_429_pct) > 0) {
+                errParts.push('429 ' + formatRate(tot.rate_429_pct, false));
+              }
+              if (tot.hard_error_rate_pct != null && Number(tot.hard_error_rate_pct) > 0) {
+                errParts.push('硬错 ' + formatRate(tot.hard_error_rate_pct, false));
+              }
+              metricsHtml =
+                '<div class="s2p-aq-metrics-line">' + escapeHtml(errParts.join(' · ')) + exemptInlineHtml + '</div>' +
+                '<div style="color:var(--s2p-text-muted);font-size:10.5px">TTFT ' + escapeHtml(formatLatency(tot.ttft_p95_ms)) + dModelRatioInline + ' · ' + (tot.total_requests || 0) + '次' + dTpsInline + dCacheInline + '</div>';
+
+              var stab = a.cross_day_stability || {};
+              var totDays = stab.total_days || (Array.isArray(a.daily_series) ? a.daily_series.length : 0);
+              var actDays = stab.active_days || 0;
+              var ratioRaw = stab.healthy_day_ratio != null && isFinite(Number(stab.healthy_day_ratio)) ? Number(stab.healthy_day_ratio) : 0;
+              var passPct = ratioRaw <= 1 ? Math.round(ratioRaw * 100) : Math.round(ratioRaw);
+              var seriesArr = Array.isArray(a.daily_series) ? a.daily_series : [];
+              var sparkBars = seriesArr.map(function (pt) {
+                var sc = pt.daily_score != null && isFinite(Number(pt.daily_score)) ? Number(pt.daily_score) : null;
+                var h = sc != null ? Math.max(4, Math.round((Math.max(0, Math.min(100, sc)) / 100) * 18)) : 3;
+                var col = sc != null ? getScoreColor(sc) : 'var(--s2p-border)';
+                var tip = (pt.date || '') + ': ' + (sc != null ? sc.toFixed(0) + '分' : '无样本') +
+                  ' (请求 ' + (pt.total_requests || 0) + ', 扣分错率 ' + formatRate(pt.error_rate_pct, false) +
+                  ((pt.exempt_error_count || 0) > 0 ? (', 已豁免 ' + pt.exempt_error_count) : '') + ')';
+                return '<span class="s2p-aq-spark-bar" style="height:' + h + 'px;background:' + col + '" title="' + escapeHtml(tip) + '"></span>';
+              }).join('');
+
+              col4Html =
+                '<div class="s2p-aq-stab-cell">' +
+                  '<div class="s2p-aq-stab-top">' +
+                    '<span>活跃' + escapeHtml(actDays + '/' + totDays) + '天 · 达标' + escapeHtml(passPct) + '%</span>' +
+                    formatTrendBadgeHtml(stab) +
+                  '</div>' +
+                  '<div class="s2p-aq-spark-bars">' + (sparkBars || '—') + '</div>' +
+                '</div>';
+
+              var isExpanded = !!sched.periodExpandedIds[String(a.account_id)];
+              expandBtnHtml = '<button type="button" class="s2p-aq-expand-btn' + (isExpanded ? ' s2p-aq-expanded' : '') + '" data-s2p-period-expand="' + escapeHtml(a.account_id) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '" title="' + (isExpanded ? '收起逐日明细' : '展开逐日明细走势') + '">' + (isExpanded ? '▾' : '▸') + '</button>';
+              if (isExpanded) {
+                subrowHtml = renderAccountDailySeriesSubrowHtml(a, dailyCacheTh);
+              }
+            } else {
+              metricsHtml =
+                '<div>TTFT ' + escapeHtml(formatLatency(tot.ttft_p95_ms)) + dModelRatioInline + ' · 测速 ' + escapeHtml(formatLatency(tot.latency_ms_p95 != null ? tot.latency_ms_p95 : tot.latency_ms_avg)) + '</div>' +
+                '<div style="color:var(--s2p-text-muted);font-size:10.5px">扣分错 ' + escapeHtml(formatRate(tot.error_rate_pct, false)) + ' · 可用 ' + escapeHtml(formatRate(tot.availability_pct, false)) + ' (' + (tot.total_requests || 0) + '次)' + dTpsInline + dCacheInline + exemptInlineHtml + '</div>';
+
+              var accPeriods = Array.isArray(a.periods) ? a.periods : [];
+              var miniBars = accPeriods.map(function (p) {
+                var h = p.period_score != null ? Math.max(4, Math.round((Number(p.period_score) / 100) * 18)) : 3;
+                var col = p.period_score != null ? getScoreColor(p.period_score) : 'var(--s2p-border)';
+                var tip = (p.label || p.period) + ': ' + (p.period_score != null ? Number(p.period_score).toFixed(0) + '分' : '无样本') +
+                  ' (请求 ' + (p.total_requests || 0) + ', 错率 ' + formatRate(p.error_rate_pct, false) + ')';
+                return '<span class="s2p-aq-period-bar" style="height:' + h + 'px;background:' + col + '" title="' + escapeHtml(tip) + '"></span>';
+              }).join('');
+              col4Html = '<div class="s2p-aq-period-bars" title="4 时段稳定性：凌晨/上午/下午高峰/晚间高峰">' + (miniBars || '—') + '</div>';
+            }
+
+            return '<tr>' +
+              '<td>' +
+                '<div class="s2p-aq-acc-cell-row">' +
+                  expandBtnHtml +
+                  '<div class="s2p-aq-acc-cell-info">' +
+                    '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '" title="' + escapeHtml(a.name || ('#' + a.account_id)) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>' +
+                    '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + '</div>' +
+                  '</div>' +
+                '</div>' +
+              '</td>' +
+              '<td>' +
+                '<div style="font-weight:700;font-size:13px;color:' + scoreCol + '">' + escapeHtml(scoreText) + '</div>' +
+                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(rankText) + '</div>' +
+              '</td>' +
+              '<td>' + metricsHtml + '</td>' +
+              '<td>' + col4Html + '</td>' +
+              '<td><div class="s2p-aq-attr-text" title="' + escapeHtml(attr.summary || '') + '">' + escapeHtml(attr.summary || '运行稳定') + '</div></td>' +
+              '<td>' +
+                '<span class="s2p-aq-tier-badge ' + tierMeta.cls + '" title="' + escapeHtml(reasonsTip) + '">' + escapeHtml(rec.label || tierMeta.label) + '</span>' +
+              '</td>' +
+            '</tr>' + subrowHtml;
+          }).join('');
+
+      var thCol2 = isPeriod ? '综合分 / 排名' : '日分 / 排名';
+      var thCol3 = isPeriod ? '核心指标（扣分错率 · 429/硬错 · TTFT · 缓存）' : '核心指标';
+      var thCol4 = isPeriod ? '跨天稳定度 / 逐日走势' : '4时段';
+      var thCol6 = isPeriod ? '长期充值建议' : '充值决策建议';
+
+      return kpiHtml + pillsHtml + middleStripHtml +
+        '<div class="s2p-aq-eval-table-wrap">' +
+          '<table class="s2p-aq-eval-table">' +
+            '<thead><tr><th>账号 / 平台</th><th>' + thCol2 + '</th><th>' + thCol3 + '</th><th>' + thCol4 + '</th><th>主要异常归因</th><th>' + thCol6 + '</th></tr></thead>' +
+            '<tbody>' + rowsHtml + '</tbody>' +
+          '</table>' +
+        '</div>';
+    }
+
+    function renderSchedDailyTabHtml() {
+      var isPeriod = sched.periodPreset !== 'single';
+      var rep = isPeriod ? sched.periodData : sched.dailyData;
+      var isLoading = isPeriod ? sched.periodLoading : sched.dailyLoading;
+      var errMsg = isPeriod ? sched.periodError : sched.dailyError;
+      var curDate = sched.dailyDate || (!isPeriod && rep && rep.date) || '';
+
+      var exemptPolicyOn = !(state.config && state.config.scoring && state.config.scoring.reliability && state.config.scoring.reliability.exempt_non_upstream === false);
+      var exemptScopeNote = exemptPolicyOn ? '已自动豁免非上游错误' : '当前已关闭非上游错误豁免';
+      var scopeBannerHtml =
+        '<div class="s2p-aq-daily-scope-banner">' +
+          '<span class="s2p-aq-daily-scope-ico">🛡</span>' +
+          '<span>' + (isPeriod
+            ? '周期评估口径：独立全维风控基准 · 逐日聚合与跨天稳定度（不受实时调度维度开关影响，' + exemptScopeNote + '）'
+            : '日评口径：独立全维风控基准（不受实时调度维度开关影响，' + exemptScopeNote + '）') + '</span>' +
+        '</div>';
+
+      var presetBtnsHtml = PERIOD_PRESETS.map(function (p) {
+        var active = sched.periodPreset === p.key ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-seg-btn' + active + '" data-s2p-period-preset="' + p.key + '">' + escapeHtml(p.label) + '</button>';
+      }).join('');
+
+      var presetBarHtml =
+        '<div class="s2p-aq-period-preset-bar">' +
+          '<div class="s2p-aq-seg" role="group" aria-label="评估周期">' + presetBtnsHtml + '</div>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-daily-refresh="1"' + (isLoading ? ' disabled' : '') + '>' +
+            '<span class="' + (isLoading ? 's2p-aq-spin' : '') + '">↻</span><span>重新计算</span>' +
+          '</button>' +
+        '</div>';
+
+      var tzTagHtml = rep && rep.timezone
+        ? '<span class="s2p-aq-drawer-meta-tag" title="统计时区">' + escapeHtml(rep.timezone) + '</span>'
+        : '';
+
+      var dateControlHtml = '';
+      if (!isPeriod) {
+        var dateChipsHtml = (sched.dailyDates || []).slice(0, 5).map(function (d) {
+          var active = d.date === curDate ? ' s2p-aq-active' : '';
+          return '<button type="button" class="s2p-aq-preset-chip' + active + '" data-s2p-daily-date-chip="' + escapeHtml(d.date) + '">' +
+            escapeHtml(d.date.slice(5)) + (d.is_finalized ? '' : '·实时') +
+          '</button>';
+        }).join('');
+        dateControlHtml =
+          '<div class="s2p-aq-date-bar">' +
+            '<div class="s2p-aq-date-left">' +
+              '<input type="date" class="s2p-aq-date-input" data-s2p-daily-date-input="1" value="' + escapeHtml(curDate) + '" />' +
+              dateChipsHtml +
+              tzTagHtml +
+            '</div>' +
+          '</div>';
+      } else if (sched.periodPreset === 'custom') {
+        dateControlHtml =
+          '<div class="s2p-aq-date-bar">' +
+            '<div class="s2p-aq-date-left">' +
+              '<input type="date" class="s2p-aq-date-input" data-s2p-period-start-input="1" value="' + escapeHtml(sched.periodStartDate || '') + '" />' +
+              '<span class="s2p-aq-date-sep">至</span>' +
+              '<input type="date" class="s2p-aq-date-input" data-s2p-period-end-input="1" value="' + escapeHtml(sched.periodEndDate || '') + '" />' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-period-custom-query="1"' + (isLoading ? ' disabled' : '') + '>查询</button>' +
+              tzTagHtml +
+            '</div>' +
+          '</div>';
+      } else if (rep && rep.start_date && rep.end_date) {
+        var dCnt = rep.days_count || (Array.isArray(rep.daily_trend) ? rep.daily_trend.length : 0);
+        dateControlHtml =
+          '<div class="s2p-aq-date-bar">' +
+            '<div class="s2p-aq-date-left">' +
+              '<span class="s2p-aq-period-range-pill">' + escapeHtml(rep.start_date + ' ~ ' + rep.end_date + (dCnt ? (' · 共 ' + dCnt + ' 天') : '')) + '</span>' +
+              tzTagHtml +
+            '</div>' +
+          '</div>';
+      }
+
+      var topControlsHtml = scopeBannerHtml + presetBarHtml + dateControlHtml;
+
+      if (isLoading && !rep) {
+        return topControlsHtml + '<div class="s2p-aq-empty-box">' + (isPeriod
+          ? '正在聚合周期内逐日指标、跨天稳定度与长期充值建议...'
+          : '正在聚合当日 24 小时分桶、4 时段稳定性与充值决策...') + '</div>';
+      }
+      if (errMsg && !rep) {
+        return topControlsHtml + '<div class="s2p-aq-empty-box">' + escapeHtml(errMsg) + '</div>';
+      }
+      if (!rep) {
+        return topControlsHtml + '<div class="s2p-aq-empty-box">暂无周期评估数据</div>';
+      }
+
+      var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
+      var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
+      var errInlineHtml = errMsg ? '<div class="s2p-aq-form-err">' + escapeHtml(errMsg) + '</div>' : '';
+
+      return topControlsHtml +
+        errInlineHtml +
+        renderSchedSearchBarHtml('daily', sched.dailySearch, nameFiltered.length, allAccounts.length) +
+        '<div class="s2p-aq-sched-results" data-s2p-sched-results="daily">' +
+          renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered) +
+        '</div>';
+    }
+
+    function renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs) {
+      var ovCfg = (ov.config_snapshot && typeof ov.config_snapshot === 'object')
+        ? ov.config_snapshot
+        : (state.config && state.config.scoring ? state.config.scoring : DEFAULT_SCORING_CONFIG);
+      var hasNameFilter = String(sched.overviewSearch || '').trim().length > 0;
+      var computed = hasNameFilter ? computeFilteredOverviewSummary(filteredAccs, ovCfg) : null;
+      var sum = hasNameFilter ? computed : (ov.summary || {});
+
+      var missingSignalCount = 0;
+      if (hasNameFilter) {
+        missingSignalCount = computed.missing_active_signal_count;
+      } else if (ov.missing_active_signal_count != null) {
+        missingSignalCount = Number(ov.missing_active_signal_count) || 0;
+      } else if (sum.missing_active_signal_count != null) {
+        missingSignalCount = Number(sum.missing_active_signal_count) || 0;
+      } else {
+        for (var mc = 0; mc < filteredAccs.length; mc++) {
+          if (isOverviewAccountMissingSignal(filteredAccs[mc])) {
+            missingSignalCount++;
+          }
+        }
+      }
+      var totalPoolCount = hasNameFilter
+        ? filteredAccs.length
+        : ((sum.total_accounts != null && sum.total_accounts > 0) ? sum.total_accounts : allAccs.length);
+      var missingWarnHtml = missingSignalCount > 0
+        ? '<div class="s2p-aq-missing-warn-banner">' +
+            '<span class="s2p-aq-missing-warn-ico">⚠</span>' +
+            '<span>' + (hasNameFilter ? '当前筛选命中 ' : '池内 ') + '<strong>' + escapeHtml(missingSignalCount) + ' / ' + escapeHtml(totalPoolCount) + '</strong> 个账号缺少激活维度有效数据，已自动跳过调权并保持原优先级。</span>' +
+          '</div>'
+        : '';
+
+      var avgScoreVal = (hasNameFilter && computed.scored_accounts === 0)
+        ? '—'
+        : Number(sum.avg_dynamic_score || 0).toFixed(1);
+
+      var kpiHtml =
+        '<div class="s2p-aq-kpi-strip" data-s2p-ov-kpis="1">' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">待调优账号</span><span class="s2p-aq-kpi-mini-v">' + (sum.pending_changes_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">' + (hasNameFilter ? '筛选均分 ' : '池均分 ') + escapeHtml(avgScoreVal) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">建议提权 (↑)</span><span class="s2p-aq-kpi-mini-v s2p-aq-val-healthy">' + (sum.promote_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">固定保护 ' + (sum.pinned_count || 0) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">建议降权 (↓)</span><span class="s2p-aq-kpi-mini-v s2p-aq-val-degraded">' + (sum.demote_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">反饥饿探测 ' + (sum.starvation_probe_count || 0) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">待复检账号</span><span class="s2p-aq-kpi-mini-v">' + (sum.probe_recommended_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">陈旧测速 ' + (sum.stale_latency_count || 0) + '</span></div>' +
+        '</div>';
+
+      var rowsHtml = filteredAccs.length === 0
+        ? '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">' + (hasNameFilter ? '当前筛选条件下无匹配账号' : '暂无活跃账号数据') + '</td></tr>'
+        : filteredAccs.map(function (a) {
+            var bd = a.score_breakdown || {};
+            var hyst = formatHysteresisStatus(a.hysteresis_status, a.cooldown_remaining_sec, a.dwell_progress);
+            var isMissingHold = a.hysteresis_status === 'insufficient_data';
+            var latSrc = formatLatencySource(a.latency_source);
+            var latVal = a.latency_ms_latest != null ? formatLatency(a.latency_ms_latest) : '—';
+            var latAge = a.latency_ms_age_sec != null ? formatRelativeAge(a.latency_ms_age_sec) : '';
+            var deltaLabel = (!isMissingHold && a.priority_delta !== 0)
+              ? (' (' + (a.priority_delta > 0 ? '+' : '') + a.priority_delta + ')')
+              : '';
+            var scoreCol = isMissingHold ? 'var(--s2p-text-muted)' : getScoreColor(a.dynamic_score);
+            var ovTierMeta = getV2TierMeta(a.assigned_tier || bd.assigned_tier);
+            var ovHsMeta = getV2HealthStateMeta(a.health_state || bd.health_state);
+
+            var dimRows = extractDimBreakdownRows(bd, ovCfg);
+            var subPillsHtml = dimRows.map(function (dr) {
+              if (!dr.enabled) {
+                return '<span class="s2p-aq-sub-pill s2p-aq-sub-pill-off" title="' + escapeHtml(dr.label + '：已关闭，未参与实时评分') + '">' + escapeHtml(dr.shortLabel) + ' 关</span>';
+              }
+              if (!dr.available) {
+                return '<span class="s2p-aq-sub-pill s2p-aq-sub-pill-nodata" title="' + escapeHtml(dr.label + '：已启用但当前无有效数据') + '">' + escapeHtml(dr.shortLabel) + ' —</span>';
+              }
+              var pillTitle = dr.label + '子分 ' + Math.round(dr.score || 0);
+              if (dr.key === 'cache_rate' && a.cache_hit_rate_pct != null && isFinite(Number(a.cache_hit_rate_pct)) && (Number(a.cache_total_input_tokens) || 0) > 0) {
+                pillTitle = '缓存命中率 ' + Number(a.cache_hit_rate_pct).toFixed(1) + '% · 子分 ' + Math.round(dr.score || 0) + ' (读 ' + formatCompactTokens(a.cache_read_tokens) + ' / 总 ' + formatCompactTokens(a.cache_total_input_tokens) + ')';
+              }
+              return '<span class="s2p-aq-sub-pill" title="' + escapeHtml(pillTitle) + '">' + escapeHtml(dr.shortLabel + ' ' + Math.round(dr.score || 0)) + '</span>';
+            }).join('');
+            if (a.tps_effective != null && isFinite(Number(a.tps_effective)) && (Number(a.tps_sample_count) || 0) > 0) {
+              var ovTpsPen = Number(a.tps_penalty) || Number(bd.tps_penalty) || 0;
+              var ovTpsCls = ovTpsPen > 0 ? ' s2p-aq-sub-pill-tps-warn' : '';
+              var ovTpsTip = '输出速度 ' + formatTPS(a.tps_effective) + ' (' + (a.tps_sample_count || 0) + ' 样本)' + (ovTpsPen > 0 ? (' · 低速扣分 -' + ovTpsPen.toFixed(1) + ' 分') : ' · 正常不扣分');
+              subPillsHtml += '<span class="s2p-aq-sub-pill' + ovTpsCls + '" title="' + escapeHtml(ovTpsTip) + '">TPS ' + escapeHtml(Number(a.tps_effective).toFixed(1)) + (ovTpsPen > 0 ? (' (-' + escapeHtml(ovTpsPen.toFixed(1)) + ')') : '') + '</span>';
+            }
+            var ovModelRatio = a.model_ttft_ratio != null ? a.model_ttft_ratio : bd.model_ttft_ratio;
+            if (ovModelRatio != null && isFinite(Number(ovModelRatio)) && Number(ovModelRatio) > 0) {
+              var ovRatioNum = Number(ovModelRatio);
+              var ovRatioCls = ovRatioNum > 1.35 ? ' s2p-aq-sub-pill-tps-warn' : '';
+              subPillsHtml += '<span class="s2p-aq-sub-pill' + ovRatioCls + '" title="' + escapeHtml('同模型 TTFT 相对比值 ' + ovRatioNum.toFixed(2) + 'x（1.0x = 同模型池中位数）') + '">相对TTFT ' + escapeHtml(ovRatioNum.toFixed(2) + 'x') + '</span>';
+            }
+            if (a.short_ttft_avg_ms != null && isFinite(Number(a.short_ttft_avg_ms)) && Number(a.short_ttft_avg_ms) > 0) {
+              var cbAvgThresh = (ovCfg && ovCfg.v2 && Number(ovCfg.v2.ttft_circuit_break_avg_ms) > 0) ? Number(ovCfg.v2.ttft_circuit_break_avg_ms) : 15000;
+              var tpWarnThresh = (ovCfg && ovCfg.ttft_penalty && Number(ovCfg.ttft_penalty.warn_ms) > 0) ? Number(ovCfg.ttft_penalty.warn_ms) : 10000;
+              var shortAvgCls = Number(a.short_ttft_avg_ms) > tpWarnThresh ? ' s2p-aq-sub-pill-tps-warn' : '';
+              subPillsHtml += '<span class="s2p-aq-sub-pill' + shortAvgCls + '" title="' + escapeHtml('近15分钟 TTFT 均值 ' + formatLatency(a.short_ttft_avg_ms) + '（扣分红线 ' + formatLatency(tpWarnThresh) + ' · 硬熔断 ' + formatLatency(cbAvgThresh) + '）') + '">15m均值 ' + escapeHtml(formatLatency(a.short_ttft_avg_ms)) + '</span>';
+            }
+            var ovTtftPen = Number(a.ttft_penalty) || Number(bd.ttft_penalty) || 0;
+            if (ovTtftPen > 0) {
+              var ovTtftAvgSrc = bd.ttft_penalty_avg_ms != null ? formatLatency(bd.ttft_penalty_avg_ms) : formatLatency(a.short_ttft_avg_ms);
+              subPillsHtml += '<span class="s2p-aq-sub-pill s2p-aq-sub-pill-tps-warn" title="' + escapeHtml('首字 TTFT 均值 ' + ovTtftAvgSrc + ' 超过强制扣分红线，已从综合分直接扣除 -' + ovTtftPen.toFixed(1) + ' 分（并禁止占 T1 主力）') + '">TTFT扣分 (-' + escapeHtml(ovTtftPen.toFixed(1)) + ')</span>';
+            }
+
+            var shortboardDims = [];
+            var hasUnverifiedOnline = false;
+            if (Array.isArray(a.reasons)) {
+              for (var ri = 0; ri < a.reasons.length; ri++) {
+                var rc = a.reasons[ri];
+                if (rc === 't1_unverified_online') hasUnverifiedOnline = true;
+                else if (rc === 't1_shortboard_reliability') shortboardDims.push('可靠性');
+                else if (rc === 't1_shortboard_cache_rate') shortboardDims.push('缓存');
+                else if (rc === 't1_shortboard_ttft') shortboardDims.push('首字');
+                else if (rc === 't1_shortboard_latency') shortboardDims.push('延迟');
+                else if (rc === 't1_shortboard_stability') shortboardDims.push('稳定性');
+              }
+            }
+            var shortboardChipHtml = (shortboardDims.length > 0
+              ? '<span class="s2p-aq-sub-pill s2p-aq-sub-pill-tps-warn" title="' + escapeHtml('四维短板门控：' + shortboardDims.join(' / ') + ' 未达 T1 高线或落后同组中位数，限制在 T2') + '">短板:' + escapeHtml(shortboardDims.join('/')) + '</span>'
+              : '') + (hasUnverifiedOnline
+              ? '<span class="s2p-aq-sub-pill" title="T1 实战门控：仅测速无真实流量，在已有实战主力分组中先放 T2 待验证">待实战验证</span>'
+              : '');
+            var ovTierRowHtml = ovTierMeta
+              ? '<div style="margin-top:3px;display:flex;flex-wrap:wrap;gap:4px;align-items:center">' +
+                  '<span class="s2p-aq-v2-tier-chip ' + ovTierMeta.cls + '" title="Engine v2 同组池分位离散档位">' + escapeHtml(ovTierMeta.label) + '</span>' +
+                  (Number(a.group_rank) > 0 && Number(a.group_pool_size) > 0 ? '<span style="font-size:10px;color:var(--s2p-text-muted)" title="在所属路由分组活跃池内的综合排名">组内 #' + escapeHtml(a.group_rank) + '/' + escapeHtml(a.group_pool_size) + '</span>' : '') +
+                  (a.group_leader_score != null ? '<span style="font-size:10px;color:var(--s2p-text-muted)" title="同组健康最高分参考">组顶 ' + escapeHtml(Number(a.group_leader_score).toFixed(1)) + '</span>' : '') +
+                  shortboardChipHtml +
+                '</div>'
+              : '';
+
+            var prioColHtml = (isMissingHold
+              ? ('<div><span class="s2p-aq-prio-same">P' + escapeHtml(a.current_priority) + '</span> <span style="font-size:10.5px;color:var(--s2p-text-muted)">(保持)</span></div>')
+              : ('<div>' + formatPriorityProjHtml(a.current_priority, a.projected_priority, a.priority_delta) +
+                  '<span style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(deltaLabel) + '</span></div>')) + ovTierRowHtml;
+
+            var scoreColHtml = isMissingHold
+              ? '<span style="font-size:12px;color:var(--s2p-text-muted)">—</span>'
+              : '<strong style="font-size:13px;color:' + scoreCol + '">' + escapeHtml(Number(a.dynamic_score || 0).toFixed(1)) + '</strong>';
+
+            var canaryBadgeHtml = '';
+            if (a.canary_state && a.canary_state !== 'none') {
+              var csStr = String(a.canary_state);
+              if (csStr.indexOf('confirming_cb') === 0) {
+                canaryBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-demote" title="高 TTFT 熔断防抖动连续确认中，期间已先降至 T4 避流">' + escapeHtml(csStr.replace('confirming_cb', '熔断确认')) + '</span>';
+              } else if (csStr.indexOf('exploring') === 0 || csStr.indexOf('explore_') === 0) {
+                var expLabel = csStr.indexOf('exploring') === 0
+                  ? csStr.replace('exploring', '冷启动探索')
+                  : (csStr === 'explore_starting' ? '冷启动探索启动'
+                    : (csStr === 'explore_graduated' ? '探索已定级'
+                      : (csStr === 'explore_aborted' ? '探索中止退避' : '探索窗口到期')));
+                canaryBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-canary" title="未开定时测速账号冷启动探索状态: ' + escapeHtml(csStr) + '">' + escapeHtml(expLabel) + '</span>';
+              } else if (a.hysteresis_status !== 'canary_probing') {
+                canaryBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-canary" title="金丝雀状态: ' + escapeHtml(csStr) + '">金丝雀:' + escapeHtml(csStr) + '</span>';
+              }
+            }
+            var schedBadgeHtml = '';
+            if (a.target_schedulable === false && a.schedulable !== false) {
+              schedBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-auth" title="高 TTFT 熔断：将同步停用账号调度并在隔离期满后渐进恢复">→停用调度</span>';
+            } else if (a.target_schedulable === true && a.schedulable === false) {
+              schedBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-promote" title="熔断隔离期满：将自动恢复调度并进入低优先级金丝雀渐进恢复">→恢复调度</span>';
+            } else if (a.circuit_broken_by_plugin && a.schedulable === false) {
+              schedBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-auth" title="插件已停用调度，隔离期满后自动渐进恢复' + (a.circuit_break_resume_at ? (' · 预计恢复 ' + escapeHtml(a.circuit_break_resume_at)) : '') + '">已停用(待恢复)</span>';
+            }
+
+            return '<tr>' +
+              '<td>' +
+                '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>' +
+                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + '</div>' +
+              '</td>' +
+              '<td>' + prioColHtml + '</td>' +
+              '<td>' + scoreColHtml + '</td>' +
+              '<td><div class="s2p-aq-sub-pills">' + subPillsHtml + '</div></td>' +
+              '<td>' +
+                '<div style="font-weight:600">' + escapeHtml(latVal) + '</div>' +
+                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(latSrc + (latAge ? ' · ' + latAge : '')) + '</div>' +
+              '</td>' +
+              '<td>' +
+                '<div style="display:flex;flex-wrap:wrap;gap:4px">' +
+                  (ovHsMeta ? '<span class="s2p-aq-v2-hs-chip ' + ovHsMeta.cls + '">' + escapeHtml(ovHsMeta.label) + '</span>' : '') +
+                  '<span class="s2p-aq-chip ' + hyst.cls + '">' + escapeHtml(hyst.label) + '</span>' +
+                  schedBadgeHtml +
+                  canaryBadgeHtml +
+                  (a.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>待复检</span>' : '') +
+                '</div>' +
+              '</td>' +
+            '</tr>';
+          }).join('');
+
+      return missingWarnHtml + kpiHtml +
+        '<div class="s2p-aq-eval-table-wrap">' +
+          '<table class="s2p-aq-eval-table">' +
+            '<thead><tr><th>账号 / 平台</th><th>当前 P → 建议 P</th><th>动态分</th><th>5 维子分</th><th>LatencyMS 来源</th><th>滞回 / 状态</th></tr></thead>' +
+            '<tbody>' + rowsHtml + '</tbody>' +
+          '</table>' +
+        '</div>';
+    }
+
+    function renderSchedOverviewTabHtml() {
+      var ov = sched.overviewData;
+      if (sched.overviewLoading && !ov) {
+        return '<div class="s2p-aq-empty-box">正在加载全池动态评分与优先级投影...</div>';
+      }
+      if (sched.overviewError && !ov) {
+        return '<div class="s2p-aq-empty-box">' +
+          '<div style="margin-bottom:8px">' + escapeHtml(sched.overviewError) + '</div>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-ov-refresh="1">重新加载</button>' +
+        '</div>';
+      }
+      if (!ov) {
+        return '<div class="s2p-aq-empty-box">暂无动态评分数据</div>';
+      }
+
+      var modeBadge = ov.mode === 'auto'
+        ? '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>自动同步 Auto</span></span>'
+        : '<span class="s2p-aq-badge s2p-aq-badge-insufficient"><span class="s2p-aq-dot-hollow"></span><span>只读预演 Dry-Run</span></span>';
+      var readyBadge = ov.mode === 'auto'
+        ? (ov.auto_apply_ready
+            ? '<span class="s2p-aq-chip s2p-aq-chip-promote">后台凭据就绪</span>'
+            : '<span class="s2p-aq-chip s2p-aq-chip-429">未配置 Admin API Key（已自动降级预演，请到系统设置填写）</span>')
+        : '';
+
+      var liveApplyControl = sched.applying
+        ? '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" disabled>同步执行中...</button>'
+        : (sched.confirmApplyLive
+            ? '<div class="s2p-aq-sp-danger-wrap">' +
+                '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" data-s2p-apply-live-confirm="1">确认写入 Sub2API？</button>' +
+                '<button type="button" class="s2p-aq-btn" data-s2p-apply-live-cancel="1">取消</button>' +
+              '</div>'
+            : '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-apply-live-start="1">立即应用优先级到 Sub2API</button>');
+
+      var algVerOv = (ov.algorithm_version || (ov.config_snapshot && ov.config_snapshot.algorithm_version) || 'v2').toLowerCase();
+      var algVerBadge = algVerOv === 'v1'
+        ? '<span class="s2p-aq-alg-badge s2p-aq-alg-badge-v1" title="兼容回滚模式：v1 连续非线性曲线">引擎 v1 · 兼容曲线</span>'
+        : '<span class="s2p-aq-alg-badge s2p-aq-alg-badge-v2" title="绿地重构引擎：组内平顶聚簇 + 6 档离散槽位 + 非对称驻留防抖 + 有界金丝雀">引擎 v2 · 分组离散调度</span>';
+
+      var applyBarHtml =
+        '<div class="s2p-aq-apply-bar">' +
+          '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">' + algVerBadge + modeBadge + readyBadge + '</div>' +
+          '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-ov-refresh="1"' + (sched.overviewLoading ? ' disabled' : '') + '>↻ 刷新</button>' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-apply-dry="1"' + (sched.applying ? ' disabled' : '') + '>预演同步 (Dry-Run)</button>' +
+            liveApplyControl +
+          '</div>' +
+        '</div>';
+
+      // Active dimensions strip + hard guardrail badge
+      var ovCfg = (ov.config_snapshot && typeof ov.config_snapshot === 'object')
+        ? ov.config_snapshot
+        : (state.config && state.config.scoring ? state.config.scoring : DEFAULT_SCORING_CONFIG);
+      var ovEff = computeEffectiveWeights(ovCfg);
+      var activeDimPillsHtml = DIMENSION_DEFS.map(function (def) {
+        if (!ovEff.dims[def.key]) {
+          return '<span class="s2p-aq-ov-dim-pill s2p-aq-ov-dim-pill-off">' + escapeHtml(def.shortLabel) + ' 关</span>';
+        }
+        return '<span class="s2p-aq-ov-dim-pill">' +
+          '<span class="s2p-aq-dot" style="background:' + def.color + '"></span>' +
+          escapeHtml(def.label + ' ' + Math.round(ovEff.pct[def.key]) + '%') +
+        '</span>';
+      }).join('');
+      var dimsBarHtml =
+        '<div class="s2p-aq-ov-dims-bar">' +
+          '<span class="s2p-aq-ov-dims-label">生效维度:</span>' +
+          '<div class="s2p-aq-ov-dims-pills">' + activeDimPillsHtml + '</div>' +
+          '<span class="s2p-aq-ov-shield-pill" title="error/disabled 状态、401/403 鉴权失效及实时限流/过载账号始终强制隔离">🛡 硬护栏常驻</span>' +
+        '</div>';
+
+      var resultBannerHtml = '';
+      if (sched.applyError) {
+        resultBannerHtml = '<div class="s2p-aq-apply-result s2p-aq-apply-result-err"><strong>⚠ 同步失败：</strong>' + escapeHtml(sched.applyError) + '</div>';
+      } else if (sched.applyResult) {
+        var r = sched.applyResult;
+        var rs = r.summary || {};
+        var isDry = !!r.dry_run;
+        var cls = isDry ? 's2p-aq-apply-result-dry' : ((rs.failed || 0) > 0 ? 's2p-aq-apply-result-err' : 's2p-aq-apply-result-ok');
+        var title = isDry
+          ? ('预演完成（未写入 Sub2API）：计划变更 ' + (rs.dry_run_planned || 0) + ' 个，跳过 ' + (rs.skipped || 0) + ' 个')
+          : ('优先级已同步至 Sub2API：成功 ' + (rs.applied || 0) + ' 个，跳过 ' + (rs.skipped || 0) + ' 个，失败 ' + (rs.failed || 0) + ' 个');
+        var activeChanges = (r.changes || []).filter(function (c) { return c.status !== 'skipped'; }).slice(0, 8);
+        var changesHtml = activeChanges.length > 0
+          ? '<div class="s2p-aq-apply-changes-list">' + activeChanges.map(function (c) {
+              var schedTxt = c.schedulable_changed
+                ? (' · 调度:' + (c.new_schedulable ? '开' : '关'))
+                : '';
+              return '<span>#' + c.account_id + ' ' + escapeHtml(c.account_name || '') + ': P' + c.old_priority + '→P' + c.new_priority + schedTxt + ' [' + escapeHtml(c.status) + ']</span>';
+            }).join('') + '</div>'
+          : '';
+        resultBannerHtml = '<div class="s2p-aq-apply-result ' + cls + '"><strong>' + escapeHtml(title) + '</strong>' + changesHtml + '</div>';
+      }
+
+      var allAccs = Array.isArray(ov.accounts) ? ov.accounts : [];
+      var filteredAccs = allAccs.filter(function (a) { return matchesAccountSearch(a, sched.overviewSearch); });
+
+      return applyBarHtml + dimsBarHtml + resultBannerHtml +
+        renderSchedSearchBarHtml('overview', sched.overviewSearch, filteredAccs.length, allAccs.length) +
+        '<div class="s2p-aq-sched-results" data-s2p-sched-results="overview">' +
+          renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs) +
+        '</div>';
+    }
+
+    function onSchedPanelInput(e) {
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function') return;
+      var searchTab = target.getAttribute('data-s2p-sched-search');
+      if (searchTab === 'daily') {
+        sched.dailySearch = target.value || '';
+        updateSchedResultsInPlace('daily');
+        return;
+      }
+      if (searchTab === 'overview') {
+        sched.overviewSearch = target.value || '';
+        updateSchedResultsInPlace('overview');
+      }
+    }
+
+    function onSchedPanelClick(e) {
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
+        closeSchedPanel();
+        return;
+      }
+      var tabBtn = target.closest('[data-s2p-sched-tab]');
+      if (tabBtn) {
+        var nextTab = tabBtn.getAttribute('data-s2p-sched-tab');
+        if (nextTab && nextTab !== sched.tab) {
+          sched.reqSeq += 1;
+          if (sched.abortController) {
+            try { sched.abortController.abort(); } catch (_) {}
+            sched.abortController = null;
+          }
+          clearSchedLoadingFlags();
+          sched.tab = nextTab;
+          sched.confirmApplyLive = false;
+          renderSchedPanel();
+          if (nextTab === 'daily') {
+            if (sched.periodPreset === 'single' ? !sched.dailyData : !sched.periodData) {
+              loadActiveEvalReport(false);
+            }
+          } else {
+            if (!sched.overviewData) loadScoringOverview(false);
+          }
+        }
+        return;
+      }
+      var presetBtn = target.closest('[data-s2p-period-preset]');
+      if (presetBtn) {
+        var nextPreset = presetBtn.getAttribute('data-s2p-period-preset');
+        if (nextPreset && nextPreset !== sched.periodPreset) {
+          sched.periodPreset = nextPreset;
+          sched.periodError = null;
+          sched.periodExpandedIds = Object.create(null);
+          if (nextPreset === 'custom') {
+            if (!sched.periodEndDate) {
+              sched.periodEndDate = (sched.periodData && sched.periodData.end_date) || sched.dailyDate || formatLocalDateYmd(new Date());
+            }
+            if (!sched.periodStartDate) {
+              sched.periodStartDate = (sched.periodData && sched.periodData.start_date) || shiftDateYmd(sched.periodEndDate, -6);
+            }
+            loadPeriodReport(false);
+          } else if (nextPreset === 'single') {
+            loadDailyDatesAndReport(false);
+          } else {
+            loadPeriodReport(false);
+          }
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-period-custom-query]')) {
+        var startEl = sched.el && sched.el.querySelector('[data-s2p-period-start-input="1"]');
+        var endEl = sched.el && sched.el.querySelector('[data-s2p-period-end-input="1"]');
+        if (startEl && startEl.value) sched.periodStartDate = startEl.value;
+        if (endEl && endEl.value) sched.periodEndDate = endEl.value;
+        loadPeriodReport(false);
+        return;
+      }
+      var clearBtn = target.closest('[data-s2p-sched-search-clear]');
+      if (clearBtn) {
+        var cTab = clearBtn.getAttribute('data-s2p-sched-search-clear');
+        if (cTab === 'daily') {
+          sched.dailySearch = '';
+        } else if (cTab === 'overview') {
+          sched.overviewSearch = '';
+        }
+        var inp = sched.el && sched.el.querySelector('[data-s2p-sched-search="' + cTab + '"]');
+        if (inp) {
+          inp.value = '';
+          if (typeof inp.focus === 'function') inp.focus();
+        }
+        updateSchedResultsInPlace(cTab);
+        return;
+      }
+      var jumpBtn = target.closest('[data-s2p-jump-date]');
+      if (jumpBtn) {
+        var jumpDate = jumpBtn.getAttribute('data-s2p-jump-date');
+        if (jumpDate && /^\d{4}-\d{2}-\d{2}$/.test(jumpDate)) {
+          sched.periodPreset = 'single';
+          sched.dailyDate = jumpDate;
+          loadDailyDatesAndReport(false);
+        }
+        return;
+      }
+      var expandBtn = target.closest('[data-s2p-period-expand]');
+      if (expandBtn) {
+        var expId = expandBtn.getAttribute('data-s2p-period-expand');
+        if (expId) {
+          if (sched.periodExpandedIds[expId]) {
+            delete sched.periodExpandedIds[expId];
+          } else {
+            sched.periodExpandedIds[expId] = true;
+          }
+          updateSchedResultsInPlace('daily');
+        }
+        return;
+      }
+      var tierBtn = target.closest('[data-s2p-daily-tier]');
+      if (tierBtn) {
+        var tk = tierBtn.getAttribute('data-s2p-daily-tier');
+        sched.dailyTierFilter = (sched.dailyTierFilter === tk && tk !== 'all') ? 'all' : tk;
+        updateSchedResultsInPlace('daily');
+        return;
+      }
+      var dateChip = target.closest('[data-s2p-daily-date-chip]');
+      if (dateChip) {
+        var dStr = dateChip.getAttribute('data-s2p-daily-date-chip');
+        if (dStr && dStr !== sched.dailyDate) {
+          sched.dailyDate = dStr;
+          loadDailyDatesAndReport(false);
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-daily-refresh]')) {
+        loadActiveEvalReport(true);
+        return;
+      }
+      if (target.closest('[data-s2p-ov-refresh]')) {
+        loadScoringOverview(true);
+        return;
+      }
+      if (target.closest('[data-s2p-apply-dry]')) {
+        runSchedulingApply(true);
+        return;
+      }
+      if (target.closest('[data-s2p-apply-live-start]')) {
+        sched.confirmApplyLive = true;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-apply-live-cancel]')) {
+        sched.confirmApplyLive = false;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-apply-live-confirm]')) {
+        runSchedulingApply(false);
+        return;
+      }
+      var detailBtn = target.closest('[data-s2p-sched-open-detail]');
+      if (detailBtn) {
+        var aid = detailBtn.getAttribute('data-s2p-sched-open-detail');
+        if (aid) {
+          closeSchedPanel();
+          focusAccountRow(aid);
+          openDiagnosticDrawer(aid);
+        }
+      }
+    }
+
+    function onSchedPanelChange(e) {
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function') return;
+      if (target.getAttribute('data-s2p-daily-date-input') === '1') {
+        var v = target.value;
+        if (v && /^\d{4}-\d{2}-\d{2}$/.test(v) && v !== sched.dailyDate) {
+          sched.dailyDate = v;
+          loadDailyDatesAndReport(false);
+        }
+        return;
+      }
+      if (target.getAttribute('data-s2p-period-start-input') === '1') {
+        sched.periodStartDate = target.value || '';
+        return;
+      }
+      if (target.getAttribute('data-s2p-period-end-input') === '1') {
+        sched.periodEndDate = target.value || '';
+      }
+    }
+
+    /* -------------------- Threshold Settings Modal -------------------- */
+
+    function openConfigModal() {
+      hideTooltip();
+      closePopover();
+      state.modalOpen = true;
+      renderConfigModal(state.config, null, false);
+      apiFetch('/config').then(function (data) {
+        if (!state.mounted || !state.modalOpen) return;
+        state.config = mergeConfig(data);
+        renderConfigModal(state.config, null, false);
+      }).catch(function () {});
+    }
+
+    function closeConfigModal() {
+      state.modalOpen = false;
+      if (state.modalEl) {
+        state.modalEl.remove();
+        state.modalEl = null;
+      }
+    }
+
+    function renderConfigModal(cfg, errMsg, saving) {
+      var portal = ensurePortal();
+      if (!state.modalEl || !state.modalEl.isConnected) {
+        state.modalEl = document.createElement('div');
+        state.modalEl.className = 's2p-aq-modal-backdrop';
+        state.modalEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        state.modalEl.addEventListener('click', onModalClick);
+        state.modalEl.addEventListener('submit', onModalSubmit);
+        portal.appendChild(state.modalEl);
+      }
+
+      var winOptions = WINDOWS.map(function (w) {
+        return '<option value="' + w + '"' + (cfg.default_window === w ? ' selected' : '') + '>' + escapeHtml(WINDOW_LABELS[w] + ' (' + w + ')') + '</option>';
+      }).join('');
+
+      var rel = (cfg.scoring && cfg.scoring.reliability) ? cfg.scoring.reliability : DEFAULT_SCORING_CONFIG.reliability;
+      var exemptChecked = rel.exempt_non_upstream !== false;
+      var errWeightInputsHtml = RELIABILITY_WEIGHT_FIELDS.map(function (rf) {
+        var val = rel[rf.key] != null && isFinite(Number(rel[rf.key])) ? rel[rf.key] : DEFAULT_SCORING_CONFIG.reliability[rf.key];
+        return '<div class="s2p-aq-field">' +
+          '<label for="s2p-cfg-' + rf.key + '" title="' + escapeHtml(rf.hint) + '">' + escapeHtml(rf.label) + '</label>' +
+          '<input id="s2p-cfg-' + rf.key + '" name="' + rf.key + '" type="number" min="0" max="20" step="0.25" class="s2p-aq-input" value="' + escapeHtml(val) + '" />' +
+        '</div>';
+      }).join('');
+
+      state.modalEl.innerHTML =
+        '<div class="s2p-aq-modal" role="dialog" aria-label="账号质量阈值设置">' +
+          '<div class="s2p-aq-modal-head">' +
+            '<span class="s2p-aq-modal-title">账号质量监控 · 阈值与偏好设置</span>' +
+            '<button type="button" class="s2p-aq-close-btn" data-s2p-modal-close="1" aria-label="关闭">×</button>' +
+          '</div>' +
+          '<form class="s2p-aq-modal-body" data-s2p-config-form="1">' +
+            (errMsg ? '<div class="s2p-aq-form-err">' + escapeHtml(errMsg) + '</div>' : '') +
+            '<div class="s2p-aq-form-group">' +
+              '<div class="s2p-aq-form-section-title">采集与展示偏好</div>' +
+              '<div class="s2p-aq-form-grid">' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-win">默认统计窗口</label>' +
+                  '<select id="s2p-cfg-win" name="default_window" class="s2p-aq-select">' + winOptions + '</select>' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-refresh">自动刷新秒数 (0=关闭, 10~300)</label>' +
+                  '<input id="s2p-cfg-refresh" name="auto_refresh_seconds" type="number" min="0" max="300" step="1" class="s2p-aq-input" value="' + escapeHtml(cfg.auto_refresh_seconds) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-min">最小样本数 (1~1000)</label>' +
+                  '<input id="s2p-cfg-min" name="min_sample_count" type="number" min="1" max="1000" step="1" class="s2p-aq-input" value="' + escapeHtml(cfg.min_sample_count) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field s2p-aq-field-full">' +
+                  '<label class="s2p-aq-check-row"><input type="checkbox" name="include_recovered_failovers"' + (cfg.include_recovered_failovers ? ' checked' : '') + ' /><span>默认计入已通过 Failover 恢复的上游失败</span></label>' +
+                '</div>' +
+                '<div class="s2p-aq-field s2p-aq-field-full">' +
+                  '<label class="s2p-aq-check-row"><input type="checkbox" name="auth_error_immediate_unhealthy"' + (cfg.auth_error_immediate_unhealthy ? ' checked' : '') + ' /><span>检测到 401/403 或凭证异常立即标红（不受最小样本数豁免）</span></label>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-form-group">' +
+              '<div class="s2p-aq-form-section-title">健康度阈值</div>' +
+              '<div class="s2p-aq-form-grid">' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-tgood">TTFT P95 健康上限 (ms)</label>' +
+                  '<input id="s2p-cfg-tgood" name="ttft_p95_good_ms" type="number" min="100" max="60000" step="50" class="s2p-aq-input" value="' + escapeHtml(cfg.thresholds.ttft_p95_good_ms) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-twarn">TTFT P95 异常阈值 (ms)</label>' +
+                  '<input id="s2p-cfg-twarn" name="ttft_p95_warn_ms" type="number" min="200" max="120000" step="100" class="s2p-aq-input" value="' + escapeHtml(cfg.thresholds.ttft_p95_warn_ms) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-egood">错误率健康上限 (%)</label>' +
+                  '<input id="s2p-cfg-egood" name="error_rate_good_pct" type="number" min="0" max="100" step="0.1" class="s2p-aq-input" value="' + escapeHtml(cfg.thresholds.error_rate_good_pct) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-cfg-ewarn">错误率异常阈值 (%)</label>' +
+                  '<input id="s2p-cfg-ewarn" name="error_rate_warn_pct" type="number" min="0.1" max="100" step="0.1" class="s2p-aq-input" value="' + escapeHtml(cfg.thresholds.error_rate_warn_pct) + '" />' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-form-group" data-s2p-modal-error-policy="1">' +
+              '<div class="s2p-aq-form-section-head">' +
+                '<span class="s2p-aq-form-section-title">错误扣分口径</span>' +
+                '<span class="s2p-aq-section-hint">权重 0 = 不扣分，范围 0 ~ 20</span>' +
+              '</div>' +
+              '<div class="s2p-aq-field s2p-aq-field-full">' +
+                '<label class="s2p-aq-check-row"><input type="checkbox" name="exempt_non_upstream"' + (exemptChecked ? ' checked' : '') + ' /><span>自动豁免非上游错误（余额不足、404模型不支持、客户端参数错、内容审核拦截）</span></label>' +
+              '</div>' +
+              '<div class="s2p-aq-err-weight-grid">' + errWeightInputsHtml + '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-modal-link-row">' +
+              '<button type="button" class="s2p-aq-link-btn" data-s2p-open-full-settings="1">在系统设置中打开完整面板 →</button>' +
+            '</div>' +
+          '</form>' +
+          '<div class="s2p-aq-modal-foot">' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-modal-reset="1">恢复默认值</button>' +
+            '<div class="s2p-aq-modal-foot-right">' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-modal-close="1">取消</button>' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-modal-save="1"' + (saving ? ' disabled' : '') + '>' + (saving ? '保存中...' : '保存并应用') + '</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+    }
+
+    function readAndValidateModalForm() {
+      var form = state.modalEl && state.modalEl.querySelector('[data-s2p-config-form="1"]');
+      if (!form) return { error: '表单未初始化' };
+      var scoringClone = cloneScoringConfig(state.config && state.config.scoring);
+      if (form.elements.exempt_non_upstream) {
+        scoringClone.reliability.exempt_non_upstream = !!form.elements.exempt_non_upstream.checked;
+      }
+      for (var ri = 0; ri < RELIABILITY_WEIGHT_FIELDS.length; ri++) {
+        var rKey = RELIABILITY_WEIGHT_FIELDS[ri].key;
+        if (form.elements[rKey]) {
+          var rawW = form.elements[rKey].value;
+          scoringClone.reliability[rKey] = rawW === '' ? NaN : parseFloat(rawW);
+        }
+      }
+      scoringClone.reliability.use_explicit_zero_weights = true;
+
+      var payload = {
+        default_window: form.elements.default_window.value,
+        auto_refresh_seconds: parseInt(form.elements.auto_refresh_seconds.value, 10),
+        include_recovered_failovers: !!form.elements.include_recovered_failovers.checked,
+        auth_error_immediate_unhealthy: !!form.elements.auth_error_immediate_unhealthy.checked,
+        min_sample_count: parseInt(form.elements.min_sample_count.value, 10),
+        thresholds: {
+          ttft_p95_good_ms: parseInt(form.elements.ttft_p95_good_ms.value, 10),
+          ttft_p95_warn_ms: parseInt(form.elements.ttft_p95_warn_ms.value, 10),
+          error_rate_good_pct: parseFloat(form.elements.error_rate_good_pct.value),
+          error_rate_warn_pct: parseFloat(form.elements.error_rate_warn_pct.value)
+        },
+        scoring: scoringClone
+      };
+
+      var err = validateConfigPayload(payload);
+      if (err) return { error: err, payload: payload };
+      return { payload: payload };
+    }
+
+    function submitConfigModal() {
+      var res = readAndValidateModalForm();
+      if (res.error) {
+        renderConfigModal(mergeConfig(res.payload || state.config), res.error, false);
+        return;
+      }
+      var payload = res.payload;
+      renderConfigModal(payload, null, true);
+
+      apiFetch('/config', {
+        method: 'PUT',
+        body: payload
+      }).then(function (saved) {
+        if (!state.mounted) return;
+        state.config = mergeConfig(saved || payload);
+        applyThresholdsFromConfig(state.config);
+        closeConfigModal();
+        resetAutoRefreshSchedule();
+        state.metricsCache.clear();
+        invalidateSchedCachesAndRefresh();
+        renderToolbar();
+        triggerBatchFetch(true);
+        if (state.drawerAccountId) {
+          fetchDrawerDetail(state.drawerAccountId);
+        }
+      }).catch(function (err) {
+        if (!state.mounted) return;
+        if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
+        renderConfigModal(payload, (err && err.message) ? err.message : '保存配置失败', false);
+      });
+    }
+
+    function onModalClick(e) {
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      if (target === state.modalEl || target.closest('[data-s2p-modal-close]')) {
+        closeConfigModal();
+        return;
+      }
+      if (target.closest('[data-s2p-open-full-settings]')) {
+        closeConfigModal();
+        navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+        return;
+      }
+      if (target.closest('[data-s2p-modal-reset]')) {
+        renderConfigModal(cloneDefaultConfig(), null, false);
+        return;
+      }
+      if (target.closest('[data-s2p-modal-save]')) {
+        submitConfigModal();
+      }
+    }
+
+    function onModalSubmit(e) {
+      e.preventDefault();
+      submitConfigModal();
+    }
+
+    /* -------------------- Delegated Global Event Handlers -------------------- */
+
+    function onDocumentClick(e) {
+      if (!state.mounted) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+
+      // Inline retry button inside failed quality cells / mobile error bars
+      var retryBtn = target.closest('[data-s2p-cell-retry="1"]');
+      if (retryBtn) {
+        e.stopPropagation();
+        state.authPaused = false;
+        state.lastError = null;
+        state.failedIds.clear();
+        state.cacheEpoch += 1;
+        renderToolbar();
+        syncDOM();
+        triggerBatchFetch(true);
+        return;
+      }
+
+      // Click on injected desktop cell or mobile quality bar -> open Diagnostic Drawer
+      var cell = target.closest('td.s2p-aq-td[data-s2p-plugin="' + PLUGIN_ID + '"], .s2p-aq-mobile-bar[data-s2p-plugin="' + PLUGIN_ID + '"]');
+      if (cell) {
+        e.stopPropagation();
+        var aid = cell.getAttribute('data-s2p-account-id');
+        if (aid) openDiagnosticDrawer(aid);
+        return;
+      }
+
+      // Close ranking popover on outside click
+      if (state.popoverOpen && state.popoverEl && !state.popoverEl.contains(target)) {
+        var rankBtn = state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking"]');
+        var cachePillBtn = state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking-cache"]');
+        var tpsPillBtn = state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking-tps"]');
+        if ((!rankBtn || !rankBtn.contains(target)) && (!cachePillBtn || !cachePillBtn.contains(target)) && (!tpsPillBtn || !tpsPillBtn.contains(target))) {
+          closePopover();
+        }
+      }
+    }
+
+    function onDocumentMouseOver(e) {
+      if (!state.mounted || state.drawerAccountId || state.modalOpen) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var cell = target.closest('td.s2p-aq-td[data-s2p-plugin="' + PLUGIN_ID + '"]');
+      if (!cell) return;
+      if (state.tooltipTarget === cell) return;
+      if (state.tooltipHideTimer) {
+        window.clearTimeout(state.tooltipHideTimer);
+        state.tooltipHideTimer = null;
+      }
+      if (state.tooltipShowTimer) {
+        window.clearTimeout(state.tooltipShowTimer);
+        state.tooltipShowTimer = null;
+      }
+      state.tooltipTarget = cell;
+      state.tooltipShowTimer = window.setTimeout(function () {
+        state.tooltipShowTimer = null;
+        if (state.mounted && state.tooltipTarget === cell && cell.isConnected) {
+          showTooltipForCell(cell);
+        }
+      }, 200);
+    }
+
+    function onDocumentMouseOut(e) {
+      if (!state.mounted || !state.tooltipTarget) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var cell = target.closest('td.s2p-aq-td[data-s2p-plugin="' + PLUGIN_ID + '"]');
+      if (!cell || cell !== state.tooltipTarget) return;
+      var rel = e.relatedTarget;
+      if (rel && cell.contains(rel)) return;
+      if (state.tooltipShowTimer) {
+        window.clearTimeout(state.tooltipShowTimer);
+        state.tooltipShowTimer = null;
+      }
+      state.tooltipHideTimer = window.setTimeout(function () {
+        state.tooltipHideTimer = null;
+        hideTooltip();
+      }, 120);
+    }
+
+    function onDocumentKeyDown(e) {
+      if (!state.mounted || e.key !== 'Escape') return;
+      if (state.modalOpen) {
+        closeConfigModal();
+      } else if (state.drawerAccountId) {
+        closeDiagnosticDrawer();
+      } else if (sched.open) {
+        closeSchedPanel();
+      } else if (state.popoverOpen) {
+        closePopover();
+      }
+    }
+
+    function onWindowResize() {
+      if (!state.mounted) return;
+      hideTooltip();
+      if (state.popoverOpen) closePopover();
+      scheduleSync();
+    }
+
+    /* -------------------- System Settings (/admin/settings) Tab & Panel -------------------- */
+
+    var settings = {
+      mounted: false,
+      active: false,
+      loading: false,
+      saving: false,
+      disabling: false,
+      confirmDisable: false,
+      dirty: false,
+      statusText: '已与服务端配置同步',
+      statusType: 'muted', // 'muted' | 'ok' | 'warn' | 'err'
+      draft: cloneDefaultConfig(),
+      health: null,
+      opsEnabled: null,
+      autoApplyReady: false,
+      adminKey: {
+        configured: false,
+        source: 'none',
+        masked_key: '',
+        ui_configured: false,
+        env_configured: false,
+        auto_apply_ready: false
+      },
+      adminKeyInput: '',
+      adminKeyVisible: false,
+      adminKeySaving: false,
+      adminKeyClearing: false,
+      adminKeyMsg: '',
+      adminKeyMsgType: 'muted',
+      curvePreview: null,
+      curveLoading: false,
+      curveError: null,
+      curveTimer: null,
+      curveAbortController: null,
+      pinnedInputText: '',
+      dimWeightsOpen: false,
+      formEl: null,
+      tabsEl: null,
+      tabBtnEl: null,
+      panelEl: null,
+      observer: null,
+      rafId: null,
+      abortController: null
+    };
+
+    function findSettingsFormAndTabs() {
+      var tabsLists = document.querySelectorAll(HOST_DOM.selectors.settingsTabs);
+      for (var i = 0; i < tabsLists.length; i++) {
+        var tabsEl = tabsLists[i];
+        if (tabsEl.closest(HOST_DOM.selectors.excludeHostAncestor)) continue;
+        var formEl = tabsEl.closest(HOST_DOM.selectors.settingsForm);
+        if (formEl && formEl.parentElement) {
+          return { formEl: formEl, tabsEl: tabsEl };
+        }
+      }
+      return null;
+    }
+
+    function createSettingsTabButton() {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'settings-tab-account-quality';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', 'false');
+      btn.setAttribute('tabindex', '-1');
+      btn.className = HOST_DOM.classes.settingsTab + ' s2p-aq-settings-tab';
+      btn.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      btn.innerHTML =
+        '<span class="' + HOST_DOM.classes.settingsTabIcon + ' s2p-aq-settings-tab-icon">' +
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+            '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>' +
+          '</svg>' +
+        '</span>' +
+        '<span class="' + HOST_DOM.classes.settingsTabLabel + ' s2p-aq-settings-tab-label">账号质量监控</span>';
+      return btn;
+    }
+
+    function createSettingsPanelElement() {
+      var panel = document.createElement('div');
+      panel.id = 'settings-panel-account-quality';
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', 'settings-tab-account-quality');
+      panel.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      panel.className = 's2p-aq-settings-panel ' + HOST_DOM.classes.settingsPanelStack;
+      panel.hidden = true;
+      panel.addEventListener('click', onSettingsPanelClick);
+      panel.addEventListener('input', onSettingsPanelInput);
+      panel.addEventListener('change', onSettingsPanelInput);
+      return panel;
+    }
+
+    function onSettingsTabsClick(e) {
+      if (!settings.mounted) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var btn = target.closest(HOST_DOM.selectors.settingsTab);
+      if (!btn) return;
+      if (btn === settings.tabBtnEl) {
+        e.preventDefault();
+        activateSettingsTab();
+      } else if (settings.active) {
+        deactivateSettingsTab(true);
+      }
+    }
+
+    function syncNativeFormVisibility() {
+      if (!settings.formEl) return;
+      var children = settings.formEl.children;
+      for (var i = 0; i < children.length; i++) {
+        var child = children[i];
+        if (child.classList && child.classList.contains(HOST_DOM.classes.settingsTabsShell)) continue;
+        if (settings.active) {
+          child.classList.add('s2p-aq-native-hidden');
+        } else {
+          child.classList.remove('s2p-aq-native-hidden');
+        }
+      }
+    }
+
+    function activateSettingsTab() {
+      if (!settings.mounted || !settings.tabsEl || !settings.tabBtnEl || !settings.panelEl) return;
+      clearPendingNavigation();
+      settings.active = true;
+      settings.tabsEl.classList.add('s2p-aq-tab-override');
+      settings.tabBtnEl.classList.add('s2p-aq-settings-tab-active');
+      settings.tabBtnEl.setAttribute('aria-selected', 'true');
+      settings.tabBtnEl.setAttribute('tabindex', '0');
+      syncNativeFormVisibility();
+      settings.panelEl.hidden = false;
+
+      if (window.location.hash !== SETTINGS_HASH) {
+        try {
+          window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + SETTINGS_HASH);
+        } catch (_) {}
+      }
+
+      renderSettingsPanel();
+      loadSettingsPanelData();
+    }
+
+    function deactivateSettingsTab(clearHash) {
+      settings.active = false;
+      settings.confirmDisable = false;
+      if (settings.tabsEl) {
+        settings.tabsEl.classList.remove('s2p-aq-tab-override');
+      }
+      if (settings.tabBtnEl) {
+        settings.tabBtnEl.classList.remove('s2p-aq-settings-tab-active');
+        settings.tabBtnEl.setAttribute('aria-selected', 'false');
+        settings.tabBtnEl.setAttribute('tabindex', '-1');
+      }
+      syncNativeFormVisibility();
+      if (settings.panelEl) {
+        settings.panelEl.hidden = true;
+      }
+      if (clearHash && window.location.hash === SETTINGS_HASH) {
+        try {
+          window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+        } catch (_) {}
+      }
+    }
+
+    function onSettingsHashChange() {
+      if (!settings.mounted) return;
+      if (window.location.hash === SETTINGS_HASH) {
+        if (!settings.active && settings.tabBtnEl) {
+          activateSettingsTab();
+        }
+      } else if (settings.active) {
+        deactivateSettingsTab(false);
+      }
+    }
+
+    function scheduleSettingsSync() {
+      if (!settings.mounted || settings.rafId) return;
+      settings.rafId = window.requestAnimationFrame(function () {
+        settings.rafId = null;
+        if (settings.mounted) syncSettingsDOM();
+      });
+    }
+
+    function syncSettingsDOM() {
+      if (!settings.mounted) return;
+      var found = findSettingsFormAndTabs();
+      if (!found) return;
+
+      if (settings.tabsEl && settings.tabsEl !== found.tabsEl) {
+        settings.tabsEl.removeEventListener('click', onSettingsTabsClick);
+      }
+      settings.formEl = found.formEl;
+      settings.tabsEl = found.tabsEl;
+
+      if (!settings.tabBtnEl || !settings.tabBtnEl.isConnected || settings.tabBtnEl.parentElement !== settings.tabsEl) {
+        if (settings.tabBtnEl && settings.tabBtnEl.parentElement) {
+          settings.tabBtnEl.remove();
+        }
+        settings.tabBtnEl = createSettingsTabButton();
+        settings.tabsEl.appendChild(settings.tabBtnEl);
+        settings.tabsEl.removeEventListener('click', onSettingsTabsClick);
+        settings.tabsEl.addEventListener('click', onSettingsTabsClick);
+      }
+
+      var hostParent = settings.formEl.parentElement;
+      if (!settings.panelEl || !settings.panelEl.isConnected || settings.panelEl.parentElement !== hostParent) {
+        if (settings.panelEl && settings.panelEl.parentElement) {
+          settings.panelEl.remove();
+        }
+        settings.panelEl = createSettingsPanelElement();
+        hostParent.insertBefore(settings.panelEl, settings.formEl.nextSibling);
+      }
+
+      if ((window.location.hash === SETTINGS_HASH || pendingAutoOpenSettingsTab) && !settings.active) {
+        pendingAutoOpenSettingsTab = false;
+        activateSettingsTab();
+        return;
+      }
+
+      if (settings.active) {
+        settings.tabsEl.classList.add('s2p-aq-tab-override');
+        settings.tabBtnEl.classList.add('s2p-aq-settings-tab-active');
+        settings.tabBtnEl.setAttribute('aria-selected', 'true');
+        syncNativeFormVisibility();
+        settings.panelEl.hidden = false;
+      }
+    }
+
+    function loadSettingsPanelData() {
+      if (!settings.mounted) return;
+      if (settings.abortController) {
+        try { settings.abortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      settings.abortController = controller;
+      settings.loading = true;
+      var sig = controller ? controller.signal : undefined;
+
+      var cfgReq = apiFetch('/config', { signal: sig });
+      var healthReq = apiFetchRaw('/api/plugins/health', { noAuth: true, ignore404: true, signal: sig })
+        .catch(function () { return null; });
+      var opsReq = apiFetch('/metrics/batch', {
+        method: 'POST',
+        body: { account_ids: [], window: '1h' },
+        ignore404: false,
+        signal: sig
+      }).catch(function (err) {
+        if (err && err.code === 404) throw err;
+        return null;
+      });
+      var ovReq = apiFetch('/scoring/overview', { ignore404: true, signal: sig })
+        .catch(function () { return null; });
+      var keyReq = apiFetch('/scheduling/admin-key', { ignore404: true, signal: sig })
+        .catch(function () { return null; });
+
+      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq]).then(function (results) {
+        if (!settings.mounted) return;
+        settings.loading = false;
+        var cfgData = results[0];
+        var healthData = results[1];
+        var opsData = results[2];
+        var ovData = results[3];
+        var keyData = results[4];
+
+        state.config = mergeConfig(cfgData);
+        applyThresholdsFromConfig(state.config);
+        settings.draft = mergeConfig(cfgData);
+        settings.pinnedInputText = formatPinnedIds(settings.draft.scoring && settings.draft.scoring.scheduling && settings.draft.scoring.scheduling.pinned_account_ids);
+        settings.health = healthData;
+        if (opsData && opsData.data_completeness) {
+          settings.opsEnabled = opsData.data_completeness.ops_monitoring_enabled !== false;
+        }
+        if (ovData && typeof ovData.auto_apply_ready === 'boolean') {
+          settings.autoApplyReady = ovData.auto_apply_ready;
+        }
+        if (keyData && typeof keyData === 'object') {
+          settings.adminKey = {
+            configured: !!keyData.configured,
+            source: keyData.source || 'none',
+            masked_key: keyData.masked_key || '',
+            ui_configured: !!keyData.ui_configured,
+            env_configured: !!keyData.env_configured,
+            auto_apply_ready: !!keyData.auto_apply_ready
+          };
+          if (typeof keyData.auto_apply_ready === 'boolean') {
+            settings.autoApplyReady = keyData.auto_apply_ready;
+          }
+        }
+        settings.dirty = false;
+        settings.statusText = '已与服务端配置同步';
+        settings.statusType = 'muted';
+        renderSettingsPanel();
+        fetchCurvePreviewNow();
+      }).catch(function (err) {
+        if (!settings.mounted) return;
+        if (err && (err.name === 'AbortError' || err.code === 404)) return;
+        settings.loading = false;
+        settings.statusText = (err && (err.code === 401 || err.code === 403))
+          ? '管理员登录凭证已过期，请刷新重新登录'
+          : ('加载插件配置失败：' + ((err && err.message) || '网络异常'));
+        settings.statusType = 'err';
+        renderSettingsPanel();
+      });
+    }
+
+    function computeZoneBarWidths(good, warn, cap) {
+      var g = Math.max(0, Number(good) || 0);
+      var w = Math.max(g + 0.001, Number(warn) || g + 1);
+      var scale = Math.max(cap, w * 1.45);
+      var goodPct = Math.max(8, Math.min(72, (g / scale) * 100));
+      var warnPct = Math.max(8, Math.min(82 - goodPct, ((w - g) / scale) * 100));
+      var badPct = Math.max(10, 100 - goodPct - warnPct);
+      return {
+        good: goodPct.toFixed(1),
+        warn: warnPct.toFixed(1),
+        bad: badPct.toFixed(1)
+      };
+    }
+
+    function renderTPSPenaltyPreviewHtml(tpsCfg) {
+      var t = tpsCfg || DEFAULT_SCORING_CONFIG.tps;
+      var on = t.enabled !== false;
+      var warn = Number(t.warn_tps);
+      var maxPen = Number(t.max_penalty);
+      if (!on) {
+        return '<div class="s2p-aq-tps-preview-strip"><span>当前已关闭低 TPS 扣分，仅采集与展示吐字速度，不扣除动态分。</span></div>';
+      }
+      if (!isFinite(warn) || warn <= 0 || !isFinite(maxPen) || maxPen < 0) {
+        return '';
+      }
+      var samples = [35, 30, 25, 20, 15, 10, 5];
+      if (samples.indexOf(Math.round(warn)) === -1 && warn > 0 && warn <= 200) {
+        samples = [Math.round(warn * 1.4), Math.round(warn * 1.2), Math.round(warn), Math.round(warn * 0.8), Math.round(warn * 0.6), Math.round(warn * 0.4), Math.round(warn * 0.2)];
+      }
+      var items = samples.map(function (v) {
+        var pen = computeLocalTPSPenalty(v, warn, maxPen);
+        var cls = pen > 0 ? ' s2p-aq-tps-penalized' : '';
+        return '<span class="s2p-aq-tps-preview-item' + cls + '">' + escapeHtml(v) + ' TPS → ' + (pen > 0 ? ('-' + escapeHtml(pen.toFixed(1)) + '分') : '不扣分') + '</span>';
+      }).join('');
+      return '<div class="s2p-aq-tps-preview-strip"><span style="width:100%;font-size:10.5px;color:var(--s2p-text-muted)">满置信度参考扣分（≥' + escapeHtml(warn) + ' TPS 扣 0 分；样本较少时按置信度平滑折算）：</span>' + items + '</div>';
+    }
+
+    function renderZoneVisualHtml(kind, goodVal, warnVal) {
+      if (kind === 'tps') {
+        var tg = Number(goodVal);
+        var tw = Number(warnVal);
+        var tValid = isFinite(tg) && isFinite(tw) && tw > 0 && tw <= tg && tg <= 500;
+        var scaleMax = tValid ? Math.max(50, tg * 1.6) : 50;
+        var badW = tValid ? Math.max(8, Math.min(70, (tw / scaleMax) * 100)) : 50;
+        var obsW = tValid ? Math.max(0, Math.min(100 - badW - 10, ((tg - tw) / scaleMax) * 100)) : 10;
+        var okW = Math.max(10, 100 - badW - obsW);
+        var fmtT = function (v) {
+          if (!isFinite(v)) return '—';
+          return (Math.round(v * 10) % 10 === 0 ? String(Math.round(v)) : v.toFixed(1)) + ' TPS';
+        };
+        return '<div class="s2p-aq-zone-bar">' +
+            '<div class="s2p-aq-zone-bad" style="width:' + badW.toFixed(1) + '%"></div>' +
+            (obsW > 0.1 ? '<div class="s2p-aq-zone-observe" style="width:' + obsW.toFixed(1) + '%"></div>' : '') +
+            '<div class="s2p-aq-zone-good" style="width:' + okW.toFixed(1) + '%"></div>' +
+          '</div>' +
+          '<div class="s2p-aq-zone-labels">' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>偏慢扣分 &lt; ' + escapeHtml(fmtT(tw)) + '</span>' +
+            (tg > tw ? '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#0ea5e9"></span>观察缓冲 ' + escapeHtml(fmtT(tw)) + ' ~ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' : '') +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#10b981"></span>正常流畅 ≥ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' +
+          '</div>';
+      }
+      if (kind === 'cache') {
+        var gNum = Number(goodVal);
+        var wNum = Number(warnVal);
+        var cValid = isFinite(gNum) && isFinite(wNum) && wNum >= 0 && wNum < gNum && gNum <= 100;
+        var midHigh = cValid ? ((gNum + 100) / 2) : 95;
+        var badW = cValid ? Math.max(0, Math.min(100, wNum)) : 25;
+        var warnW = cValid ? Math.max(0, Math.min(100 - badW, gNum - wNum)) : 25;
+        var goodW = cValid ? Math.max(0, Math.min(100 - badW - warnW, midHigh - gNum)) : 25;
+        var eliteW = cValid ? Math.max(0, 100 - badW - warnW - goodW) : 25;
+        var fmtPctLbl = function (v) {
+          if (!isFinite(v)) return '—';
+          return (Math.round(v * 10) % 10 === 0 ? String(Math.round(v)) : v.toFixed(1)) + '%';
+        };
+        var wLabel = fmtPctLbl(wNum);
+        var gLabel = fmtPctLbl(gNum);
+        var mLabel = fmtPctLbl(midHigh);
+        return '<div class="s2p-aq-zone-bar">' +
+            '<div class="s2p-aq-zone-bad" style="width:' + badW.toFixed(1) + '%"></div>' +
+            '<div class="s2p-aq-zone-warn" style="width:' + warnW.toFixed(1) + '%"></div>' +
+            '<div class="s2p-aq-zone-good" style="width:' + goodW.toFixed(1) + '%"></div>' +
+            '<div class="s2p-aq-zone-elite" style="width:' + eliteW.toFixed(1) + '%"></div>' +
+          '</div>' +
+          '<div class="s2p-aq-zone-labels">' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>偏低 &lt; ' + escapeHtml(wLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#f59e0b"></span>观察 ' + escapeHtml(wLabel) + ' ~ ' + escapeHtml(gLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#14b8a6"></span>优良 ' + escapeHtml(gLabel) + ' ~ ' + escapeHtml(mLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#059669"></span>极佳 ≥ ' + escapeHtml(mLabel) + '</span>' +
+          '</div>';
+      }
+      var isTtft = kind === 'ttft';
+      var valid = isFinite(goodVal) && isFinite(warnVal) && goodVal < warnVal && goodVal >= 0;
+      var w = valid
+        ? computeZoneBarWidths(goodVal, warnVal, isTtft ? 30000 : 30)
+        : { good: '33.3', warn: '33.3', bad: '33.4' };
+      var gText = isTtft ? formatLatency(goodVal) : (isFinite(goodVal) ? goodVal + '%' : '—');
+      var wText = isTtft ? formatLatency(warnVal) : (isFinite(warnVal) ? warnVal + '%' : '—');
+      return '<div class="s2p-aq-zone-bar">' +
+          '<div class="s2p-aq-zone-good" style="width:' + w.good + '%"></div>' +
+          '<div class="s2p-aq-zone-warn" style="width:' + w.warn + '%"></div>' +
+          '<div class="s2p-aq-zone-bad" style="width:' + w.bad + '%"></div>' +
+        '</div>' +
+        '<div class="s2p-aq-zone-labels">' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#10b981"></span>健康 &lt; ' + escapeHtml(gText) + '</span>' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#f59e0b"></span>降级 ' + escapeHtml(gText) + ' ~ ' + escapeHtml(wText) + '</span>' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>异常 ≥ ' + escapeHtml(wText) + '</span>' +
+        '</div>';
+    }
+
+    function scheduleCurvePreview() {
+      if (!settings.mounted) return;
+      if (settings.curveTimer) window.clearTimeout(settings.curveTimer);
+      settings.curveTimer = window.setTimeout(function () {
+        settings.curveTimer = null;
+        fetchCurvePreviewNow();
+      }, 180);
+    }
+
+    function normalizeCurveForRequest(sc) {
+      var c = Object.assign({}, sc.curve);
+      var pMin = Math.max(1, parseInt(c.priority_min, 10) || 1);
+      var pMax = Math.max(pMin + 1, parseInt(c.priority_max, 10) || 1000);
+      c.priority_min = pMin;
+      c.priority_max = pMax;
+      if (c.head_priority_ceil == null || isNaN(Number(c.head_priority_ceil))) {
+        c.head_priority_ceil = Math.min(pMax - 1, Math.max(pMin + 1, 20));
+      }
+      if (c.tail_steepness == null || isNaN(Number(c.tail_steepness))) {
+        c.tail_steepness = 2.4;
+      }
+      if (Array.isArray(c.head_tiers)) {
+        c.head_tiers = c.head_tiers.map(function (t) {
+          return {
+            min_score: Number(t.min_score),
+            priority: Math.max(pMin, Math.min(pMax, Math.round(Number(t.priority))))
+          };
+        });
+      }
+      return c;
+    }
+
+    function normalizeV2ForRequest(sc) {
+      var v2 = (sc && sc.v2 && typeof sc.v2 === 'object') ? sc.v2 : DEFAULT_SCORING_CONFIG.v2;
+      var vt = (v2.tiers && typeof v2.tiers === 'object') ? v2.tiers : DEFAULT_SCORING_CONFIG.v2.tiers;
+      return {
+        tiers: {
+          primary: Math.round(Number(vt.primary) || 1),
+          secondary: Math.round(Number(vt.secondary) || 10),
+          standby: Math.round(Number(vt.standby) || 50),
+          degraded: Math.round(Number(vt.degraded) || 200),
+          quarantine: Math.round(Number(vt.quarantine) || 600),
+          dead: Math.round(Number(vt.dead) || 950)
+        },
+        head_gap_points: Number(v2.head_gap_points),
+        head_min_score: Number(v2.head_min_score),
+        min_proven_samples: Number(v2.min_proven_samples),
+        tier_hysteresis_margin: Number(v2.tier_hysteresis_margin),
+        demote_confirm_ticks: Math.round(Number(v2.demote_confirm_ticks) || 2),
+        promote_confirm_ticks: Math.round(Number(v2.promote_confirm_ticks) || 5),
+        min_hold_seconds: Math.round(Number(v2.min_hold_seconds) || 0),
+        canary_enabled: v2.canary_enabled !== false,
+        quarantine_wait_minutes: Math.round(Number(v2.quarantine_wait_minutes) || 30),
+        canary_duration_minutes: Math.round(Number(v2.canary_duration_minutes) || 15),
+        canary_backoff_base_minutes: Math.round(Number(v2.canary_backoff_base_minutes) || 30),
+        max_canaries_per_group: Math.round(Number(v2.max_canaries_per_group) || 1),
+        auth_lock_minutes: Math.round(Number(v2.auth_lock_minutes) != null && isFinite(Number(v2.auth_lock_minutes)) ? Number(v2.auth_lock_minutes) : 120),
+        ttft_circuit_break_enabled: v2.ttft_circuit_break_enabled !== false,
+        ttft_circuit_break_avg_ms: Math.round(Number(v2.ttft_circuit_break_avg_ms) || 15000),
+        ttft_circuit_break_min_samples: Math.round(Number(v2.ttft_circuit_break_min_samples) || 5),
+        ttft_circuit_break_min_slow_count: Math.round(Number(v2.ttft_circuit_break_min_slow_count) || 3),
+        ttft_circuit_break_min_span_seconds: Math.round(Number(v2.ttft_circuit_break_min_span_seconds) || 180),
+        ttft_circuit_break_confirm_ticks: Math.round(Number(v2.ttft_circuit_break_confirm_ticks) || 3),
+        ttft_circuit_break_max_group_disable_pct: Math.round(Number(v2.ttft_circuit_break_max_group_disable_pct) || 50),
+        ttft_circuit_break_minutes: Math.round(Number(v2.ttft_circuit_break_minutes) || 60),
+        ttft_circuit_break_disable_schedulable: v2.ttft_circuit_break_disable_schedulable !== false,
+        cold_start_explore_enabled: v2.cold_start_explore_enabled !== false,
+        explore_duration_minutes: Math.round(Number(v2.explore_duration_minutes) || 10),
+        explore_cooldown_minutes: Math.round(Number(v2.explore_cooldown_minutes) || 120),
+        explore_min_samples: Math.round(Number(v2.explore_min_samples) || 2)
+      };
+    }
+
+    function fetchCurvePreviewNow() {
+      if (!settings.mounted || !settings.active) return;
+      var sc = settings.draft.scoring;
+      if (!sc || validateScoringConfig(sc)) {
+        updateCurvePreviewInPlace();
+        return;
+      }
+      if (settings.curveAbortController) {
+        try { settings.curveAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      settings.curveAbortController = controller;
+      settings.curveLoading = true;
+      settings.curveError = null;
+      updateCurvePreviewInPlace();
+
+      var algVer = (sc.algorithm_version || 'v2').toLowerCase();
+      var dimsPayload = normalizeDimensionsObj(sc.dimensions);
+      var weightsPayload = {
+        reliability: Number(sc.weights && sc.weights.reliability) || 0,
+        ttft: Number(sc.weights && sc.weights.ttft) || 0,
+        latency: Number(sc.weights && sc.weights.latency) || 0,
+        stability: Number(sc.weights && sc.weights.stability) || 0,
+        cache_rate: Number(sc.weights && sc.weights.cache_rate) || 0
+      };
+      var crCfg = sc.cache_rate || DEFAULT_SCORING_CONFIG.cache_rate;
+      var cacheRatePayload = {
+        good_pct: Number(crCfg.good_pct),
+        warn_pct: Number(crCfg.warn_pct),
+        min_input_tokens: Math.round(Number(crCfg.min_input_tokens) || 0),
+        min_requests: Math.round(Number(crCfg.min_requests) || 3)
+      };
+      var tpsCfg = sc.tps || DEFAULT_SCORING_CONFIG.tps;
+      var tpsPayload = {
+        enabled: tpsCfg.enabled !== false,
+        good_tps: Number(tpsCfg.good_tps),
+        warn_tps: Number(tpsCfg.warn_tps),
+        max_penalty: Number(tpsCfg.max_penalty),
+        min_samples: Math.round(Number(tpsCfg.min_samples) || 3)
+      };
+      var ttftPenCfg = sc.ttft_penalty || DEFAULT_SCORING_CONFIG.ttft_penalty;
+      var ttftPenPayload = {
+        enabled: ttftPenCfg.enabled !== false,
+        warn_ms: Math.round(Number(ttftPenCfg.warn_ms) || 10000),
+        max_penalty: Number(ttftPenCfg.max_penalty),
+        min_samples: Math.round(Number(ttftPenCfg.min_samples) || 3)
+      };
+      var allowFallback = !sc.latency || sc.latency.allow_duration_fallback !== false;
+      var missingPolicy = (sc.scheduling && sc.scheduling.missing_active_data_policy) || 'hold_priority';
+
+      apiFetch('/scoring/preview-curve', {
+        method: 'POST',
+        body: {
+          algorithm_version: algVer,
+          v2: normalizeV2ForRequest(sc),
+          curve: normalizeCurveForRequest(sc),
+          dimensions: dimsPayload,
+          weights: weightsPayload,
+          cache_rate: cacheRatePayload,
+          tps: tpsPayload,
+          ttft_penalty: ttftPenPayload,
+          allow_duration_fallback: allowFallback,
+          missing_active_data_policy: missingPolicy,
+          step: 2,
+          include_accounts: true
+        },
+        ignore404: true,
+        signal: controller ? controller.signal : undefined
+      }).then(function (data) {
+        if (!settings.mounted) return;
+        settings.curveLoading = false;
+        settings.curvePreview = data;
+        settings.curveError = null;
+        updateCurvePreviewInPlace();
+      }).catch(function (err) {
+        if (!settings.mounted) return;
+        if (err && err.name === 'AbortError') return;
+        settings.curveLoading = false;
+        settings.curveError = (err && err.message) ? err.message : null;
+        updateCurvePreviewInPlace();
+      });
+    }
+
+    function buildCurvePreviewSvgHtml(curveCfg, preview, sc) {
+      var W = 440;
+      var H = 228;
+      var padL = 42;
+      var padR = 14;
+      var padT = 14;
+      var padB = 26;
+      var plotW = W - padL - padR;
+      var plotH = H - padT - padB;
+
+      var algVer = (sc && sc.algorithm_version ? sc.algorithm_version : ((preview && preview.algorithm_version) || 'v2')).toLowerCase();
+      var isV2 = algVer === 'v2';
+      var v2Cfg = (sc && sc.v2) ? sc.v2 : DEFAULT_SCORING_CONFIG.v2;
+      var v2Tiers = (v2Cfg && v2Cfg.tiers) ? v2Cfg.tiers : DEFAULT_SCORING_CONFIG.v2.tiers;
+
+      var pMin = isV2 ? 1 : Math.max(1, Number(curveCfg.priority_min) || 1);
+      var pMax = isV2 ? 1000 : Math.max(pMin + 1, Number(curveCfg.priority_max) || 1000);
+      var sHead = isV2
+        ? Math.max(50, Math.min(95, Number(v2Cfg.head_min_score) || 60))
+        : Math.max(1, Math.min(99, Number(curveCfg.head_score_threshold) || 80));
+      var pHead = isV2
+        ? Math.max(pMin + 1, Math.min(pMax - 1, Number(v2Tiers.secondary) || 10))
+        : Math.max(pMin + 1, Math.min(pMax - 1, Number(curveCfg.head_priority_ceil) || 20));
+
+      var xOf = function (score) { return padL + (Math.max(0, Math.min(100, score)) / 100) * plotW; };
+      // Top = pMin (高优), Bottom = pMax (低优)
+      var yOf = function (prio) { return padT + ((Math.max(pMin, Math.min(pMax, prio)) - pMin) / (pMax - pMin)) * plotH; };
+
+      var pts = (preview && Array.isArray(preview.curve_points) && preview.curve_points.length > 0)
+        ? preview.curve_points
+        : (isV2 ? computeLocalV2CurvePoints(v2Cfg) : computeLocalCurvePoints(curveCfg));
+
+      var xHead = xOf(sHead);
+      var yHead = yOf(pHead);
+
+      var parts = [];
+      parts.push('<svg class="s2p-aq-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet">');
+
+      // Shaded zones: Tail-Separation (left) & Head-Clustering (right)
+      parts.push('<rect x="' + padL + '" y="' + padT + '" width="' + (xHead - padL).toFixed(1) + '" height="' + plotH + '" fill="rgba(245,158,11,0.06)"/>');
+      parts.push('<rect x="' + xHead.toFixed(1) + '" y="' + padT + '" width="' + (padL + plotW - xHead).toFixed(1) + '" height="' + plotH + '" fill="rgba(16,185,129,0.09)"/>');
+
+      // Grid lines & dynamic Y-axis ticks (always includes priority_min, priority_max, and head_priority_ceil)
+      var yTicks = [pMin, Math.round(pMin + (pMax - pMin) * 0.25), Math.round(pMin + (pMax - pMin) * 0.5), Math.round(pMin + (pMax - pMin) * 0.75), pMax];
+      for (var yi = 0; yi < yTicks.length; yi++) {
+        var yy = yOf(yTicks[yi]);
+        parts.push('<line x1="' + padL + '" y1="' + yy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yy.toFixed(1) + '" stroke="var(--s2p-chart-grid)" stroke-width="1"/>');
+        parts.push('<text x="' + (padL - 5) + '" y="' + (yy + 3).toFixed(1) + '" text-anchor="end" fill="var(--s2p-text-muted)" font-size="9">P' + yTicks[yi] + '</text>');
+      }
+      // Dynamic head_priority_ceil label on Y-axis (if enough clearance) or annotated directly on the dashed line
+      if (yHead - yOf(pMin) >= 13 && yOf(yTicks[1]) - yHead >= 13) {
+        parts.push('<text x="' + (padL - 5) + '" y="' + (yHead + 3).toFixed(1) + '" text-anchor="end" fill="#0d9488" font-size="8.5" font-weight="600">P' + pHead + '</text>');
+      } else {
+        parts.push('<text x="' + (xHead - 5).toFixed(1) + '" y="' + Math.max(padT + 10, yHead + 11).toFixed(1) + '" text-anchor="end" fill="#0d9488" font-size="8.5" font-weight="600">' + (isV2 ? 'T2 备选 P' : '头部上界 P') + pHead + '</text>');
+      }
+
+      var xTicks = [0, 20, 40, 60, 80, 100];
+      for (var xi = 0; xi < xTicks.length; xi++) {
+        var xx = xOf(xTicks[xi]);
+        parts.push('<text x="' + xx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="var(--s2p-text-muted)" font-size="9">' + xTicks[xi] + '</text>');
+      }
+
+      // Zone guide lines & labels
+      parts.push('<line x1="' + xHead.toFixed(1) + '" y1="' + padT + '" x2="' + xHead.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="#10b981" stroke-width="1" stroke-dasharray="3,3" opacity="0.7"/>');
+      parts.push('<line x1="' + padL + '" y1="' + yHead.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + yHead.toFixed(1) + '" stroke="#14b8a6" stroke-width="1" stroke-dasharray="3,3" opacity="0.55"/>');
+      parts.push('<text x="' + (padL + 6) + '" y="' + (padT + 12) + '" fill="var(--s2p-degraded-fg)" font-size="9" opacity="0.85">' + (isV2 ? '离散降级 / 隔离区 (S &lt; ' + sHead + ')' : '尾部陡峭隔离区 (S &lt; ' + sHead + ')') + '</text>');
+      parts.push('<text x="' + (W - padR - 4) + '" y="' + (padT + 12) + '" text-anchor="end" fill="var(--s2p-healthy-fg)" font-size="9" font-weight="600">' + (isV2 ? '组内平顶主力区' : '头部聚集区') + '</text>');
+
+      // Continuous reference curve (dashed)
+      var contPath = [];
+      var activePath = [];
+      for (var i = 0; i < pts.length; i++) {
+        var pt = pts[i];
+        var px = xOf(pt.score).toFixed(1);
+        var pyAct = yOf(pt.priority).toFixed(1);
+        var pyCont = yOf(pt.continuous_priority != null ? pt.continuous_priority : pt.priority).toFixed(1);
+        contPath.push((i === 0 ? 'M' : 'L') + px + ' ' + pyCont);
+        activePath.push((i === 0 ? 'M' : 'L') + px + ' ' + pyAct);
+      }
+      if (!isV2 && curveCfg.head_bucket_mode === 'tiered') {
+        parts.push('<path d="' + contPath.join(' ') + '" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4,3" opacity="0.75"/>');
+      }
+      parts.push('<path d="' + activePath.join(' ') + '" fill="none" stroke="#14b8a6" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>');
+
+      // Scatter dots for simulated accounts
+      var simAccs = (preview && Array.isArray(preview.simulated_accounts)) ? preview.simulated_accounts : [];
+      for (var a = 0; a < simAccs.length; a++) {
+        var sa = simAccs[a];
+        var isMissing = !!(sa.missing_active_signal || sa.hysteresis_status === 'insufficient_data');
+        var ax = xOf(sa.dynamic_score).toFixed(1);
+        var ay = yOf(sa.simulated_priority).toFixed(1);
+        var fill = (sa.pinned || isMissing)
+          ? '#94a3b8'
+          : (sa.priority_delta < 0 ? '#10b981' : (sa.priority_delta > 0 ? '#ef4444' : '#0ea5e9'));
+        var tierSuffix = sa.assigned_tier ? (' [' + sa.assigned_tier + ']') : '';
+        var tip = (sa.name || ('#' + sa.account_id)) + tierSuffix +
+          (isMissing
+            ? (' · 缺信号保持 P' + sa.current_priority)
+            : (' · 分 ' + Number(sa.dynamic_score).toFixed(1) + ' · P' + sa.current_priority + '→P' + sa.simulated_priority + (sa.pinned ? ' (已固定)' : '')));
+        parts.push('<circle cx="' + ax + '" cy="' + ay + '" r="3.6" fill="' + fill + '" stroke="var(--s2p-bg-surface)" stroke-width="1.2"><title>' + escapeHtml(tip) + '</title></circle>');
+      }
+
+      parts.push('</svg>');
+      return parts.join('');
+    }
+
+    function renderCurvePreviewSectionHtml() {
+      var sc = settings.draft.scoring;
+      var preview = settings.curvePreview;
+      var algVer = (sc.algorithm_version || 'v2').toLowerCase();
+      var isV2 = algVer === 'v2';
+      var v2T = (sc.v2 && sc.v2.tiers) ? sc.v2.tiers : DEFAULT_SCORING_CONFIG.v2.tiers;
+      var svgHtml = buildCurvePreviewSvgHtml(sc.curve, preview, sc);
+
+      var pMin = Math.max(1, Number(sc.curve.priority_min) || 1);
+      var pMax = Math.max(pMin + 1, Number(sc.curve.priority_max) || 1000);
+      var pHead = Math.max(pMin + 1, Math.min(pMax - 1, Number(sc.curve.head_priority_ceil) || 20));
+      var chartTitle = isV2
+        ? ('Engine v2 离散 6 档映射阶梯 (T1 P' + escapeHtml(v2T.primary) + ' .. T6 P' + escapeHtml(v2T.dead) + ')')
+        : ('非线性映射曲线 (P' + escapeHtml(pMin) + ' / 头部 P' + escapeHtml(pHead) + ' / P' + escapeHtml(pMax) + ')');
+
+      var dist = (preview && Array.isArray(preview.distribution)) ? preview.distribution : [];
+      var maxCnt = 1;
+      for (var i = 0; i < dist.length; i++) {
+        if (dist[i].current_count > maxCnt) maxCnt = dist[i].current_count;
+        if (dist[i].simulated_count > maxCnt) maxCnt = dist[i].simulated_count;
+      }
+
+      var distHtml = dist.length > 0
+        ? '<div class="s2p-aq-dist-bars">' + dist.map(function (b) {
+            var curW = Math.round((b.current_count / maxCnt) * 100);
+            var simW = Math.round((b.simulated_count / maxCnt) * 100);
+            return '<div class="s2p-aq-dist-row">' +
+              '<span style="color:var(--s2p-text-muted);font-family:var(--s2p-font-mono)">P' + escapeHtml(b.range) + '</span>' +
+              '<div class="s2p-aq-dist-dual">' +
+                '<div class="s2p-aq-dist-bar" style="width:' + curW + '%;background:#94a3b8" title="当前: ' + b.current_count + '"></div>' +
+                '<div class="s2p-aq-dist-bar" style="width:' + simW + '%;background:#14b8a6" title="模拟: ' + b.simulated_count + '"></div>' +
+              '</div>' +
+              '<span style="text-align:right;color:var(--s2p-text-secondary)">' + b.current_count + '→<strong>' + b.simulated_count + '</strong></span>' +
+            '</div>';
+          }).join('') + '</div>'
+        : '<div class="s2p-aq-empty-box" style="padding:12px">' + (settings.curveLoading ? '正在模拟当前号池分布...' : '暂无账号分布预览') + '</div>';
+
+      var imp = preview && preview.impact_summary ? preview.impact_summary : null;
+      var impactHtml = imp
+        ? '<div class="s2p-aq-impact-pills">' +
+            '<span class="s2p-aq-chip s2p-aq-chip-info">将变动 ' + (imp.would_change_count || 0) + ' / ' + (imp.total_accounts || 0) + ' 个账号</span>' +
+            '<span class="s2p-aq-chip s2p-aq-chip-promote">提权 ↑ ' + (imp.promoted_count || 0) + '</span>' +
+            '<span class="s2p-aq-chip s2p-aq-chip-429">降权 ↓ ' + (imp.demoted_count || 0) + '</span>' +
+            (imp.pinned_skipped_count > 0 ? '<span class="s2p-aq-chip s2p-aq-chip-other">固定跳过 ' + imp.pinned_skipped_count + '</span>' : '') +
+            (imp.missing_signal_skipped_count > 0 ? '<span class="s2p-aq-chip s2p-aq-chip-missing">缺信号跳过 ' + imp.missing_signal_skipped_count + '</span>' : '') +
+          '</div>'
+        : '';
+
+      return '<div class="s2p-aq-curve-grid">' +
+        '<div class="s2p-aq-curve-panel">' +
+          '<div class="s2p-aq-thresh-head">' +
+            '<span class="s2p-aq-thresh-title">' + chartTitle + '</span>' +
+            '<span class="s2p-aq-section-hint">' + (settings.curveLoading ? '模拟中...' : 'Y轴越靠上优先级越高') + '</span>' +
+          '</div>' +
+          svgHtml +
+          '<div class="s2p-aq-chart-legend" style="margin-bottom:0">' +
+            '<span class="s2p-aq-legend-item"><span class="s2p-aq-legend-line" style="background:#14b8a6"></span>生效曲线</span>' +
+            '<span class="s2p-aq-legend-item"><span class="s2p-aq-dot" style="background:#10b981"></span>提权账号</span>' +
+            '<span class="s2p-aq-legend-item"><span class="s2p-aq-dot" style="background:#ef4444"></span>降权账号</span>' +
+            '<span class="s2p-aq-legend-item"><span class="s2p-aq-dot" style="background:#94a3b8"></span>固定/缺信号/不变</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-curve-panel">' +
+          '<div class="s2p-aq-thresh-head">' +
+            '<span class="s2p-aq-thresh-title">5 档优先级分布模拟</span>' +
+            '<span class="s2p-aq-section-hint">灰=当前 · 青=模拟</span>' +
+          '</div>' +
+          distHtml +
+          impactHtml +
+        '</div>' +
+      '</div>';
+    }
+
+    function updateCurvePreviewInPlace() {
+      if (!settings.panelEl) return;
+      var slot = settings.panelEl.querySelector('[data-s2p-sp-curve-preview="1"]');
+      if (slot) {
+        slot.innerHTML = renderCurvePreviewSectionHtml();
+      }
+    }
+
+    function renderNormWeightBarHtml(sc) {
+      var eff = computeEffectiveWeights(sc);
+      var segs = [];
+      var parts = [];
+      for (var i = 0; i < DIMENSION_DEFS.length; i++) {
+        var def = DIMENSION_DEFS[i];
+        if (!eff.dims[def.key]) continue;
+        var pctVal = eff.pct[def.key];
+        var pctRound = Math.round(pctVal);
+        if (pctVal > 0) {
+          segs.push('<div class="s2p-aq-norm-seg" style="width:' + pctVal.toFixed(2) + '%;background:' + def.color + '" title="' + escapeHtml(def.label + ' ' + pctRound + '%') + '"></div>');
+        }
+        parts.push('<span class="s2p-aq-norm-item"><span class="s2p-aq-dot" style="background:' + def.color + '"></span>' + escapeHtml(def.label + ' ' + pctRound + '%') + '</span>');
+      }
+      var textSummary = parts.length > 0
+        ? ('<span class="s2p-aq-norm-prefix">生效权重：</span>' + parts.join('<span class="s2p-aq-norm-sep">·</span>'))
+        : '<span class="s2p-aq-val-unhealthy">请至少启用 1 个评分维度</span>';
+      return '<div class="s2p-aq-norm-bar">' + (segs.length ? segs.join('') : '<div class="s2p-aq-norm-seg" style="width:100%;background:var(--s2p-border)"></div>') + '</div>' +
+        '<div class="s2p-aq-norm-legend">' + textSummary + '</div>';
+    }
+
+    function renderDimensionCombinationSectionHtml(sc) {
+      var eff = computeEffectiveWeights(sc);
+      var matchedPreset = matchDimensionPreset(sc);
+      var matchedLabel = matchedPreset ? ('当前场景: ' + matchedPreset.title) : '当前场景: 自定义组合';
+      var allowFallback = !sc.latency || sc.latency.allow_duration_fallback !== false;
+      var missingPolicy = (sc.scheduling && sc.scheduling.missing_active_data_policy) || 'hold_priority';
+
+      // Layer 1: 4 scenario preset cards
+      var presetCardsHtml = DIMENSION_PRESETS.map(function (p) {
+        var active = matchedPreset && matchedPreset.key === p.key ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-preset-card s2p-aq-dim-preset-card' + active + '" data-s2p-sp-dim-preset="' + escapeHtml(p.key) + '">' +
+          '<span class="s2p-aq-preset-card-title">' + escapeHtml(p.title) + ' <span class="s2p-aq-drawer-meta-tag">' + escapeHtml(p.badge) + '</span></span>' +
+          '<span class="s2p-aq-preset-card-desc">' + escapeHtml(p.desc) + '</span>' +
+        '</button>';
+      }).join('');
+
+      // Layer 2: 5 independent dimension switches (5th spans full row)
+      var switchesHtml = DIMENSION_DEFS.map(function (def, idx) {
+        var on = !!eff.dims[def.key];
+        var locked = on && eff.enabledCount <= 1;
+        var pctRound = Math.round(eff.pct[def.key]);
+        var pctBadge = on
+          ? '<span class="s2p-aq-dim-pct-badge" data-s2p-sp-dim-pct="' + def.key + '" style="color:' + def.color + '">' + pctRound + '%</span>'
+          : '<span class="s2p-aq-dim-pct-badge s2p-aq-dim-pct-off" data-s2p-sp-dim-pct="' + def.key + '">已关闭</span>';
+        var lockTitle = locked ? ' title="至少启用 1 个评分维度"' : '';
+        var wideCls = idx === 4 ? ' s2p-aq-dim-switch-wide' : '';
+        return '<div class="s2p-aq-dim-switch-card' + wideCls + (!on ? ' s2p-aq-dim-switch-off' : '') + (locked ? ' s2p-aq-dim-switch-locked' : '') + '"' + lockTitle + '>' +
+          '<div class="s2p-aq-dim-switch-info">' +
+            '<div class="s2p-aq-dim-switch-head">' +
+              '<span class="s2p-aq-dot" style="background:' + (on ? def.color : 'var(--s2p-neutral-border)') + '"></span>' +
+              '<label class="s2p-aq-dim-switch-name" for="s2p-sp-dim-' + def.key + '">' + escapeHtml(def.fullLabel) + '</label>' +
+              pctBadge +
+            '</div>' +
+            '<span class="s2p-aq-dim-switch-desc">' + escapeHtml(def.desc) + '</span>' +
+          '</div>' +
+          '<label class="s2p-aq-switch"' + lockTitle + '>' +
+            '<input id="s2p-sp-dim-' + def.key + '" type="checkbox" data-s2p-sp-dim-toggle="' + def.key + '"' + (on ? ' checked' : '') + (locked ? ' disabled' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>';
+      }).join('');
+
+      var latencyOff = !eff.dims.latency;
+
+      // Layer 3: collapsible <details> advanced weight tuning
+      var advRowsHtml = DIMENSION_DEFS.map(function (def) {
+        var on = !!eff.dims[def.key];
+        var wVal = sc.weights && sc.weights[def.key] != null ? sc.weights[def.key] : DEFAULT_SCORING_CONFIG.weights[def.key];
+        var pctRound = Math.round(eff.pct[def.key]);
+        return '<div class="s2p-aq-dim-weight-field' + (!on ? ' s2p-aq-dim-weight-disabled' : '') + '">' +
+          '<div class="s2p-aq-dim-weight-head">' +
+            '<label for="s2p-sp-w-' + def.key + '">' + escapeHtml(def.label) + '</label>' +
+            '<span class="s2p-aq-dim-weight-eff" data-s2p-sp-dim-adv-pct="' + def.key + '">' + (on ? ('生效 ' + pctRound + '%') : '已关闭') + '</span>' +
+          '</div>' +
+          '<input id="s2p-sp-w-' + def.key + '" type="number" min="0" max="1" step="0.05" class="s2p-aq-input" data-s2p-sp-field="scoring.weights.' + def.key + '" value="' + escapeHtml(wVal) + '"' + (!on ? ' disabled' : '') + ' />' +
+        '</div>';
+      }).join('');
+
+      return '<div class="s2p-aq-dim-block" data-s2p-sp-dim-block="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">评分维度自由组合（仅作用于实时动态调度）</span>' +
+          '<span class="s2p-aq-section-hint" data-s2p-sp-dim-matched="1">' + escapeHtml(matchedLabel) + '</span>' +
+        '</div>' +
+
+        '<div class="s2p-aq-dim-presets">' + presetCardsHtml + '</div>' +
+
+        '<div class="s2p-aq-dim-switches">' + switchesHtml + '</div>' +
+
+        '<div class="s2p-aq-norm-bar-wrap" data-s2p-sp-norm-bar="1">' + renderNormWeightBarHtml(sc) + '</div>' +
+
+        '<div class="s2p-aq-dim-policies">' +
+          '<div class="s2p-aq-dim-policy-row' + (latencyOff ? ' s2p-aq-dim-policy-disabled' : '') + '">' +
+            '<div class="s2p-aq-sp-row-info">' +
+              '<label class="s2p-aq-sp-row-label" for="s2p-sp-allow-dur">无探针时回退在线 Duration</label>' +
+              '<p class="s2p-aq-sp-row-hint">' + (latencyOff ? '探针延迟维度已关闭，此回退选项暂不生效。' : '关闭后探针延迟维度仅使用定时测速 / 手动探针 LatencyMS，不以在线请求总耗时近似估算。') + '</p>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row-ctrl">' +
+              '<label class="s2p-aq-switch"' + (latencyOff ? ' title="探针延迟维度已关闭"' : '') + '>' +
+                '<input id="s2p-sp-allow-dur" type="checkbox" data-s2p-sp-field="scoring.latency.allow_duration_fallback"' + (allowFallback ? ' checked' : '') + (latencyOff ? ' disabled' : '') + ' />' +
+                '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+              '</label>' +
+            '</div>' +
+          '</div>' +
+
+          '<div class="s2p-aq-dim-policy-row">' +
+            '<div class="s2p-aq-sp-row-info">' +
+              '<span class="s2p-aq-sp-row-label">激活维度全无数据时</span>' +
+              '<p class="s2p-aq-sp-row-hint">例如仅启用探针延迟但某账号暂无测速记录时的兜底处理策略（推荐保持原优先级）。</p>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row-ctrl">' +
+              '<div class="s2p-aq-seg">' +
+                '<button type="button" class="s2p-aq-seg-btn' + (missingPolicy === 'hold_priority' ? ' s2p-aq-active' : '') + '" data-s2p-sp-missing-policy="hold_priority">保持原优先级 (推荐)</button>' +
+                '<button type="button" class="s2p-aq-seg-btn' + (missingPolicy === 'fallback_prior' ? ' s2p-aq-active' : '') + '" data-s2p-sp-missing-policy="fallback_prior">按先验分 72 映射</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="s2p-aq-shield-banner">' +
+          '<span class="s2p-aq-shield-ico">🛡</span>' +
+          '<span><strong>安全硬护栏常驻：</strong>即使关闭「可靠性」，status=error/disabled、401/403 鉴权失效及实时限流/过载账号仍会被强制隔离，且每日充值评估保持独立全维风控不受此开关影响。</span>' +
+        '</div>' +
+
+        '<details class="s2p-aq-dim-advanced" data-s2p-sp-dim-advanced="1"' + (settings.dimWeightsOpen ? ' open' : '') + '>' +
+          '<summary class="s2p-aq-dim-advanced-summary">高级权重微调（基准权重 0 ~ 1，步长 0.05，已关闭维度自动置灰并按启用项归一化）</summary>' +
+          '<div class="s2p-aq-dim-weights-grid">' + advRowsHtml + '</div>' +
+        '</details>' +
+      '</div>';
+    }
+
+    function updateDimensionVisualsInPlace() {
+      if (!settings.panelEl) return;
+      var sc = settings.draft.scoring;
+      if (!sc) return;
+      var eff = computeEffectiveWeights(sc);
+      var normSlot = settings.panelEl.querySelector('[data-s2p-sp-norm-bar="1"]');
+      if (normSlot) {
+        normSlot.innerHTML = renderNormWeightBarHtml(sc);
+      }
+      for (var i = 0; i < DIMENSION_DEFS.length; i++) {
+        var def = DIMENSION_DEFS[i];
+        var on = !!eff.dims[def.key];
+        var pctRound = Math.round(eff.pct[def.key]);
+        var badge = settings.panelEl.querySelector('[data-s2p-sp-dim-pct="' + def.key + '"]');
+        if (badge) {
+          badge.textContent = on ? (pctRound + '%') : '已关闭';
+        }
+        var advBadge = settings.panelEl.querySelector('[data-s2p-sp-dim-adv-pct="' + def.key + '"]');
+        if (advBadge) {
+          advBadge.textContent = on ? ('生效 ' + pctRound + '%') : '已关闭';
+        }
+      }
+    }
+
+    function renderSettingsAdminKeyBlockHtml() {
+      var ak = settings.adminKey || {};
+      var akStatusBadge = ak.ui_configured
+        ? '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>已配置（页面保存：' + escapeHtml(ak.masked_key || '****') + '）</span></span>'
+        : (ak.env_configured
+            ? '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>已配置（环境变量：' + escapeHtml(ak.masked_key || '****') + '）</span></span>'
+            : '<span class="s2p-aq-badge s2p-aq-badge-insufficient"><span class="s2p-aq-dot-hollow"></span><span>未配置</span></span>');
+
+      var akBusy = settings.adminKeySaving || settings.adminKeyClearing;
+      var akSaveDisabled = akBusy || !String(settings.adminKeyInput || '').trim();
+      var akMsgHtml = settings.adminKeyMsg
+        ? '<div class="s2p-aq-admin-key-msg s2p-aq-admin-key-msg-' + escapeHtml(settings.adminKeyMsgType || 'muted') + '">' + escapeHtml(settings.adminKeyMsg) + '</div>'
+        : '';
+
+      return '<div class="s2p-aq-admin-key-block">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<label class="s2p-aq-thresh-title" for="s2p-sp-admin-key">Sub2API Admin API Key（后台自动回填凭据）</label>' +
+          akStatusBadge +
+        '</div>' +
+        '<div class="s2p-aq-admin-key-row">' +
+          '<input id="s2p-sp-admin-key" type="' + (settings.adminKeyVisible ? 'text' : 'password') + '" class="s2p-aq-input s2p-aq-admin-key-input" data-s2p-sp-admin-key-input="1" autocomplete="new-password" spellcheck="false" placeholder="' + (ak.configured ? '输入新的 Admin API Key 以替换当前凭据...' : '粘贴 Sub2API 管理员 API Key（如 admin-...）') + '" value="' + escapeHtml(settings.adminKeyInput || '') + '"' + (akBusy ? ' disabled' : '') + ' />' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-sp-admin-key-toggle="1"' + (akBusy ? ' disabled' : '') + '>' + (settings.adminKeyVisible ? '隐藏' : '显示') + '</button>' +
+          '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-sp-admin-key-save="1"' + (akSaveDisabled ? ' disabled' : '') + '>' + (settings.adminKeySaving ? '校验保存中...' : '校验并保存 Key') + '</button>' +
+          (ak.ui_configured
+            ? '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-outline" data-s2p-sp-admin-key-clear="1"' + (akBusy ? ' disabled' : '') + '>' + (settings.adminKeyClearing ? '清除中...' : '清除已保存 Key') + '</button>'
+            : '') +
+        '</div>' +
+        akMsgHtml +
+        '<p class="s2p-aq-sp-row-hint">可在当前「系统设置」页生成 Sub2API 管理员 API Key 后粘贴至此；保存前会自动向 Sub2API 校验权限，仅以 0600 权限保存在插件目录，不写入 Sub2API 数据库且永不回显明文。页面保存的 Key 优先于环境变量 SUB2API_ADMIN_API_KEY。</p>' +
+      '</div>';
+    }
+
+    function renderSettingsSchedulingGateHtml(sc, isV2, mode) {
+      return '<div class="s2p-aq-sp-row">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<label class="s2p-aq-sp-row-label" for="s2p-sp-sc-enabled">启用智能动态评分</label>' +
+          '<p class="s2p-aq-sp-row-hint">开启后在账号管理表格、悬浮卡与诊断抽屉展示动态分、建议优先级及每日充值评估。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<label class="s2p-aq-switch">' +
+            '<input id="s2p-sp-sc-enabled" type="checkbox" data-s2p-sp-field="scoring.enabled"' + (sc.enabled ? ' checked' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="s2p-aq-sp-row">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<span class="s2p-aq-sp-row-label">调度算法引擎版本</span>' +
+          '<p class="s2p-aq-sp-row-hint">推荐 v2 分组离散调度（6 档槽位 + 非对称驻留防抖 + 有界金丝雀）；如遇异常可一键切回 v1 兼容曲线零重启回滚。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<div class="s2p-aq-seg">' +
+            '<button type="button" class="s2p-aq-seg-btn' + (isV2 ? ' s2p-aq-active' : '') + '" data-s2p-sp-alg-ver="v2">v2 分组离散（推荐）</button>' +
+            '<button type="button" class="s2p-aq-seg-btn' + (!isV2 ? ' s2p-aq-active' : '') + '" data-s2p-sp-alg-ver="v1">v1 兼容曲线（回滚）</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="s2p-aq-sp-row">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<span class="s2p-aq-sp-row-label">优先级调度模式</span>' +
+          '<p class="s2p-aq-sp-row-hint">默认仅预演建议（dry_run）；切至 auto 且在下方或环境变量配置 Admin API Key 后开启后台定时回填。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<div class="s2p-aq-seg">' +
+            '<button type="button" class="s2p-aq-seg-btn' + (mode === 'dry_run' ? ' s2p-aq-active' : '') + '" data-s2p-sp-sched-mode="dry_run">仅预演建议 (dry_run)</button>' +
+            '<button type="button" class="s2p-aq-seg-btn' + (mode === 'auto' ? ' s2p-aq-active' : '') + '" data-s2p-sp-sched-mode="auto">后台自动同步 (auto)</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      renderSettingsAdminKeyBlockHtml();
+    }
+
+    function renderSettingsErrorPolicyBlockHtml(sc) {
+      var relCfg = sc.reliability || DEFAULT_SCORING_CONFIG.reliability;
+      var relExempt = relCfg.exempt_non_upstream !== false;
+      var spRelWeightsHtml = RELIABILITY_WEIGHT_FIELDS.map(function (rf) {
+        var rVal = relCfg[rf.key] != null && isFinite(Number(relCfg[rf.key])) ? relCfg[rf.key] : DEFAULT_SCORING_CONFIG.reliability[rf.key];
+        return '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-rel-' + rf.key + '" title="' + escapeHtml(rf.hint) + '">' + escapeHtml(rf.label) + '</label>' +
+          '<input id="s2p-sp-rel-' + rf.key + '" type="number" min="0" max="20" step="0.25" class="s2p-aq-input" data-s2p-sp-field="scoring.reliability.' + rf.key + '" value="' + escapeHtml(rVal) + '" />' +
+        '</div>';
+      }).join('');
+
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-error-policy="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">错误扣分口径（可靠性评分与周期评估共用）</span>' +
+          '<span class="s2p-aq-section-hint">权重 0 = 不扣分，范围 0 ~ 20</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+          '<div class="s2p-aq-sp-row-info">' +
+            '<label class="s2p-aq-sp-row-label" for="s2p-sp-rel-exempt">自动豁免非上游错误</label>' +
+            '<p class="s2p-aq-sp-row-hint">余额不足、404模型不支持、客户端参数错、内容审核拦截不计入错误率与扣分（仍保留已豁免计数可观测）。</p>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-row-ctrl">' +
+            '<label class="s2p-aq-switch">' +
+              '<input id="s2p-sp-rel-exempt" type="checkbox" data-s2p-sp-field="scoring.reliability.exempt_non_upstream"' + (relExempt ? ' checked' : '') + ' />' +
+              '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+            '</label>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-3">' + spRelWeightsHtml + '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsCacheRateBlockHtml(sc) {
+      var crCfg = sc.cache_rate || DEFAULT_SCORING_CONFIG.cache_rate;
+      var crEnabled = !!(sc.dimensions && sc.dimensions.cache_rate === true);
+      var crHintText = crEnabled
+        ? '已参与实时调度评分 · 数值越高越好（调整后 180ms 内更新曲线与号池预览）'
+        : '当前未参与实时调度评分，仍用于表格与抽屉着色';
+      var activeCachePresetKey = detectActiveCachePresetKey(crCfg);
+      var cachePresetsHtml = CACHE_RATE_SCENE_PRESETS.map(function (cp) {
+        var active = activeCachePresetKey === cp.key ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-preset-chip' + active + '" data-s2p-sp-cache-preset="' + escapeHtml(cp.key) + '" title="' + escapeHtml('good ' + cp.good_pct + '% / warn ' + cp.warn_pct + '% / 门槛 ' + cp.min_input_tokens + ' tok · ' + cp.min_requests + ' 次') + '">' +
+          escapeHtml(cp.label) +
+        '</button>';
+      }).join('');
+
+      return '<div class="s2p-aq-thresh-block">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">缓存命中率分级与评分阈值</span>' +
+          '<span class="s2p-aq-section-hint">' + escapeHtml(crHintText) + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-cache-presets" data-s2p-sp-cache-presets="1">' +
+          '<span class="s2p-aq-cache-presets-lbl">场景预设:</span>' +
+          cachePresetsHtml +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-4">' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-cr-good">优秀阈值 good_pct (%)</label>' +
+            '<input id="s2p-sp-cr-good" type="number" min="1" max="100" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.cache_rate.good_pct" value="' + escapeHtml(crCfg.good_pct) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-cr-warn">告警阈值 warn_pct (%)</label>' +
+            '<input id="s2p-sp-cr-warn" type="number" min="0" max="99" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.cache_rate.warn_pct" value="' + escapeHtml(crCfg.warn_pct) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-cr-mintok">最小总输入 Token 门槛</label>' +
+            '<input id="s2p-sp-cr-mintok" type="number" min="0" max="100000000" step="1024" class="s2p-aq-input" data-s2p-sp-field="scoring.cache_rate.min_input_tokens" value="' + escapeHtml(crCfg.min_input_tokens) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-cr-minreq">最小有效请求数</label>' +
+            '<input id="s2p-sp-cr-minreq" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.cache_rate.min_requests" value="' + escapeHtml(crCfg.min_requests) + '" />' +
+          '</div>' +
+        '</div>' +
+        '<div data-s2p-sp-zone="cache">' + renderZoneVisualHtml('cache', crCfg.good_pct, crCfg.warn_pct) + '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsTPSBlockHtml(sc) {
+      var tpsCfg = sc.tps || DEFAULT_SCORING_CONFIG.tps;
+      var tpsEnabled = tpsCfg.enabled !== false;
+
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-tps-block="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">输出速度 (TPS · Tokens/s) 检测与低速扣分</span>' +
+          '<span class="s2p-aq-section-hint">只扣不加：正常 ≥' + escapeHtml(tpsCfg.good_tps) + ' TPS，低于 ' + escapeHtml(tpsCfg.warn_tps) + ' TPS 触发连续扣分</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+          '<div class="s2p-aq-sp-row-info">' +
+            '<label class="s2p-aq-sp-row-label" for="s2p-sp-tps-enabled">启用低 TPS 自动扣分</label>' +
+            '<p class="s2p-aq-sp-row-hint">基于流式纯生成速度 output_tokens / (duration_ms - first_token_ms) 统计（过滤 &lt;32 output tokens 短回复与图视频请求）；高于扣分线不加不减，低于扣分线自动扣分降权。</p>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-row-ctrl">' +
+            '<label class="s2p-aq-switch">' +
+              '<input id="s2p-sp-tps-enabled" type="checkbox" data-s2p-sp-field="scoring.tps.enabled"' + (tpsEnabled ? ' checked' : '') + ' />' +
+              '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+            '</label>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-4"' + (!tpsEnabled ? ' style="opacity:0.6"' : '') + '>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tps-good">正常基线 good_tps</label>' +
+            '<input id="s2p-sp-tps-good" type="number" min="1" max="500" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.tps.good_tps" value="' + escapeHtml(tpsCfg.good_tps) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tps-warn">扣分触发线 warn_tps</label>' +
+            '<input id="s2p-sp-tps-warn" type="number" min="1" max="500" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.tps.warn_tps" value="' + escapeHtml(tpsCfg.warn_tps) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tps-maxpen">最大扣分上限 (0~50)</label>' +
+            '<input id="s2p-sp-tps-maxpen" type="number" min="0" max="50" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.tps.max_penalty" value="' + escapeHtml(tpsCfg.max_penalty) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tps-minsamples">最少生效样本数</label>' +
+            '<input id="s2p-sp-tps-minsamples" type="number" min="1" max="100" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.tps.min_samples" value="' + escapeHtml(tpsCfg.min_samples) + '" />' +
+          '</div>' +
+        '</div>' +
+        '<div data-s2p-sp-zone="tps">' + renderZoneVisualHtml('tps', tpsCfg.good_tps, tpsCfg.warn_tps) + '</div>' +
+        '<div data-s2p-sp-tps-preview="1">' + renderTPSPenaltyPreviewHtml(tpsCfg) + '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsTTFTPenaltyBlockHtml(sc) {
+      var tpCfg = sc.ttft_penalty || DEFAULT_SCORING_CONFIG.ttft_penalty;
+      var tpEnabled = tpCfg.enabled !== false;
+
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-ttft-pen-block="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">首字延迟 (TTFT Avg) 绝对红线强制扣分</span>' +
+          '<span class="s2p-aq-section-hint">只扣不加：TTFT 均值 &gt; ' + escapeHtml(formatLatency(tpCfg.warn_ms || 10000)) + ' 即强制从总分直接扣分并禁占 T1 主力</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+          '<div class="s2p-aq-sp-row-info">' +
+            '<label class="s2p-aq-sp-row-label" for="s2p-sp-tp-enabled">启用高 TTFT 强制扣分 (scoring.ttft_penalty.enabled)</label>' +
+            '<p class="s2p-aq-sp-row-hint">首字均值超红线后直接从综合总分连续扣减（不被同模型比烂或 0 错误/高缓存洗白）；扣分 ≥15 分时自动降入 T4 降级档，≥15s 触发硬熔断。</p>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-row-ctrl">' +
+            '<label class="s2p-aq-switch">' +
+              '<input id="s2p-sp-tp-enabled" type="checkbox" data-s2p-sp-field="scoring.ttft_penalty.enabled"' + (tpEnabled ? ' checked' : '') + ' />' +
+              '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+            '</label>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-3"' + (!tpEnabled ? ' style="opacity:0.6"' : '') + '>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tp-warn">扣分触发红线 warn_ms (ms)</label>' +
+            '<input id="s2p-sp-tp-warn" type="number" min="2000" max="60000" step="500" class="s2p-aq-input" data-s2p-sp-field="scoring.ttft_penalty.warn_ms" value="' + escapeHtml(tpCfg.warn_ms || 10000) + '"' + (!tpEnabled ? ' disabled' : '') + ' />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tp-maxpen">最大扣分上限 (0~60)</label>' +
+            '<input id="s2p-sp-tp-maxpen" type="number" min="0" max="60" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.ttft_penalty.max_penalty" value="' + escapeHtml(tpCfg.max_penalty != null ? tpCfg.max_penalty : 35) + '"' + (!tpEnabled ? ' disabled' : '') + ' />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-tp-minsamples">最少生效样本数</label>' +
+            '<input id="s2p-sp-tp-minsamples" type="number" min="1" max="100" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.ttft_penalty.min_samples" value="' + escapeHtml(tpCfg.min_samples || 3) + '"' + (!tpEnabled ? ' disabled' : '') + ' />' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsPresetsBlockHtml(sc) {
+      var presetKeys = ['balanced', 'aggressive', 'conservative'];
+      var presetCardsHtml = presetKeys.map(function (pk) {
+        var p = SCORING_PRESETS[pk];
+        var active = sc.preset === pk ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-preset-card' + active + '" data-s2p-sp-preset="' + pk + '">' +
+          '<span class="s2p-aq-preset-card-title">' + escapeHtml(p.title) + ' <span class="s2p-aq-drawer-meta-tag">' + escapeHtml(p.badge) + '</span></span>' +
+          '<span class="s2p-aq-preset-card-desc">' + escapeHtml(p.desc) + '</span>' +
+        '</button>';
+      }).join('');
+
+      return '<div class="s2p-aq-form-group">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">一键曲线预设</span>' +
+          '<span class="s2p-aq-section-hint">当前预设: ' + escapeHtml(sc.preset || 'custom') + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-preset-cards" data-s2p-sp-preset-cards="1">' + presetCardsHtml + '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsV2TiersBlockHtml(v2Cfg) {
+      var v2Tiers = (v2Cfg && v2Cfg.tiers) ? v2Cfg.tiers : DEFAULT_SCORING_CONFIG.v2.tiers;
+
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-v2-block="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">Engine v2 离散 6 档优先级槽位与组内聚簇（1 ~ 1000）</span>' +
+          '<span class="s2p-aq-section-hint">按 account_groups 分组平顶聚簇，仅在跨档时写入 Sub2API</span>' +
+        '</div>' +
+        '<div class="s2p-aq-v2-tier-grid">' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t1">T1 主力槽</label><input id="s2p-sp-v2-t1" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.primary" value="' + escapeHtml(v2Tiers.primary) + '" /></div>' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t2">T2 备选槽</label><input id="s2p-sp-v2-t2" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.secondary" value="' + escapeHtml(v2Tiers.secondary) + '" /></div>' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t3">T3 候补槽</label><input id="s2p-sp-v2-t3" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.standby" value="' + escapeHtml(v2Tiers.standby) + '" /></div>' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t4">T4 降级槽</label><input id="s2p-sp-v2-t4" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.degraded" value="' + escapeHtml(v2Tiers.degraded) + '" /></div>' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t5">T5 隔离槽</label><input id="s2p-sp-v2-t5" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.quarantine" value="' + escapeHtml(v2Tiers.quarantine) + '" /></div>' +
+          '<div class="s2p-aq-field"><label for="s2p-sp-v2-t6">T6 熔断槽</label><input id="s2p-sp-v2-t6" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.dead" value="' + escapeHtml(v2Tiers.dead) + '" /></div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-3" style="margin-top:10px">' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-gap">组内平顶聚簇分差 (head_gap_points)</label>' +
+            '<input id="s2p-sp-v2-gap" type="number" min="0" max="30" step="0.5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.head_gap_points" value="' + escapeHtml(v2Cfg.head_gap_points) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-hmin">主力底线分 (head_min_score)</label>' +
+            '<input id="s2p-sp-v2-hmin" type="number" min="50" max="95" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.head_min_score" value="' + escapeHtml(v2Cfg.head_min_score) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-minprov">主力最少有效样本 (min_proven_samples)</label>' +
+            '<input id="s2p-sp-v2-minprov" type="number" min="1" max="100" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.min_proven_samples" value="' + escapeHtml(v2Cfg.min_proven_samples) + '" />' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsV2CanaryAndExploreHtml(v2Cfg) {
+      var canaryEnabled = v2Cfg.canary_enabled !== false;
+      var exploreDisabled = v2Cfg.cold_start_explore_enabled === false;
+
+      return '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-canary">启用有界金丝雀探活 (canary_enabled)</label>' +
+          '<p class="s2p-aq-sp-row-hint">隔离号冷却期满后仅允许以低于组内最优健康号的优先级短暂试探（熔断号严禁探活）；试探失败自动指数退避，绝不会出现死号反超健康主力。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<label class="s2p-aq-switch">' +
+            '<input id="s2p-sp-v2-canary" type="checkbox" data-s2p-sp-field="scoring.v2.canary_enabled"' + (canaryEnabled ? ' checked' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>' +
+      '</div>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (!canaryEnabled ? ' style="opacity:0.55;"' : '') + '>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ccooldown">隔离冷却等待期 (分钟)</label>' +
+          '<input id="s2p-sp-v2-ccooldown" type="number" min="5" max="1440" step="5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.quarantine_wait_minutes" value="' + escapeHtml(v2Cfg.quarantine_wait_minutes) + '"' + (!canaryEnabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-cwin">探活窗口超时 (分钟)</label>' +
+          '<input id="s2p-sp-v2-cwin" type="number" min="5" max="120" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.canary_duration_minutes" value="' + escapeHtml(v2Cfg.canary_duration_minutes) + '"' + (!canaryEnabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-cmax">每组同时探活上限 (1~5)</label>' +
+          '<input id="s2p-sp-v2-cmax" type="number" min="1" max="5" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.max_canaries_per_group" value="' + escapeHtml(v2Cfg.max_canaries_per_group) + '"' + (!canaryEnabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+      '</div>' +
+      '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-explore">未开测速账号冷启动自适应调度 (cold_start_explore_enabled)</label>' +
+          '<p class="s2p-aq-sp-row-hint">针对未开通 Sub2API 定时测速且无流量的健康账号：全组冷启动时自动归齐起跑线均摊首批流量；已有主力时每组单槽轮流短暂探索，采满少量请求即刻定级，零额外 Token 成本。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<label class="s2p-aq-switch">' +
+            '<input id="s2p-sp-v2-explore" type="checkbox" data-s2p-sp-field="scoring.v2.cold_start_explore_enabled"' + (!exploreDisabled ? ' checked' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>' +
+      '</div>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (exploreDisabled ? ' style="opacity:0.55;"' : '') + '>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-exp-dur">单槽探索超时 (2~60 分钟)</label>' +
+          '<input id="s2p-sp-v2-exp-dur" type="number" min="2" max="60" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.explore_duration_minutes" value="' + escapeHtml(v2Cfg.explore_duration_minutes || 10) + '"' + (exploreDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-exp-cd">探索冷却间隔 (10~1440 分钟)</label>' +
+          '<input id="s2p-sp-v2-exp-cd" type="number" min="10" max="1440" step="10" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.explore_cooldown_minutes" value="' + escapeHtml(v2Cfg.explore_cooldown_minutes || 120) + '"' + (exploreDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-exp-n">探索定级样本数 (1~20)</label>' +
+          '<input id="s2p-sp-v2-exp-n" type="number" min="1" max="20" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.explore_min_samples" value="' + escapeHtml(v2Cfg.explore_min_samples || 2) + '"' + (exploreDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsV2TTFTCircuitBreakHtml(v2Cfg) {
+      var cbDisabled = v2Cfg.ttft_circuit_break_enabled === false;
+
+      return '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-ttft-cb">启用高 TTFT 均值防误杀硬熔断 (ttft_circuit_break_enabled)</label>' +
+          '<p class="s2p-aq-sp-row-hint">仅当 15m 窗持续满足【样本数达标 + 均值超阈值 + 多笔真实超慢请求 + 跨度达标 + 中位数/占比过慢 + 近5m仍慢】且连续确认 N 周期后，才由 T4 升级为 T5 隔离并可选停用调度；偶发抖动仅扣分降权不误杀，且受同组最大熔断比例上限保护。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<label class="s2p-aq-switch">' +
+            '<input id="s2p-sp-v2-ttft-cb" type="checkbox" data-s2p-sp-field="scoring.v2.ttft_circuit_break_enabled"' + (!cbDisabled ? ' checked' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>' +
+      '</div>' +
+      '<div class="s2p-aq-sp-row" style="padding:6px 0 8px;' + (cbDisabled ? 'opacity:0.55;' : '') + '">' +
+        '<div class="s2p-aq-sp-row-info">' +
+          '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-ttft-cb-dis">熔断时同步停用调度 (schedulable=false)</label>' +
+          '<p class="s2p-aq-sp-row-hint">仅插件主动停用的账号会在隔离期满后自动渐进恢复，绝不误开人工手动停用账号；触及同组上限时仅打至 T5(P600) 垫底。</p>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row-ctrl">' +
+          '<label class="s2p-aq-switch">' +
+            '<input id="s2p-sp-v2-ttft-cb-dis" type="checkbox" data-s2p-sp-field="scoring.v2.ttft_circuit_break_disable_schedulable"' + (v2Cfg.ttft_circuit_break_disable_schedulable !== false ? ' checked' : '') + (cbDisabled ? ' disabled' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>' +
+      '</div>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (cbDisabled ? ' style="opacity:0.55;"' : '') + '>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-ms">TTFT 均值熔断阈值 (ms)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-ms" type="number" min="3000" max="120000" step="1000" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_avg_ms" value="' + escapeHtml(v2Cfg.ttft_circuit_break_avg_ms || 15000) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-n">15m 最小样本数 (2~100)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-n" type="number" min="2" max="100" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_min_samples" value="' + escapeHtml(v2Cfg.ttft_circuit_break_min_samples || 5) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-slow">最少真实慢请求数 (防单点)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-slow" type="number" min="1" max="50" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_min_slow_count" value="' + escapeHtml(v2Cfg.ttft_circuit_break_min_slow_count || 3) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-span">慢请求最小跨度 (秒，防瞬时)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-span" type="number" min="30" max="900" step="30" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_min_span_seconds" value="' + escapeHtml(v2Cfg.ttft_circuit_break_min_span_seconds || 180) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-ticks">连续确认周期数 (ticks)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-ticks" type="number" min="1" max="20" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_confirm_ticks" value="' + escapeHtml(v2Cfg.ttft_circuit_break_confirm_ticks || 3) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-cap">同组最大禁用比例 (10~80%)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-cap" type="number" min="10" max="80" step="5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_max_group_disable_pct" value="' + escapeHtml(v2Cfg.ttft_circuit_break_max_group_disable_pct || 50) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field">' +
+          '<label for="s2p-sp-v2-ttft-cb-min">熔断隔离时长 (分钟)</label>' +
+          '<input id="s2p-sp-v2-ttft-cb-min" type="number" min="5" max="1440" step="5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_minutes" value="' + escapeHtml(v2Cfg.ttft_circuit_break_minutes || 60) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
+        '</div>' +
+        '<div class="s2p-aq-field s2p-aq-field-full" style="grid-column:1 / -1">' +
+          '<label for="s2p-sp-pinned">固定保护账号 ID（逗号分隔，跳过所有自动与手动调权）</label>' +
+          '<input id="s2p-sp-pinned" type="text" placeholder="例如: 101, 105, 208" class="s2p-aq-input" data-s2p-sp-field="scoring.scheduling.pinned_account_ids" value="' + escapeHtml(settings.pinnedInputText) + '" />' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsV2ControlBlockHtml(v2Cfg) {
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-v2-ctrl="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">非对称驻留防抖、有界金丝雀与固定账号护栏</span>' +
+          '<span class="s2p-aq-section-hint">降快升稳防震荡 · 金丝雀严格排在组内健康主力之后</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-4">' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-margin">跨档滞回余量 (分)</label>' +
+            '<input id="s2p-sp-v2-margin" type="number" min="0" max="20" step="0.5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tier_hysteresis_margin" value="' + escapeHtml(v2Cfg.tier_hysteresis_margin) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-demote">降级确认周期 (ticks)</label>' +
+            '<input id="s2p-sp-v2-demote" type="number" min="1" max="10" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.demote_confirm_ticks" value="' + escapeHtml(v2Cfg.demote_confirm_ticks) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-promote">升级确认周期 (ticks)</label>' +
+            '<input id="s2p-sp-v2-promote" type="number" min="1" max="20" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.promote_confirm_ticks" value="' + escapeHtml(v2Cfg.promote_confirm_ticks) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-v2-hold">最小稳定保持 (秒)</label>' +
+            '<input id="s2p-sp-v2-hold" type="number" min="0" max="3600" step="30" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.min_hold_seconds" value="' + escapeHtml(v2Cfg.min_hold_seconds) + '" />' +
+          '</div>' +
+        '</div>' +
+        renderSettingsV2CanaryAndExploreHtml(v2Cfg) +
+        renderSettingsV2TTFTCircuitBreakHtml(v2Cfg) +
+      '</div>';
+    }
+
+    function renderSettingsV1CurveBlockHtml(sc) {
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-v1-curve="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">非线性映射曲线参数（v1 兼容模式）</span>' +
+          '<span class="s2p-aq-section-hint">调整后 180ms 内实时更新上方曲线与号池分布模拟</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-3">' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-pmin">最高优先级 (priority_min)</label>' +
+            '<input id="s2p-sp-pmin" type="number" min="1" max="999" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.curve.priority_min" value="' + escapeHtml(sc.curve.priority_min) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-pmax">最低优先级 (priority_max)</label>' +
+            '<input id="s2p-sp-pmax" type="number" min="2" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.curve.priority_max" value="' + escapeHtml(sc.curve.priority_max) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-shead">头部切分分 (head_score_threshold)</label>' +
+            '<input id="s2p-sp-shead" type="number" min="1" max="99" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.curve.head_score_threshold" value="' + escapeHtml(sc.curve.head_score_threshold) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-pceil">头部优先级上界 (head_priority_ceil)</label>' +
+            '<input id="s2p-sp-pceil" type="number" min="2" max="999" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.curve.head_priority_ceil" value="' + escapeHtml(sc.curve.head_priority_ceil) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-gamma">尾部陡峭指数 γ (1.0~5.0)</label>' +
+            '<input id="s2p-sp-gamma" type="number" min="1.0" max="5.0" step="0.1" class="s2p-aq-input" data-s2p-sp-field="scoring.curve.tail_steepness" value="' + escapeHtml(sc.curve.tail_steepness) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-hmode">头部映射模式 (head_bucket_mode)</label>' +
+            '<select id="s2p-sp-hmode" class="s2p-aq-select" data-s2p-sp-field="scoring.curve.head_bucket_mode">' +
+              '<option value="tiered"' + (sc.curve.head_bucket_mode === 'tiered' ? ' selected' : '') + '>3 档平顶分摊 (tiered)</option>' +
+              '<option value="continuous"' + (sc.curve.head_bucket_mode === 'continuous' ? ' selected' : '') + '>连续整数映射 (continuous)</option>' +
+            '</select>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsV1ControlBlockHtml(sc) {
+      return '<div class="s2p-aq-thresh-block" data-s2p-sp-v1-ctrl="1">' +
+        '<div class="s2p-aq-thresh-head">' +
+          '<span class="s2p-aq-thresh-title">防抖滞回、反饥饿与固定账号护栏（v1 兼容模式）</span>' +
+          '<span class="s2p-aq-section-hint">防止优先级高频震荡并保护 VIP 固定账号</span>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-row" style="padding:8px 0 12px;margin-bottom:10px;border-bottom:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+          '<div class="s2p-aq-sp-row-info">' +
+            '<label class="s2p-aq-sp-row-label" for="s2p-sp-as-enabled">启用反饥饿探针 (anti_starvation.enabled)</label>' +
+            '<p class="s2p-aq-sp-row-hint">默认开启：长期落入尾部且无流量的正常账号按冷却期拉回探测带；关闭后优先级严格按评分曲线单调排序，已驻留探测带的账号将在下次巡检归位。</p>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-row-ctrl">' +
+            '<label class="s2p-aq-switch">' +
+              '<input id="s2p-sp-as-enabled" type="checkbox" data-s2p-sp-field="scoring.anti_starvation.enabled"' + (sc.anti_starvation.enabled !== false ? ' checked' : '') + ' />' +
+              '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+            '</label>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-form-grid-3">' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-cd">变更冷却期 (cooldown_seconds)</label>' +
+            '<input id="s2p-sp-cd" type="number" min="0" max="86400" step="30" class="s2p-aq-input" data-s2p-sp-field="scoring.hysteresis.cooldown_seconds" value="' + escapeHtml(sc.hysteresis.cooldown_seconds) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field">' +
+            '<label for="s2p-sp-stepup">单次最大提权步长 (max_step_up)</label>' +
+            '<input id="s2p-sp-stepup" type="number" min="1" max="1000" step="10" class="s2p-aq-input" data-s2p-sp-field="scoring.hysteresis.max_step_up" value="' + escapeHtml(sc.hysteresis.max_step_up) + '" />' +
+          '</div>' +
+          '<div class="s2p-aq-field"' + (sc.anti_starvation.enabled === false ? ' style="opacity:0.55;"' : '') + '>' +
+            '<label for="s2p-sp-probep">反饥饿探测优先级 (probe_priority)</label>' +
+            '<input id="s2p-sp-probep" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.anti_starvation.probe_priority" value="' + escapeHtml(sc.anti_starvation.probe_priority) + '"' + (sc.anti_starvation.enabled === false ? ' disabled' : '') + ' />' +
+          '</div>' +
+          '<div class="s2p-aq-field s2p-aq-field-full" style="grid-column:1 / -1">' +
+            '<label for="s2p-sp-pinned">固定保护账号 ID（逗号分隔，跳过所有自动与手动调权）</label>' +
+            '<input id="s2p-sp-pinned" type="text" placeholder="例如: 101, 105, 208" class="s2p-aq-input" data-s2p-sp-field="scoring.scheduling.pinned_account_ids" value="' + escapeHtml(settings.pinnedInputText) + '" />' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSettingsCard4Html(sc) {
+      var mode = sc.scheduling.mode || 'dry_run';
+      var ak = settings.adminKey || {};
+      var keyConfigured = !!ak.configured || !!settings.autoApplyReady;
+      var readyBadge = mode === 'auto'
+        ? (keyConfigured
+            ? '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>自动同步就绪 (API Key 已配置)</span></span>'
+            : '<span class="s2p-aq-badge s2p-aq-badge-degraded"><span class="s2p-aq-dot"></span><span>未配置 Admin API Key（自动降级预演）</span></span>')
+        : '<span class="s2p-aq-badge s2p-aq-badge-insufficient"><span class="s2p-aq-dot-hollow"></span><span>安全预演模式（不写 Sub2API）</span></span>';
+
+      var algVer = (sc.algorithm_version || 'v2').toLowerCase();
+      var isV2 = algVer === 'v2';
+      var v2Cfg = sc.v2 || DEFAULT_SCORING_CONFIG.v2;
+      var strategyParamsHtml = isV2
+        ? (renderSettingsV2TiersBlockHtml(v2Cfg) + renderSettingsV2ControlBlockHtml(v2Cfg))
+        : (renderSettingsV1CurveBlockHtml(sc) + renderSettingsV1ControlBlockHtml(sc));
+
+      return '<section class="s2p-aq-sp-card">' +
+        '<div class="s2p-aq-sp-card-head">' +
+          '<div>' +
+            '<div class="s2p-aq-sp-title-row">' +
+              '<h2 class="s2p-aq-sp-title">智能动态评分与优先级调度策略</h2>' +
+              '<span class="s2p-aq-alg-badge ' + (isV2 ? 's2p-aq-alg-badge-v2' : 's2p-aq-alg-badge-v1') + '">' + (isV2 ? '引擎 v2' : '引擎 v1') + '</span>' +
+              readyBadge +
+            '</div>' +
+            '<p class="s2p-aq-sp-desc">结合模型归一化 TTFT、自适应样本池、低 TPS 护栏与分组离散槽位调度，实现组内主力平顶均分并发、病号稳定隔离且零回写震荡。</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-sp-card-body">' +
+          renderSettingsSchedulingGateHtml(sc, isV2, mode) +
+          renderDimensionCombinationSectionHtml(sc) +
+          renderSettingsErrorPolicyBlockHtml(sc) +
+          renderSettingsCacheRateBlockHtml(sc) +
+          renderSettingsTPSBlockHtml(sc) +
+          renderSettingsTTFTPenaltyBlockHtml(sc) +
+          renderSettingsPresetsBlockHtml(sc) +
+          '<div data-s2p-sp-curve-preview="1">' + renderCurvePreviewSectionHtml() + '</div>' +
+          strategyParamsHtml +
+        '</div>' +
+      '</section>';
+    }
+
+    function renderDisableControlHtml() {
+      if (settings.disabling) {
+        return '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" disabled>正在停用...</button>';
+      }
+      if (settings.confirmDisable) {
+        return '<div class="s2p-aq-sp-danger-wrap">' +
+          '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" data-s2p-sp-disable-confirm="1">确认停用？</button>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-sp-disable-cancel="1">取消</button>' +
+        '</div>';
+      }
+      return '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-outline" data-s2p-sp-disable-start="1">停用插件</button>';
+    }
+
+    function renderSettingsPanel() {
+      if (!settings.panelEl) return;
+      var prevDetails = settings.panelEl.querySelector('[data-s2p-sp-dim-advanced="1"]');
+      if (prevDetails) {
+        settings.dimWeightsOpen = !!prevDetails.open;
+      }
+      var cfg = settings.draft;
+      var health = settings.health;
+      var dbStatus = health && health.database ? health.database : (settings.loading ? 'loading' : 'unknown');
+      var dbDot = dbStatus === 'ok'
+        ? '<span class="s2p-aq-dot" style="background:var(--s2p-healthy-dot)"></span><span class="s2p-aq-val-healthy">正常 (只读)</span>'
+        : (dbStatus === 'error'
+          ? '<span class="s2p-aq-dot" style="background:var(--s2p-unhealthy-dot)"></span><span class="s2p-aq-val-unhealthy">连接异常</span>'
+          : '<span class="s2p-aq-val-muted">' + (settings.loading ? '检测中...' : '未连接') + '</span>');
+
+      var opsSub = settings.opsEnabled === false
+        ? '⚠ Ops 监控未开启（错误率暂缺）'
+        : (settings.opsEnabled === true ? 'Sub2API Ops 监控已开启' : 'PostgreSQL 只读遥测');
+
+      var uptimeStr = health && health.uptime_sec != null ? formatUptime(health.uptime_sec) : (settings.loading ? '加载中...' : '—');
+      var hostVerStr = health && health.version ? ('plugin-host ' + health.version) : 'Sidecar 独立运行时';
+
+      var winPillsHtml = WINDOWS.map(function (w) {
+        var active = cfg.default_window === w ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-seg-btn' + active + '" data-s2p-sp-win="' + w + '">' + w + '</button>';
+      }).join('');
+
+      var refreshPresets = [
+        { v: 0, l: '关闭' },
+        { v: 15, l: '15s' },
+        { v: 30, l: '30s' },
+        { v: 60, l: '60s' }
+      ].map(function (p) {
+        var active = Number(cfg.auto_refresh_seconds) === p.v ? ' s2p-aq-active' : '';
+        return '<button type="button" class="s2p-aq-preset-chip' + active + '" data-s2p-sp-refresh-preset="' + p.v + '">' + p.l + '</button>';
+      }).join('');
+
+      var validationErr = validateConfigPayload(cfg);
+      var statusCls = 's2p-aq-sp-status';
+      var statusLabel = settings.statusText;
+      if (validationErr) {
+        statusCls += ' s2p-aq-sp-status-err';
+        statusLabel = '⚠ ' + validationErr;
+      } else if (settings.statusType === 'ok') {
+        statusCls += ' s2p-aq-sp-status-ok';
+      } else if (settings.statusType === 'err') {
+        statusCls += ' s2p-aq-sp-status-err';
+      } else if (settings.dirty) {
+        statusCls += ' s2p-aq-sp-status-warn';
+        statusLabel = '有未保存的更改';
+      }
+
+      settings.panelEl.innerHTML =
+        // ---- Card 1: 插件状态与运行环境 ----
+        '<section class="s2p-aq-sp-card">' +
+          '<div class="s2p-aq-sp-card-head">' +
+            '<div>' +
+              '<div class="s2p-aq-sp-title-row">' +
+                '<h2 class="s2p-aq-sp-title">账号质量监控插件</h2>' +
+                '<span class="s2p-aq-sp-ver-badge">v' + escapeHtml(PLUGIN_VERSION) + '</span>' +
+                '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>已启用 · 零源码侵入</span></span>' +
+              '</div>' +
+              '<p class="s2p-aq-sp-desc">通过独立 Sidecar 遥测网关实时聚合 Sub2API 只读数据，不修改 Sub2API 源码与主库表结构。</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-card-body">' +
+            '<div class="s2p-aq-sp-stats-grid">' +
+              '<div class="s2p-aq-sp-stat-box">' +
+                '<span class="s2p-aq-sp-stat-label">数据连接</span>' +
+                '<div class="s2p-aq-sp-stat-val">' + dbDot + '</div>' +
+                '<span class="s2p-aq-sp-stat-sub">' + escapeHtml(opsSub) + '</span>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-stat-box">' +
+                '<span class="s2p-aq-sp-stat-label">宿主运行时长</span>' +
+                '<div class="s2p-aq-sp-stat-val">' + escapeHtml(uptimeStr) + '</div>' +
+                '<span class="s2p-aq-sp-stat-sub">' + escapeHtml(hostVerStr) + '</span>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-stat-box">' +
+                '<span class="s2p-aq-sp-stat-label">作用页面</span>' +
+                '<div class="s2p-aq-sp-stat-val">账号管理 · 系统设置</div>' +
+                '<span class="s2p-aq-sp-stat-sub">/admin/accounts, /admin/settings</span>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-quick-bar">' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-sp-goto-accounts="1">前往账号管理查看实时指标 →</button>' +
+              '<div data-s2p-sp-danger-slot="1">' + renderDisableControlHtml() + '</div>' +
+            '</div>' +
+          '</div>' +
+        '</section>' +
+
+        // ---- Card 2: 采集口径与默认视图 ----
+        '<section class="s2p-aq-sp-card">' +
+          '<div class="s2p-aq-sp-card-head">' +
+            '<div>' +
+              '<h2 class="s2p-aq-sp-title">采集口径与默认视图</h2>' +
+              '<p class="s2p-aq-sp-desc">配置账号管理页面的默认统计窗口、轮询频率以及 Failover 切流与鉴权错误归因规则。</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-card-body">' +
+            '<div class="s2p-aq-sp-row">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<span class="s2p-aq-sp-row-label">默认统计时间窗口</span>' +
+                '<p class="s2p-aq-sp-row-hint">打开账号管理页面时默认加载的时间范围（可在工具栏随时切换）。</p>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-row-ctrl">' +
+                '<div class="s2p-aq-seg" data-s2p-sp-win-group="1">' + winPillsHtml + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<label class="s2p-aq-sp-row-label" for="s2p-sp-refresh">自动刷新间隔 (秒)</label>' +
+                '<p class="s2p-aq-sp-row-hint">填 0 表示关闭自动轮询；开启时允许范围 10 ~ 300 秒（标签页切后台自动暂停）。</p>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-row-ctrl">' +
+                '<input id="s2p-sp-refresh" type="number" min="0" max="300" step="1" class="s2p-aq-sp-num-input" data-s2p-sp-field="auto_refresh_seconds" value="' + escapeHtml(cfg.auto_refresh_seconds) + '" />' +
+                '<div class="s2p-aq-preset-group" data-s2p-sp-refresh-presets="1">' + refreshPresets + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<label class="s2p-aq-sp-row-label" for="s2p-sp-failover">默认计入 Failover 已恢复失败</label>' +
+                '<p class="s2p-aq-sp-row-hint">开启后，账号触发上游错误并被自动切流至其他账号成功恢复的事件也会计入该账号错误率，防止「静默慢死」账号隐身。</p>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-row-ctrl">' +
+                '<label class="s2p-aq-switch">' +
+                  '<input id="s2p-sp-failover" type="checkbox" data-s2p-sp-field="include_recovered_failovers"' + (cfg.include_recovered_failovers ? ' checked' : '') + ' />' +
+                  '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+                '</label>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<label class="s2p-aq-sp-row-label" for="s2p-sp-auth">401 / 403 鉴权错误立即标红</label>' +
+                '<p class="s2p-aq-sp-row-hint">窗口内一旦检测到 ≥1 次 401/403 或 OAuth 凭证异常，立即判定为「异常」并标红告警，不受最小有效样本数豁免。</p>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-row-ctrl">' +
+                '<label class="s2p-aq-switch">' +
+                  '<input id="s2p-sp-auth" type="checkbox" data-s2p-sp-field="auth_error_immediate_unhealthy"' + (cfg.auth_error_immediate_unhealthy ? ' checked' : '') + ' />' +
+                  '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+                '</label>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<label class="s2p-aq-sp-row-label" for="s2p-sp-minsample">最小有效样本数</label>' +
+                '<p class="s2p-aq-sp-row-hint">允许范围 1 ~ 1000。窗口内总请求数低于该值时标记为「样本不足」，避免冷启动单次偶发抖动误报。</p>' +
+              '</div>' +
+              '<div class="s2p-aq-sp-row-ctrl">' +
+                '<input id="s2p-sp-minsample" type="number" min="1" max="1000" step="1" class="s2p-aq-sp-num-input" data-s2p-sp-field="min_sample_count" value="' + escapeHtml(cfg.min_sample_count) + '" />' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+        '</section>' +
+
+        // ---- Card 3: 健康度评分与异常阈值 ----
+        '<section class="s2p-aq-sp-card">' +
+          '<div class="s2p-aq-sp-card-head">' +
+            '<div>' +
+              '<h2 class="s2p-aq-sp-title">健康度评分与异常阈值</h2>' +
+              '<p class="s2p-aq-sp-desc">调整 TTFT P95 首字延迟与错误率的三区间分级边界，保存后立即应用于账号健康度判定与表格高亮。</p>' +
+            '</div>' +
+          '</div>' +
+          '<div class="s2p-aq-sp-card-body">' +
+            '<div class="s2p-aq-thresh-block">' +
+              '<div class="s2p-aq-thresh-head">' +
+                '<span class="s2p-aq-thresh-title">TTFT P95 首字延迟阈值 (ms)</span>' +
+                '<span class="s2p-aq-section-hint">良好上限 100~60000ms · 异常下限 200~120000ms</span>' +
+              '</div>' +
+              '<div class="s2p-aq-thresh-inputs">' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-sp-tgood">良好上限 (ms)</label>' +
+                  '<input id="s2p-sp-tgood" type="number" min="100" max="60000" step="50" class="s2p-aq-input" data-s2p-sp-field="ttft_p95_good_ms" value="' + escapeHtml(cfg.thresholds.ttft_p95_good_ms) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-sp-twarn">异常下限 (ms)</label>' +
+                  '<input id="s2p-sp-twarn" type="number" min="200" max="120000" step="100" class="s2p-aq-input" data-s2p-sp-field="ttft_p95_warn_ms" value="' + escapeHtml(cfg.thresholds.ttft_p95_warn_ms) + '" />' +
+                '</div>' +
+              '</div>' +
+              '<div data-s2p-sp-zone="ttft">' + renderZoneVisualHtml('ttft', cfg.thresholds.ttft_p95_good_ms, cfg.thresholds.ttft_p95_warn_ms) + '</div>' +
+            '</div>' +
+
+            '<div class="s2p-aq-thresh-block">' +
+              '<div class="s2p-aq-thresh-head">' +
+                '<span class="s2p-aq-thresh-title">错误率阈值 (%)</span>' +
+                '<span class="s2p-aq-section-hint">良好上限 0~100% · 异常下限 0.1~100%</span>' +
+              '</div>' +
+              '<div class="s2p-aq-thresh-inputs">' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-sp-egood">良好上限 (%)</label>' +
+                  '<input id="s2p-sp-egood" type="number" min="0" max="100" step="0.1" class="s2p-aq-input" data-s2p-sp-field="error_rate_good_pct" value="' + escapeHtml(cfg.thresholds.error_rate_good_pct) + '" />' +
+                '</div>' +
+                '<div class="s2p-aq-field">' +
+                  '<label for="s2p-sp-ewarn">异常下限 (%)</label>' +
+                  '<input id="s2p-sp-ewarn" type="number" min="0.1" max="100" step="0.1" class="s2p-aq-input" data-s2p-sp-field="error_rate_warn_pct" value="' + escapeHtml(cfg.thresholds.error_rate_warn_pct) + '" />' +
+                '</div>' +
+              '</div>' +
+              '<div data-s2p-sp-zone="err">' + renderZoneVisualHtml('err', cfg.thresholds.error_rate_good_pct, cfg.thresholds.error_rate_warn_pct) + '</div>' +
+            '</div>' +
+          '</div>' +
+        '</section>' +
+
+        // ---- Card 4: 智能动态评分与非线性优先级映射 ----
+        renderSettingsCard4Html(cfg.scoring) +
+
+        // ---- Independent Action Bar (Strictly Outside Native <form>) ----
+        '<div class="s2p-aq-sp-action-bar">' +
+          '<span class="' + statusCls + '" data-s2p-sp-status="1">' + escapeHtml(statusLabel) + '</span>' +
+          '<div class="s2p-aq-sp-action-btns">' +
+            '<button type="button" class="s2p-aq-btn s2p-aq-btn-lg" data-s2p-sp-reset="1">恢复默认</button>' +
+            '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary s2p-aq-btn-lg" data-s2p-sp-save="1"' + ((settings.saving || !!validationErr) ? ' disabled' : '') + '>' + (settings.saving ? '保存中...' : '保存插件配置') + '</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    function updateSettingsLiveFeedbackInPlace() {
+      if (!settings.panelEl) return;
+      var cfg = settings.draft;
+      var ttftZone = settings.panelEl.querySelector('[data-s2p-sp-zone="ttft"]');
+      if (ttftZone) {
+        ttftZone.innerHTML = renderZoneVisualHtml('ttft', cfg.thresholds.ttft_p95_good_ms, cfg.thresholds.ttft_p95_warn_ms);
+      }
+      var errZone = settings.panelEl.querySelector('[data-s2p-sp-zone="err"]');
+      if (errZone) {
+        errZone.innerHTML = renderZoneVisualHtml('err', cfg.thresholds.error_rate_good_pct, cfg.thresholds.error_rate_warn_pct);
+      }
+      var cacheZone = settings.panelEl.querySelector('[data-s2p-sp-zone="cache"]');
+      if (cacheZone && cfg.scoring && cfg.scoring.cache_rate) {
+        cacheZone.innerHTML = renderZoneVisualHtml('cache', cfg.scoring.cache_rate.good_pct, cfg.scoring.cache_rate.warn_pct);
+      }
+      var tpsZone = settings.panelEl.querySelector('[data-s2p-sp-zone="tps"]');
+      if (tpsZone && cfg.scoring && cfg.scoring.tps) {
+        tpsZone.innerHTML = renderZoneVisualHtml('tps', cfg.scoring.tps.good_tps, cfg.scoring.tps.warn_tps);
+      }
+      var tpsPreview = settings.panelEl.querySelector('[data-s2p-sp-tps-preview="1"]');
+      if (tpsPreview && cfg.scoring && cfg.scoring.tps) {
+        tpsPreview.innerHTML = renderTPSPenaltyPreviewHtml(cfg.scoring.tps);
+      }
+
+      // Sync refresh preset active states
+      var presets = settings.panelEl.querySelectorAll('[data-s2p-sp-refresh-preset]');
+      for (var i = 0; i < presets.length; i++) {
+        var pv = parseInt(presets[i].getAttribute('data-s2p-sp-refresh-preset'), 10);
+        presets[i].classList.toggle('s2p-aq-active', Number(cfg.auto_refresh_seconds) === pv);
+      }
+
+      // Sync curve preset active states
+      var curvePresets = settings.panelEl.querySelectorAll('[data-s2p-sp-preset]');
+      for (var cp = 0; cp < curvePresets.length; cp++) {
+        var cpk = curvePresets[cp].getAttribute('data-s2p-sp-preset');
+        curvePresets[cp].classList.toggle('s2p-aq-active', cfg.scoring && cfg.scoring.preset === cpk);
+      }
+
+      // Sync cache scene preset active states
+      var activeCacheKey = detectActiveCachePresetKey(cfg.scoring && cfg.scoring.cache_rate);
+      var cachePresetBtns = settings.panelEl.querySelectorAll('[data-s2p-sp-cache-preset]');
+      for (var cpi = 0; cpi < cachePresetBtns.length; cpi++) {
+        var cpKey = cachePresetBtns[cpi].getAttribute('data-s2p-sp-cache-preset');
+        cachePresetBtns[cpi].classList.toggle('s2p-aq-active', activeCacheKey === cpKey);
+      }
+
+      var validationErr = validateConfigPayload(cfg);
+      var statusEl = settings.panelEl.querySelector('[data-s2p-sp-status="1"]');
+      var saveBtn = settings.panelEl.querySelector('[data-s2p-sp-save="1"]');
+      if (statusEl) {
+        statusEl.className = 's2p-aq-sp-status' + (validationErr ? ' s2p-aq-sp-status-err' : (settings.dirty ? ' s2p-aq-sp-status-warn' : ''));
+        statusEl.textContent = validationErr ? ('⚠ ' + validationErr) : (settings.dirty ? '有未保存的更改' : settings.statusText);
+      }
+      if (saveBtn) {
+        saveBtn.disabled = settings.saving || !!validationErr;
+      }
+    }
+
+    function onSettingsPanelInput(e) {
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function') return;
+      if (target.getAttribute('data-s2p-sp-admin-key-input') === '1') {
+        settings.adminKeyInput = target.value || '';
+        var akSaveBtn = settings.panelEl && settings.panelEl.querySelector('[data-s2p-sp-admin-key-save="1"]');
+        if (akSaveBtn) {
+          akSaveBtn.disabled = settings.adminKeySaving || settings.adminKeyClearing || !settings.adminKeyInput.trim();
+        }
+        return;
+      }
+
+      var dimToggleKey = target.getAttribute('data-s2p-sp-dim-toggle');
+      if (dimToggleKey) {
+        // Handle on 'change' only to avoid double firing with 'input'
+        if (e.type === 'input') return;
+        var scDims = settings.draft.scoring.dimensions || normalizeDimensionsObj(null);
+        var nextVal = !!target.checked;
+        if (!nextVal) {
+          var remaining = 0;
+          for (var di = 0; di < DIMENSION_DEFS.length; di++) {
+            var k = DIMENSION_DEFS[di].key;
+            if (k !== dimToggleKey && scDims[k]) remaining++;
+          }
+          if (remaining < 1) {
+            target.checked = true;
+            return;
+          }
+        }
+        scDims[dimToggleKey] = nextVal;
+        settings.draft.scoring.dimensions = scDims;
+        settings.dirty = true;
+        settings.statusType = 'warn';
+        renderSettingsPanel();
+        scheduleCurvePreview();
+        return;
+      }
+
+      var field = target.getAttribute('data-s2p-sp-field');
+      if (!field) return;
+
+      settings.dirty = true;
+      settings.statusType = 'warn';
+
+      if (field === 'include_recovered_failovers' || field === 'auth_error_immediate_unhealthy') {
+        settings.draft[field] = !!target.checked;
+      } else if (field === 'auto_refresh_seconds' || field === 'min_sample_count') {
+        settings.draft[field] = target.value === '' ? NaN : parseInt(target.value, 10);
+      } else if (field === 'ttft_p95_good_ms' || field === 'ttft_p95_warn_ms') {
+        settings.draft.thresholds[field] = target.value === '' ? NaN : parseInt(target.value, 10);
+      } else if (field === 'error_rate_good_pct' || field === 'error_rate_warn_pct') {
+        settings.draft.thresholds[field] = target.value === '' ? NaN : parseFloat(target.value);
+      } else if (field === 'scoring.enabled') {
+        settings.draft.scoring.enabled = !!target.checked;
+      } else if (field === 'scoring.latency.allow_duration_fallback') {
+        if (e.type === 'input') return;
+        settings.draft.scoring.latency.allow_duration_fallback = !!target.checked;
+        renderSettingsPanel();
+        scheduleCurvePreview();
+        return;
+      } else if (field === 'scoring.reliability.exempt_non_upstream') {
+        if (e.type === 'input') return;
+        if (!settings.draft.scoring.reliability) {
+          settings.draft.scoring.reliability = Object.assign({}, DEFAULT_SCORING_CONFIG.reliability);
+        }
+        settings.draft.scoring.reliability.exempt_non_upstream = !!target.checked;
+        settings.draft.scoring.reliability.use_explicit_zero_weights = true;
+      } else if (field.indexOf('scoring.reliability.weight_') === 0) {
+        var rwKey = field.split('.')[2];
+        if (!settings.draft.scoring.reliability) {
+          settings.draft.scoring.reliability = Object.assign({}, DEFAULT_SCORING_CONFIG.reliability);
+        }
+        settings.draft.scoring.reliability[rwKey] = target.value === '' ? NaN : parseFloat(target.value);
+        settings.draft.scoring.reliability.use_explicit_zero_weights = true;
+      } else if (field.indexOf('scoring.weights.') === 0) {
+        var wKey = field.split('.')[2];
+        settings.draft.scoring.weights[wKey] = target.value === '' ? NaN : parseFloat(target.value);
+        updateDimensionVisualsInPlace();
+        scheduleCurvePreview();
+      } else if (field === 'scoring.cache_rate.good_pct' || field === 'scoring.cache_rate.warn_pct') {
+        var crFKey = field.split('.')[2];
+        if (!settings.draft.scoring.cache_rate) {
+          settings.draft.scoring.cache_rate = Object.assign({}, DEFAULT_SCORING_CONFIG.cache_rate);
+        }
+        settings.draft.scoring.cache_rate[crFKey] = target.value === '' ? NaN : parseFloat(target.value);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.cache_rate.min_input_tokens' || field === 'scoring.cache_rate.min_requests') {
+        var crIKey = field.split('.')[2];
+        if (!settings.draft.scoring.cache_rate) {
+          settings.draft.scoring.cache_rate = Object.assign({}, DEFAULT_SCORING_CONFIG.cache_rate);
+        }
+        settings.draft.scoring.cache_rate[crIKey] = target.value === '' ? NaN : parseInt(target.value, 10);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.tps.enabled') {
+        if (e.type === 'input') return;
+        if (!settings.draft.scoring.tps) {
+          settings.draft.scoring.tps = Object.assign({}, DEFAULT_SCORING_CONFIG.tps);
+        }
+        settings.draft.scoring.tps.enabled = !!target.checked;
+        renderSettingsPanel();
+        updateSettingsLiveFeedbackInPlace();
+        scheduleCurvePreview();
+        return;
+      } else if (field === 'scoring.tps.good_tps' || field === 'scoring.tps.warn_tps' || field === 'scoring.tps.max_penalty') {
+        var tpsFKey = field.split('.')[2];
+        if (!settings.draft.scoring.tps) {
+          settings.draft.scoring.tps = Object.assign({}, DEFAULT_SCORING_CONFIG.tps);
+        }
+        settings.draft.scoring.tps[tpsFKey] = target.value === '' ? NaN : parseFloat(target.value);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.tps.min_samples') {
+        if (!settings.draft.scoring.tps) {
+          settings.draft.scoring.tps = Object.assign({}, DEFAULT_SCORING_CONFIG.tps);
+        }
+        settings.draft.scoring.tps.min_samples = target.value === '' ? NaN : parseInt(target.value, 10);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.ttft_penalty.enabled') {
+        if (e.type === 'input') return;
+        if (!settings.draft.scoring.ttft_penalty) {
+          settings.draft.scoring.ttft_penalty = Object.assign({}, DEFAULT_SCORING_CONFIG.ttft_penalty);
+        }
+        settings.draft.scoring.ttft_penalty.enabled = !!target.checked;
+        renderSettingsPanel();
+        updateSettingsLiveFeedbackInPlace();
+        scheduleCurvePreview();
+        return;
+      } else if (field === 'scoring.ttft_penalty.max_penalty') {
+        if (!settings.draft.scoring.ttft_penalty) {
+          settings.draft.scoring.ttft_penalty = Object.assign({}, DEFAULT_SCORING_CONFIG.ttft_penalty);
+        }
+        settings.draft.scoring.ttft_penalty.max_penalty = target.value === '' ? NaN : parseFloat(target.value);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.ttft_penalty.warn_ms' || field === 'scoring.ttft_penalty.min_samples') {
+        var tpIKey = field.split('.')[2];
+        if (!settings.draft.scoring.ttft_penalty) {
+          settings.draft.scoring.ttft_penalty = Object.assign({}, DEFAULT_SCORING_CONFIG.ttft_penalty);
+        }
+        settings.draft.scoring.ttft_penalty[tpIKey] = target.value === '' ? NaN : parseInt(target.value, 10);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.curve.priority_min' || field === 'scoring.curve.priority_max' || field === 'scoring.curve.head_priority_ceil') {
+        var cKey = field.split('.')[2];
+        settings.draft.scoring.curve[cKey] = target.value === '' ? NaN : parseInt(target.value, 10);
+        settings.draft.scoring.preset = 'custom';
+        syncCurveBoundsDependencies(settings.draft.scoring);
+        scheduleCurvePreview();
+      } else if (field === 'scoring.curve.head_score_threshold' || field === 'scoring.curve.tail_steepness') {
+        var fKey = field.split('.')[2];
+        settings.draft.scoring.curve[fKey] = target.value === '' ? NaN : parseFloat(target.value);
+        settings.draft.scoring.preset = 'custom';
+        scheduleCurvePreview();
+      } else if (field === 'scoring.curve.head_bucket_mode') {
+        settings.draft.scoring.curve.head_bucket_mode = target.value;
+        scheduleCurvePreview();
+      } else if (field === 'scoring.hysteresis.cooldown_seconds' || field === 'scoring.hysteresis.max_step_up') {
+        var hKey = field.split('.')[2];
+        settings.draft.scoring.hysteresis[hKey] = target.value === '' ? NaN : parseInt(target.value, 10);
+        settings.draft.scoring.preset = 'custom';
+      } else if (field === 'scoring.anti_starvation.enabled') {
+        if (e.type === 'input') return;
+        settings.draft.scoring.anti_starvation.enabled = !!target.checked;
+        renderSettingsPanel();
+        updateSettingsLiveFeedbackInPlace();
+        return;
+      } else if (field === 'scoring.anti_starvation.probe_priority') {
+        settings.draft.scoring.anti_starvation.probe_priority = target.value === '' ? NaN : parseInt(target.value, 10);
+      } else if (field.indexOf('scoring.v2.tiers.') === 0) {
+        var tierK = field.split('.')[3];
+        if (!settings.draft.scoring.v2) {
+          settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        }
+        if (!settings.draft.scoring.v2.tiers) {
+          settings.draft.scoring.v2.tiers = Object.assign({}, DEFAULT_SCORING_CONFIG.v2.tiers);
+        }
+        settings.draft.scoring.v2.tiers[tierK] = target.value === '' ? NaN : parseInt(target.value, 10);
+        settings.draft.scoring.preset = 'custom';
+        scheduleCurvePreview();
+      } else if (field === 'scoring.v2.canary_enabled') {
+        if (e.type === 'input') return;
+        if (!settings.draft.scoring.v2) {
+          settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        }
+        settings.draft.scoring.v2.canary_enabled = !!target.checked;
+        renderSettingsPanel();
+        updateSettingsLiveFeedbackInPlace();
+        scheduleCurvePreview();
+        return;
+      } else if (
+        field === 'scoring.v2.ttft_circuit_break_enabled' ||
+        field === 'scoring.v2.ttft_circuit_break_disable_schedulable' ||
+        field === 'scoring.v2.cold_start_explore_enabled'
+      ) {
+        var v2BKey = field.split('.')[2];
+        if (!settings.draft.scoring.v2) {
+          settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        }
+        settings.draft.scoring.v2[v2BKey] = !!target.checked;
+        renderSettingsPanel();
+        updateSettingsLiveFeedbackInPlace();
+        scheduleCurvePreview();
+        return;
+      } else if (
+        field === 'scoring.v2.head_gap_points' ||
+        field === 'scoring.v2.head_min_score' ||
+        field === 'scoring.v2.min_proven_samples' ||
+        field === 'scoring.v2.tier_hysteresis_margin'
+      ) {
+        var v2FKey = field.split('.')[2];
+        if (!settings.draft.scoring.v2) {
+          settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        }
+        settings.draft.scoring.v2[v2FKey] = target.value === '' ? NaN : parseFloat(target.value);
+        settings.draft.scoring.preset = 'custom';
+        scheduleCurvePreview();
+      } else if (
+        field === 'scoring.v2.demote_confirm_ticks' ||
+        field === 'scoring.v2.promote_confirm_ticks' ||
+        field === 'scoring.v2.min_hold_seconds' ||
+        field === 'scoring.v2.quarantine_wait_minutes' ||
+        field === 'scoring.v2.canary_duration_minutes' ||
+        field === 'scoring.v2.canary_backoff_base_minutes' ||
+        field === 'scoring.v2.max_canaries_per_group' ||
+        field === 'scoring.v2.auth_lock_minutes' ||
+        field === 'scoring.v2.ttft_circuit_break_avg_ms' ||
+        field === 'scoring.v2.ttft_circuit_break_min_samples' ||
+        field === 'scoring.v2.ttft_circuit_break_min_slow_count' ||
+        field === 'scoring.v2.ttft_circuit_break_min_span_seconds' ||
+        field === 'scoring.v2.ttft_circuit_break_confirm_ticks' ||
+        field === 'scoring.v2.ttft_circuit_break_max_group_disable_pct' ||
+        field === 'scoring.v2.ttft_circuit_break_minutes' ||
+        field === 'scoring.v2.explore_duration_minutes' ||
+        field === 'scoring.v2.explore_cooldown_minutes' ||
+        field === 'scoring.v2.explore_min_samples'
+      ) {
+        var v2IKey = field.split('.')[2];
+        if (!settings.draft.scoring.v2) {
+          settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
+        }
+        settings.draft.scoring.v2[v2IKey] = target.value === '' ? NaN : parseInt(target.value, 10);
+        settings.draft.scoring.preset = 'custom';
+        scheduleCurvePreview();
+      } else if (field === 'scoring.scheduling.pinned_account_ids') {
+        settings.pinnedInputText = target.value;
+        settings.draft.scoring.scheduling.pinned_account_ids = parsePinnedIds(target.value);
+      }
+
+      updateSettingsLiveFeedbackInPlace();
+    }
+
+    function syncCurveBoundsDependencies(sc) {
+      var pMin = sc.curve.priority_min;
+      var pMax = sc.curve.priority_max;
+      if (!isNaN(pMin) && !isNaN(pMax) && pMin < pMax) {
+        if (sc.anti_starvation.demoted_priority_threshold < pMin) sc.anti_starvation.demoted_priority_threshold = pMin;
+        if (sc.anti_starvation.demoted_priority_threshold > pMax) sc.anti_starvation.demoted_priority_threshold = pMax;
+        if (Array.isArray(sc.curve.head_tiers)) {
+          for (var i = 0; i < sc.curve.head_tiers.length; i++) {
+            if (sc.curve.head_tiers[i].priority < pMin) sc.curve.head_tiers[i].priority = pMin;
+            if (sc.curve.head_tiers[i].priority > pMax) sc.curve.head_tiers[i].priority = pMax;
+          }
+        }
+      }
+    }
+
+    function onSettingsPanelClick(e) {
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+
+      var winBtn = target.closest('[data-s2p-sp-win]');
+      if (winBtn) {
+        var w = winBtn.getAttribute('data-s2p-sp-win');
+        if (w && WINDOWS.indexOf(w) !== -1) {
+          settings.draft.default_window = w;
+          settings.dirty = true;
+          var group = settings.panelEl.querySelectorAll('[data-s2p-sp-win]');
+          for (var i = 0; i < group.length; i++) {
+            group[i].classList.toggle('s2p-aq-active', group[i].getAttribute('data-s2p-sp-win') === w);
+          }
+          updateSettingsLiveFeedbackInPlace();
+        }
+        return;
+      }
+
+      var presetBtn = target.closest('[data-s2p-sp-refresh-preset]');
+      if (presetBtn) {
+        var val = parseInt(presetBtn.getAttribute('data-s2p-sp-refresh-preset'), 10);
+        if (!isNaN(val)) {
+          settings.draft.auto_refresh_seconds = val;
+          settings.dirty = true;
+          var inputEl = settings.panelEl.querySelector('[data-s2p-sp-field="auto_refresh_seconds"]');
+          if (inputEl) inputEl.value = String(val);
+          updateSettingsLiveFeedbackInPlace();
+        }
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-goto-accounts]')) {
+        navigateToRoute(HOST_DOM.routes.accounts, '');
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-disable-start]')) {
+        settings.confirmDisable = true;
+        var slot = settings.panelEl.querySelector('[data-s2p-sp-danger-slot="1"]');
+        if (slot) slot.innerHTML = renderDisableControlHtml();
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-disable-cancel]')) {
+        settings.confirmDisable = false;
+        var slotCancel = settings.panelEl.querySelector('[data-s2p-sp-danger-slot="1"]');
+        if (slotCancel) slotCancel.innerHTML = renderDisableControlHtml();
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-disable-confirm]')) {
+        disablePluginFromSettings();
+        return;
+      }
+
+      var algVerBtn = target.closest('[data-s2p-sp-alg-ver]');
+      if (algVerBtn) {
+        var av = algVerBtn.getAttribute('data-s2p-sp-alg-ver');
+        if (av === 'v1' || av === 'v2') {
+          settings.draft.scoring.algorithm_version = av;
+          settings.dirty = true;
+          settings.statusText = av === 'v2'
+            ? '已切换至 Engine v2 分组离散调度引擎，点击「保存插件配置」生效'
+            : '已切换至 Engine v1 兼容曲线回滚模式，点击「保存插件配置」生效';
+          settings.statusType = 'warn';
+          renderSettingsPanel();
+          fetchCurvePreviewNow();
+        }
+        return;
+      }
+
+      var modeBtn = target.closest('[data-s2p-sp-sched-mode]');
+      if (modeBtn) {
+        var sm = modeBtn.getAttribute('data-s2p-sp-sched-mode');
+        if (sm === 'dry_run' || sm === 'auto') {
+          settings.draft.scoring.scheduling.mode = sm;
+          settings.dirty = true;
+          renderSettingsPanel();
+        }
+        return;
+      }
+
+      var dimPresetBtn = target.closest('[data-s2p-sp-dim-preset]');
+      if (dimPresetBtn) {
+        var dpk = dimPresetBtn.getAttribute('data-s2p-sp-dim-preset');
+        for (var dpi = 0; dpi < DIMENSION_PRESETS.length; dpi++) {
+          if (DIMENSION_PRESETS[dpi].key === dpk) {
+            var dp = DIMENSION_PRESETS[dpi];
+            settings.draft.scoring.dimensions = Object.assign({}, dp.dims);
+            settings.draft.scoring.latency.allow_duration_fallback = dp.allow_duration_fallback;
+            settings.dirty = true;
+            settings.statusText = '已切换维度场景「' + dp.title + '」，点击「保存插件配置」生效';
+            settings.statusType = 'warn';
+            renderSettingsPanel();
+            scheduleCurvePreview();
+            break;
+          }
+        }
+        return;
+      }
+
+      var missingPolBtn = target.closest('[data-s2p-sp-missing-policy]');
+      if (missingPolBtn) {
+        var mp = missingPolBtn.getAttribute('data-s2p-sp-missing-policy');
+        if (mp === 'hold_priority' || mp === 'fallback_prior') {
+          settings.draft.scoring.scheduling.missing_active_data_policy = mp;
+          settings.dirty = true;
+          settings.statusType = 'warn';
+          renderSettingsPanel();
+          scheduleCurvePreview();
+        }
+        return;
+      }
+
+      var cachePresetBtn = target.closest('[data-s2p-sp-cache-preset]');
+      if (cachePresetBtn) {
+        var cpKey = cachePresetBtn.getAttribute('data-s2p-sp-cache-preset');
+        for (var cpi = 0; cpi < CACHE_RATE_SCENE_PRESETS.length; cpi++) {
+          if (CACHE_RATE_SCENE_PRESETS[cpi].key === cpKey) {
+            var preset = CACHE_RATE_SCENE_PRESETS[cpi];
+            settings.draft.scoring.cache_rate = {
+              good_pct: preset.good_pct,
+              warn_pct: preset.warn_pct,
+              min_input_tokens: preset.min_input_tokens,
+              min_requests: preset.min_requests
+            };
+            settings.dirty = true;
+            settings.statusText = '已切换缓存场景「' + preset.label + '」，点击「保存插件配置」生效';
+            settings.statusType = 'warn';
+            renderSettingsPanel();
+            scheduleCurvePreview();
+            break;
+          }
+        }
+        return;
+      }
+
+      var curvePresetBtn = target.closest('[data-s2p-sp-preset]');
+      if (curvePresetBtn) {
+        var pk = curvePresetBtn.getAttribute('data-s2p-sp-preset');
+        if (pk && SCORING_PRESETS[pk]) {
+          SCORING_PRESETS[pk].apply(settings.draft.scoring);
+          syncCurveBoundsDependencies(settings.draft.scoring);
+          settings.dirty = true;
+          settings.statusText = '已应用预设「' + SCORING_PRESETS[pk].title + '」，点击「保存插件配置」生效';
+          settings.statusType = 'warn';
+          renderSettingsPanel();
+          fetchCurvePreviewNow();
+        }
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-reset]')) {
+        settings.draft = cloneDefaultConfig();
+        settings.pinnedInputText = '';
+        settings.dirty = true;
+        settings.statusText = '已填充默认值，点击「保存插件配置」生效';
+        settings.statusType = 'warn';
+        renderSettingsPanel();
+        fetchCurvePreviewNow();
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-admin-key-toggle]')) {
+        settings.adminKeyVisible = !settings.adminKeyVisible;
+        var akInput = settings.panelEl && settings.panelEl.querySelector('[data-s2p-sp-admin-key-input="1"]');
+        var akToggle = settings.panelEl && settings.panelEl.querySelector('[data-s2p-sp-admin-key-toggle="1"]');
+        if (akInput) akInput.type = settings.adminKeyVisible ? 'text' : 'password';
+        if (akToggle) akToggle.textContent = settings.adminKeyVisible ? '隐藏' : '显示';
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-admin-key-save]')) {
+        saveAdminKeyFromSettings();
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-admin-key-clear]')) {
+        clearAdminKeyFromSettings();
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-save]')) {
+        saveSettingsPanelConfig();
+      }
+    }
+
+    function saveAdminKeyFromSettings() {
+      var rawKey = String(settings.adminKeyInput || '').trim();
+      if (!rawKey || settings.adminKeySaving || settings.adminKeyClearing) return;
+      settings.adminKeySaving = true;
+      settings.adminKeyMsg = '正在向 Sub2API 校验并保存 Admin API Key...';
+      settings.adminKeyMsgType = 'muted';
+      renderSettingsPanel();
+
+      apiFetch('/scheduling/admin-key', {
+        method: 'PUT',
+        body: { api_key: rawKey, verify: true }
+      }).then(function (res) {
+        if (!settings.mounted) return;
+        settings.adminKeySaving = false;
+        settings.adminKeyInput = '';
+        settings.adminKeyVisible = false;
+        if (res && typeof res === 'object') {
+          settings.adminKey = {
+            configured: !!res.configured,
+            source: res.source || 'ui',
+            masked_key: res.masked_key || '',
+            ui_configured: !!res.ui_configured,
+            env_configured: !!res.env_configured,
+            auto_apply_ready: !!res.auto_apply_ready
+          };
+          settings.autoApplyReady = !!res.auto_apply_ready;
+        }
+        var curMode = settings.draft && settings.draft.scoring && settings.draft.scoring.scheduling && settings.draft.scoring.scheduling.mode;
+        settings.adminKeyMsg = curMode === 'auto'
+          ? '✓ 校验通过并已保存，后台自动回填凭据已生效'
+          : '✓ 校验通过并已保存（切至「后台自动同步 (auto)」并点击下方「保存插件配置」即可开启定时回填）';
+        settings.adminKeyMsgType = 'ok';
+        renderSettingsPanel();
+      }).catch(function (err) {
+        if (!settings.mounted) return;
+        if (err && err.code === 404) return;
+        settings.adminKeySaving = false;
+        settings.adminKeyMsg = '校验保存失败：' + ((err && err.message) || '网络异常');
+        settings.adminKeyMsgType = 'err';
+        renderSettingsPanel();
+      });
+    }
+
+    function clearAdminKeyFromSettings() {
+      if (settings.adminKeySaving || settings.adminKeyClearing) return;
+      settings.adminKeyClearing = true;
+      settings.adminKeyMsg = '正在清除页面保存的 Admin API Key...';
+      settings.adminKeyMsgType = 'muted';
+      renderSettingsPanel();
+
+      apiFetch('/scheduling/admin-key', {
+        method: 'DELETE'
+      }).then(function (res) {
+        if (!settings.mounted) return;
+        settings.adminKeyClearing = false;
+        if (res && typeof res === 'object') {
+          settings.adminKey = {
+            configured: !!res.configured,
+            source: res.source || 'none',
+            masked_key: res.masked_key || '',
+            ui_configured: !!res.ui_configured,
+            env_configured: !!res.env_configured,
+            auto_apply_ready: !!res.auto_apply_ready
+          };
+          settings.autoApplyReady = !!res.auto_apply_ready;
+        }
+        settings.adminKeyMsg = settings.adminKey.env_configured
+          ? '已清除页面保存的 Key（当前回退使用环境变量 SUB2API_ADMIN_API_KEY）'
+          : '已清除页面保存的 Admin API Key';
+        settings.adminKeyMsgType = 'ok';
+        renderSettingsPanel();
+      }).catch(function (err) {
+        if (!settings.mounted) return;
+        if (err && err.code === 404) return;
+        settings.adminKeyClearing = false;
+        settings.adminKeyMsg = '清除失败：' + ((err && err.message) || '网络异常');
+        settings.adminKeyMsgType = 'err';
+        renderSettingsPanel();
+      });
+    }
+
+    function saveSettingsPanelConfig() {
+      var err = validateConfigPayload(settings.draft);
+      if (err) {
+        updateSettingsLiveFeedbackInPlace();
+        return;
+      }
+      var payload = mergeConfig(settings.draft);
+      settings.saving = true;
+      settings.statusText = '正在保存配置...';
+      settings.statusType = 'muted';
+      renderSettingsPanel();
+
+      apiFetch('/config', {
+        method: 'PUT',
+        body: payload
+      }).then(function (saved) {
+        if (!settings.mounted) return;
+        settings.saving = false;
+        state.config = mergeConfig(saved || payload);
+        applyThresholdsFromConfig(state.config);
+        settings.draft = mergeConfig(saved || payload);
+        settings.pinnedInputText = formatPinnedIds(settings.draft.scoring && settings.draft.scoring.scheduling && settings.draft.scoring.scheduling.pinned_account_ids);
+        settings.dirty = false;
+        settings.autoApplyReady = !!(
+          state.config.scoring &&
+          state.config.scoring.enabled &&
+          state.config.scoring.scheduling &&
+          state.config.scoring.scheduling.mode === 'auto' &&
+          settings.adminKey &&
+          settings.adminKey.configured
+        );
+        settings.statusText = '✓ 已保存，账号管理页缓存已即时刷新';
+        settings.statusType = 'ok';
+        writeStorage(STORAGE_KEY_WINDOW, state.config.default_window);
+        writeStorage(STORAGE_KEY_FAILOVER, state.config.include_recovered_failovers ? 'true' : 'false');
+        state.metricsCache.clear();
+        invalidateSchedCachesAndRefresh();
+        renderSettingsPanel();
+        fetchCurvePreviewNow();
+      }).catch(function (saveErr) {
+        if (!settings.mounted) return;
+        if (saveErr && saveErr.code === 404) return;
+        settings.saving = false;
+        settings.statusText = '保存失败：' + ((saveErr && saveErr.message) || '网络异常');
+        settings.statusType = 'err';
+        renderSettingsPanel();
+      });
+    }
+
+    function disablePluginFromSettings() {
+      if (settings.disabling) return;
+      settings.disabling = true;
+      var slot = settings.panelEl && settings.panelEl.querySelector('[data-s2p-sp-danger-slot="1"]');
+      if (slot) slot.innerHTML = renderDisableControlHtml();
+
+      apiFetchRaw('/api/plugins/' + PLUGIN_ID + '/disable', {
+        method: 'POST',
+        ignore404: true
+      }).then(function () {
+        teardownPermanent();
+      }).catch(function (err) {
+        if (!settings.mounted) return;
+        settings.disabling = false;
+        settings.confirmDisable = false;
+        settings.statusText = '停用插件失败：' + ((err && err.message) || '网络异常');
+        settings.statusType = 'err';
+        renderSettingsPanel();
+      });
+    }
+
+    function isOwnPluginNode(node) {
+      return !!(node && node.nodeType === 1 && node.getAttribute && node.getAttribute('data-s2p-plugin') === PLUGIN_ID);
+    }
+
+    function hasNativeMutation(mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var m = mutations[i];
+        var tgt = m.target;
+        if (tgt && tgt.closest && (
+          tgt.closest('#s2p-aq-portal') ||
+          tgt.closest('#settings-panel-account-quality') ||
+          tgt.closest('[data-s2p-plugin="' + PLUGIN_ID + '"]')
+        )) {
+          continue;
+        }
+        if (m.type === 'childList') {
+          var hasNativeNode = false;
+          for (var a = 0; a < m.addedNodes.length; a++) {
+            if (!isOwnPluginNode(m.addedNodes[a])) {
+              hasNativeNode = true;
+              break;
+            }
+          }
+          if (!hasNativeNode) {
+            for (var r = 0; r < m.removedNodes.length; r++) {
+              if (!isOwnPluginNode(m.removedNodes[r])) {
+                hasNativeNode = true;
+                break;
+              }
+            }
+          }
+          if (!hasNativeNode) continue;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function mountSettings() {
+      if (settings.mounted) return;
+      settings.mounted = true;
+      ensureStylesheet();
+      window.addEventListener('hashchange', onSettingsHashChange);
+
+      settings.observer = new MutationObserver(function (mutations) {
+        if (hasNativeMutation(mutations)) scheduleSettingsSync();
+      });
+      settings.observer.observe(document.body, { childList: true, subtree: true });
+      syncSettingsDOM();
+    }
+
+    function unmountSettings() {
+      if (!settings.mounted && !settings.panelEl && !settings.tabBtnEl) return;
+      settings.mounted = false;
+
+      if (settings.observer) {
+        settings.observer.disconnect();
+        settings.observer = null;
+      }
+      if (settings.rafId) {
+        window.cancelAnimationFrame(settings.rafId);
+        settings.rafId = null;
+      }
+      if (settings.abortController) {
+        try { settings.abortController.abort(); } catch (_) {}
+        settings.abortController = null;
+      }
+      if (settings.curveTimer) {
+        window.clearTimeout(settings.curveTimer);
+        settings.curveTimer = null;
+      }
+      if (settings.curveAbortController) {
+        try { settings.curveAbortController.abort(); } catch (_) {}
+        settings.curveAbortController = null;
+      }
+      window.removeEventListener('hashchange', onSettingsHashChange);
+
+      if (settings.tabsEl) {
+        settings.tabsEl.removeEventListener('click', onSettingsTabsClick);
+      }
+
+      deactivateSettingsTab(true);
+
+      if (settings.tabBtnEl) {
+        settings.tabBtnEl.remove();
+        settings.tabBtnEl = null;
+      }
+      if (settings.panelEl) {
+        settings.panelEl.remove();
+        settings.panelEl = null;
+      }
+
+      // Guarantee zero residual classes on native Settings DOM
+      var overrideTabs = document.querySelectorAll('.s2p-aq-tab-override');
+      for (var a = 0; a < overrideTabs.length; a++) {
+        overrideTabs[a].classList.remove('s2p-aq-tab-override');
+      }
+      var hiddenNative = document.querySelectorAll('.s2p-aq-native-hidden');
+      for (var b = 0; b < hiddenNative.length; b++) {
+        hiddenNative[b].classList.remove('s2p-aq-native-hidden');
+      }
+
+      settings.formEl = null;
+      settings.tabsEl = null;
+      settings.loading = false;
+      settings.saving = false;
+      settings.disabling = false;
+      settings.confirmDisable = false;
+      settings.dirty = false;
+    }
+
+    /* -------------------- Lifecycle: mount(ctx) & unmount() -------------------- */
+
+    function mountAccounts() {
+      if (state.mounted) return;
+      state.mounted = true;
+      state.authPaused = false;
+      state.lastError = null;
+      state.backoffActive = false;
+
+      ensureStylesheet();
+
+      document.addEventListener('click', onDocumentClick, true);
+      document.addEventListener('mouseover', onDocumentMouseOver, true);
+      document.addEventListener('mouseout', onDocumentMouseOut, true);
+      document.addEventListener('keydown', onDocumentKeyDown);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      window.addEventListener('resize', onWindowResize);
+
+      state.observer = new MutationObserver(function (mutations) {
+        // Ignore mutations inside any plugin-owned DOM subtree (portal, toolbar, injected cells)
+        // AND ignore pure additions/removals of our own injected plugin nodes on host containers.
+        if (hasNativeMutation(mutations)) scheduleSync();
+      });
+      state.observer.observe(document.body, { childList: true, subtree: true });
+
+      syncDOM();
+      loadInitialConfig();
+    }
+
+    function mount(ctx) {
+      var route = (ctx && ctx.route) ? ctx.route : window.location.pathname;
+      if (matchRouteKey(route, [HOST_DOM.routes.settings])) {
+        mountSettings();
+      } else {
+        mountAccounts();
+      }
+    }
+
+    function unmount(opts) {
+      var preserveSettingsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.settings);
+      if (!preserveSettingsNav) {
+        clearPendingNavigation();
+      }
+      unmountSettings();
+
+      if (state.mounted) {
+        state.mounted = false;
+
+        // 1. Disconnect observers
+        if (state.observer) {
+          state.observer.disconnect();
+          state.observer = null;
+        }
+
+        // 2. Clear timers, cancel in-flight requests, detach global listeners
+        if (state.rafId) {
+          window.cancelAnimationFrame(state.rafId);
+          state.rafId = null;
+        }
+        if (state.fetchTimer) {
+          window.clearTimeout(state.fetchTimer);
+          state.fetchTimer = null;
+        }
+        if (state.rowFlashTimer) {
+          window.clearTimeout(state.rowFlashTimer);
+          state.rowFlashTimer = null;
+        }
+        stopCountdownTimer();
+        hideTooltip();
+
+        if (state.configController) {
+          try { state.configController.abort(); } catch (_) {}
+          state.configController = null;
+        }
+        if (state.batchController) {
+          try { state.batchController.abort(); } catch (_) {}
+          state.batchController = null;
+        }
+        if (state.detailController) {
+          try { state.detailController.abort(); } catch (_) {}
+          state.detailController = null;
+        }
+        sched.reqSeq += 1;
+        if (sched.abortController) {
+          try { sched.abortController.abort(); } catch (_) {}
+          sched.abortController = null;
+        }
+        clearSchedLoadingFlags();
+        sched.open = false;
+        sched.el = null;
+        sched.confirmApplyLive = false;
+        sched.periodPreset = 'single';
+        sched.periodStartDate = '';
+        sched.periodEndDate = '';
+        sched.dailyData = null;
+        sched.periodData = null;
+        sched.overviewData = null;
+        sched.periodExpandedIds = Object.create(null);
+        sched.dailySearch = '';
+        sched.overviewSearch = '';
+
+        document.removeEventListener('click', onDocumentClick, true);
+        document.removeEventListener('mouseover', onDocumentMouseOver, true);
+        document.removeEventListener('mouseout', onDocumentMouseOut, true);
+        document.removeEventListener('keydown', onDocumentKeyDown);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('resize', onWindowResize);
+      }
+
+      // 3. Remove ALL DOM nodes carrying data-s2p-plugin="account-quality"
+      var nodes = document.querySelectorAll('[data-s2p-plugin="' + PLUGIN_ID + '"]');
+      for (var i = 0; i < nodes.length; i++) {
+        nodes[i].remove();
+      }
+      state.toolbarEl = null;
+      state.portalEl = null;
+      state.tooltipEl = null;
+      state.popoverEl = null;
+      state.drawerEl = null;
+      state.modalEl = null;
+      state.styleLinkEl = null;
+
+      // 4. Strip s2p-aq-* classes & render keys from native rows / cards / settings
+      var styledNodes = document.querySelectorAll('.s2p-aq-row-unhealthy, .s2p-aq-row-dimmed, .s2p-aq-row-flash, .s2p-aq-card-dimmed, .s2p-aq-tab-override, .s2p-aq-native-hidden, [data-s2p-render-key]');
+      for (var j = 0; j < styledNodes.length; j++) {
+        styledNodes[j].classList.remove('s2p-aq-row-unhealthy', 's2p-aq-row-dimmed', 's2p-aq-row-flash', 's2p-aq-card-dimmed', 's2p-aq-tab-override', 's2p-aq-native-hidden');
+        styledNodes[j].removeAttribute('data-s2p-render-key');
+      }
+
+      // 5. Restore all modified colspans on virtual scroll & empty-state rows
+      var spanTds = document.querySelectorAll('td[data-s2p-orig-colspan]');
+      for (var k = 0; k < spanTds.length; k++) {
+        var orig = spanTds[k].getAttribute('data-s2p-orig-colspan');
+        if (orig) spanTds[k].setAttribute('colspan', orig);
+        spanTds[k].removeAttribute('data-s2p-orig-colspan');
+      }
+
+      // Reset transient runtime state
+      state.popoverOpen = false;
+      state.popoverCacheOrder = 'asc';
+      state.popoverTpsOrder = 'asc';
+      state.batchThresholds = null;
+      state.drawerAccountId = null;
+      state.drawerData = null;
+      state.modalOpen = false;
+      state.focusGrade = null;
+      state.visibleIds = [];
+      state.metricsCache.clear();
+      state.failedIds.clear();
+      state.inFlightIds.clear();
+      state.accountNames.clear();
+      state.isFetching = false;
+      state.lastSummaryKey = '';
+    }
+
+    return {
+      id: PLUGIN_ID,
+      routes: MOUNT_ROUTES,
+      mount: mount,
+      unmount: unmount
+    };
+  }
+
+  /* ========================================================================
+     3. Global Runtime Registry: window.__SUB2API_PLUGINS__ (v1.0)
+     ======================================================================== */
+
+  function matchRouteKey(pathname, routes) {
+    var cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
+    for (var i = 0; i < routes.length; i++) {
+      var target = String(routes[i] || '').replace(/\/+$/, '') || '/';
+      if (cleanPath === target || cleanPath.indexOf(target + '/') === 0) {
+        return target;
+      }
+    }
+    return null;
+  }
+
+  function initGlobalRuntime() {
+    if (window.__SUB2API_PLUGINS__ && window.__SUB2API_PLUGINS__.version === '1.0') {
+      return window.__SUB2API_PLUGINS__;
+    }
+
+    var registry = Object.create(null);
+    var mountedRouteMap = Object.create(null);
+    var lastPathname = window.location.pathname;
+    var routeCheckTimer = null;
+
+    function syncRoutes() {
+      var pathname = window.location.pathname;
+      lastPathname = pathname;
+      var ids = Object.keys(registry);
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i];
+        var plugin = registry[id];
+        if (!plugin) continue;
+        var matchedRoute = matchRouteKey(pathname, plugin.routes || []);
+        var prevRoute = mountedRouteMap[id] || null;
+        if (matchedRoute !== prevRoute) {
+          if (prevRoute) {
+            mountedRouteMap[id] = null;
+            try {
+              plugin.unmount({ isRouteTransition: true, nextRoute: matchedRoute });
+            } catch (_) {}
+          }
+          if (matchedRoute) {
+            mountedRouteMap[id] = matchedRoute;
+            try {
+              plugin.mount({ route: pathname, rootEl: document.body });
+            } catch (_) {
+              mountedRouteMap[id] = null;
+            }
+          }
+        }
+      }
+    }
+
+    function ensureHistoryWatch() {
+      if (window.__SUB2API_PLUGINS_WATCHED__) return;
+      window.__SUB2API_PLUGINS_WATCHED__ = true;
+
+      var wrapHistory = function (method) {
+        var orig = window.history[method];
+        if (typeof orig !== 'function') return;
+        window.history[method] = function () {
+          var res = orig.apply(this, arguments);
+          window.setTimeout(syncRoutes, 0);
+          return res;
+        };
+      };
+      wrapHistory('pushState');
+      wrapHistory('replaceState');
+      window.addEventListener('popstate', syncRoutes);
+      window.addEventListener('hashchange', syncRoutes);
+    }
+
+    function ensureRoutePoller() {
+      if (routeCheckTimer) return;
+      routeCheckTimer = window.setInterval(function () {
+        if (Object.keys(registry).length === 0) {
+          window.clearInterval(routeCheckTimer);
+          routeCheckTimer = null;
+          return;
+        }
+        if (window.location.pathname !== lastPathname) {
+          syncRoutes();
+        }
+      }, 500);
+    }
+
+    ensureHistoryWatch();
+
+    var runtime = {
+      version: '1.0',
+      register: function (plugin) {
+        if (!plugin || !plugin.id) return;
+        if (registry[plugin.id]) {
+          runtime.unmount(plugin.id);
+        }
+        registry[plugin.id] = plugin;
+        ensureRoutePoller();
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', syncRoutes, { once: true });
+        } else {
+          syncRoutes();
+        }
+      },
+      unmount: function (pluginId) {
+        var plugin = registry[pluginId];
+        if (plugin) {
+          delete registry[pluginId];
+          delete mountedRouteMap[pluginId];
+          try {
+            plugin.unmount();
+          } catch (_) {}
+        }
+        if (Object.keys(registry).length === 0 && routeCheckTimer) {
+          window.clearInterval(routeCheckTimer);
+          routeCheckTimer = null;
+        }
+      },
+      unmountAll: function () {
+        var ids = Object.keys(registry);
+        for (var i = 0; i < ids.length; i++) {
+          runtime.unmount(ids[i]);
+        }
+      }
+    };
+
+    window.__SUB2API_PLUGINS__ = runtime;
+    return runtime;
+  }
+
+  var runtime = initGlobalRuntime();
+  runtime.register(createAccountQualityPlugin());
+})();

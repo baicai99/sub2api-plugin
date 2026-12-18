@@ -1,0 +1,757 @@
+package scoring
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"sub2api-plugin-host/internal/telemetry"
+)
+
+// V2TierCandidate holds one account's Stage 2 & Stage 3 results for pool-wide group tiering.
+type V2TierCandidate struct {
+	Account  telemetry.AccountRuntimeRow
+	GroupIDs []int64
+	Eval     V2EvalOutput
+	PrevTier string
+	IsPinned bool
+}
+
+// V2TierAssignment holds the resolved discrete tier slot and group-pool diagnostics for one account.
+type V2TierAssignment struct {
+	AccountID           int64
+	Tier                string
+	TargetPriority      int
+	GroupLeaderScore    *float64
+	GroupBestHealthyPri int      // lowest live priority among healthy peers in the same group(s), 0 if none
+	GroupRank           int      // 1-based rank within the winning routing group's active proven pool (0 if outside pool)
+	GroupPoolSize       int      // total active proven non-DEAD/non-QUARANTINED peers in that group
+	GroupPercentile     float64  // top-down rank percentile in (0..100] (100 = top of pool), 0 if outside pool
+	TierReasons         []string // explainable tiering reasons (e.g. t1_shortboard_cache_rate, v2_pool_tail_t5)
+	ColdStartEqualize   bool     // true when IDLE+unprobed account sits in a fully cold unprobed group and should equalize to T3 Standby
+}
+
+// v2GroupDimMedians stores empirical per-dimension medians across a routing group's active pool.
+// Each dimension median is populated only when >= 2 peers have that dimension enabled and available.
+type v2GroupDimMedians struct {
+	HasRel       bool
+	Rel          float64
+	HasTTFT      bool
+	TTFT         float64
+	HasLatency   bool
+	Latency      float64
+	HasStability bool
+	Stability    float64
+	HasCache     bool
+	Cache        float64
+}
+
+type v2GroupPoolInfo struct {
+	Members         []V2TierCandidate // sorted DynamicScore DESC, AccountID ASC
+	RankByID        map[int64]int     // 1-based rank
+	DimMedians      v2GroupDimMedians
+	HasOnlineProven bool
+	GroupP50        float64
+	LeaderScore     float64
+	T1Cut           float64
+	HasT1           bool
+	T2Cut           float64
+	Shortboard      map[int64][]string // explicit shortboard/speed/unverified reasons blocking T1
+}
+
+// AssignV2GroupTiers allocates each account to one of the 6 discrete operational priority slots
+// (T1 Primary .. T6 Dead) using per-routing-group empirical pool quantiles, a multi-dimension
+// T1 short-board gate, and tier hysteresis margins.
+//
+// Key properties:
+//   - T1–T5 cutoffs adapt to each routing group's actual active pool distribution rather than
+//     hard-coded universal score thresholds.
+//   - Multi-dimension T1 short-board gate prevents channels with fast latency_ms alone from
+//     monopolizing T1 when other enabled & available dimensions lag sharply behind group peers
+//     (while keeping 0-traffic fast-probed channels T1-eligible since absent online dims are skipped).
+//   - Physical safety states (DEAD -> T6, QUARANTINED -> T5, OperationalDegraded -> <= T4, IDLE -> T3)
+//     always enforce global hard guardrails regardless of group rank.
+//   - Multi-group accounts receive their best (lowest priority int) tier across groups.
+func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfig) map[int64]V2TierAssignment {
+	v2 := cfg.EffectiveV2()
+	tiers := v2.Tiers
+	hMargin := v2.TierHysteresisMargin
+	if hMargin < 0 {
+		hMargin = 0
+	}
+
+	// Build group membership keys (fallback to "platform:<name>" for ungrouped accounts).
+	groupKeysFor := func(c V2TierCandidate) []string {
+		if len(c.GroupIDs) > 0 {
+			keys := make([]string, 0, len(c.GroupIDs))
+			for _, gid := range c.GroupIDs {
+				keys = append(keys, fmt.Sprintf("g:%d", gid))
+			}
+			return keys
+		}
+		plat := strings.ToLower(strings.TrimSpace(c.Account.Platform))
+		if plat == "" {
+			plat = "unknown"
+		}
+		return []string{"p:" + plat}
+	}
+
+	dims := cfg.EffectiveDimensions()
+	allowDurFb := cfg.EffectiveAllowDurationFallback()
+	pureProbeMode := dims.Latency && !dims.Reliability && !dims.TTFT && !dims.Stability && !dims.CacheRate && !allowDurFb
+	coldStartAllowed := !pureProbeMode && v2.EffectiveColdStartExploreEnabled()
+
+	// Pass 1: Build per-group active proven pools (excluding DEAD/QUARANTINED/IDLE),
+	// live best healthy priority per group, and per-group cold-start coverage flags.
+	rawPools := make(map[string][]V2TierCandidate)
+	groupBestHealthyP := make(map[string]int)
+	groupHasProvenHealthy := make(map[string]bool)
+	groupHasProbeEvidence := make(map[string]bool)
+
+	for _, c := range candidates {
+		statusNorm := strings.ToLower(strings.TrimSpace(c.Account.Status))
+		if !c.Account.Schedulable || (statusNorm != "" && statusNorm != "active") {
+			continue
+		}
+		keys := groupKeysFor(c)
+
+		// Exclude DEAD/QUARANTINED failed-probe channels from blocking cold-start equalization
+		// for healthy unprobed peers in the same group.
+		if c.Eval.Eval.Breakdown.ProbeAvailable &&
+			c.Eval.Health.State != HealthStateDead &&
+			c.Eval.Health.State != HealthStateQuarantined {
+			for _, k := range keys {
+				groupHasProbeEvidence[k] = true
+			}
+		}
+
+		inActivePool := (c.Eval.Health.State == HealthStateHealthy && c.Eval.Health.IsProven) ||
+			(c.Eval.Health.State == HealthStateDegraded && (c.Eval.Health.IsProven || c.Eval.Eval.HasActiveEvidence))
+		if inActivePool {
+			for _, k := range keys {
+				rawPools[k] = append(rawPools[k], c)
+			}
+		}
+
+		if c.Eval.Health.State != HealthStateHealthy || !c.Eval.Health.IsProven {
+			continue
+		}
+		for _, k := range keys {
+			groupHasProvenHealthy[k] = true
+		}
+		// Track lowest live priority among healthy peers in each group.
+		if c.Account.Priority > 0 {
+			for _, k := range keys {
+				if cur, exists := groupBestHealthyP[k]; !exists || c.Account.Priority < cur {
+					groupBestHealthyP[k] = c.Account.Priority
+				}
+			}
+		}
+	}
+
+	// Compute per-group empirical medians, short-board eligibility, and quantile tier cutoffs.
+	groupPools := make(map[string]*v2GroupPoolInfo, len(rawPools))
+	for k, members := range rawPools {
+		groupPools[k] = v2BuildGroupPoolInfo(members, v2, pureProbeMode)
+	}
+
+	// Pass 2: Assign discrete tier slot per account.
+	out := make(map[int64]V2TierAssignment, len(candidates))
+	for _, c := range candidates {
+		keys := groupKeysFor(c)
+		bestPeerP := 0
+		var maxLeader float64
+		for _, k := range keys {
+			if bp := groupBestHealthyP[k]; bp > 0 && (bestPeerP == 0 || bp < bestPeerP) {
+				bestPeerP = bp
+			}
+			if gp := groupPools[k]; gp != nil && gp.LeaderScore > maxLeader {
+				maxLeader = gp.LeaderScore
+			}
+		}
+		var maxLeaderPtr *float64
+		if maxLeader > 0 {
+			v := round2(maxLeader)
+			maxLeaderPtr = &v
+		}
+
+		// Global hard safety states always take precedence over group ranking.
+		switch c.Eval.Health.State {
+		case HealthStateDead:
+			out[c.Account.ID] = V2TierAssignment{
+				AccountID:           c.Account.ID,
+				Tier:                TierDead,
+				TargetPriority:      tiers.Dead,
+				GroupLeaderScore:    maxLeaderPtr,
+				GroupBestHealthyPri: bestPeerP,
+			}
+			continue
+		case HealthStateQuarantined:
+			out[c.Account.ID] = V2TierAssignment{
+				AccountID:           c.Account.ID,
+				Tier:                TierQuarantine,
+				TargetPriority:      tiers.Quarantine,
+				GroupLeaderScore:    maxLeaderPtr,
+				GroupBestHealthyPri: bestPeerP,
+			}
+			continue
+		case HealthStateIdle:
+			statusNorm := strings.ToLower(strings.TrimSpace(c.Account.Status))
+			coldEq := coldStartAllowed &&
+				c.Account.Schedulable &&
+				(statusNorm == "" || statusNorm == "active") &&
+				!c.Eval.Eval.Breakdown.ProbeAvailable &&
+				len(keys) > 0
+			if coldEq {
+				for _, k := range keys {
+					if groupHasProvenHealthy[k] || groupHasProbeEvidence[k] {
+						coldEq = false
+						break
+					}
+				}
+			}
+			out[c.Account.ID] = V2TierAssignment{
+				AccountID:           c.Account.ID,
+				Tier:                TierStandby,
+				TargetPriority:      tiers.Standby,
+				GroupLeaderScore:    maxLeaderPtr,
+				GroupBestHealthyPri: bestPeerP,
+				ColdStartEqualize:   coldEq,
+			}
+			continue
+		}
+
+		// HEALTHY or DEGRADED: evaluate across every routing group and select best (lowest priority) tier.
+		prevTier := c.PrevTier
+		if prevTier == "" {
+			prevTier = v2InferTierFromPriority(c.Account.Priority, tiers)
+		}
+
+		bestSet := false
+		bestTier := TierStandby
+		bestPrio := tiers.Standby
+		bestRank := 0
+		bestPoolSize := 0
+		bestLeader := 0.0
+		var bestReasons []string
+
+		if c.Eval.Health.State == HealthStateDegraded {
+			bestTier = TierDegraded
+			bestPrio = tiers.Degraded
+		}
+
+		for _, k := range keys {
+			gp := groupPools[k]
+			if gp == nil {
+				continue
+			}
+			rank, inPool := gp.RankByID[c.Account.ID]
+			if !inPool {
+				continue
+			}
+			tierK, prioK, reasonsK := v2ResolvePoolTierInGroup(c, gp, rank, prevTier, v2, hMargin)
+			poolSizeK := len(gp.Members)
+
+			better := !bestSet ||
+				prioK < bestPrio ||
+				(prioK == bestPrio && poolSizeK > bestPoolSize) ||
+				(prioK == bestPrio && poolSizeK == bestPoolSize && rank < bestRank)
+			if better {
+				bestSet = true
+				bestTier = tierK
+				bestPrio = prioK
+				bestRank = rank
+				bestPoolSize = poolSizeK
+				bestLeader = gp.LeaderScore
+				bestReasons = reasonsK
+			}
+		}
+
+		var leaderPtr *float64
+		if bestSet && bestLeader > 0 {
+			v := round2(bestLeader)
+			leaderPtr = &v
+		} else {
+			leaderPtr = maxLeaderPtr
+		}
+
+		pct := 0.0
+		if bestRank > 0 && bestPoolSize > 0 {
+			pct = round2(100.0 * float64(bestPoolSize-bestRank+1) / float64(bestPoolSize))
+		}
+
+		out[c.Account.ID] = V2TierAssignment{
+			AccountID:           c.Account.ID,
+			Tier:                bestTier,
+			TargetPriority:      bestPrio,
+			GroupLeaderScore:    leaderPtr,
+			GroupBestHealthyPri: bestPeerP,
+			GroupRank:           bestRank,
+			GroupPoolSize:       bestPoolSize,
+			GroupPercentile:     pct,
+			TierReasons:         bestReasons,
+		}
+	}
+
+	return out
+}
+
+func v2CandidateHasOnlineEvidence(c V2TierCandidate) bool {
+	if c.Eval.Health.OnlineProven {
+		return true
+	}
+	b := c.Eval.Eval.Breakdown
+	// Compatibility fallback for synthetic V2TierCandidate fixtures that populate online availability
+	// directly without going through AssessV2Health (EffectiveSamples == 0).
+	if b.EffectiveSamples == 0 && c.Eval.Health.IsProven && (b.ReliabilityAvailable || b.TTFTAvailable || b.CacheRateAvailable) {
+		return true
+	}
+	return false
+}
+
+func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pureProbeMode bool) *v2GroupPoolInfo {
+	members := make([]V2TierCandidate, len(raw))
+	copy(members, raw)
+	sort.SliceStable(members, func(i, j int) bool {
+		si, sj := members[i].Eval.Eval.DynamicScore, members[j].Eval.Eval.DynamicScore
+		if si != sj {
+			return si > sj
+		}
+		return members[i].Account.ID < members[j].Account.ID
+	})
+
+	n := len(members)
+	info := &v2GroupPoolInfo{
+		Members:    members,
+		RankByID:   make(map[int64]int, n),
+		Shortboard: make(map[int64][]string),
+	}
+	if n == 0 {
+		info.T2Cut = 60.0
+		return info
+	}
+
+	scores := make([]float64, 0, n)
+	var relVals, ttftVals, latVals, stabVals, cacheVals []float64
+	for idx, m := range members {
+		info.RankByID[m.Account.ID] = idx + 1
+		scores = append(scores, m.Eval.Eval.DynamicScore)
+		if m.Eval.Health.State == HealthStateHealthy && v2CandidateHasOnlineEvidence(m) {
+			info.HasOnlineProven = true
+		}
+		b := m.Eval.Eval.Breakdown
+		if b.ReliabilityEnabled && b.ReliabilityAvailable {
+			relVals = append(relVals, b.ReliabilityScore)
+		}
+		if b.TTFTEnabled && b.TTFTAvailable {
+			ttftVals = append(ttftVals, b.TTFTScore)
+		}
+		if b.LatencyEnabled && (b.ProbeAvailable || b.DurationAvailable) {
+			latVals = append(latVals, b.LatencyCombinedScore)
+		}
+		if b.StabilityEnabled && b.StabilityAvailable {
+			stabVals = append(stabVals, b.StabilityScore)
+		}
+		if b.CacheRateEnabled && b.CacheRateAvailable {
+			cacheVals = append(cacheVals, b.CacheRateScore)
+		}
+	}
+
+	info.GroupP50 = v2MedianFloat64(scores)
+	if len(relVals) >= 2 {
+		info.DimMedians.HasRel = true
+		info.DimMedians.Rel = v2MedianFloat64(relVals)
+	}
+	if len(ttftVals) >= 2 {
+		info.DimMedians.HasTTFT = true
+		info.DimMedians.TTFT = v2MedianFloat64(ttftVals)
+	}
+	if len(latVals) >= 2 {
+		info.DimMedians.HasLatency = true
+		info.DimMedians.Latency = v2MedianFloat64(latVals)
+	}
+	if len(stabVals) >= 2 {
+		info.DimMedians.HasStability = true
+		info.DimMedians.Stability = v2MedianFloat64(stabVals)
+	}
+	if len(cacheVals) >= 2 {
+		info.DimMedians.HasCache = true
+		info.DimMedians.Cache = v2MedianFloat64(cacheVals)
+	}
+
+	eligibleT1 := make([]V2TierCandidate, 0, n)
+	for _, m := range members {
+		mPrev := m.PrevTier
+		if mPrev == "" {
+			mPrev = v2InferTierFromPriority(m.Account.Priority, v2.Tiers)
+		}
+		blocked, reasons := v2CheckT1Shortboard(m, info.DimMedians, mPrev, v2, info.HasOnlineProven, pureProbeMode)
+		if blocked {
+			if len(reasons) > 0 {
+				info.Shortboard[m.Account.ID] = reasons
+			}
+			continue
+		}
+		eligibleT1 = append(eligibleT1, m)
+	}
+
+	t1BaseCount := 0
+	if len(eligibleT1) > 0 {
+		info.HasT1 = true
+		info.LeaderScore = eligibleT1[0].Eval.Eval.DynamicScore
+		k1 := int(math.Ceil(float64(n) * 0.25))
+		if k1 < 1 {
+			k1 = 1
+		}
+		if k1 > len(eligibleT1) {
+			k1 = len(eligibleT1)
+		}
+		kthScore := eligibleT1[k1-1].Eval.Eval.DynamicScore
+		t1Cut := math.Max(kthScore-1.0, info.LeaderScore-v2.HeadGapPoints)
+		if t1Cut < v2.HeadMinScore {
+			t1Cut = v2.HeadMinScore
+		}
+		info.T1Cut = t1Cut
+		for _, m := range eligibleT1 {
+			if m.Eval.Eval.DynamicScore >= t1Cut {
+				t1BaseCount++
+			}
+		}
+	}
+
+	if n >= 2 {
+		k2 := int(math.Ceil(float64(n) * 0.50))
+		if minK2 := t1BaseCount + 1; minK2 > k2 {
+			k2 = minK2
+		}
+		if k2 < 2 {
+			k2 = 2
+		}
+		if k2 > n {
+			k2 = n
+		}
+		info.T2Cut = math.Max(60.0, members[k2-1].Eval.Eval.DynamicScore)
+	} else {
+		info.T2Cut = 60.0
+	}
+
+	return info
+}
+
+// v2CheckT1Shortboard enforces strict four-pillar all-rounder eligibility for T1 Primary.
+//   - Online verification gate: when the group already has online-proven healthy primaries
+//     (and not in pureProbeMode), zero-traffic probe-only channels cap at T2 (`t1_unverified_online`)
+//     until live traffic proves their TTFT, Reliability, and CacheRate; completely cold probed
+//     groups (poolHasOnlineProven == false) still allow their fastest probe to lead T1.
+//   - Strict multi-dimension balance: blocks T1 if any enabled & available core pillar falls below
+//     its high absolute floor OR lags noticeably behind group peers (unless above the high-safe ceiling).
+//   - Incumbent T1 channels receive a hysteresis stayMargin to avoid transient T1<->T2 flapping.
+func v2CheckT1Shortboard(
+	c V2TierCandidate,
+	med v2GroupDimMedians,
+	prevTier string,
+	v2 telemetry.ScoringV2Cfg,
+	poolHasOnlineProven bool,
+	pureProbeMode bool,
+) (bool, []string) {
+	if c.Eval.Health.State != HealthStateHealthy || c.Eval.Health.OperationalDegraded {
+		return true, nil
+	}
+	b := c.Eval.Eval.Breakdown
+	stayMargin := 0.0
+	if prevTier == TierPrimary {
+		stayMargin = v2.TierHysteresisMargin
+		if stayMargin < 0 {
+			stayMargin = 0
+		}
+	}
+	var reasons []string
+	if !pureProbeMode && poolHasOnlineProven && !v2CandidateHasOnlineEvidence(c) {
+		reasons = append(reasons, "t1_unverified_online")
+	}
+	if b.TPSPenalty > 0 || b.TTFTPenalty > 0 {
+		reasons = append(reasons, "t1_speed_penalty")
+	}
+	if c.Eval.Eval.DynamicScore < v2.HeadMinScore {
+		reasons = append(reasons, "t1_below_floor")
+	}
+	if b.ReliabilityEnabled && b.ReliabilityAvailable {
+		relAbsFloor := 90.0 - stayMargin*0.5
+		relSafeCeil := 95.0 - stayMargin*0.25
+		relPeerGap := 5.0 + stayMargin*0.25
+		if b.ReliabilityScore < relAbsFloor || (med.HasRel && med.Rel >= 94.0 && b.ReliabilityScore < relSafeCeil && b.ReliabilityScore < med.Rel-relPeerGap) {
+			reasons = append(reasons, "t1_shortboard_reliability")
+		}
+	}
+	if b.CacheRateEnabled && b.CacheRateAvailable {
+		cacheAbsFloor := 78.0 - stayMargin
+		cacheSafeCeil := 88.0 - stayMargin*0.5
+		cachePeerGap := 8.0 + stayMargin
+		if b.CacheRateScore < cacheAbsFloor || (med.HasCache && b.CacheRateScore < cacheSafeCeil && b.CacheRateScore < med.Cache-cachePeerGap) {
+			reasons = append(reasons, "t1_shortboard_cache_rate")
+		}
+	}
+	if b.TTFTEnabled && b.TTFTAvailable {
+		ttftAbsFloor := 76.0 - stayMargin
+		ttftSafeCeil := 88.0 - stayMargin*0.5
+		ttftPeerGap := 10.0 + stayMargin
+		if b.TTFTScore < ttftAbsFloor || (med.HasTTFT && b.TTFTScore < ttftSafeCeil && b.TTFTScore < med.TTFT-ttftPeerGap) {
+			reasons = append(reasons, "t1_shortboard_ttft")
+		}
+	}
+	if b.LatencyEnabled && (b.ProbeAvailable || b.DurationAvailable) {
+		latAbsFloor := 74.0 - stayMargin
+		latSafeCeil := 88.0 - stayMargin*0.5
+		latPeerGap := 10.0 + stayMargin
+		if b.LatencyCombinedScore < latAbsFloor || (med.HasLatency && b.LatencyCombinedScore < latSafeCeil && b.LatencyCombinedScore < med.Latency-latPeerGap) {
+			reasons = append(reasons, "t1_shortboard_latency")
+		}
+	}
+	if b.StabilityEnabled && b.StabilityAvailable {
+		// Stability uses P95/P50 jitter which naturally swings on reasoning bursts;
+		// only block T1 on severe sustained collapse far behind group peers.
+		stabAbsFloor := 35.0 - stayMargin
+		stabPeerGap := 28.0 + stayMargin
+		if b.StabilityScore < stabAbsFloor && med.HasStability && b.StabilityScore < med.Stability-stabPeerGap {
+			reasons = append(reasons, "t1_shortboard_stability")
+		}
+	}
+	return len(reasons) > 0, reasons
+}
+
+func v2ResolvePoolTierInGroup(
+	c V2TierCandidate,
+	info *v2GroupPoolInfo,
+	rank int,
+	prevTier string,
+	v2 telemetry.ScoringV2Cfg,
+	hMargin float64,
+) (string, int, []string) {
+	tiers := v2.Tiers
+	n := len(info.Members)
+	score := c.Eval.Eval.DynamicScore
+
+	// 1. Extreme pool-tail T5 (bottom 15% of pool with score < 20, unless actively inside
+	//    the 3-tick SevereTTFTCircuitBreak T4->T5 confirmation machine).
+	t5ScoreCeil := 20.0
+	if prevTier == TierQuarantine {
+		t5ScoreCeil += hMargin
+	}
+	if n >= 5 && rank > int(math.Floor(float64(n)*0.85)) && score < t5ScoreCeil && !c.Eval.Health.SevereTTFTCircuitBreak {
+		return TierQuarantine, tiers.Quarantine, []string{"v2_pool_tail_t5"}
+	}
+
+	// 2. OperationalDegraded / Low-Score Degraded hard ceiling <= T4.
+	if c.Eval.Health.OperationalDegraded || c.Eval.Health.State == HealthStateDegraded {
+		return TierDegraded, tiers.Degraded, nil
+	}
+
+	shortboardReasons := info.Shortboard[c.Account.ID]
+
+	// 3. T1 Primary (top ~25% quantile of pool, passing multi-dimension short-board gate).
+	if len(shortboardReasons) == 0 && info.HasT1 {
+		stayBonus1 := 0.0
+		if prevTier == TierPrimary {
+			stayBonus1 = hMargin
+		}
+		t1Floor := math.Max(v2.HeadMinScore, info.T1Cut-stayBonus1)
+		if score >= t1Floor {
+			return TierPrimary, tiers.Primary, []string{"v2_pool_rank_t1"}
+		}
+	}
+
+	// 4. T2 Secondary (top ~50% quantile of pool, or short-boarded high-score peers capped at T2).
+	stayBonus2 := 0.0
+	if prevTier == TierPrimary || prevTier == TierSecondary {
+		stayBonus2 = hMargin
+	}
+	t2Floor := math.Max(60.0, info.T2Cut-stayBonus2)
+	if score >= t2Floor {
+		reasons := append([]string(nil), shortboardReasons...)
+		reasons = append(reasons, "v2_pool_rank_t2")
+		return TierSecondary, tiers.Secondary, reasons
+	}
+
+	// 5. Relative pool laggard T4 (bottom 25% of pool AND >15 pts below group median).
+	relT4Ceil := info.GroupP50 - 15.0
+	if prevTier == TierDegraded {
+		relT4Ceil += hMargin
+	}
+	if n >= 4 && rank > int(math.Ceil(float64(n)*0.75)) && score < relT4Ceil {
+		reasons := append([]string(nil), shortboardReasons...)
+		reasons = append(reasons, "v2_pool_rank_t4")
+		return TierDegraded, tiers.Degraded, reasons
+	}
+
+	// 6. T3 Standby (healthy mid-pool backup).
+	reasons := append([]string(nil), shortboardReasons...)
+	reasons = append(reasons, "v2_pool_rank_t3")
+	return TierStandby, tiers.Standby, reasons
+}
+
+// v2InferTierFromPriority maps an existing Sub2API priority integer onto the nearest discrete v2 tier.
+func v2InferTierFromPriority(prio int, tiers telemetry.V2TierPrioritiesCfg) string {
+	switch {
+	case prio <= tiers.Primary:
+		return TierPrimary
+	case prio <= tiers.Secondary:
+		return TierSecondary
+	case prio <= tiers.Standby:
+		return TierStandby
+	case prio <= tiers.Degraded:
+		return TierDegraded
+	case prio <= tiers.Quarantine:
+		return TierQuarantine
+	default:
+		return TierDead
+	}
+}
+
+// GenerateV2TierCurvePoints produces synthetic score->priority step coordinates for UI curve
+// visualization when Engine v2 is active (preserving /scoring/overview curve_preview contract).
+func GenerateV2TierCurvePoints(cfg telemetry.ScoringConfig, step int) []CurvePoint {
+	v2 := cfg.EffectiveV2()
+	t := v2.Tiers
+	if step <= 0 {
+		step = 2
+	}
+	if step > 25 {
+		step = 25
+	}
+	t3Ref := v2.HeadMinScore
+	if t3Ref < 40.0 {
+		t3Ref = 40.0
+	}
+	t1Ref := math.Min(95.0, math.Max(t3Ref+20.0, 80.0))
+	t2Ref := math.Min(t1Ref-5.0, math.Max(t3Ref+10.0, 70.0))
+	mapScore := func(s float64) int {
+		switch {
+		case s >= t1Ref:
+			return t.Primary
+		case s >= t2Ref:
+			return t.Secondary
+		case s >= t3Ref:
+			return t.Standby
+		case s >= 20.0:
+			return t.Degraded
+		case s >= 10.0:
+			return t.Quarantine
+		default:
+			return t.Dead
+		}
+	}
+	points := make([]CurvePoint, 0, 100/step+2)
+	for s := 0; s <= 100; s += step {
+		sf := float64(s)
+		p := mapScore(sf)
+		points = append(points, CurvePoint{
+			Score:              sf,
+			Priority:           p,
+			ContinuousPriority: p,
+		})
+	}
+	if len(points) == 0 || points[len(points)-1].Score < 100 {
+		p := mapScore(100)
+		points = append(points, CurvePoint{
+			Score:              100,
+			Priority:           p,
+			ContinuousPriority: p,
+		})
+	}
+	return points
+}
+
+// SimulateV2TierImpact produces a CurvePreviewResponse for Engine v2 discrete tier allocation,
+// using the actual group-relative v2 TargetPriorityRaw computed per account and 6-tier step coordinates.
+func SimulateV2TierImpact(
+	items []AccountScoringOverviewItem,
+	sc telemetry.ScoringConfig,
+	curve telemetry.PriorityCurveCfg,
+	pinnedSet map[int64]bool,
+	holdSet map[int64]bool,
+	step int,
+	includeAccounts bool,
+) CurvePreviewResponse {
+	c := curveSanitize(curve)
+	curvePoints := GenerateV2TierCurvePoints(sc, step)
+	buckets := curveBuildDistributionBuckets(c)
+
+	summary := CurvePreviewImpactSummary{
+		TotalAccounts: len(items),
+	}
+	var simItems []SimulatedAccountItem
+	if includeAccounts {
+		simItems = make([]SimulatedAccountItem, 0, len(items))
+	}
+
+	var absSum int
+	var nonPinned int
+	for _, acc := range items {
+		isPinned := acc.Pinned || (pinnedSet != nil && pinnedSet[acc.AccountID])
+		isHeld := !isPinned && ((holdSet != nil && holdSet[acc.AccountID]) || acc.HysteresisStatus == HysteresisInsufficientData)
+
+		currP := acc.CurrentPriority
+		simP := currP
+		if isPinned {
+			summary.PinnedSkippedCount++
+		} else if isHeld {
+			summary.MissingSignalSkippedCount++
+		} else {
+			simP = acc.TargetPriorityRaw
+			if simP < 1 {
+				simP = currP
+			}
+			nonPinned++
+			delta := simP - currP
+			if delta != 0 {
+				summary.WouldChangeCount++
+			}
+			if delta < 0 {
+				summary.PromotedCount++
+			} else if delta > 0 {
+				summary.DemotedCount++
+			}
+			absD := absInt(delta)
+			absSum += absD
+			if absD > summary.MaxAbsDelta {
+				summary.MaxAbsDelta = absD
+			}
+		}
+
+		curveIncrementBucket(buckets, currP, true)
+		curveIncrementBucket(buckets, simP, false)
+
+		if includeAccounts {
+			simItems = append(simItems, SimulatedAccountItem{
+				AccountID:         acc.AccountID,
+				Name:              acc.Name,
+				Platform:          acc.Platform,
+				DynamicScore:      acc.DynamicScore,
+				CurrentPriority:   currP,
+				SimulatedPriority: simP,
+				PriorityDelta:     simP - currP,
+				Pinned:            isPinned,
+				CacheHitRatePct:   copyFloat64Ptr(acc.CacheHitRatePct),
+				TPSEffective:      copyFloat64Ptr(acc.TPSEffective),
+				TPSPenalty:        acc.TPSPenalty,
+				TTFTPenalty:       acc.TTFTPenalty,
+				HealthState:       acc.HealthState,
+				AssignedTier:      acc.AssignedTier,
+			})
+		}
+	}
+
+	if nonPinned > 0 {
+		summary.AvgAbsDelta = math.Round((float64(absSum)/float64(nonPinned))*100.0) / 100.0
+	}
+
+	return CurvePreviewResponse{
+		AlgorithmVersion:  telemetry.AlgorithmVersionV2,
+		Curve:             c,
+		CurvePoints:       curvePoints,
+		Distribution:      buckets,
+		ImpactSummary:     summary,
+		SimulatedAccounts: simItems,
+	}
+}

@@ -1,0 +1,3810 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LOADER_PATH = path.resolve(__dirname, '../account-quality/assets/loader.js');
+const LOADER_SOURCE = fs.readFileSync(LOADER_PATH, 'utf8');
+
+/**
+ * Lightweight deterministic DOM + MutationObserver + Fetch harness for testing
+ * the real plugins/account-quality/assets/loader.js without external npm deps.
+ */
+function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
+  const observers = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const warnings = [];
+
+  function notifyObservers(target, addedNodes, removedNodes) {
+    for (const obs of observers) {
+      if (!obs.active) continue;
+      if (obs.root === target || isDescendant(obs.root, target)) {
+        obs.queue.push({
+          type: 'childList',
+          target,
+          addedNodes: addedNodes || [],
+          removedNodes: removedNodes || [],
+        });
+        obs.scheduleFlush();
+      }
+    }
+  }
+
+  function isDescendant(root, node) {
+    let cur = node;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  class MiniNode {
+    constructor(tagName) {
+      this.nodeType = tagName === '#fragment' ? 11 : 1;
+      this.tagName = tagName.toUpperCase();
+      this.parentElement = null;
+      this.children = [];
+      this.attributes = new Map();
+      this._classList = new Set();
+      this._innerHTML = '';
+      this._textContent = '';
+      this.listeners = new Map();
+      this.style = {};
+      this.disabled = false;
+      this.checked = false;
+      this.value = '';
+    }
+
+    get isConnected() {
+      return this === document.body || this === document.head || isDescendant(document.body, this) || isDescendant(document.head, this);
+    }
+
+    get className() {
+      return Array.from(this._classList).join(' ');
+    }
+    set className(val) {
+      this._classList = new Set(String(val || '').split(/\s+/).filter(Boolean));
+      this.attributes.set('class', this.className);
+    }
+
+    get id() {
+      return this.attributes.get('id') || '';
+    }
+    set id(val) {
+      this.attributes.set('id', String(val || ''));
+    }
+
+    get classList() {
+      const self = this;
+      return {
+        add: (...cls) => cls.forEach((c) => c && self._classList.add(c)),
+        remove: (...cls) => cls.forEach((c) => self._classList.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (self._classList.has(c)) self._classList.delete(c);
+            else self._classList.add(c);
+          } else if (force) {
+            self._classList.add(c);
+          } else {
+            self._classList.delete(c);
+          }
+        },
+        contains: (c) => self._classList.has(c),
+      };
+    }
+
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    get lastElementChild() {
+      return this.children[this.children.length - 1] || null;
+    }
+    get previousElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx > 0 ? this.parentElement.children[idx - 1] : null;
+    }
+    get nextSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 && idx < this.parentElement.children.length - 1 ? this.parentElement.children[idx + 1] : null;
+    }
+    getBoundingClientRect() {
+      return { top: 100, left: 100, right: 220, bottom: 130, width: 120, height: 30 };
+    }
+
+    setAttribute(k, v) {
+      const key = String(k);
+      const val = String(v);
+      this.attributes.set(key, val);
+      if (key === 'class') this.className = val;
+    }
+    getAttribute(k) {
+      return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+    }
+
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        const moved = child.children.slice();
+        child.children = [];
+        for (const n of moved) {
+          n.parentElement = this;
+          this.children.push(n);
+        }
+        notifyObservers(this, moved, []);
+        return child;
+      }
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      notifyObservers(this, [child], []);
+      return child;
+    }
+
+    insertBefore(child, refNode) {
+      if (!refNode) return this.appendChild(child);
+      const idx = this.children.indexOf(refNode);
+      if (idx === -1) return this.appendChild(child);
+      if (child.nodeType === 11) {
+        const moved = child.children.slice();
+        child.children = [];
+        for (let i = 0; i < moved.length; i++) {
+          moved[i].parentElement = this;
+          this.children.splice(idx + i, 0, moved[i]);
+        }
+        notifyObservers(this, moved, []);
+        return child;
+      }
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.splice(idx, 0, child);
+      notifyObservers(this, [child], []);
+      return child;
+    }
+
+    remove() {
+      if (!this.parentElement) return;
+      const parent = this.parentElement;
+      const idx = parent.children.indexOf(this);
+      if (idx !== -1) parent.children.splice(idx, 1);
+      this.parentElement = null;
+      notifyObservers(parent, [], [this]);
+    }
+
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(html) {
+      const removed = this.children.slice();
+      this.children = [];
+      this._innerHTML = String(html || '');
+      this._textContent = this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      // Parse key nested elements that loader.js queries inside toolbar / cells
+      if (this._innerHTML.includes('data-s2p-summary-group="1"')) {
+        const summaryEl = new MiniNode('div');
+        summaryEl.setAttribute('data-s2p-summary-group', '1');
+        summaryEl.parentElement = this;
+        const m = this._innerHTML.match(/data-s2p-summary-group="1"[^>]*>([\s\S]*?)<\/div>/);
+        if (m) summaryEl._innerHTML = m[1];
+        this.children.push(summaryEl);
+      }
+      if (this._innerHTML.includes('data-s2p-refresh-btn="1"')) {
+        const btn = new MiniNode('button');
+        btn.setAttribute('data-s2p-refresh-btn', '1');
+        btn.parentElement = this;
+        const ico = new MiniNode('span');
+        ico.className = 's2p-aq-refresh-ico';
+        ico.parentElement = btn;
+        const lbl = new MiniNode('span');
+        lbl.setAttribute('data-s2p-refresh-label', '1');
+        lbl.parentElement = btn;
+        btn.children.push(ico, lbl);
+        this.children.push(btn);
+      }
+      if (this._innerHTML.includes('data-s2p-cell-retry="1"')) {
+        const rbtn = new MiniNode('button');
+        rbtn.setAttribute('data-s2p-cell-retry', '1');
+        rbtn.className = 's2p-aq-cell-retry-btn';
+        rbtn.parentElement = this;
+        this.children.push(rbtn);
+      }
+      // Parse sched panel interactive subtrees (search input, search meta, results container, custom date inputs)
+      const searchM = this._innerHTML.match(/<input[^>]*data-s2p-sched-search="([^"]+)"[^>]*>/);
+      if (searchM) {
+        const tabKey = searchM[1];
+        const inp = new MiniNode('input');
+        inp.setAttribute('data-s2p-sched-search', tabKey);
+        const valM = searchM[0].match(/value="([^"]*)"/);
+        inp.value = valM ? valM[1] : '';
+        inp.focus = () => { document.activeElement = inp; };
+        inp.setSelectionRange = () => {};
+        inp.parentElement = this;
+        this.children.push(inp);
+
+        const metaEl = new MiniNode('div');
+        metaEl.setAttribute('data-s2p-search-meta', tabKey);
+        const metaRe = new RegExp(`data-s2p-search-meta="${tabKey}"[^>]*>([\\s\\S]*?)<\\/div>\\s*<\\/div>`);
+        const metaM = this._innerHTML.match(metaRe);
+        if (metaM) metaEl._innerHTML = metaM[1];
+        metaEl.parentElement = this;
+        this.children.push(metaEl);
+
+        const resEl = new MiniNode('div');
+        resEl.setAttribute('data-s2p-sched-results', tabKey);
+        const resIdx = this._innerHTML.indexOf(`data-s2p-sched-results="${tabKey}"`);
+        if (resIdx !== -1) {
+          const gtIdx = this._innerHTML.indexOf('>', resIdx);
+          if (gtIdx !== -1) resEl._innerHTML = this._innerHTML.slice(gtIdx + 1);
+        }
+        resEl.parentElement = this;
+        this.children.push(resEl);
+      }
+      const startInM = this._innerHTML.match(/<input[^>]*data-s2p-period-start-input="1"[^>]*>/);
+      if (startInM) {
+        const sInp = new MiniNode('input');
+        sInp.setAttribute('data-s2p-period-start-input', '1');
+        const svM = startInM[0].match(/value="([^"]*)"/);
+        sInp.value = svM ? svM[1] : '';
+        sInp.parentElement = this;
+        this.children.push(sInp);
+      }
+      const endInM = this._innerHTML.match(/<input[^>]*data-s2p-period-end-input="1"[^>]*>/);
+      if (endInM) {
+        const eInp = new MiniNode('input');
+        eInp.setAttribute('data-s2p-period-end-input', '1');
+        const evM = endInM[0].match(/value="([^"]*)"/);
+        eInp.value = evM ? evM[1] : '';
+        eInp.parentElement = this;
+        this.children.push(eInp);
+      }
+      if (this._innerHTML.includes('data-s2p-config-form="1"')) {
+        const formEl = new MiniNode('form');
+        formEl.setAttribute('data-s2p-config-form', '1');
+        formEl.elements = {};
+        const inputRe = /<(input|select)\b([^>]*)>/g;
+        let fm;
+        while ((fm = inputRe.exec(this._innerHTML))) {
+          const tag = fm[1];
+          const attrs = fm[2];
+          const nameM = attrs.match(/name="([^"]+)"/);
+          if (!nameM) continue;
+          const fieldName = nameM[1];
+          const node = new MiniNode(tag);
+          node.setAttribute('name', fieldName);
+          const typeM = attrs.match(/type="([^"]+)"/);
+          if (typeM && typeM[1] === 'checkbox') {
+            node.checked = /\bchecked\b/.test(attrs);
+          } else if (tag === 'select') {
+            const selRe = new RegExp(`<select[^>]*name="${fieldName}"[^>]*>([\\s\\S]*?)<\\/select>`);
+            const selM = this._innerHTML.match(selRe);
+            const optM = selM && selM[1].match(/<option[^>]*value="([^"]+)"[^>]*selected/);
+            node.value = optM ? optM[1] : '1h';
+          } else {
+            const valM = attrs.match(/value="([^"]*)"/);
+            node.value = valM ? valM[1] : '';
+          }
+          node.parentElement = formEl;
+          formEl.elements[fieldName] = node;
+          formEl.children.push(node);
+        }
+        formEl.parentElement = this;
+        this.children.push(formEl);
+      }
+      notifyObservers(this, this.children.slice(), removed);
+    }
+
+    get textContent() {
+      if (this._textContent) return this._textContent;
+      return this.children.map((c) => c.textContent).join(' ');
+    }
+    set textContent(val) {
+      this._textContent = String(val || '');
+      notifyObservers(this, [], []);
+    }
+
+    matches(selector) {
+      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+      return parts.some((sel) => matchSingleSelector(this, sel));
+    }
+
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+
+    contains(node) {
+      return isDescendant(this, node);
+    }
+
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children) {
+          if (matchComplexSelector(ch, selector, this)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const arr = this.listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    }
+    dispatchEvent(evt) {
+      evt.target = evt.target || this;
+      evt.stopPropagation = evt.stopPropagation || (() => { evt._stopped = true; });
+      const arr = this.listeners.get(evt.type) || [];
+      for (const fn of arr.slice()) fn(evt);
+    }
+  }
+
+  function matchSingleSelector(el, sel) {
+    if (!el || el.nodeType !== 1) return false;
+    let rest = sel;
+    // Tag prefix
+    const tagM = rest.match(/^([a-zA-Z0-9_-]+)/);
+    if (tagM) {
+      if (el.tagName !== tagM[1].toUpperCase()) return false;
+      rest = rest.slice(tagM[0].length);
+    }
+    // #id
+    const idRe = /#([a-zA-Z0-9_-]+)/g;
+    let m;
+    while ((m = idRe.exec(rest))) {
+      if (el.id !== m[1]) return false;
+    }
+    rest = rest.replace(idRe, '');
+    // [attr="val"] or [attr*="val"] or [attr]
+    const attrRe = /\[([^\]=*~|^$]+)(?:(\*?=)"([^"]*)")?\]/g;
+    while ((m = attrRe.exec(rest))) {
+      const [, name, op, expected] = m;
+      const actual = el.getAttribute(name);
+      if (op === '=') {
+        if (actual !== expected) return false;
+      } else if (op === '*=') {
+        if (!actual || !actual.includes(expected)) return false;
+      } else {
+        if (actual === null) return false;
+      }
+    }
+    rest = rest.replace(attrRe, '');
+    // .class
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    while ((m = clsRe.exec(rest))) {
+      if (!el.classList.contains(m[1])) return false;
+    }
+    return true;
+  }
+
+  function matchComplexSelector(el, selector, root) {
+    const groups = selector.split(',').map((s) => s.trim()).filter(Boolean);
+    for (const grp of groups) {
+      const tokens = grp.split(/\s+/).filter(Boolean);
+      if (tokens.length === 1) {
+        if (matchSingleSelector(el, tokens[0])) return true;
+      } else if (tokens.length === 2) {
+        if (matchSingleSelector(el, tokens[1])) {
+          let p = el.parentElement;
+          while (p && p !== root?.parentElement) {
+            if (matchSingleSelector(p, tokens[0])) return true;
+            p = p.parentElement;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  class MiniMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.active = false;
+      this.root = null;
+      this.queue = [];
+      this.flushing = false;
+      observers.push(this);
+    }
+    observe(root) {
+      this.root = root;
+      this.active = true;
+    }
+    disconnect() {
+      this.active = false;
+      this.queue = [];
+    }
+    scheduleFlush() {
+      if (this.flushing) return;
+      this.flushing = true;
+      queueMicrotask(() => {
+        this.flushing = false;
+        if (!this.active || this.queue.length === 0) return;
+        const batch = this.queue.splice(0, this.queue.length);
+        this.cb(batch, this);
+      });
+    }
+  }
+
+  const head = new MiniNode('head');
+  const body = new MiniNode('body');
+  const storage = new Map([['auth_token', 'test-admin-jwt']]);
+
+  const document = {
+    head,
+    body,
+    hidden: false,
+    readyState: 'complete',
+    currentScript: { src: 'http://127.0.0.1:8098/plugins/account-quality/assets/loader.js?v=test' },
+    createElement: (tag) => new MiniNode(tag),
+    createDocumentFragment: () => new MiniNode('#fragment'),
+    querySelector: (sel) => body.querySelector(sel) || head.querySelector(sel),
+    querySelectorAll: (sel) => [...body.querySelectorAll(sel), ...head.querySelectorAll(sel)],
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = docListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    },
+    dispatchClick: (target) => {
+      const evt = { type: 'click', target, stopPropagation() {}, preventDefault() {} };
+      for (const fn of (docListeners.get('click') || []).slice()) fn(evt);
+    },
+    dispatchMouseOver: (target) => {
+      const evt = { type: 'mouseover', target, stopPropagation() {} };
+      for (const fn of (docListeners.get('mouseover') || []).slice()) fn(evt);
+    },
+  };
+
+  let nextRafId = 1;
+  const rafTimers = new Map();
+  let syncCallsCount = 0;
+
+  const windowObj = {
+    document,
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: { pathname, search: '', hash, assign() {} },
+    history: { state: null, pushState() {}, replaceState() {} },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    fetch: (url, opts) => fetchImpl(url, opts),
+    AbortController,
+    MutationObserver: MiniMutationObserver,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (cb) => {
+      const id = nextRafId++;
+      syncCallsCount++;
+      const t = setTimeout(() => {
+        rafTimers.delete(id);
+        cb(Date.now());
+      }, 16);
+      rafTimers.set(id, t);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      const t = rafTimers.get(id);
+      if (t) {
+        clearTimeout(t);
+        rafTimers.delete(id);
+      }
+    },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const arr = winListeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    },
+  };
+  windowObj.window = windowObj;
+
+  // Build native Sub2API accounts table container
+  const scrollContainer = document.createElement('div');
+  scrollContainer.className = 'table-scroll-container';
+  const table = document.createElement('table');
+  const thead = document.createElement('thead');
+  const theadTr = document.createElement('tr');
+  const thName = document.createElement('th');
+  thName.textContent = '名称';
+  const thActions = document.createElement('th');
+  thActions.textContent = '操作';
+  theadTr.appendChild(thName);
+  theadTr.appendChild(thActions);
+  thead.appendChild(theadTr);
+  const tbody = document.createElement('tbody');
+  table.appendChild(thead);
+  table.appendChild(tbody);
+  scrollContainer.appendChild(table);
+  body.appendChild(scrollContainer);
+
+  function setAccountRows(accounts) {
+    for (const ch of tbody.children.slice()) ch.remove();
+    for (const acc of accounts) {
+      const tr = document.createElement('tr');
+      tr.setAttribute('data-row-id', String(acc.id));
+      const tdName = document.createElement('td');
+      const span = document.createElement('span');
+      span.className = 'font-medium';
+      span.textContent = acc.name;
+      tdName.appendChild(span);
+      const tdActions = document.createElement('td');
+      tdActions.textContent = '编辑';
+      tr.appendChild(tdName);
+      tr.appendChild(tdActions);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function boot() {
+    const sandbox = {
+      window: windowObj,
+      document,
+      console: {
+        warn: (...args) => warnings.push(args),
+        log: () => {},
+        error: (...args) => warnings.push(args),
+      },
+      AbortController,
+      MutationObserver: MiniMutationObserver,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Error,
+      RegExp,
+      parseInt,
+      parseFloat,
+      isNaN,
+      isFinite,
+      encodeURIComponent,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    };
+    vm.runInNewContext(LOADER_SOURCE, sandbox, { filename: 'loader.js' });
+  }
+
+  function teardown() {
+    if (windowObj.__SUB2API_PLUGINS__) {
+      windowObj.__SUB2API_PLUGINS__.unmountAll();
+    }
+    for (const t of rafTimers.values()) clearTimeout(t);
+    rafTimers.clear();
+  }
+
+  return {
+    window: windowObj,
+    document,
+    tbody,
+    warnings,
+    setAccountRows,
+    boot,
+    teardown,
+    getRafCount: () => syncCallsCount,
+  };
+}
+
+function jsonResponse(payload, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('Scenario 1 & 2: Late-rendered 50 rows do NOT starve debounce; active + idle + omitted IDs exit skeleton and update toolbar counts', async () => {
+  const batchCalls = [];
+  const h = createHarness({
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        const body = JSON.parse(opts.body);
+        batchCalls.push(body);
+        const items = {};
+        for (const id of body.account_ids) {
+          if (id === 120) {
+            // Healthy with real TTFT
+            items[String(id)] = {
+              account_id: id,
+              health_grade: 'healthy',
+              health_score: 94,
+              total_requests: 50,
+              success_count: 50,
+              error_count: 0,
+              error_rate_pct: 0,
+              success_rate_pct: 100,
+              ttft_sample_count: 50,
+              ttft_avg_ms: 820,
+              ttft_p50_ms: 750,
+              ttft_p95_ms: 1400,
+              dynamic_score: 94.5,
+              current_priority: 1,
+              projected_priority: 1,
+              priority_delta: 0,
+            };
+          } else if (id === 121) {
+            // Unhealthy with auth error
+            items[String(id)] = {
+              account_id: id,
+              health_grade: 'unhealthy',
+              health_score: 15,
+              total_requests: 12,
+              success_count: 6,
+              error_count: 6,
+              error_auth_count: 2,
+              error_rate_pct: 50,
+              success_rate_pct: 50,
+              ttft_sample_count: 6,
+              ttft_avg_ms: 1100,
+              ttft_p50_ms: 1000,
+              ttft_p95_ms: 2100,
+              dynamic_score: 15,
+              current_priority: 1,
+              projected_priority: 982,
+              priority_delta: 981,
+            };
+          } else if (id === 169) {
+            // Intentionally OMITTED from backend items to verify idle fallback!
+            continue;
+          } else {
+            // Zero-sample idle account
+            items[String(id)] = {
+              account_id: id,
+              health_grade: 'idle',
+              health_score: null,
+              health_reasons: ['no_traffic'],
+              total_requests: 0,
+              success_count: 0,
+              error_count: 0,
+              error_rate_pct: null,
+              success_rate_pct: null,
+              ttft_sample_count: 0,
+            };
+          }
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: body.window,
+            generated_at: '2026-11-25T03:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            items,
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    // Boot BEFORE Vue renders any rows (reproduces exact prod timing where /config beats /accounts!)
+    h.boot();
+    await wait(30);
+    assert.equal(batchCalls.length, 0, 'no batch call while table is empty');
+
+    // Now Vue renders 50 rows (120..169)
+    const rows = Array.from({ length: 50 }, (_, i) => ({ id: 120 + i, name: `pro-acc-${120 + i}` }));
+    h.setAccountRows(rows);
+
+    // Wait 250ms: if Bug #1 existed, debounce would be starved forever at 60 FPS!
+    await wait(250);
+    assert.equal(batchCalls.length, 1, 'should fire exactly 1 batch fetch within 250ms');
+    assert.equal(batchCalls[0].account_ids.length, 50);
+
+    // Verify zero skeleton cells remain across all 50 rows (including omitted id 169)
+    for (const tr of h.tbody.children) {
+      const injected = tr.querySelectorAll('td[data-s2p-plugin="account-quality"]');
+      assert.equal(injected.length, 5);
+      for (const td of injected) {
+        assert.equal(td.innerHTML.includes('s2p-aq-skeleton'), false, `row ${tr.getAttribute('data-row-id')} still stuck in skeleton!`);
+      }
+    }
+
+    // Verify active healthy row (120) renders real TTFT & score
+    const row120 = h.tbody.children[0];
+    assert.match(row120.querySelector('td[data-s2p-col="ttft"]').innerHTML, /750ms/);
+    assert.match(row120.querySelector('td[data-s2p-col="tps"]').innerHTML, /无有效文本样本/);
+    assert.match(row120.querySelector('td[data-s2p-col="status"]').innerHTML, /健康/);
+    assert.match(row120.querySelector('td[data-s2p-col="cache"]').innerHTML, /无缓存数据/);
+
+    // Verify idle row (122) AND omitted row (169) render 无流量 + 窗口内无请求
+    const row122 = h.tbody.children[2];
+    const row169 = h.tbody.children[49];
+    assert.match(row122.querySelector('td[data-s2p-col="status"]').innerHTML, /s2p-aq-badge-idle/);
+    assert.match(row122.querySelector('td[data-s2p-col="status"]').innerHTML, /无流量/);
+    assert.match(row122.querySelector('td[data-s2p-col="ttft"]').innerHTML, /窗口内无请求/);
+    assert.match(row122.querySelector('td[data-s2p-col="tps"]').innerHTML, /窗口内无请求/);
+    assert.match(row122.querySelector('td[data-s2p-col="cache"]').innerHTML, /窗口内无请求/);
+    assert.match(row169.querySelector('td[data-s2p-col="status"]').innerHTML, /s2p-aq-badge-idle/);
+
+    // Verify toolbar summary pills show exact counts: 异常 1, 降级 0, 健康 1, 空闲/样本不足 48
+    const summaryEl = h.document.querySelector('[data-s2p-summary-group="1"]');
+    assert.match(summaryEl.innerHTML, /异常 1/);
+    assert.match(summaryEl.innerHTML, /降级 0/);
+    assert.match(summaryEl.innerHTML, /健康 1/);
+    assert.match(summaryEl.innerHTML, /空闲\/样本不足 48/);
+
+    // Verify NO 60 FPS MutationObserver spin loop after settling
+    const rafBefore = h.getRafCount();
+    await wait(150);
+    const rafAfter = h.getRafCount();
+    assert.ok(rafAfter - rafBefore <= 2, `MutationObserver self-trigger loop detected: ${rafAfter - rafBefore} extra rAFs in 150ms`);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 3: HTTP 500 error exits skeleton into retryable error state and recovers on click', async () => {
+  let shouldFail = true;
+  let attempts = 0;
+
+  const h = createHarness({
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        attempts++;
+        if (shouldFail) {
+          return jsonResponse({ code: 500, message: 'database unavailable' }, 500);
+        }
+        const body = JSON.parse(opts.body);
+        const items = {};
+        for (const id of body.account_ids) {
+          items[String(id)] = { account_id: id, health_grade: 'idle', total_requests: 0 };
+        }
+        return jsonResponse({
+          code: 0,
+          data: { window: body.window, data_completeness: { ops_monitoring_enabled: true }, items },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 201, name: 'acc-201' }, { id: 202, name: 'acc-202' }]);
+    h.boot();
+    await wait(220);
+
+    assert.equal(attempts, 1);
+    assert.ok(h.warnings.length >= 1, 'should emit diagnostic warning on fetch error');
+
+    const statusTd = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.equal(statusTd.innerHTML.includes('s2p-aq-skeleton'), false, 'must exit skeleton on HTTP 500');
+    assert.match(statusTd.innerHTML, /加载失败/);
+    assert.match(statusTd.innerHTML, /data-s2p-cell-retry="1"/);
+
+    // Clicking inline retry button recovers cleanly
+    shouldFail = false;
+    const retryBtn = statusTd.querySelector('[data-s2p-cell-retry="1"]');
+    assert.ok(retryBtn, 'retry button should exist in failed status cell');
+    h.document.dispatchClick(retryBtn);
+    await wait(120);
+
+    assert.equal(attempts, 2);
+    assert.match(statusTd.innerHTML, /s2p-aq-badge-idle/);
+    assert.match(statusTd.innerHTML, /无流量/);
+    const summaryEl = h.document.querySelector('[data-s2p-summary-group="1"]');
+    assert.match(summaryEl.innerHTML, /空闲\/样本不足 2/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 3b: Request timeout aborts hanging fetch and exits skeleton cleanly', async () => {
+  const h = createHarness({
+    fetchImpl: (url, opts) => {
+      if (url.endsWith('/config')) {
+        return Promise.resolve(jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } }));
+      }
+      if (url.endsWith('/metrics/batch')) {
+        // Never resolves until AbortSignal fires
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            const e = new Error('Aborted');
+            e.name = 'AbortError';
+            reject(e);
+          });
+        });
+      }
+      return Promise.resolve(jsonResponse({ code: 0, data: {} }));
+    },
+  });
+
+  // Accelerate 15000ms fetch timeout to 60ms for deterministic fast unit test
+  const origSetTimeout = h.window.setTimeout;
+  h.window.setTimeout = (fn, ms, ...args) => origSetTimeout(fn, ms === 15000 ? 60 : ms, ...args);
+
+  try {
+    h.setAccountRows([{ id: 501, name: 'acc-timeout' }]);
+    h.boot();
+    await wait(260);
+
+    const statusTd = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.equal(statusTd.innerHTML.includes('s2p-aq-skeleton'), false, 'must exit skeleton on timeout');
+    assert.match(statusTd.innerHTML, /请求超时/);
+    assert.match(statusTd.innerHTML, /data-s2p-cell-retry="1"/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 4: Window switch (1h -> 24h) discards stale out-of-order response and pagination loads new rows cleanly', async () => {
+  const resolvers = new Map();
+  let callIndex = 0;
+
+  const h = createHarness({
+    fetchImpl: (url, opts) => {
+      if (url.endsWith('/config')) {
+        return Promise.resolve(jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } }));
+      }
+      if (url.endsWith('/metrics/batch')) {
+        const body = JSON.parse(opts.body);
+        const idx = ++callIndex;
+        if (body.window === '1h' && idx === 1) {
+          // Simulate slow 1h request that ignores abort signal and resolves late with stale data!
+          return new Promise((resolve) => {
+            resolvers.set('slow-1h', () => resolve(jsonResponse({
+              code: 0,
+              data: {
+                window: '1h',
+                data_completeness: { ops_monitoring_enabled: true },
+                items: {
+                  '301': { account_id: 301, health_grade: 'unhealthy', total_requests: 10, error_count: 9, error_rate_pct: 90, success_rate_pct: 10 },
+                },
+              },
+            })));
+          });
+        }
+        const items = {};
+        for (const id of body.account_ids) {
+          items[String(id)] = {
+            account_id: id,
+            health_grade: 'healthy',
+            health_score: 96,
+            total_requests: 100,
+            success_count: 100,
+            error_count: 0,
+            error_rate_pct: 0,
+            success_rate_pct: 100,
+            ttft_sample_count: 100,
+            ttft_avg_ms: 420,
+            ttft_p50_ms: 400,
+            ttft_p95_ms: 680,
+          };
+        }
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: { window: body.window, data_completeness: { ops_monitoring_enabled: true }, items },
+        }));
+      }
+      return Promise.resolve(jsonResponse({ code: 0, data: {} }));
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 301, name: 'acc-301' }]);
+    h.boot();
+    await wait(160);
+    assert.ok(resolvers.has('slow-1h'), 'initial slow 1h fetch should be in-flight');
+
+    // User switches window to 24h while 1h is still pending
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const btn24h = h.document.createElement('button');
+    btn24h.setAttribute('data-s2p-win', '24h');
+    toolbar.dispatchEvent({ type: 'click', target: btn24h });
+    await wait(120);
+
+    // Fast 24h response rendered 'healthy'
+    const status301 = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.match(status301.innerHTML, /健康/);
+
+    // Now the stale slow-1h response finally resolves -> MUST NOT overwrite 24h healthy state!
+    resolvers.get('slow-1h')();
+    await wait(80);
+    assert.match(status301.innerHTML, /健康/, 'stale 1h response must not overwrite 24h state');
+
+    // Simulate pagination to Page 2 (brand new account IDs 401, 402)
+    h.setAccountRows([{ id: 401, name: 'acc-401' }, { id: 402, name: 'acc-402' }]);
+    await wait(220);
+
+    for (const tr of h.tbody.children) {
+      const st = tr.querySelector('td[data-s2p-col="status"]');
+      assert.equal(st.innerHTML.includes('s2p-aq-skeleton'), false, 'Page 2 row must exit skeleton');
+      assert.match(st.innerHTML, /健康/);
+    }
+    const summaryEl = h.document.querySelector('[data-s2p-summary-group="1"]');
+    assert.match(summaryEl.innerHTML, /健康 2/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 5: Calibrated defaults (90/80/16384/8), 4-tone cache tiers, low-volume guard, no-cache fallback, and toolbar weighted pill without observer loop', async () => {
+  const h = createHarness({
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config')) {
+        // Omit scoring.cache_rate to verify calibrated frontend defaults (90 / 80 / 16384 / 8)
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        const body = JSON.parse(opts.body);
+        const items = {
+          '601': {
+            account_id: 601,
+            health_grade: 'healthy',
+            health_score: 98,
+            total_requests: 80,
+            success_count: 80,
+            error_count: 0,
+            error_rate_pct: 0,
+            success_rate_pct: 100,
+            ttft_sample_count: 80,
+            ttft_p50_ms: 420,
+            ttft_p95_ms: 780,
+            cache_hit_rate_pct: 96.2,
+            input_tokens: 20000,
+            cache_read_tokens: 962000,
+            cache_creation_tokens: 18000,
+            cache_total_input_tokens: 1000000,
+            cache_eligible_requests: 80,
+            cache_eligible_input_tokens: 1000000,
+            cache_eligible_hit_rate_pct: 96.2,
+          },
+          '602': {
+            account_id: 602,
+            health_grade: 'healthy',
+            health_score: 94,
+            total_requests: 40,
+            success_count: 40,
+            error_count: 0,
+            error_rate_pct: 0,
+            success_rate_pct: 100,
+            cache_hit_rate_pct: 92.0,
+            input_tokens: 5000,
+            cache_read_tokens: 92000,
+            cache_creation_tokens: 3000,
+            cache_total_input_tokens: 100000,
+            cache_eligible_requests: 40,
+            cache_eligible_input_tokens: 100000,
+            cache_eligible_hit_rate_pct: 92.0,
+          },
+          '603': {
+            account_id: 603,
+            health_grade: 'healthy',
+            health_score: 88,
+            total_requests: 30,
+            success_count: 30,
+            error_count: 0,
+            error_rate_pct: 0,
+            success_rate_pct: 100,
+            cache_hit_rate_pct: 84.0,
+            input_tokens: 10000,
+            cache_read_tokens: 84000,
+            cache_creation_tokens: 6000,
+            cache_total_input_tokens: 100000,
+            cache_eligible_requests: 30,
+            cache_eligible_input_tokens: 100000,
+            cache_eligible_hit_rate_pct: 84.0,
+          },
+          '604': {
+            account_id: 604,
+            health_grade: 'healthy',
+            health_score: 91,
+            total_requests: 40,
+            success_count: 40,
+            error_count: 0,
+            error_rate_pct: 0,
+            success_rate_pct: 100,
+            cache_hit_rate_pct: 65.0,
+            input_tokens: 15000,
+            cache_read_tokens: 260000,
+            cache_creation_tokens: 125000,
+            cache_total_input_tokens: 400000,
+            cache_eligible_requests: 40,
+            cache_eligible_input_tokens: 400000,
+            cache_eligible_hit_rate_pct: 65.0,
+          },
+          '605': {
+            account_id: 605,
+            health_grade: 'insufficient',
+            health_score: null,
+            total_requests: 4,
+            success_count: 4,
+            error_count: 0,
+            cache_hit_rate_pct: 5.0,
+            input_tokens: 11400,
+            cache_read_tokens: 600,
+            cache_creation_tokens: 0,
+            cache_total_input_tokens: 12000, // < 16384 default min_input_tokens!
+            cache_eligible_requests: 3,
+            cache_eligible_input_tokens: 12000,
+          },
+          '606': {
+            account_id: 606,
+            health_grade: 'healthy',
+            health_score: 92,
+            total_requests: 10,
+            success_count: 10,
+            error_count: 0,
+            cache_hit_rate_pct: null,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_total_input_tokens: 0,
+          },
+        };
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: body.window,
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            thresholds: {
+              min_sample_count: 5,
+              ttft_p95_good_ms: 2000,
+              ttft_p95_warn_ms: 5000,
+              error_rate_good_pct: 2.0,
+              error_rate_warn_pct: 10.0,
+            },
+            items,
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([
+      { id: 601, name: 'acc-elite-cache' },
+      { id: 602, name: 'acc-good-cache' },
+      { id: 603, name: 'acc-warn-cache' },
+      { id: 604, name: 'acc-low-cache' },
+      { id: 605, name: 'acc-low-vol' },
+      { id: 606, name: 'acc-no-tokens' },
+    ]);
+    h.boot();
+    await wait(240);
+
+    // 601: 96.2% >= 95% (elite) -> deep emerald s2p-aq-val-cache-elite (#059669), no noisy text grade in table cell
+    const td601 = h.tbody.children[0].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td601.innerHTML, /96\.2%/);
+    assert.match(td601.innerHTML, /s2p-aq-val-cache-elite/);
+    assert.match(td601.innerHTML, /#059669/);
+    assert.equal(td601.innerHTML.includes('极佳 (S)'), false, 'table cell must stay uncluttered without text grade badge');
+
+    // 602: 92.0% in [90, 95) (good) -> teal-green s2p-aq-val-healthy (#14b8a6)
+    const td602 = h.tbody.children[1].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td602.innerHTML, /92\.0%/);
+    assert.match(td602.innerHTML, /s2p-aq-val-healthy/);
+    assert.match(td602.innerHTML, /#14b8a6/);
+
+    // 603: 84.0% in [80, 90) -> amber s2p-aq-val-degraded
+    const td603 = h.tbody.children[2].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td603.innerHTML, /84\.0%/);
+    assert.match(td603.innerHTML, /s2p-aq-val-degraded/);
+
+    // 604: 65.0% < 80% -> red s2p-aq-val-unhealthy
+    const td604 = h.tbody.children[3].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td604.innerHTML, /65\.0%/);
+    assert.match(td604.innerHTML, /s2p-aq-val-unhealthy/);
+
+    // 605: 12000 tokens < 16384 default min_input_tokens -> neutral guard (NOT red!) + 低量
+    const td605 = h.tbody.children[4].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td605.innerHTML, /5\.0%/);
+    assert.match(td605.innerHTML, /s2p-aq-val-normal/);
+    assert.equal(td605.innerHTML.includes('s2p-aq-val-unhealthy'), false, 'low-volume account (<16384 tokens) must not alarm red');
+    assert.match(td605.innerHTML, /低量/);
+
+    // 606: zero tokens -> 无缓存数据
+    const td606 = h.tbody.children[5].querySelector('td[data-s2p-col="cache"]');
+    assert.match(td606.innerHTML, /无缓存数据/);
+
+    // Toolbar weighted average pill
+    const summaryEl = h.document.querySelector('[data-s2p-summary-group="1"]');
+    assert.match(summaryEl.innerHTML, /s2p-aq-cache-avg-pill/);
+    assert.match(summaryEl.innerHTML, /缓存 86\.8%/);
+
+    // Zero MutationObserver spin loop after settling
+    const rafBefore = h.getRafCount();
+    await wait(150);
+    const rafAfter = h.getRafCount();
+    assert.ok(rafAfter - rafBefore <= 2, `MutationObserver self-trigger loop detected: ${rafAfter - rafBefore} extra rAFs`);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 6: Tooltip & Diagnostic Drawer render threshold-relative cache grade, dual rates, and 1-line root-cause diagnostic hints', async () => {
+  const accountsById = {
+    '701': {
+      account_id: 701,
+      health_grade: 'healthy',
+      health_score: 90,
+      total_requests: 30,
+      success_count: 30,
+      error_count: 0,
+      error_rate_pct: 0,
+      success_rate_pct: 100,
+      cache_hit_rate_pct: 55.0,
+      cache_eligible_hit_rate_pct: 61.5,
+      cache_eligible_requests: 28,
+      cache_eligible_input_tokens: 90000,
+      input_tokens: 15000,
+      cache_read_tokens: 55000,
+      cache_creation_tokens: 30000, // 30% creation > 20% -> warm-up / failover hint
+      cache_total_input_tokens: 100000,
+    },
+    '702': {
+      account_id: 702,
+      health_grade: 'healthy',
+      health_score: 90,
+      total_requests: 30,
+      success_count: 30,
+      error_count: 0,
+      error_rate_pct: 0,
+      success_rate_pct: 100,
+      cache_hit_rate_pct: 12.0,
+      cache_eligible_hit_rate_pct: 12.5,
+      cache_eligible_requests: 28,
+      cache_eligible_input_tokens: 98000,
+      input_tokens: 87000,
+      cache_read_tokens: 12000,
+      cache_creation_tokens: 1000, // 1% creation < 5% -> upstream stripping / short-turn hint
+      cache_total_input_tokens: 100000,
+    },
+  };
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            items: accountsById,
+          },
+        });
+      }
+      if (url.includes('/accounts/702/detail')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: new Date().toISOString(),
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            account_meta: { id: 702, name: 'acc-strip-cache', platform: 'anthropic', type: 'oauth', status: 'active', schedulable: true },
+            summary: accountsById['702'],
+            timeseries: [],
+            error_breakdown: [],
+            model_breakdown: [],
+            recent_errors: [],
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([
+      { id: 701, name: 'acc-warmup-cache' },
+      { id: 702, name: 'acc-strip-cache' },
+    ]);
+    h.boot();
+    await wait(240);
+
+    // Hover on 701 cache cell -> verify Tooltip shows 偏低 badge, 阈值 90% / 80%, dual rates, and high-write warm-up hint
+    const td701 = h.tbody.children[0].querySelector('td[data-s2p-col="cache"]');
+    h.document.dispatchMouseOver(td701);
+    await wait(260);
+    const tooltip = h.document.querySelector('.s2p-aq-tooltip');
+    assert.ok(tooltip, 'tooltip should be mounted');
+    assert.match(tooltip.innerHTML, /阈值 90% \/ 80%/);
+    assert.match(tooltip.innerHTML, /s2p-aq-cgrade-f/);
+    assert.match(tooltip.innerHTML, /全量口径 55\.00%/);
+    assert.match(tooltip.innerHTML, /可缓存口径 \(评分基准\)/);
+    assert.match(tooltip.innerHTML, /61\.50%/);
+    assert.match(tooltip.innerHTML, /缓存写入占比偏高（30\.0%）/);
+
+    // Click on 702 cache cell -> verify Diagnostic Drawer shows near-zero-write stripping hint + dual rates
+    const td702 = h.tbody.children[1].querySelector('td[data-s2p-col="cache"]');
+    h.document.dispatchClick(td702);
+    await wait(120);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(drawer, 'diagnostic drawer should open');
+    assert.match(drawer.innerHTML, /阈值 90% \/ 80%/);
+    assert.match(drawer.innerHTML, /全量口径 12\.0%/);
+    assert.match(drawer.innerHTML, /可缓存口径 \(评分基准\) 12\.5%/);
+    assert.match(drawer.innerHTML, /几乎无缓存写入（1\.0%）/);
+    assert.match(drawer.innerHTML, /疑似上游未透传\/剥离 Prompt Cache/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 7: Settings Card 4 renders 4-segment cache zone bar and 3 one-click cache scene presets that update inputs & zone bar', async () => {
+  let previewPayloads = [];
+  const h = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30 } });
+      }
+      if (url.endsWith('/api/plugins/health')) {
+        return jsonResponse({ code: 0, data: { status: 'ok', version: '1.4.0', uptime_sec: 120, database: 'ok' } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (url.endsWith('/scoring/overview')) {
+        return jsonResponse({ code: 0, data: { mode: 'dry_run', auto_apply_ready: false, summary: {}, accounts: [] } });
+      }
+      if (url.endsWith('/scoring/preview-curve')) {
+        previewPayloads.push(JSON.parse(opts.body));
+        return jsonResponse({ code: 0, data: { curve_points: [], distribution: [], impact_summary: { total_accounts: 0, would_change_count: 0 } } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  // Build native SettingsView.vue DOM structure
+  const container = h.document.createElement('div');
+  container.className = 'mx-auto max-w-6xl space-y-6';
+  const form = h.document.createElement('form');
+  form.className = 'space-y-6';
+  const tabsShell = h.document.createElement('div');
+  tabsShell.className = 'settings-tabs-shell';
+  const tabsEl = h.document.createElement('div');
+  tabsEl.className = 'settings-tabs';
+  const nativeTab = h.document.createElement('button');
+  nativeTab.className = 'settings-tab settings-tab-active';
+  tabsEl.appendChild(nativeTab);
+  tabsShell.appendChild(tabsEl);
+  form.appendChild(tabsShell);
+  container.appendChild(form);
+  h.document.body.appendChild(container);
+
+  try {
+    h.boot();
+    await wait(160);
+
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel should be mounted');
+
+    // Verify calibrated defaults (90 / 80 / 16384 / 8) and 4-segment reversed zone bar
+    assert.match(panel.innerHTML, /data-s2p-sp-cache-preset="coding_agent"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-cache-preset="balanced"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-cache-preset="short_chat"/);
+    assert.match(panel.innerHTML, /s2p-aq-preset-chip s2p-aq-active" data-s2p-sp-cache-preset="coding_agent"/);
+    assert.match(panel.innerHTML, /s2p-aq-zone-elite/);
+    assert.match(panel.innerHTML, /偏低 &lt; 80%/);
+    assert.match(panel.innerHTML, /观察 80% ~ 90%/);
+    assert.match(panel.innerHTML, /优良 90% ~ 95%/);
+    assert.match(panel.innerHTML, /极佳 ≥ 95%/);
+
+    // Click '综合均衡场景' preset -> updates draft to 75 / 45 / 8192 / 5 and updates 4-segment zone bar
+    const balancedBtn = h.document.createElement('button');
+    balancedBtn.setAttribute('data-s2p-sp-cache-preset', 'balanced');
+    panel.dispatchEvent({ type: 'click', target: balancedBtn });
+    await wait(240);
+
+    assert.match(panel.innerHTML, /s2p-aq-preset-chip s2p-aq-active" data-s2p-sp-cache-preset="balanced"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.good_pct" value="75"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.warn_pct" value="45"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.min_input_tokens" value="8192"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.min_requests" value="5"/);
+    assert.match(panel.innerHTML, /偏低 &lt; 45%/);
+    assert.match(panel.innerHTML, /观察 45% ~ 75%/);
+    assert.match(panel.innerHTML, /优良 75% ~ 87\.5%/);
+    assert.match(panel.innerHTML, /极佳 ≥ 87\.5%/);
+
+    // Verify preview-curve received updated cache_rate payload
+    const lastPreview = previewPayloads[previewPayloads.length - 1];
+    assert.ok(lastPreview && lastPreview.cache_rate, 'preview-curve should receive cache_rate');
+    assert.equal(lastPreview.cache_rate.good_pct, 75);
+    assert.equal(lastPreview.cache_rate.warn_pct, 45);
+    assert.equal(lastPreview.cache_rate.min_input_tokens, 8192);
+    assert.equal(lastPreview.cache_rate.min_requests, 5);
+
+    // Click '通用短对话 / 低缓存' preset -> updates to 50 / 20 / 4096 / 3
+    const shortBtn = h.document.createElement('button');
+    shortBtn.setAttribute('data-s2p-sp-cache-preset', 'short_chat');
+    panel.dispatchEvent({ type: 'click', target: shortBtn });
+    await wait(60);
+
+    assert.match(panel.innerHTML, /s2p-aq-preset-chip s2p-aq-active" data-s2p-sp-cache-preset="short_chat"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.good_pct" value="50"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.cache_rate\.warn_pct" value="20"/);
+    assert.match(panel.innerHTML, /偏低 &lt; 20%/);
+    assert.match(panel.innerHTML, /极佳 ≥ 75%/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 8: Unified Period Evaluation Center presets (single/7d/this_week/30d/this_month/custom), pool daily trend, expandable per-day series, and date drill-down', async () => {
+  const fetchedUrls = [];
+  const sampleDailyReport = (date) => ({
+    schema_version: 2,
+    date,
+    timezone: 'Asia/Shanghai',
+    is_finalized: date !== '2026-12-02',
+    is_partial_day: date === '2026-12-02',
+    pool_summary: {
+      total_accounts: 2,
+      active_accounts_with_usage: 2,
+      total_requests: 300,
+      total_success: 294,
+      total_errors: 6,
+      exempt_error_count: 14,
+      overall_success_rate_pct: 98.0,
+      overall_cache_hit_rate_pct: 88.5,
+      total_cache_read_tokens: 885000,
+      total_cache_input_tokens: 1000000,
+      avg_daily_score: 89.5,
+      tier_counts: { strong_topup: 1, maintain: 1, reduce_observe: 0, stop_topup: 0, insufficient_data: 0 },
+    },
+    period_summary: [
+      { period: 'morning', label: '上午', total_requests: 120, error_rate_pct: 1.5, period_score: 91 },
+    ],
+    accounts: [
+      {
+        account_id: 901,
+        name: 'alpha-claude-main',
+        platform: 'anthropic',
+        daily_score: 94.0,
+        rank_overall: 1,
+        rank_in_platform: 1,
+        recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓', reasons: ['全天表现优异'] },
+        totals: {
+          total_requests: 200,
+          success_count: 198,
+          error_count: 2,
+          exempt_error_count: 9,
+          error_rate_pct: 1.0,
+          availability_pct: 99.0,
+          ttft_p95_ms: 1200,
+          cache_hit_rate_pct: 92.0,
+          cache_read_tokens: 736000,
+          cache_total_input_tokens: 800000,
+        },
+        periods: [{ period: 'morning', label: '上午', total_requests: 80, error_rate_pct: 0.5, period_score: 95 }],
+        anomaly_attribution: { summary: '运行稳定（已豁免 9 条非上游错误）', exempt_error_count: 9 },
+      },
+      {
+        account_id: 902,
+        name: 'beta-openai-pool',
+        platform: 'openai',
+        daily_score: 85.0,
+        rank_overall: 2,
+        rank_in_platform: 1,
+        recharge_recommendation: { tier: 'maintain', label: '正常维持', reasons: ['偶发 429'] },
+        totals: {
+          total_requests: 100,
+          success_count: 96,
+          error_count: 4,
+          exempt_error_count: 5,
+          error_rate_pct: 4.0,
+          availability_pct: 96.0,
+          ttft_p95_ms: 2400,
+          cache_hit_rate_pct: 74.5,
+          cache_read_tokens: 149000,
+          cache_total_input_tokens: 200000,
+        },
+        periods: [{ period: 'morning', label: '上午', total_requests: 40, error_rate_pct: 2.5, period_score: 84 }],
+        anomaly_attribution: { summary: '轻度限流 429', exempt_error_count: 5 },
+      },
+    ],
+  });
+
+  const samplePeriodReport = (preset, startDate, endDate) => ({
+    schema_version: 2,
+    preset,
+    start_date: startDate || '2026-11-26',
+    end_date: endDate || '2026-12-02',
+    days_count: 7,
+    timezone: 'Asia/Shanghai',
+    pool_summary: {
+      total_accounts: 2,
+      active_accounts_with_usage: 2,
+      total_requests: 2100,
+      total_success: 2058,
+      total_errors: 42,
+      total_exempt_errors: 65,
+      overall_success_rate_pct: 98.0,
+      overall_error_rate_pct: 2.0,
+      overall_cache_hit_rate_pct: 86.0,
+      total_cache_read_tokens: 4300000,
+      total_cache_input_tokens: 5000000,
+      avg_period_score: 86.5,
+      tier_counts: { strong_topup: 1, maintain: 0, reduce_observe: 1, stop_topup: 0, insufficient_data: 0 },
+    },
+    daily_trend: [
+      {
+        date: '2026-11-26',
+        is_partial_day: false,
+        is_finalized: true,
+        total_requests: 310,
+        success_count: 304,
+        error_count: 6,
+        exempt_error_count: 11,
+        error_rate_pct: 1.9,
+        availability_pct: 98.1,
+        ttft_p95_ms: 1550,
+        avg_daily_score: 88.2,
+        active_accounts: 2,
+      },
+      {
+        date: '2026-11-27',
+        is_partial_day: false,
+        is_finalized: true,
+        total_requests: 290,
+        success_count: 281,
+        error_count: 9,
+        exempt_error_count: 7,
+        error_rate_pct: 3.1,
+        availability_pct: 96.9,
+        ttft_p95_ms: 1920,
+        avg_daily_score: 82.5,
+        active_accounts: 2,
+      },
+    ],
+    accounts: [
+      {
+        account_id: 901,
+        name: 'alpha-claude-main',
+        platform: 'anthropic',
+        period_score: 93.0,
+        period_grade: 'S',
+        rank_overall: 1,
+        rank_in_platform: 1,
+        recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓', reasons: ['7天持续稳健'] },
+        totals: {
+          total_requests: 1500,
+          success_count: 1485,
+          error_count: 15,
+          exempt_error_count: 40,
+          error_rate_pct: 1.0,
+          hard_error_rate_pct: 0.4,
+          rate_429_pct: 0.6,
+          availability_pct: 99.0,
+          ttft_p95_ms: 1150,
+          cache_hit_rate_pct: 91.0,
+          cache_read_tokens: 3640000,
+          cache_total_input_tokens: 4000000,
+        },
+        cross_day_stability: {
+          total_days: 7,
+          active_days: 7,
+          healthy_day_ratio: 1.0,
+          score_mean: 92.8,
+          score_stddev: 1.4,
+          best_day: '2026-11-26',
+          best_day_score: 95.0,
+          worst_day: '2026-11-27',
+          worst_day_score: 90.2,
+          trend_delta: 3.5,
+          trend_direction: 'improving',
+          stability_score: 96.0,
+        },
+        daily_series: [
+          {
+            date: '2026-11-26',
+            total_requests: 220,
+            success_count: 218,
+            error_count: 2,
+            exempt_error_count: 8,
+            error_rate_pct: 0.9,
+            error_429_count: 1,
+            ttft_p95_ms: 1100,
+            cache_hit_rate_pct: 92.5,
+            daily_score: 95.0,
+            daily_grade: 'S',
+            tier: 'strong_topup',
+          },
+          {
+            date: '2026-11-27',
+            total_requests: 210,
+            success_count: 207,
+            error_count: 3,
+            exempt_error_count: 5,
+            error_rate_pct: 1.4,
+            error_429_count: 2,
+            ttft_p95_ms: 1250,
+            cache_hit_rate_pct: 90.0,
+            daily_score: 90.2,
+            daily_grade: 'A',
+            tier: 'strong_topup',
+          },
+        ],
+        anomaly_attribution: { summary: '周期整体稳健，偶发轻度 429', exempt_error_count: 40 },
+      },
+      {
+        account_id: 902,
+        name: 'beta-openai-pool',
+        platform: 'openai',
+        period_score: 80.0,
+        period_grade: 'B',
+        rank_overall: 2,
+        rank_in_platform: 1,
+        recharge_recommendation: { tier: 'reduce_observe', label: '降额观察', reasons: ['近期 5xx 增多'] },
+        totals: {
+          total_requests: 600,
+          success_count: 573,
+          error_count: 27,
+          exempt_error_count: 25,
+          error_rate_pct: 4.5,
+          hard_error_rate_pct: 3.0,
+          rate_429_pct: 1.5,
+          availability_pct: 95.5,
+          ttft_p95_ms: 2600,
+          cache_hit_rate_pct: 66.0,
+          cache_read_tokens: 660000,
+          cache_total_input_tokens: 1000000,
+        },
+        cross_day_stability: {
+          total_days: 7,
+          active_days: 6,
+          healthy_day_ratio: 0.67,
+          score_mean: 79.5,
+          score_stddev: 6.2,
+          best_day: '2026-11-26',
+          best_day_score: 86.0,
+          worst_day: '2026-11-27',
+          worst_day_score: 71.0,
+          trend_delta: -5.2,
+          trend_direction: 'declining',
+          stability_score: 74.0,
+        },
+        daily_series: [
+          {
+            date: '2026-11-26',
+            total_requests: 90,
+            success_count: 86,
+            error_count: 4,
+            exempt_error_count: 3,
+            error_rate_pct: 4.4,
+            error_429_count: 2,
+            ttft_p95_ms: 2300,
+            cache_hit_rate_pct: 68.0,
+            daily_score: 86.0,
+            daily_grade: 'A',
+            tier: 'maintain',
+          },
+        ],
+        anomaly_attribution: { summary: '上游 5xx 波动较明显', exempt_error_count: 25 },
+      },
+    ],
+  });
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      fetchedUrls.push(url);
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (url.includes('/daily/dates')) {
+        return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-02', is_finalized: false }, { date: '2026-12-01', is_finalized: true }] } });
+      }
+      if (url.includes('/daily')) {
+        const m = url.match(/date=(\d{4}-\d{2}-\d{2})/);
+        return jsonResponse({ code: 0, data: sampleDailyReport(m ? m[1] : '2026-12-02') });
+      }
+      if (url.includes('/period')) {
+        const pm = url.match(/preset=([^&]+)/);
+        const sm = url.match(/start_date=([^&]+)/);
+        const em = url.match(/end_date=([^&]+)/);
+        return jsonResponse({
+          code: 0,
+          data: samplePeriodReport(pm ? pm[1] : '7d', sm ? sm[1] : '2026-11-26', em ? em[1] : '2026-12-02'),
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 901, name: 'alpha-claude-main' }]);
+    h.boot();
+    await wait(160);
+
+    // Open Unified Period Evaluation panel from toolbar
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const openBtn = h.document.createElement('button');
+    openBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: openBtn });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(drawer, 'sched drawer should mount');
+    assert.match(drawer.innerHTML, /智能调度与周期质量评估/);
+    assert.match(drawer.innerHTML, /周期评估（日 \/ 周 \/ 月）/);
+    assert.match(drawer.innerHTML, /data-s2p-daily-date-input="1"/);
+    assert.match(drawer.innerHTML, /已豁免 14/);
+    assert.match(drawer.innerHTML, /已豁免 9/);
+
+    // Switch through 7d, this_week, 30d, this_month
+    for (const preset of ['7d', 'this_week', '30d', 'this_month']) {
+      const pBtn = h.document.createElement('button');
+      pBtn.setAttribute('data-s2p-period-preset', preset);
+      drawer.dispatchEvent({ type: 'click', target: pBtn });
+      await wait(60);
+      assert.ok(fetchedUrls.some((u) => u.includes(`/period?preset=${preset}`)), `should fetch /period?preset=${preset}`);
+    }
+
+    // Verify Pool Daily Trend Strip & Multi-day account table content
+    assert.match(drawer.innerHTML, /data-s2p-pool-trend="1"/);
+    assert.match(drawer.innerHTML, /data-s2p-jump-date="2026-11-26"/);
+    assert.match(drawer.innerHTML, /11-26/);
+    assert.match(drawer.innerHTML, /日期: 2026-11-26 \| 均分: 88\.2 \| 请求数: 310 \| 扣分错率: 1\.9% \| 已豁免错: 11 \| TTFT P95: 1\.55s \| 活跃账号: 2/);
+    assert.match(drawer.innerHTML, /活跃7\/7天 · 达标100%/);
+    assert.match(drawer.innerHTML, /s2p-aq-trend-up/);
+    assert.match(drawer.innerHTML, /s2p-aq-trend-down/);
+    assert.match(drawer.innerHTML, /已豁免 40/);
+
+    // Expand account 901 per-day breakdown inline sub-row
+    const expBtn = h.document.createElement('button');
+    expBtn.setAttribute('data-s2p-period-expand', '901');
+    drawer.dispatchEvent({ type: 'click', target: expBtn });
+    await wait(30);
+    const resultsEl = drawer.querySelector('[data-s2p-sched-results="daily"]');
+    assert.ok(resultsEl, 'daily results container should exist');
+    assert.match(resultsEl.innerHTML, /data-s2p-period-subrow="901"/);
+    assert.match(resultsEl.innerHTML, /逐日明细走势/);
+    assert.match(resultsEl.innerHTML, /2026-11-26 →/);
+    assert.match(resultsEl.innerHTML, /429:1/);
+    assert.match(resultsEl.innerHTML, /92\.5%/);
+
+    // Switch to custom preset and query custom start/end date
+    const customBtn = h.document.createElement('button');
+    customBtn.setAttribute('data-s2p-period-preset', 'custom');
+    drawer.dispatchEvent({ type: 'click', target: customBtn });
+    await wait(60);
+    const startInp = drawer.querySelector('[data-s2p-period-start-input="1"]');
+    const endInp = drawer.querySelector('[data-s2p-period-end-input="1"]');
+    assert.ok(startInp && endInp, 'custom mode must render start & end date inputs');
+    startInp.value = '2026-11-10';
+    endInp.value = '2026-11-20';
+    const queryBtn = h.document.createElement('button');
+    queryBtn.setAttribute('data-s2p-period-custom-query', '1');
+    drawer.dispatchEvent({ type: 'click', target: queryBtn });
+    await wait(60);
+    assert.ok(
+      fetchedUrls.some((u) => u.includes('/period?preset=custom&start_date=2026-11-10&end_date=2026-11-20')),
+      'custom query should send start_date and end_date to /period'
+    );
+
+    // Click a date bar to drill down directly to single-day mode for 2026-11-26
+    const jumpBtn = h.document.createElement('button');
+    jumpBtn.setAttribute('data-s2p-jump-date', '2026-11-26');
+    drawer.dispatchEvent({ type: 'click', target: jumpBtn });
+    await wait(80);
+    assert.ok(fetchedUrls.some((u) => u.includes('/daily?date=2026-11-26')), 'clicking date bar should jump to /daily?date=2026-11-26');
+    assert.match(drawer.innerHTML, /data-s2p-daily-date-input="1" value="2026-11-26"/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 9: Account Name Fuzzy Filter dynamically recalculates KPIs & tier counts in BOTH tabs while preserving search input node & focus', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (url.includes('/daily/dates')) {
+        return jsonResponse({ code: 0, data: { dates: [] } });
+      }
+      if (url.includes('/daily')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            schema_version: 2,
+            date: '2026-12-02',
+            timezone: 'Asia/Shanghai',
+            pool_summary: {
+              total_accounts: 3,
+              active_accounts_with_usage: 3,
+              total_requests: 600,
+              total_success: 570,
+              total_errors: 30,
+              exempt_error_count: 15,
+              overall_success_rate_pct: 95.0,
+              overall_cache_hit_rate_pct: 70.0,
+              total_cache_read_tokens: 700000,
+              total_cache_input_tokens: 1000000,
+              avg_daily_score: 76.7,
+              tier_counts: { strong_topup: 1, maintain: 1, reduce_observe: 0, stop_topup: 1, insufficient_data: 0 },
+            },
+            period_summary: [],
+            accounts: [
+              {
+                account_id: 101,
+                name: 'vip-claude-east',
+                platform: 'anthropic',
+                daily_score: 95.0,
+                recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓' },
+                totals: { total_requests: 200, success_count: 198, error_count: 2, exempt_error_count: 6, error_rate_pct: 1.0, availability_pct: 99.0, cache_read_tokens: 450000, cache_total_input_tokens: 500000 },
+                periods: [],
+                anomaly_attribution: { summary: '稳定' },
+              },
+              {
+                account_id: 102,
+                name: 'vip-claude-west',
+                platform: 'anthropic',
+                daily_score: 85.0,
+                recharge_recommendation: { tier: 'maintain', label: '正常维持' },
+                totals: { total_requests: 200, success_count: 192, error_count: 8, exempt_error_count: 4, error_rate_pct: 4.0, availability_pct: 96.0, cache_read_tokens: 200000, cache_total_input_tokens: 300000 },
+                periods: [],
+                anomaly_attribution: { summary: '偶发波动' },
+              },
+              {
+                account_id: 103,
+                name: 'cheap-openai-bad',
+                platform: 'openai',
+                daily_score: 50.0,
+                recharge_recommendation: { tier: 'stop_topup', label: '建议停充' },
+                totals: { total_requests: 200, success_count: 180, error_count: 20, exempt_error_count: 5, error_rate_pct: 10.0, availability_pct: 90.0, cache_read_tokens: 50000, cache_total_input_tokens: 200000 },
+                periods: [],
+                anomaly_attribution: { summary: '错误偏高' },
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            mode: 'dry_run',
+            auto_apply_ready: false,
+            summary: {
+              total_accounts: 3,
+              scored_accounts: 3,
+              avg_dynamic_score: 76.7,
+              pending_changes_count: 2,
+              promote_count: 1,
+              demote_count: 1,
+              pinned_count: 1,
+              probe_recommended_count: 1,
+              starvation_probe_count: 0,
+              stale_latency_count: 0,
+            },
+            accounts: [
+              { account_id: 101, name: 'vip-claude-east', platform: 'anthropic', current_priority: 50, projected_priority: 1, priority_delta: -49, dynamic_score: 95.0, pinned: false, hysteresis_status: 'pending_change', latency_source: 'scheduled_test', latency_ms_latest: 900, score_breakdown: {} },
+              { account_id: 102, name: 'vip-claude-west', platform: 'anthropic', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 85.0, pinned: true, hysteresis_status: 'pinned', latency_source: 'scheduled_test', latency_ms_latest: 1200, score_breakdown: {} },
+              { account_id: 103, name: 'cheap-openai-bad', platform: 'openai', current_priority: 20, projected_priority: 600, priority_delta: 580, dynamic_score: 50.0, pinned: false, probe_recommended: true, hysteresis_status: 'pending_change', latency_source: 'none', score_breakdown: {} },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 101, name: 'vip-claude-east' }]);
+    h.boot();
+    await wait(160);
+
+    // Open panel -> Tab 1 (daily)
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const openBtn = h.document.createElement('button');
+    openBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: openBtn });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    const searchInputBefore = drawer.querySelector('[data-s2p-sched-search="daily"]');
+    assert.ok(searchInputBefore, 'daily search input should exist');
+
+    // Type multi-keyword query "vip anthropic" -> matches 101 & 102 (2 / 3)
+    searchInputBefore.value = 'vip anthropic';
+    drawer.dispatchEvent({ type: 'input', target: searchInputBefore });
+
+    // Input node MUST NOT be recreated (preserves focus & cursor!)
+    const searchInputAfter = drawer.querySelector('[data-s2p-sched-search="daily"]');
+    assert.strictEqual(searchInputAfter, searchInputBefore, 'search input node must remain intact on typing');
+
+    const metaDaily = drawer.querySelector('[data-s2p-search-meta="daily"]');
+    assert.match(metaDaily.innerHTML, /筛选命中 <strong>2<\/strong> \/ 3 个账号/);
+
+    const resDaily = drawer.querySelector('[data-s2p-sched-results="daily"]');
+    // Avg score of 95 & 85 = 90.0; Total reqs = 400; Success = 390 (97.50%); Errors = 10; Exempt = 10; Cache = 650k / 800k = 81.3%
+    assert.match(resDaily.innerHTML, /90\.0/);
+    assert.match(resDaily.innerHTML, /97\.50%/);
+    assert.match(resDaily.innerHTML, /扣分错 10 \(2\.5%\) · 已豁免 10/);
+    assert.match(resDaily.innerHTML, /400/);
+    assert.match(resDaily.innerHTML, /81\.3%/);
+    // Tier counts linked to filtered 2 accounts: 全部 2, 强烈推荐加仓 1, 正常维持 1, 建议停充 0
+    assert.match(resDaily.innerHTML, /全部 2/);
+    assert.match(resDaily.innerHTML, /强烈推荐加仓 1/);
+    assert.match(resDaily.innerHTML, /正常维持 1/);
+    assert.match(resDaily.innerHTML, /建议停充 0/);
+    assert.equal(resDaily.innerHTML.includes('cheap-openai-bad'), false, 'non-matching account must be filtered out');
+
+    // Reset filter -> restores all 3 accounts
+    const clearDailyBtn = h.document.createElement('button');
+    clearDailyBtn.setAttribute('data-s2p-sched-search-clear', 'daily');
+    drawer.dispatchEvent({ type: 'click', target: clearDailyBtn });
+    assert.equal(searchInputBefore.value, '');
+    assert.match(resDaily.innerHTML, /全部 3/);
+    assert.match(resDaily.innerHTML, /建议停充 1/);
+
+    // Switch to Tab 2 (overview) and test name fuzzy filter + KPI linkage
+    const ovTabBtn = h.document.createElement('button');
+    ovTabBtn.setAttribute('data-s2p-sched-tab', 'overview');
+    drawer.dispatchEvent({ type: 'click', target: ovTabBtn });
+    await wait(120);
+
+    const ovInputBefore = drawer.querySelector('[data-s2p-sched-search="overview"]');
+    assert.ok(ovInputBefore, 'overview search input should exist');
+    ovInputBefore.value = '#101';
+    drawer.dispatchEvent({ type: 'input', target: ovInputBefore });
+
+    assert.strictEqual(drawer.querySelector('[data-s2p-sched-search="overview"]'), ovInputBefore, 'overview input node must stay intact');
+    const metaOv = drawer.querySelector('[data-s2p-search-meta="overview"]');
+    assert.match(metaOv.innerHTML, /筛选命中 <strong>1<\/strong> \/ 3 个账号/);
+
+    const resOv = drawer.querySelector('[data-s2p-sched-results="overview"]');
+    // Only #101 matches: avg_dynamic_score = 95.0, pending_changes = 1, promote = 1, demote = 0, pinned = 0
+    assert.match(resOv.innerHTML, /筛选均分 95\.0/);
+    assert.match(resOv.innerHTML, /vip-claude-east/);
+    assert.equal(resOv.innerHTML.includes('cheap-openai-bad'), false);
+    assert.equal(resOv.innerHTML.includes('vip-claude-west'), false);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 10: Settings Modal error policy (weight_4xx=0, exempt_non_upstream, use_explicit_zero_weights=true), Detail Drawer exempt badges, and CSP/unmount hygiene', async () => {
+  let savedConfigPayload = null;
+  const h = createHarness({
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config') && (!opts || opts.method === 'GET' || !opts.method)) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/config') && opts && opts.method === 'PUT') {
+        savedConfigPayload = JSON.parse(opts.body);
+        return jsonResponse({ code: 0, data: savedConfigPayload });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '801': {
+                account_id: 801,
+                health_grade: 'healthy',
+                health_score: 92,
+                total_requests: 50,
+                success_count: 49,
+                error_count: 1,
+                exempt_error_count: 7,
+                error_429_count: 1,
+                error_rate_pct: 2.0,
+                success_rate_pct: 98.0,
+              },
+            },
+          },
+        });
+      }
+      if (url.includes('/accounts/801/detail')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: new Date().toISOString(),
+            data_completeness: { ops_monitoring_enabled: true },
+            account_meta: { id: 801, name: 'acc-exempt-demo', platform: 'anthropic', status: 'active', schedulable: true },
+            summary: {
+              account_id: 801,
+              health_grade: 'healthy',
+              total_requests: 50,
+              success_count: 49,
+              error_count: 1,
+              exempt_error_count: 7,
+              error_429_count: 1,
+              error_rate_pct: 2.0,
+              success_rate_pct: 98.0,
+            },
+            timeseries: [],
+            error_breakdown: [
+              { status_code: 403, category: 'auth', error_type: 'insufficient_balance', count: 5, recovered_count: 0, exempt: true, exempt_reason: 'balance_insufficient' },
+              { status_code: 404, category: '4xx', error_type: 'model_not_found', count: 2, recovered_count: 0, exempt: true, exempt_reason: 'model_unsupported' },
+              { status_code: 429, category: '429', error_type: 'rate_limit_error', count: 1, recovered_count: 1, exempt: false },
+            ],
+            model_breakdown: [],
+            recent_errors: [
+              {
+                occurred_at: new Date().toISOString(),
+                status_code: 403,
+                error_category: 'auth',
+                error_type: 'insufficient_balance',
+                message: 'Insufficient account balance',
+                exempt: true,
+                exempt_reason: 'balance_insufficient',
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 801, name: 'acc-exempt-demo' }]);
+    h.boot();
+    await wait(220);
+
+    // 1. Open Account Detail Drawer and verify exempt error count & badges
+    const td801 = h.tbody.children[0].querySelector('td[data-s2p-col="err"]');
+    h.document.dispatchClick(td801);
+    await wait(120);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(drawer, 'detail drawer should open');
+    assert.match(drawer.innerHTML, /已豁免 7 条非上游错误，不扣分/);
+    assert.match(drawer.innerHTML, /s2p-aq-exempt-badge/);
+    assert.match(drawer.innerHTML, /不扣分/);
+    assert.match(drawer.innerHTML, /余额\/额度不足（非上游线路故障，已豁免不扣分）/);
+    assert.match(drawer.innerHTML, /模型不支持或未配置（非上游线路故障，已豁免不扣分）/);
+
+    // Close drawer
+    const closeDrawerBtn = h.document.createElement('button');
+    closeDrawerBtn.setAttribute('data-s2p-drawer-close', '1');
+    drawer.dispatchEvent({ type: 'click', target: closeDrawerBtn });
+
+    // 2. Open Settings Modal and verify Error Policy section + explicit zero weight submission
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const cfgBtn = h.document.createElement('button');
+    cfgBtn.setAttribute('data-s2p-action', 'config');
+    toolbar.dispatchEvent({ type: 'click', target: cfgBtn });
+    await wait(100);
+
+    const modal = h.document.querySelector('.s2p-aq-modal-backdrop');
+    assert.ok(modal, 'settings modal should open');
+    assert.match(modal.innerHTML, /错误扣分口径/);
+    assert.match(modal.innerHTML, /自动豁免非上游错误（余额不足、404模型不支持、客户端参数错、内容审核拦截）/);
+
+    const form = modal.querySelector('[data-s2p-config-form="1"]');
+    assert.ok(form && form.elements, 'modal form should be parsed');
+    assert.equal(form.elements.exempt_non_upstream.checked, true, 'exempt_non_upstream defaults to true');
+    assert.equal(form.elements.weight_4xx.value, '0', 'weight_4xx defaults to 0');
+    assert.equal(form.elements.weight_other.value, '0.5', 'weight_other defaults to 0.5');
+    assert.equal(form.elements.weight_429.value, '0.75', 'weight_429 defaults to 0.75');
+
+    // Modify policy: keep weight_4xx = 0, change weight_429 = 0.5, uncheck exempt_non_upstream
+    form.elements.weight_4xx.value = '0';
+    form.elements.weight_429.value = '0.5';
+    form.elements.exempt_non_upstream.checked = false;
+
+    const saveBtn = h.document.createElement('button');
+    saveBtn.setAttribute('data-s2p-modal-save', '1');
+    modal.dispatchEvent({ type: 'click', target: saveBtn });
+    await wait(100);
+
+    assert.ok(savedConfigPayload && savedConfigPayload.scoring && savedConfigPayload.scoring.reliability, 'PUT /config must include scoring.reliability');
+    assert.equal(savedConfigPayload.scoring.reliability.weight_4xx, 0);
+    assert.equal(savedConfigPayload.scoring.reliability.weight_429, 0.5);
+    assert.equal(savedConfigPayload.scoring.reliability.exempt_non_upstream, false);
+    assert.equal(savedConfigPayload.scoring.reliability.use_explicit_zero_weights, true);
+
+    // 3. CSP safety check: no inline event handler attributes in loader.js
+    assert.equal(/\son(click|change|input|submit|mouseover|mouseout)=/i.test(LOADER_SOURCE), false, 'loader.js must not contain inline DOM event handlers');
+  } finally {
+    h.teardown();
+  }
+
+  // 4. Clean unmount leaves zero plugin DOM nodes
+  assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'unmount must clean up all plugin DOM nodes');
+});
+
+test('Scenario 11: Rapid preset/tab switches discard stale out-of-order /period responses and never stick refresh button spinning on AbortError', async () => {
+  let resolveSlow30d = null;
+  let rejectAborted7d = null;
+
+  const h = createHarness({
+    fetchImpl: (url, opts) => {
+      if (url.endsWith('/config')) {
+        return Promise.resolve(jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } }));
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return Promise.resolve(jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } }));
+      }
+      if (url.includes('/daily/dates')) {
+        return Promise.resolve(jsonResponse({ code: 0, data: { dates: [] } }));
+      }
+      if (url.includes('/daily')) {
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: {
+            date: '2026-12-02',
+            timezone: 'Asia/Shanghai',
+            pool_summary: { total_accounts: 1, active_accounts_with_usage: 1, total_requests: 10, total_success: 10, total_errors: 0, overall_success_rate_pct: 100, avg_daily_score: 91.0, tier_counts: { strong_topup: 1 } },
+            period_summary: [],
+            accounts: [{ account_id: 1, name: 'acc-single-ok', platform: 'anthropic', daily_score: 91.0, totals: { total_requests: 10, success_count: 10, error_count: 0 }, recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓' }, periods: [], anomaly_attribution: {} }],
+          },
+        }));
+      }
+      if (url.includes('/period?preset=30d')) {
+        // Slow 30d promise that ignores abort and resolves later with stale data
+        return new Promise((resolve) => {
+          resolveSlow30d = () => resolve(jsonResponse({
+            code: 0,
+            data: {
+              preset: '30d',
+              start_date: '2026-11-03',
+              end_date: '2026-12-02',
+              days_count: 30,
+              timezone: 'Asia/Shanghai',
+              pool_summary: { total_accounts: 1, active_accounts_with_usage: 1, total_requests: 999, total_success: 900, total_errors: 99, overall_success_rate_pct: 90.0, avg_period_score: 42.0, tier_counts: { stop_topup: 1 } },
+              daily_trend: [],
+              accounts: [{ account_id: 99, name: 'stale-30d-ghost', platform: 'openai', period_score: 42.0, totals: { total_requests: 999, success_count: 900, error_count: 99 }, cross_day_stability: {}, daily_series: [], recharge_recommendation: { tier: 'stop_topup', label: '建议停充' }, anomaly_attribution: {} }],
+            },
+          }));
+        });
+      }
+      if (url.includes('/period?preset=7d')) {
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: {
+            preset: '7d',
+            start_date: '2026-11-26',
+            end_date: '2026-12-02',
+            days_count: 7,
+            timezone: 'Asia/Shanghai',
+            pool_summary: { total_accounts: 1, active_accounts_with_usage: 1, total_requests: 77, total_success: 77, total_errors: 0, overall_success_rate_pct: 100.0, avg_period_score: 96.5, tier_counts: { strong_topup: 1 } },
+            daily_trend: [],
+            accounts: [{ account_id: 7, name: 'fresh-7d-winner', platform: 'anthropic', period_score: 96.5, totals: { total_requests: 77, success_count: 77, error_count: 0 }, cross_day_stability: { total_days: 7, active_days: 7, healthy_day_ratio: 1 }, daily_series: [], recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓' }, anomaly_attribution: {} }],
+          },
+        }));
+      }
+      if (url.includes('/period?preset=this_month')) {
+        // Rejects with AbortError when aborted
+        return new Promise((_resolve, reject) => {
+          rejectAborted7d = reject;
+          if (opts && opts.signal) {
+            opts.signal.addEventListener('abort', () => {
+              const e = new Error('Aborted');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          }
+        });
+      }
+      return Promise.resolve(jsonResponse({ code: 0, data: {} }));
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 1, name: 'acc-single-ok' }]);
+    h.boot();
+    await wait(140);
+
+    // Open sched panel
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const openBtn = h.document.createElement('button');
+    openBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: openBtn });
+    await wait(80);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    // 1. Click 30d (starts slow in-flight request)
+    const btn30d = h.document.createElement('button');
+    btn30d.setAttribute('data-s2p-period-preset', '30d');
+    drawer.dispatchEvent({ type: 'click', target: btn30d });
+    await wait(20);
+    assert.ok(typeof resolveSlow30d === 'function', 'slow 30d fetch should be in-flight');
+
+    // 2. Rapidly switch to 7d before 30d completes
+    const btn7d = h.document.createElement('button');
+    btn7d.setAttribute('data-s2p-period-preset', '7d');
+    drawer.dispatchEvent({ type: 'click', target: btn7d });
+    await wait(60);
+    assert.match(drawer.innerHTML, /fresh-7d-winner/);
+    assert.match(drawer.innerHTML, /2026-11-26 ~ 2026-12-02/);
+
+    // 3. Stale 30d response finally resolves -> MUST NOT overwrite 7d!
+    resolveSlow30d();
+    await wait(50);
+    assert.match(drawer.innerHTML, /fresh-7d-winner/, '7d result must remain displayed');
+    assert.equal(drawer.innerHTML.includes('stale-30d-ghost'), false, 'stale 30d response must be discarded');
+    assert.equal(drawer.innerHTML.includes('2026-11-03'), false, 'stale 30d start_date must not overwrite 7d');
+
+    // 4. Start this_month (will abort) then immediately switch to single -> refresh button must NOT be stuck disabled/spinning!
+    const btnMonth = h.document.createElement('button');
+    btnMonth.setAttribute('data-s2p-period-preset', 'this_month');
+    drawer.dispatchEvent({ type: 'click', target: btnMonth });
+    await wait(20);
+    assert.ok(rejectAborted7d, 'this_month request should be in-flight');
+
+    const btnSingle = h.document.createElement('button');
+    btnSingle.setAttribute('data-s2p-period-preset', 'single');
+    drawer.dispatchEvent({ type: 'click', target: btnSingle });
+    await wait(80);
+    assert.match(drawer.innerHTML, /acc-single-ok/);
+    assert.equal(drawer.innerHTML.includes('data-s2p-daily-refresh="1" disabled'), false, 'refresh button must not be stuck disabled');
+    assert.equal(drawer.innerHTML.includes('s2p-aq-spin'), false, 'refresh spinner must not be stuck spinning');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 12: Config save invalidates sched caches + dynamic exempt scope banner + ops_monitoring_enabled=false & Tab 2 missing-signal KPI parity', async () => {
+  let dailyFetchCount = 0;
+  let currentExempt = true;
+  let opsEnabled = true;
+
+  const h = createHarness({
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/config') && (!opts || opts.method === 'GET' || !opts.method)) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 0,
+            scoring: { reliability: { exempt_non_upstream: currentExempt, weight_4xx: 0, use_explicit_zero_weights: true } },
+          },
+        });
+      }
+      if (url.endsWith('/config') && opts && opts.method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        currentExempt = body.scoring.reliability.exempt_non_upstream;
+        return jsonResponse({ code: 0, data: body });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: opsEnabled }, items: {} } });
+      }
+      if (url.includes('/daily/dates')) {
+        return jsonResponse({ code: 0, data: { dates: [] } });
+      }
+      if (url.includes('/daily')) {
+        dailyFetchCount++;
+        return jsonResponse({
+          code: 0,
+          data: {
+            date: '2026-12-02',
+            timezone: 'Asia/Shanghai',
+            data_completeness: { ops_monitoring_enabled: opsEnabled },
+            pool_summary: {
+              total_accounts: 1,
+              active_accounts_with_usage: 1,
+              total_requests: 100,
+              total_success: 100,
+              total_errors: 0,
+              exempt_error_count: currentExempt ? 5 : 0,
+              overall_success_rate_pct: opsEnabled ? 100.0 : null,
+              avg_daily_score: currentExempt ? 92.0 : 75.0,
+              tier_counts: { strong_topup: 1 },
+            },
+            period_summary: [],
+            accounts: [
+              {
+                account_id: 501,
+                name: 'policy-acc-alpha',
+                platform: 'anthropic',
+                daily_score: currentExempt ? 92.0 : 75.0,
+                totals: { total_requests: 100, success_count: 100, error_count: 0, exempt_error_count: currentExempt ? 5 : 0 },
+                periods: [],
+                recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓' },
+                anomaly_attribution: { summary: 'ok' },
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            mode: 'dry_run',
+            auto_apply_ready: false,
+            missing_active_signal_count: 1,
+            summary: { total_accounts: 2, scored_accounts: 2, avg_dynamic_score: 80.0, pending_changes_count: 1, promote_count: 1, demote_count: 0, pinned_count: 0, probe_recommended_count: 0, starvation_probe_count: 0, stale_latency_count: 0 },
+            accounts: [
+              { account_id: 501, name: 'policy-acc-alpha', platform: 'anthropic', current_priority: 50, projected_priority: 1, priority_delta: -49, dynamic_score: 90.0, pinned: false, hysteresis_status: 'pending_change', score_breakdown: { has_active_evidence: true } },
+              { account_id: 502, name: 'policy-acc-nosig', platform: 'anthropic', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 70.0, pinned: false, hysteresis_status: 'stable', score_breakdown: { has_active_evidence: false } },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 501, name: 'policy-acc-alpha' }]);
+    h.boot();
+    await wait(160);
+
+    // 1. Open sched panel -> initial load with exempt=true
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const openBtn = h.document.createElement('button');
+    openBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: openBtn });
+    await wait(100);
+    assert.equal(dailyFetchCount, 1);
+
+    let drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.match(drawer.innerHTML, /已自动豁免非上游错误/);
+    assert.match(drawer.innerHTML, /92\.0/);
+
+    // 2. Open Settings Modal, disable exempt_non_upstream & save while panel is open -> MUST auto-invalidate & re-fetch /daily!
+    const cfgBtn = h.document.createElement('button');
+    cfgBtn.setAttribute('data-s2p-action', 'config');
+    toolbar.dispatchEvent({ type: 'click', target: cfgBtn });
+    await wait(80);
+    const modal = h.document.querySelector('.s2p-aq-modal-backdrop');
+    const form = modal.querySelector('[data-s2p-config-form="1"]');
+    form.elements.exempt_non_upstream.checked = false;
+    opsEnabled = false; // Also test ops_monitoring_enabled=false on next fetch!
+
+    const saveBtn = h.document.createElement('button');
+    saveBtn.setAttribute('data-s2p-modal-save', '1');
+    modal.dispatchEvent({ type: 'click', target: saveBtn });
+    await wait(140);
+
+    assert.equal(dailyFetchCount, 2, 'saving config must invalidate sched cache and re-fetch active eval report');
+    drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.match(drawer.innerHTML, /当前已关闭非上游错误豁免/);
+    assert.match(drawer.innerHTML, /75\.0/);
+    assert.match(drawer.innerHTML, /Ops 监控未开（错误率暂缺）/);
+
+    // Filter Tab 1 while opsEnabled=false -> still must show Ops 监控未开 instead of 0.0%
+    const dailySearch = drawer.querySelector('[data-s2p-sched-search="daily"]');
+    dailySearch.value = 'policy-acc';
+    drawer.dispatchEvent({ type: 'input', target: dailySearch });
+    const dailyRes = drawer.querySelector('[data-s2p-sched-results="daily"]');
+    assert.match(dailyRes.innerHTML, /Ops 监控未开（错误率暂缺）/);
+    assert.equal(dailyRes.innerHTML.includes('扣分错 0 (0%)'), false);
+
+    // 3. Switch to Tab 2 (overview) and filter matching both accounts -> avg_dynamic_score must match backend (80.0) & detect missing_active_signal via has_active_evidence=false!
+    const ovTabBtn = h.document.createElement('button');
+    ovTabBtn.setAttribute('data-s2p-sched-tab', 'overview');
+    drawer.dispatchEvent({ type: 'click', target: ovTabBtn });
+    await wait(100);
+
+    const ovSearch = drawer.querySelector('[data-s2p-sched-search="overview"]');
+    ovSearch.value = 'policy-acc';
+    drawer.dispatchEvent({ type: 'input', target: ovSearch });
+    const ovRes = drawer.querySelector('[data-s2p-sched-results="overview"]');
+    assert.match(ovRes.innerHTML, /筛选均分 80\.0/, 'avg_dynamic_score must match backend formula including all finite dynamic_score accounts');
+    assert.match(ovRes.innerHTML, /当前筛选命中 <strong>1 \/ 2<\/strong>/, 'missing_active_signal_count must detect score_breakdown.has_active_evidence === false');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 13: Output throughput (TPS) column, low-TPS penalty badge, toolbar TPS pill/ranking, drawer TPS KPI/chart/model column, and Settings Card 4 TPS controls', async () => {
+  const previewPayloads = [];
+  const h = createHarness({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config') && (!init || init.method !== 'PUT')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 0,
+            include_recovered_failovers: true,
+            auth_error_immediate_unhealthy: true,
+            min_sample_count: 8,
+            thresholds: { ttft_p95_good_ms: 8000, ttft_p95_warn_ms: 20000, error_rate_good_pct: 5, error_rate_warn_pct: 15 },
+            scoring: {
+              enabled: true,
+              preset: 'balanced',
+              tps: { enabled: true, good_tps: 30, warn_tps: 25, max_penalty: 25, min_samples: 3 }
+            }
+          }
+        });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: '2026-12-09T08:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            thresholds: {
+              min_sample_count: 8,
+              ttft_p95_good_ms: 8000,
+              ttft_p95_warn_ms: 20000,
+              error_rate_good_pct: 5,
+              error_rate_warn_pct: 15,
+              tps_enabled: true,
+              tps_good: 30,
+              tps_warn: 25,
+              tps_max_penalty: 25,
+              tps_min_samples: 3
+            },
+            items: {
+              '901': {
+                account_id: 901,
+                health_grade: 'healthy',
+                health_score: 96,
+                health_reasons: [],
+                total_requests: 40,
+                success_count: 40,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 40,
+                ttft_avg_ms: 900,
+                ttft_p50_ms: 850,
+                ttft_p95_ms: 1400,
+                output_tokens: 24000,
+                tps_sample_count: 30,
+                tps_avg: 42.5,
+                tps_p50: 44.0,
+                tps_effective: 43.55,
+                tps_source: 'decode',
+                tps_penalty: 0,
+                dynamic_score: 95.0,
+                current_priority: 1,
+                projected_priority: 1,
+                priority_delta: 0,
+                score_breakdown: { reliability: 100, ttft: 95, latency: 92, stability: 96, raw_score: 95, ema_score: 95, confidence: 0.9, penalty: 0, tps_value: 43.55, tps_penalty: 0 }
+              },
+              '902': {
+                account_id: 902,
+                health_grade: 'degraded',
+                health_score: 68,
+                health_reasons: ['low_tps'],
+                total_requests: 30,
+                success_count: 30,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 30,
+                ttft_avg_ms: 1000,
+                ttft_p50_ms: 950,
+                ttft_p95_ms: 1600,
+                output_tokens: 15000,
+                tps_sample_count: 25,
+                tps_avg: 16.0,
+                tps_p50: 15.0,
+                tps_effective: 15.3,
+                tps_source: 'decode',
+                tps_penalty: 11.7,
+                dynamic_score: 81.2,
+                current_priority: 1,
+                projected_priority: 15,
+                priority_delta: 14,
+                score_breakdown: { reliability: 100, ttft: 94, latency: 90, stability: 95, raw_score: 81.2, ema_score: 81.2, confidence: 0.88, penalty: 0, tps_value: 15.3, tps_penalty: 11.7 }
+              },
+              '903': {
+                account_id: 903,
+                health_grade: 'healthy',
+                health_score: 92,
+                health_reasons: [],
+                total_requests: 15,
+                success_count: 15,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 15,
+                ttft_avg_ms: 1100,
+                ttft_p50_ms: 1000,
+                ttft_p95_ms: 1700,
+                output_tokens: 400,
+                tps_sample_count: 2,
+                tps_avg: 12.0,
+                tps_p50: 12.0,
+                tps_effective: 12.0,
+                tps_source: 'decode',
+                tps_penalty: 0
+              }
+            }
+          }
+        });
+      }
+      if (u.includes('/accounts/902/detail')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: '2026-12-09T08:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            account_meta: { id: 902, name: 'slow-channel-902', platform: 'anthropic', type: 'apikey', status: 'active', schedulable: true },
+            summary: {
+              account_id: 902,
+              health_grade: 'degraded',
+              health_score: 68,
+              health_reasons: ['low_tps'],
+              total_requests: 30,
+              success_count: 30,
+              error_count: 0,
+              error_rate_pct: 0,
+              success_rate_pct: 100,
+              ttft_sample_count: 30,
+              ttft_p50_ms: 950,
+              ttft_p95_ms: 1600,
+              output_tokens: 15000,
+              tps_sample_count: 25,
+              tps_avg: 16.0,
+              tps_p50: 15.0,
+              tps_effective: 15.3,
+              tps_source: 'decode',
+              tps_penalty: 11.7,
+              dynamic_score: 81.2,
+              current_priority: 1,
+              projected_priority: 15,
+              priority_delta: 14,
+              score_breakdown: { reliability: 100, ttft: 94, latency: 90, stability: 95, raw_score: 81.2, ema_score: 81.2, confidence: 0.88, penalty: 0, tps_value: 15.3, tps_penalty: 11.7 }
+            },
+            timeseries: [
+              { bucket: '2026-12-09T07:30:00Z', success_count: 12, error_count: 0, output_tokens: 7000, tps_sample_count: 10, tps_avg: 16.5, tps_p50: 15.5 },
+              { bucket: '2026-12-09T07:45:00Z', success_count: 18, error_count: 0, output_tokens: 8000, tps_sample_count: 15, tps_avg: 15.5, tps_p50: 14.5 }
+            ],
+            error_breakdown: [],
+            model_breakdown: [
+              { model: 'claude-sonnet-4-5', total_requests: 30, success_count: 30, error_count: 0, error_rate_pct: 0, ttft_p50_ms: 950, ttft_p95_ms: 1600, output_tokens: 15000, tps_sample_count: 25, tps_avg: 16.0, tps_p50: 15.0, tps_effective: 15.3, tps_source: 'decode' }
+            ],
+            recent_errors: []
+          }
+        });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        previewPayloads.push(JSON.parse(init.body));
+        return jsonResponse({ code: 0, data: { curve_points: [], distribution: [], impact_summary: { total_accounts: 3 }, simulated_accounts: [] } });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false, ui_configured: false, env_configured: false } });
+      }
+      if (u.includes('/api/v1/plugins')) {
+        return jsonResponse({ code: 0, data: { items: [{ id: 'account-quality', version: '1.3.0', enabled: true }] } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    h.setAccountRows([
+      { id: 901, name: 'fast-channel-901' },
+      { id: 902, name: 'slow-channel-902' },
+      { id: 903, name: 'low-sample-903' }
+    ]);
+    h.boot();
+    await wait(160);
+
+    // 1. Verify TPS column renders healthy green (43.6 t/s), penalized slow (-11.7分), and low-sample guard (·低量)
+    const td901 = h.tbody.children[0].querySelector('td[data-s2p-col="tps"]');
+    const td902 = h.tbody.children[1].querySelector('td[data-s2p-col="tps"]');
+    const td903 = h.tbody.children[2].querySelector('td[data-s2p-col="tps"]');
+    assert.match(td901.innerHTML, /43\.5 t\/s|43\.6 t\/s/);
+    assert.match(td901.innerHTML, /s2p-aq-val-healthy/);
+    assert.equal(td901.innerHTML.includes('s2p-aq-tps-pen-tag'), false);
+
+    assert.match(td902.innerHTML, /15\.3 t\/s/);
+    assert.match(td902.innerHTML, /s2p-aq-tps-pen-tag/);
+    assert.match(td902.innerHTML, /-11\.7分/);
+
+    assert.match(td903.innerHTML, /12\.0 t\/s/);
+    assert.match(td903.innerHTML, /低量/);
+    assert.equal(td903.innerHTML.includes('s2p-aq-tps-pen-tag'), false);
+
+    // 2. Verify toolbar TPS avg pill shows slow count and opens popover on TPS tab
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.match(toolbar.innerHTML, /data-s2p-action="ranking-tps"/);
+    assert.match(toolbar.innerHTML, /\(慢1\)/);
+
+    const tpsPill = h.document.createElement('button');
+    tpsPill.setAttribute('data-s2p-action', 'ranking-tps');
+    toolbar.dispatchEvent({ type: 'click', target: tpsPill });
+    await wait(40);
+    const popover = h.document.querySelector('.s2p-aq-popover');
+    assert.ok(popover, 'TPS popover should open');
+    assert.match(popover.innerHTML, /data-s2p-pop-tab="tps"/);
+    assert.match(popover.innerHTML, /slow-channel-902/);
+
+    // 3. Click slow row TPS cell to open Diagnostic Drawer -> verify TPS KPI, penalty alert, model TPS column, and TPS chart mode
+    h.document.dispatchClick(td902);
+    await wait(120);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(drawer, 'diagnostic drawer should open');
+    assert.match(drawer.innerHTML, /输出吞吐速度 \(TPS · Tokens\/s\)/);
+    assert.match(drawer.innerHTML, /TPS 低速扣分已触发/);
+    assert.match(drawer.innerHTML, /-11\.7 分/);
+    assert.match(drawer.innerHTML, /data-s2p-chart-mode="tps"/);
+    assert.match(drawer.innerHTML, /claude-sonnet-4-5/);
+
+    // Switch chart mode to TPS -> renders normal (30) & warn (25) dashed reference lines
+    const tpsModeBtn = h.document.createElement('button');
+    tpsModeBtn.setAttribute('data-s2p-chart-mode', 'tps');
+    drawer.dispatchEvent({ type: 'click', target: tpsModeBtn });
+    await wait(40);
+    assert.match(drawer.innerHTML, /正常线 \(30\)/);
+    assert.match(drawer.innerHTML, /扣分线 \(25\)/);
+
+    // 4. Mount Settings panel -> verify TPS config card, zone bar, live penalty preview, and preview-curve payload
+    h.teardown();
+  } finally {
+    h.teardown();
+  }
+
+  // Mount fresh harness on /admin/settings to verify Settings Card 4 TPS controls
+  const h2 = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config') && (!init || init.method !== 'PUT')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 30,
+            include_recovered_failovers: true,
+            auth_error_immediate_unhealthy: true,
+            min_sample_count: 8,
+            thresholds: { ttft_p95_good_ms: 8000, ttft_p95_warn_ms: 20000, error_rate_good_pct: 5, error_rate_warn_pct: 15 },
+            scoring: { enabled: true, preset: 'balanced', tps: { enabled: true, good_tps: 30, warn_tps: 25, max_penalty: 25, min_samples: 3 } }
+          }
+        });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        previewPayloads.push(JSON.parse(init.body));
+        return jsonResponse({ code: 0, data: { curve_points: [], distribution: [], impact_summary: { total_accounts: 2 }, simulated_accounts: [] } });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      if (u.includes('/api/v1/plugins')) {
+        return jsonResponse({ code: 0, data: { items: [{ id: 'account-quality', version: '1.3.0', enabled: true }] } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+  const container2 = h2.document.createElement('div');
+  container2.className = 'mx-auto max-w-6xl space-y-6';
+  const form2 = h2.document.createElement('form');
+  form2.className = 'space-y-6';
+  const tabsShell2 = h2.document.createElement('div');
+  tabsShell2.className = 'settings-tabs-shell';
+  const tabsEl2 = h2.document.createElement('div');
+  tabsEl2.className = 'settings-tabs';
+  const nativeTab2 = h2.document.createElement('button');
+  nativeTab2.className = 'settings-tab settings-tab-active';
+  tabsEl2.appendChild(nativeTab2);
+  tabsShell2.appendChild(tabsEl2);
+  form2.appendChild(tabsShell2);
+  container2.appendChild(form2);
+  h2.document.body.appendChild(container2);
+  try {
+    h2.boot();
+    await wait(240);
+    const panel = h2.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel should render');
+    assert.match(panel.innerHTML, /data-s2p-sp-tps-block="1"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.tps\.good_tps" value="30"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.tps\.warn_tps" value="25"/);
+    assert.match(panel.innerHTML, /偏慢扣分 &lt; 25 TPS/);
+    assert.match(panel.innerHTML, /正常流畅 ≥ 30 TPS/);
+    assert.match(panel.innerHTML, /25 TPS → 不扣分/);
+    assert.match(panel.innerHTML, /20 TPS → -6\.5分/);
+
+    // Edit warn_tps to 20 -> live zone bar, preview strip, and preview-curve payload update cleanly
+    const warnInput = h2.document.createElement('input');
+    warnInput.setAttribute('data-s2p-sp-field', 'scoring.tps.warn_tps');
+    warnInput.value = '20';
+    panel.dispatchEvent({ type: 'input', target: warnInput });
+    await wait(240);
+
+    const lastPrev = previewPayloads[previewPayloads.length - 1];
+    assert.ok(lastPrev && lastPrev.tps, 'preview-curve should include draft tps payload');
+    assert.equal(lastPrev.tps.warn_tps, 20);
+    assert.equal(lastPrev.tps.good_tps, 30);
+    assert.equal(lastPrev.tps.enabled, true);
+
+    // Toggle tps.enabled off -> triggers full panel re-render showing disabled banner and sends enabled=false
+    const toggleInput = h2.document.createElement('input');
+    toggleInput.setAttribute('data-s2p-sp-field', 'scoring.tps.enabled');
+    toggleInput.checked = false;
+    panel.dispatchEvent({ type: 'change', target: toggleInput });
+    await wait(240);
+    assert.match(panel.innerHTML, /当前已关闭低 TPS 扣分/);
+    const lastPrevOff = previewPayloads[previewPayloads.length - 1];
+    assert.equal(lastPrevOff.tps.enabled, false);
+  } finally {
+    h2.teardown();
+  }
+});
+
+test('Scenario 14: Engine v2 discrete tier/health/dwell/canary badges, daily model_ttft_ratio & TPS penalty, and v2/v1 Settings switch', async () => {
+  const previewPayloads = [];
+  let savedConfigPayload = null;
+
+  // Part A: Accounts table + Scheduling Overview + Daily Report v2 rendering
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 30,
+            scoring: { enabled: true, algorithm_version: 'v2', preset: 'balanced' },
+          },
+        });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: '2026-12-09T10:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '475': {
+                account_id: 475,
+                total_requests: 120,
+                success_count: 120,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                health_grade: 'healthy',
+                health_score: 92,
+                current_priority: 1,
+                dynamic_score: 88.5,
+                projected_priority: 1,
+                priority_delta: 0,
+                score_breakdown: {
+                  reliability: 99,
+                  ttft: 86,
+                  latency: 90,
+                  stability: 85,
+                  raw_score: 88.5,
+                  ema_score: 88.5,
+                  confidence: 0.94,
+                  assigned_tier: 'T1',
+                  health_state: 'HEALTHY',
+                },
+              },
+            },
+          },
+        });
+      }
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            generated_at: '2026-12-09T10:00:00Z',
+            algorithm_version: 'v2',
+            mode: 'dry_run',
+            auto_apply_ready: false,
+            summary: { total_accounts: 2, scored_accounts: 2, avg_dynamic_score: 64.0, pending_changes_count: 1, promote_count: 1, demote_count: 0 },
+            accounts: [
+              {
+                account_id: 475,
+                name: 'ch-primary-fast',
+                platform: 'anthropic',
+                current_priority: 10,
+                dynamic_score: 88.5,
+                projected_priority: 1,
+                priority_delta: -9,
+                hysteresis_status: 'dwell_confirming',
+                dwell_progress: '2/5',
+                assigned_tier: 'T1',
+                health_state: 'HEALTHY',
+                group_leader_score: 88.5,
+                model_ttft_ratio: 1.07,
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 99, assigned_tier: 'T1', health_state: 'HEALTHY' },
+              },
+              {
+                account_id: 481,
+                name: 'ch-quarantined-peer',
+                platform: 'anthropic',
+                current_priority: 600,
+                dynamic_score: 28.0,
+                projected_priority: 50,
+                priority_delta: -550,
+                hysteresis_status: 'canary_probing',
+                canary_state: 'active',
+                assigned_tier: 'T5',
+                health_state: 'QUARANTINED',
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 20, assigned_tier: 'T5', health_state: 'QUARANTINED' },
+              },
+            ],
+          },
+        });
+      }
+      if (u.includes('/daily/dates')) {
+        return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-09' }] } });
+      }
+      if (u.includes('/daily')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            date: '2026-12-09',
+            timezone: 'Asia/Shanghai',
+            is_partial_day: true,
+            data_completeness: { ops_monitoring_enabled: true },
+            pool_summary: { total_accounts: 2, total_requests: 500, avg_daily_score: 79.0 },
+            accounts: [
+              {
+                account_id: 475,
+                name: 'ch-primary-fast',
+                platform: 'anthropic',
+                daily_score: 91.2,
+                rank_overall: 1,
+                totals: { total_requests: 400, ttft_p95_ms: 28000, model_ttft_ratio: 1.07, error_rate_pct: 0.2, availability_pct: 99.8, tps_sample_count: 120, tps_effective: 273.0 },
+                recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓', reasons: ['综合表现优异'] },
+              },
+              {
+                account_id: 135,
+                name: 'slow-ch',
+                platform: 'anthropic',
+                daily_score: 76.0,
+                rank_overall: 2,
+                totals: { total_requests: 100, ttft_p95_ms: 4200, model_ttft_ratio: 1.48, error_rate_pct: 0.5, availability_pct: 99.5, tps_sample_count: 40, tps_effective: 15.5, tps_penalty: 8.2 },
+                recharge_recommendation: { tier: 'reduce_observe', label: '降额观察', reasons: ['输出吞吐严重偏低'] },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 475, name: 'ch-primary-fast' }]);
+    h.boot();
+    await wait(240);
+
+    // 1. Accounts table cell displays compact T1 tier badge
+    const statusCell = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.ok(statusCell, 'status cell should render');
+    assert.match(statusCell.innerHTML, /s2p-aq-v2-tier-chip s2p-aq-v2-tier-t1/);
+    assert.match(statusCell.innerHTML, />T1</);
+
+    // 2. Open Scheduling panel -> verify Daily tab v2 model_ttft_ratio & TPS penalty tags
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const schedBtn = h.document.createElement('button');
+    schedBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: schedBtn });
+    await wait(160);
+
+    const panel = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(panel, 'sched panel should open');
+    assert.match(panel.innerHTML, /s2p-aq-model-ratio-ok[^>]*>1\.07x</);
+    assert.match(panel.innerHTML, /s2p-aq-model-ratio-slow[^>]*>1\.48x</);
+    assert.match(panel.innerHTML, /s2p-aq-tps-pen-tag[^>]*>-8\.2分</);
+
+    // 3. Switch to Scheduling Overview tab -> verify v2 badges, dwell progress, canary, and relative TTFT ratio
+    const ovTabBtn = h.document.createElement('button');
+    ovTabBtn.setAttribute('data-s2p-sched-tab', 'overview');
+    panel.dispatchEvent({ type: 'click', target: ovTabBtn });
+    await wait(160);
+
+    assert.match(panel.innerHTML, /引擎 v2 · 分组离散调度/);
+    assert.match(panel.innerHTML, /T1 主力/);
+    assert.match(panel.innerHTML, /T5 隔离/);
+    assert.match(panel.innerHTML, /s2p-aq-v2-hs-healthy">健康</);
+    assert.match(panel.innerHTML, /s2p-aq-v2-hs-quarantined">隔离</);
+    assert.match(panel.innerHTML, /确认中 2\/5/);
+    assert.match(panel.innerHTML, /金丝雀探活/);
+    assert.match(panel.innerHTML, /相对TTFT 1\.07x/);
+  } finally {
+    h.teardown();
+  }
+
+  // Part B: Settings Card 4 v2 controls, non-monotonic validation, and instant v1 rollback toggle
+  const h2 = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config') && init && init.method === 'PUT') {
+        savedConfigPayload = JSON.parse(init.body);
+        return jsonResponse({ code: 0, data: savedConfigPayload });
+      }
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 30,
+            scoring: { enabled: true, algorithm_version: 'v2', preset: 'balanced' },
+          },
+        });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        const body = JSON.parse(init.body);
+        previewPayloads.push(body);
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: body.algorithm_version || 'v2',
+            curve_points: [{ score: 0, priority: 950 }, { score: 75, priority: 1 }, { score: 100, priority: 1 }],
+            distribution: [],
+            impact_summary: { total_accounts: 2, would_change_count: 1 },
+            simulated_accounts: [{ account_id: 475, name: 'ch-primary-fast', dynamic_score: 88, current_priority: 10, simulated_priority: 1, priority_delta: -9, assigned_tier: 'T1' }],
+          },
+        });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+  const container2 = h2.document.createElement('div');
+  container2.className = 'mx-auto max-w-6xl space-y-6';
+  const form2 = h2.document.createElement('form');
+  form2.className = 'space-y-6';
+  const tabsShell2 = h2.document.createElement('div');
+  tabsShell2.className = 'settings-tabs-shell';
+  const tabsEl2 = h2.document.createElement('div');
+  tabsEl2.className = 'settings-tabs';
+  const nativeTab2 = h2.document.createElement('button');
+  nativeTab2.className = 'settings-tab settings-tab-active';
+  tabsEl2.appendChild(nativeTab2);
+  tabsShell2.appendChild(tabsEl2);
+  form2.appendChild(tabsShell2);
+  container2.appendChild(form2);
+  h2.document.body.appendChild(container2);
+
+  try {
+    h2.boot();
+    await wait(240);
+
+    const panel = h2.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel should render');
+    assert.match(panel.innerHTML, /data-s2p-sp-v2-block="1"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-v2-ctrl="1"/);
+    assert.doesNotMatch(panel.innerHTML, /data-s2p-sp-v1-curve="1"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.tiers\.primary" value="1"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.tiers\.dead" value="950"/);
+    assert.match(panel.innerHTML, /Engine v2 离散 6 档映射阶梯/);
+
+    // Edit v2 head_gap_points and Canary backend-aligned keys -> preview-curve receives exact Go JSON fields
+    const gapInput = h2.document.createElement('input');
+    gapInput.setAttribute('data-s2p-sp-field', 'scoring.v2.head_gap_points');
+    gapInput.value = '8';
+    panel.dispatchEvent({ type: 'input', target: gapInput });
+
+    const qWaitInput = h2.document.createElement('input');
+    qWaitInput.setAttribute('data-s2p-sp-field', 'scoring.v2.quarantine_wait_minutes');
+    qWaitInput.value = '45';
+    panel.dispatchEvent({ type: 'input', target: qWaitInput });
+
+    const cDurInput = h2.document.createElement('input');
+    cDurInput.setAttribute('data-s2p-sp-field', 'scoring.v2.canary_duration_minutes');
+    cDurInput.value = '20';
+    panel.dispatchEvent({ type: 'input', target: cDurInput });
+
+    const cMaxInput = h2.document.createElement('input');
+    cMaxInput.setAttribute('data-s2p-sp-field', 'scoring.v2.max_canaries_per_group');
+    cMaxInput.value = '2';
+    panel.dispatchEvent({ type: 'input', target: cMaxInput });
+    await wait(240);
+
+    const v2Preview = previewPayloads[previewPayloads.length - 1];
+    assert.equal(v2Preview.algorithm_version, 'v2');
+    assert.ok(v2Preview.v2, 'preview-curve must include v2 config object');
+    assert.equal(v2Preview.v2.head_gap_points, 8);
+    assert.equal(v2Preview.v2.tiers.primary, 1);
+    assert.equal(v2Preview.v2.tier_hysteresis_margin, 2.5);
+    assert.equal(v2Preview.v2.min_hold_seconds, 600);
+    assert.equal(v2Preview.v2.quarantine_wait_minutes, 45);
+    assert.equal(v2Preview.v2.canary_duration_minutes, 20);
+    assert.equal(v2Preview.v2.max_canaries_per_group, 2);
+    assert.equal(v2Preview.v2.canary_backoff_base_minutes, 30);
+    assert.equal(v2Preview.v2.auth_lock_minutes, 120);
+
+    // Switch to v1 rollback mode -> reveals v1 curve inputs & hides v2 block, sends algorithm_version='v1'
+    const v1Btn = h2.document.createElement('button');
+    v1Btn.setAttribute('data-s2p-sp-alg-ver', 'v1');
+    panel.dispatchEvent({ type: 'click', target: v1Btn });
+    await wait(240);
+
+    assert.match(panel.innerHTML, /data-s2p-sp-v1-curve="1"/);
+    assert.doesNotMatch(panel.innerHTML, /data-s2p-sp-v2-block="1"/);
+    const v1Preview = previewPayloads[previewPayloads.length - 1];
+    assert.equal(v1Preview.algorithm_version, 'v1');
+
+    // Save config -> persists algorithm_version='v1' and aligned v2 fields cleanly
+    const saveBtn = h2.document.createElement('button');
+    saveBtn.setAttribute('data-s2p-sp-save', '1');
+    panel.dispatchEvent({ type: 'click', target: saveBtn });
+    await wait(120);
+
+    assert.ok(savedConfigPayload && savedConfigPayload.scoring, 'PUT /config should save scoring payload');
+    assert.equal(savedConfigPayload.scoring.algorithm_version, 'v1');
+    assert.equal(savedConfigPayload.scoring.v2.head_gap_points, 8);
+    assert.equal(savedConfigPayload.scoring.v2.quarantine_wait_minutes, 45);
+    assert.equal(savedConfigPayload.scoring.v2.canary_duration_minutes, 20);
+    assert.equal(savedConfigPayload.scoring.v2.max_canaries_per_group, 2);
+  } finally {
+    h2.teardown();
+  }
+});
+
+test('Scenario 15: Engine v2 severe TTFT Avg circuit breaker settings, validation, and overview badges', async () => {
+  const previewPayloads = [];
+  let savedPayload = null;
+  const h = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config') && init && init.method === 'PUT') {
+        savedPayload = JSON.parse(init.body);
+        return jsonResponse({ code: 0, data: savedPayload });
+      }
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 30,
+            scoring: { enabled: true, algorithm_version: 'v2', preset: 'balanced' },
+          },
+        });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        const body = JSON.parse(init.body);
+        previewPayloads.push(body);
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v2',
+            curve_points: [{ score: 0, priority: 950 }, { score: 75, priority: 1 }],
+            distribution: [],
+            impact_summary: { total_accounts: 1, would_change_count: 1 },
+            simulated_accounts: [],
+          },
+        });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  const container = h.document.createElement('div');
+  container.className = 'mx-auto max-w-6xl space-y-6';
+  const form = h.document.createElement('form');
+  form.className = 'space-y-6';
+  const tabsShell = h.document.createElement('div');
+  tabsShell.className = 'settings-tabs-shell';
+  const tabsEl = h.document.createElement('div');
+  tabsEl.className = 'settings-tabs';
+  const nativeTab = h.document.createElement('button');
+  nativeTab.className = 'settings-tab settings-tab-active';
+  tabsEl.appendChild(nativeTab);
+  tabsShell.appendChild(tabsEl);
+  form.appendChild(tabsShell);
+  container.appendChild(form);
+  h.document.body.appendChild(container);
+
+  try {
+    h.boot();
+    await wait(240);
+
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel should render');
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_enabled"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_disable_schedulable"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_avg_ms" value="15000"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_min_samples" value="5"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_min_slow_count" value="3"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_min_span_seconds" value="180"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_confirm_ticks" value="3"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_max_group_disable_pct" value="50"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.ttft_circuit_break_minutes" value="60"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.cold_start_explore_enabled"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.explore_duration_minutes" value="10"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.explore_cooldown_minutes" value="120"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.explore_min_samples" value="2"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.v2\.min_proven_samples" value="2"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.weights\.latency" value="0\.25"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-ttft-pen-block="1"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.ttft_penalty\.enabled"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.ttft_penalty\.warn_ms" value="10000"/);
+    assert.match(panel.innerHTML, /data-s2p-sp-field="scoring\.ttft_penalty\.max_penalty" value="35"/);
+
+    // Edit TTFT circuit breaker & >10s mandatory deduction fields -> included in preview & save payloads
+    const avgInp = h.document.createElement('input');
+    avgInp.setAttribute('data-s2p-sp-field', 'scoring.v2.ttft_circuit_break_avg_ms');
+    avgInp.value = '18000';
+    panel.dispatchEvent({ type: 'input', target: avgInp });
+
+    const holdInp = h.document.createElement('input');
+    holdInp.setAttribute('data-s2p-sp-field', 'scoring.v2.ttft_circuit_break_minutes');
+    holdInp.value = '90';
+    panel.dispatchEvent({ type: 'input', target: holdInp });
+
+    const ticksInp = h.document.createElement('input');
+    ticksInp.setAttribute('data-s2p-sp-field', 'scoring.v2.ttft_circuit_break_confirm_ticks');
+    ticksInp.value = '4';
+    panel.dispatchEvent({ type: 'input', target: ticksInp });
+
+    const capInp = h.document.createElement('input');
+    capInp.setAttribute('data-s2p-sp-field', 'scoring.v2.ttft_circuit_break_max_group_disable_pct');
+    capInp.value = '40';
+    panel.dispatchEvent({ type: 'input', target: capInp });
+
+    const penWarnInp = h.document.createElement('input');
+    penWarnInp.setAttribute('data-s2p-sp-field', 'scoring.ttft_penalty.warn_ms');
+    penWarnInp.value = '9000';
+    panel.dispatchEvent({ type: 'input', target: penWarnInp });
+
+    const penMaxInp = h.document.createElement('input');
+    penMaxInp.setAttribute('data-s2p-sp-field', 'scoring.ttft_penalty.max_penalty');
+    penMaxInp.value = '40';
+    panel.dispatchEvent({ type: 'input', target: penMaxInp });
+
+    const expDurInp = h.document.createElement('input');
+    expDurInp.setAttribute('data-s2p-sp-field', 'scoring.v2.explore_duration_minutes');
+    expDurInp.value = '12';
+    panel.dispatchEvent({ type: 'input', target: expDurInp });
+
+    const expCdInp = h.document.createElement('input');
+    expCdInp.setAttribute('data-s2p-sp-field', 'scoring.v2.explore_cooldown_minutes');
+    expCdInp.value = '90';
+    panel.dispatchEvent({ type: 'input', target: expCdInp });
+    await wait(240);
+
+    const lastPrev = previewPayloads[previewPayloads.length - 1];
+    assert.equal(lastPrev.v2.ttft_circuit_break_enabled, true);
+    assert.equal(lastPrev.v2.ttft_circuit_break_disable_schedulable, true);
+    assert.equal(lastPrev.v2.ttft_circuit_break_avg_ms, 18000);
+    assert.equal(lastPrev.v2.ttft_circuit_break_min_samples, 5);
+    assert.equal(lastPrev.v2.ttft_circuit_break_min_slow_count, 3);
+    assert.equal(lastPrev.v2.ttft_circuit_break_min_span_seconds, 180);
+    assert.equal(lastPrev.v2.ttft_circuit_break_confirm_ticks, 4);
+    assert.equal(lastPrev.v2.ttft_circuit_break_max_group_disable_pct, 40);
+    assert.equal(lastPrev.v2.ttft_circuit_break_minutes, 90);
+    assert.equal(lastPrev.v2.cold_start_explore_enabled, true);
+    assert.equal(lastPrev.v2.explore_duration_minutes, 12);
+    assert.equal(lastPrev.v2.explore_cooldown_minutes, 90);
+    assert.equal(lastPrev.v2.explore_min_samples, 2);
+    assert.equal(lastPrev.weights.latency, 0.25);
+    assert.equal(lastPrev.ttft_penalty.enabled, true);
+    assert.equal(lastPrev.ttft_penalty.warn_ms, 9000);
+    assert.equal(lastPrev.ttft_penalty.max_penalty, 40);
+    assert.equal(lastPrev.ttft_penalty.min_samples, 3);
+
+    const saveBtn = h.document.createElement('button');
+    saveBtn.setAttribute('data-s2p-sp-save', '1');
+    panel.dispatchEvent({ type: 'click', target: saveBtn });
+    await wait(120);
+
+    assert.equal(savedPayload.scoring.v2.ttft_circuit_break_avg_ms, 18000);
+    assert.equal(savedPayload.scoring.v2.ttft_circuit_break_confirm_ticks, 4);
+    assert.equal(savedPayload.scoring.v2.ttft_circuit_break_max_group_disable_pct, 40);
+    assert.equal(savedPayload.scoring.v2.ttft_circuit_break_minutes, 90);
+    assert.equal(savedPayload.scoring.v2.ttft_circuit_break_disable_schedulable, true);
+    assert.equal(savedPayload.scoring.v2.cold_start_explore_enabled, true);
+    assert.equal(savedPayload.scoring.v2.explore_duration_minutes, 12);
+    assert.equal(savedPayload.scoring.v2.explore_cooldown_minutes, 90);
+    assert.equal(savedPayload.scoring.v2.explore_min_samples, 2);
+    assert.equal(savedPayload.scoring.weights.latency, 0.25);
+    assert.equal(savedPayload.scoring.ttft_penalty.warn_ms, 9000);
+    assert.equal(savedPayload.scoring.ttft_penalty.max_penalty, 40);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 16: Group-pool quantile tiering UI renders group rank (#r/N), short-board & unverified-online badges, and default head_min_score=75', async () => {
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', generated_at: '2026-12-10T06:00:00Z', items: {} } });
+      }
+      if (url.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            generated_at: '2026-12-10T06:00:00Z',
+            algorithm_version: 'v2',
+            mode: 'auto',
+            auto_apply_ready: true,
+            summary: { total_accounts: 3, scored_accounts: 3, avg_dynamic_score: 62.3 },
+            accounts: [
+              {
+                account_id: 135,
+                name: 'pro-allrounder',
+                platform: 'openai',
+                status: 'active',
+                schedulable: true,
+                current_priority: 1,
+                projected_priority: 1,
+                priority_delta: 0,
+                dynamic_score: 90.0,
+                health_state: 'healthy',
+                assigned_tier: 'T1',
+                group_leader_score: 90.0,
+                group_rank: 1,
+                group_pool_size: 14,
+                hysteresis_status: 'stable',
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 99, latency_enabled: true, probe_available: true, latency_combined_score: 94, cache_rate_enabled: true, cache_rate_available: true, cache_rate_score: 94 },
+                reasons: ['v2_pool_rank_t1'],
+              },
+              {
+                account_id: 143,
+                name: 'pro-cache-shortboard',
+                platform: 'openai',
+                status: 'active',
+                schedulable: true,
+                current_priority: 1,
+                projected_priority: 10,
+                priority_delta: 9,
+                dynamic_score: 89.6,
+                health_state: 'healthy',
+                assigned_tier: 'T2',
+                group_leader_score: 90.0,
+                group_rank: 4,
+                group_pool_size: 14,
+                hysteresis_status: 'pending_change',
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 99, latency_enabled: true, probe_available: true, latency_combined_score: 96, cache_rate_enabled: true, cache_rate_available: true, cache_rate_score: 57.5 },
+                reasons: ['t1_shortboard_cache_rate', 'v2_pool_rank_t2'],
+              },
+              {
+                account_id: 136,
+                name: 'pro-tail-outlier',
+                platform: 'openai',
+                status: 'active',
+                schedulable: true,
+                current_priority: 200,
+                projected_priority: 600,
+                priority_delta: 400,
+                dynamic_score: 7.4,
+                health_state: 'degraded',
+                assigned_tier: 'T5',
+                group_leader_score: 90.0,
+                group_rank: 14,
+                group_pool_size: 14,
+                hysteresis_status: 'pending_change',
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 80, latency_enabled: true, probe_available: true, latency_combined_score: 10 },
+                reasons: ['v2_pool_tail_t5'],
+              },
+              {
+                account_id: 811,
+                name: 'pro-zero-traffic-probe',
+                platform: 'openai',
+                status: 'active',
+                schedulable: true,
+                current_priority: 50,
+                projected_priority: 10,
+                priority_delta: -40,
+                dynamic_score: 92.0,
+                health_state: 'healthy',
+                assigned_tier: 'T2',
+                group_leader_score: 90.0,
+                group_rank: 2,
+                group_pool_size: 14,
+                hysteresis_status: 'pending_change',
+                score_breakdown: { latency_enabled: true, probe_available: true, latency_combined_score: 94 },
+                reasons: ['t1_unverified_online', 'v2_pool_rank_t2'],
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes('/scoring/preview-curve')) {
+        return jsonResponse({ code: 0, data: { algorithm_version: 'v2', curve_points: [], distribution: [], impact_summary: { total_accounts: 3 } } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  try {
+    h.setAccountRows([{ id: 135, name: 'pro-allrounder' }]);
+    h.boot();
+    await wait(240);
+
+    // Open Scheduling Panel and switch to Overview tab
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(toolbar, 'toolbar should mount');
+    const schedBtn = h.document.createElement('button');
+    schedBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: schedBtn });
+    await wait(160);
+
+    const panel = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(panel, 'sched panel should open');
+    const ovTabBtn = h.document.createElement('button');
+    ovTabBtn.setAttribute('data-s2p-sched-tab', 'overview');
+    panel.dispatchEvent({ type: 'click', target: ovTabBtn });
+    await wait(160);
+
+    assert.match(panel.innerHTML, /组内 #1\/14/, 'should render 组内 #1/14 rank chip for T1 leader');
+    assert.match(panel.innerHTML, /组内 #4\/14/, 'should render 组内 #4/14 rank chip for short-board peer');
+    assert.match(panel.innerHTML, /短板:缓存/, 'should render 短板:缓存 badge for cache-shortboard account');
+    assert.match(panel.innerHTML, /待实战验证/, 'should render 待实战验证 badge for zero-traffic probe-only account in active group');
+    assert.match(panel.innerHTML, /组内 #14\/14/, 'should render 组内 #14/14 rank chip for T5 tail outlier');
+  } finally {
+    h.teardown();
+  }
+
+  // Part B: Verify Settings tab default head_min_score=60
+  const h2 = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true, algorithm_version: 'v2', preset: 'balanced' } },
+        });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        return jsonResponse({ code: 0, data: { algorithm_version: 'v2', curve_points: [], distribution: [], impact_summary: { total_accounts: 1 } } });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+  const container2 = h2.document.createElement('div');
+  container2.className = 'mx-auto max-w-6xl space-y-6';
+  const form2 = h2.document.createElement('form');
+  form2.className = 'space-y-6';
+  const tabsShell2 = h2.document.createElement('div');
+  tabsShell2.className = 'settings-tabs-shell';
+  const tabsEl2 = h2.document.createElement('div');
+  tabsEl2.className = 'settings-tabs';
+  const nativeTab2 = h2.document.createElement('button');
+  nativeTab2.className = 'settings-tab settings-tab-active';
+  tabsEl2.appendChild(nativeTab2);
+  tabsShell2.appendChild(tabsEl2);
+  form2.appendChild(tabsShell2);
+  container2.appendChild(form2);
+  h2.document.body.appendChild(container2);
+
+  try {
+    h2.boot();
+    await wait(240);
+
+    const setPanel = h2.document.querySelector('#settings-panel-account-quality');
+    assert.ok(setPanel, 'settings panel should render');
+    assert.match(setPanel.innerHTML, /data-s2p-sp-field="scoring\.v2\.head_min_score" value="75"/, 'default head_min_score should be 75');
+  } finally {
+    h2.teardown();
+  }
+});
+
+test('Scenario 17: Go<->JS SCORING_PRESETS parity against telemetry/config_store.go and plugin.json default_config parity against telemetry/types.go', async () => {
+  const goConfigStoreSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../plugin-host/internal/telemetry/config_store.go'),
+    'utf8',
+  );
+  const goTypesSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../plugin-host/internal/telemetry/types.go'),
+    'utf8',
+  );
+  const pluginManifest = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../account-quality/plugin.json'), 'utf8'),
+  );
+
+  function extractGoBlock(src, startMarker, endMarker) {
+    const startIdx = src.indexOf(startMarker);
+    assert.notEqual(startIdx, -1, `Go source must contain ${startMarker}`);
+    const endIdx = src.indexOf(endMarker, startIdx + startMarker.length);
+    assert.notEqual(endIdx, -1, `Go source must contain ${endMarker} after ${startMarker}`);
+    return src.slice(startIdx, endIdx);
+  }
+
+  function parseGoNumber(block, pattern, label) {
+    const m = block.match(pattern);
+    assert.ok(m, `Expected Go field ${label}`);
+    return Number(m[1]);
+  }
+
+  function parseGoString(block, pattern, label) {
+    const m = block.match(pattern);
+    assert.ok(m, `Expected Go string field ${label}`);
+    return m[1];
+  }
+
+  function parseGoBool(block, pattern, label) {
+    const m = block.match(pattern);
+    assert.ok(m, `Expected Go bool field ${label}`);
+    return m[1] === 'true';
+  }
+
+  function parseGoHeadTiers(block) {
+    const m = block.match(/HeadTiers[\s\S]*?\{([\s\S]*?)\n\t\t\}/);
+    assert.ok(m, 'Expected Go HeadTiers slice');
+    const tiers = [];
+    const re = /\{MinScore:\s*([0-9.]+),\s*Priority:\s*(\d+)\}/g;
+    let item;
+    while ((item = re.exec(m[1]))) {
+      tiers.push({ min_score: Number(item[1]), priority: Number(item[2]) });
+    }
+    assert.ok(tiers.length > 0, 'Expected at least one Go HeadTier entry');
+    return tiers;
+  }
+
+  // 1. Verify plugin.json default_config matches Go telemetry.DefaultConfig()
+  const goDefCfgBlock = extractGoBlock(goTypesSrc, 'func DefaultConfig() AccountQualityConfig {', 'func (c AccountQualityConfig) EffectiveScoring()');
+  const expectedPluginDefaults = {
+    default_window: parseGoString(goDefCfgBlock, /DefaultWindow:\s*"([^"]+)"/, 'DefaultWindow'),
+    auto_refresh_seconds: parseGoNumber(goDefCfgBlock, /AutoRefreshSeconds:\s*(\d+)/, 'AutoRefreshSeconds'),
+    include_recovered_failovers: parseGoBool(goDefCfgBlock, /IncludeRecoveredFailovers:\s*(true|false)/, 'IncludeRecoveredFailovers'),
+    auth_error_immediate_unhealthy: parseGoBool(goDefCfgBlock, /AuthErrorImmediateUnhealthy:\s*(true|false)/, 'AuthErrorImmediateUnhealthy'),
+    min_sample_count: parseGoNumber(goDefCfgBlock, /MinSampleCount:\s*(\d+)/, 'MinSampleCount'),
+    thresholds: {
+      ttft_p95_good_ms: parseGoNumber(goDefCfgBlock, /TTFTP95GoodMs:\s*(\d+)/, 'TTFTP95GoodMs'),
+      ttft_p95_warn_ms: parseGoNumber(goDefCfgBlock, /TTFTP95WarnMs:\s*(\d+)/, 'TTFTP95WarnMs'),
+      error_rate_good_pct: parseGoNumber(goDefCfgBlock, /ErrorRateGoodPct:\s*([0-9.]+)/, 'ErrorRateGoodPct'),
+      error_rate_warn_pct: parseGoNumber(goDefCfgBlock, /ErrorRateWarnPct:\s*([0-9.]+)/, 'ErrorRateWarnPct'),
+    },
+  };
+  assert.deepEqual(pluginManifest.default_config, expectedPluginDefaults, 'plugin.json default_config must match Go DefaultConfig()');
+
+  // 2. Parse Go DefaultScoringConfig() + DefaultScoringV2Cfg() + PresetScoringConfig()
+  const goDefScoringBlock = extractGoBlock(goTypesSrc, 'func DefaultScoringConfig() ScoringConfig {', 'func (sc ScoringConfig) Clone()');
+  const goDefV2Block = extractGoBlock(goTypesSrc, 'func DefaultScoringV2Cfg() ScoringV2Cfg {', 'func (v ScoringV2Cfg) EffectiveCanaryEnabled()');
+  const goPresetFnBlock = extractGoBlock(goConfigStoreSrc, 'func PresetScoringConfig(preset string)', 'func isInvalidFloat(');
+  const goAggBlock = extractGoBlock(goPresetFnBlock, 'case "aggressive":', 'case "conservative":');
+  const goConBlock = extractGoBlock(goPresetFnBlock, 'case "conservative":', 'default:');
+
+  const balancedGo = {
+    preset: 'balanced',
+    ema_alpha_down: parseGoNumber(goDefScoringBlock, /\bAlphaDown:\s*([0-9.]+)/, 'default AlphaDown'),
+    ema_alpha_up: parseGoNumber(goDefScoringBlock, /\bAlphaUp:\s*([0-9.]+)/, 'default AlphaUp'),
+    bayes_k: parseGoNumber(goDefScoringBlock, /\bBayesK:\s*([0-9.]+)/, 'default BayesK'),
+    head_score_threshold: parseGoNumber(goDefScoringBlock, /\bHeadScoreThreshold:\s*([0-9.]+)/, 'default HeadScoreThreshold'),
+    head_priority_ceil: parseGoNumber(goDefScoringBlock, /\bHeadPriorityCeil:\s*(\d+)/, 'default HeadPriorityCeil'),
+    tail_steepness: parseGoNumber(goDefScoringBlock, /\bTailSteepness:\s*([0-9.]+)/, 'default TailSteepness'),
+    head_tiers: parseGoHeadTiers(goDefScoringBlock),
+    min_priority_delta: parseGoNumber(goDefScoringBlock, /\bMinPriorityDelta:\s*(\d+)/, 'default MinPriorityDelta'),
+    cooldown_seconds: parseGoNumber(goDefScoringBlock, /\bCooldownSeconds:\s*(\d+)/, 'default CooldownSeconds'),
+    max_step_up: parseGoNumber(goDefScoringBlock, /\bMaxStepUp:\s*(\d+)/, 'default MaxStepUp'),
+    demoted_priority_threshold: parseGoNumber(goDefScoringBlock, /\bDemotedPriorityThreshold:\s*(\d+)/, 'default DemotedPriorityThreshold'),
+    probe_priority: parseGoNumber(goDefScoringBlock, /\bProbePriority:\s*(\d+)/, 'default ProbePriority'),
+    v2_head_gap_points: parseGoNumber(goDefV2Block, /\bHeadGapPoints:\s*([0-9.]+)/, 'default V2.HeadGapPoints'),
+    v2_head_min_score: parseGoNumber(goDefV2Block, /\bHeadMinScore:\s*([0-9.]+)/, 'default V2.HeadMinScore'),
+    v2_min_proven_samples: parseGoNumber(goDefV2Block, /\bMinProvenSamples:\s*([0-9.]+)/, 'default V2.MinProvenSamples'),
+    v2_tier_hysteresis_margin: parseGoNumber(goDefV2Block, /\bTierHysteresisMargin:\s*([0-9.]+)/, 'default V2.TierHysteresisMargin'),
+    v2_demote_confirm_ticks: parseGoNumber(goDefV2Block, /\bDemoteConfirmTicks:\s*(\d+)/, 'default V2.DemoteConfirmTicks'),
+    v2_promote_confirm_ticks: parseGoNumber(goDefV2Block, /\bPromoteConfirmTicks:\s*(\d+)/, 'default V2.PromoteConfirmTicks'),
+    v2_min_hold_seconds: parseGoNumber(goDefV2Block, /\bMinHoldSeconds:\s*(\d+)/, 'default V2.MinHoldSeconds'),
+  };
+
+  function parsePresetOverlay(block, presetName) {
+    return {
+      preset: presetName,
+      ema_alpha_down: parseGoNumber(block, /sc\.EMA\.AlphaDown\s*=\s*([0-9.]+)/, `${presetName} AlphaDown`),
+      ema_alpha_up: parseGoNumber(block, /sc\.EMA\.AlphaUp\s*=\s*([0-9.]+)/, `${presetName} AlphaUp`),
+      bayes_k: parseGoNumber(block, /sc\.Reliability\.BayesK\s*=\s*([0-9.]+)/, `${presetName} BayesK`),
+      head_score_threshold: parseGoNumber(block, /sc\.Curve\.HeadScoreThreshold\s*=\s*([0-9.]+)/, `${presetName} HeadScoreThreshold`),
+      head_priority_ceil: parseGoNumber(block, /sc\.Curve\.HeadPriorityCeil\s*=\s*(\d+)/, `${presetName} HeadPriorityCeil`),
+      tail_steepness: parseGoNumber(block, /sc\.Curve\.TailSteepness\s*=\s*([0-9.]+)/, `${presetName} TailSteepness`),
+      head_tiers: parseGoHeadTiers(block),
+      min_priority_delta: parseGoNumber(block, /sc\.Hysteresis\.MinPriorityDelta\s*=\s*(\d+)/, `${presetName} MinPriorityDelta`),
+      cooldown_seconds: parseGoNumber(block, /sc\.Hysteresis\.CooldownSeconds\s*=\s*(\d+)/, `${presetName} CooldownSeconds`),
+      max_step_up: parseGoNumber(block, /sc\.Hysteresis\.MaxStepUp\s*=\s*(\d+)/, `${presetName} MaxStepUp`),
+      // AntiStarvation is inherited from DefaultScoringConfig() in Go unless overridden
+      demoted_priority_threshold: block.includes('DemotedPriorityThreshold')
+        ? parseGoNumber(block, /DemotedPriorityThreshold\s*=\s*(\d+)/, `${presetName} DemotedPriorityThreshold`)
+        : balancedGo.demoted_priority_threshold,
+      probe_priority: block.includes('ProbePriority')
+        ? parseGoNumber(block, /ProbePriority\s*=\s*(\d+)/, `${presetName} ProbePriority`)
+        : balancedGo.probe_priority,
+      v2_head_gap_points: parseGoNumber(block, /sc\.V2\.HeadGapPoints\s*=\s*([0-9.]+)/, `${presetName} V2.HeadGapPoints`),
+      v2_head_min_score: parseGoNumber(block, /sc\.V2\.HeadMinScore\s*=\s*([0-9.]+)/, `${presetName} V2.HeadMinScore`),
+      v2_min_proven_samples: balancedGo.v2_min_proven_samples,
+      v2_tier_hysteresis_margin: parseGoNumber(block, /sc\.V2\.TierHysteresisMargin\s*=\s*([0-9.]+)/, `${presetName} V2.TierHysteresisMargin`),
+      v2_demote_confirm_ticks: parseGoNumber(block, /sc\.V2\.DemoteConfirmTicks\s*=\s*(\d+)/, `${presetName} V2.DemoteConfirmTicks`),
+      v2_promote_confirm_ticks: parseGoNumber(block, /sc\.V2\.PromoteConfirmTicks\s*=\s*(\d+)/, `${presetName} V2.PromoteConfirmTicks`),
+      v2_min_hold_seconds: parseGoNumber(block, /sc\.V2\.MinHoldSeconds\s*=\s*(\d+)/, `${presetName} V2.MinHoldSeconds`),
+    };
+  }
+
+  const expectedByPreset = {
+    balanced: balancedGo,
+    aggressive: parsePresetOverlay(goAggBlock, 'aggressive'),
+    conservative: parsePresetOverlay(goConBlock, 'conservative'),
+  };
+
+  // 3. Apply each preset in real Settings UI and compare PUT /config scoring payload against Go
+  const savedPayloads = [];
+  const h = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config') && init && init.method === 'PUT') {
+        const body = JSON.parse(init.body);
+        savedPayloads.push(body);
+        return jsonResponse({ code: 0, data: body });
+      }
+      if (u.includes('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30 } });
+      }
+      if (u.includes('/scoring/preview-curve')) {
+        return jsonResponse({ code: 0, data: { algorithm_version: 'v2', curve_points: [], distribution: [], impact_summary: { total_accounts: 1 } } });
+      }
+      if (u.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  const container = h.document.createElement('div');
+  const form = h.document.createElement('form');
+  const tabsShell = h.document.createElement('div');
+  tabsShell.className = 'settings-tabs-shell';
+  const tabsEl = h.document.createElement('div');
+  tabsEl.className = 'settings-tabs';
+  const nativeTab = h.document.createElement('button');
+  nativeTab.className = 'settings-tab settings-tab-active';
+  tabsEl.appendChild(nativeTab);
+  tabsShell.appendChild(tabsEl);
+  form.appendChild(tabsShell);
+  container.appendChild(form);
+  h.document.body.appendChild(container);
+
+  try {
+    h.boot();
+    await wait(240);
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel should render');
+
+    for (const presetName of ['aggressive', 'conservative', 'balanced']) {
+      const presetBtn = h.document.createElement('button');
+      presetBtn.setAttribute('data-s2p-sp-preset', presetName);
+      panel.dispatchEvent({ type: 'click', target: presetBtn });
+      await wait(40);
+
+      const saveBtn = h.document.createElement('button');
+      saveBtn.setAttribute('data-s2p-sp-save', '1');
+      panel.dispatchEvent({ type: 'click', target: saveBtn });
+      await wait(80);
+
+      const saved = savedPayloads[savedPayloads.length - 1];
+      assert.ok(saved && saved.scoring, `PUT /config must include scoring for preset ${presetName}`);
+      const sc = saved.scoring;
+      const exp = expectedByPreset[presetName];
+
+      assert.equal(sc.preset, exp.preset, `${presetName}: preset`);
+      assert.equal(sc.ema.alpha_down, exp.ema_alpha_down, `${presetName}: ema.alpha_down`);
+      assert.equal(sc.ema.alpha_up, exp.ema_alpha_up, `${presetName}: ema.alpha_up`);
+      assert.equal(sc.reliability.bayes_k, exp.bayes_k, `${presetName}: reliability.bayes_k`);
+      assert.equal(sc.curve.head_score_threshold, exp.head_score_threshold, `${presetName}: curve.head_score_threshold`);
+      assert.equal(sc.curve.head_priority_ceil, exp.head_priority_ceil, `${presetName}: curve.head_priority_ceil`);
+      assert.equal(sc.curve.tail_steepness, exp.tail_steepness, `${presetName}: curve.tail_steepness`);
+      assert.deepEqual(sc.curve.head_tiers, exp.head_tiers, `${presetName}: curve.head_tiers`);
+      assert.equal(sc.hysteresis.min_priority_delta, exp.min_priority_delta, `${presetName}: hysteresis.min_priority_delta`);
+      assert.equal(sc.hysteresis.cooldown_seconds, exp.cooldown_seconds, `${presetName}: hysteresis.cooldown_seconds`);
+      assert.equal(sc.hysteresis.max_step_up, exp.max_step_up, `${presetName}: hysteresis.max_step_up`);
+      assert.equal(sc.anti_starvation.demoted_priority_threshold, exp.demoted_priority_threshold, `${presetName}: anti_starvation.demoted_priority_threshold`);
+      assert.equal(sc.anti_starvation.probe_priority, exp.probe_priority, `${presetName}: anti_starvation.probe_priority`);
+      assert.equal(sc.v2.head_gap_points, exp.v2_head_gap_points, `${presetName}: v2.head_gap_points`);
+      assert.equal(sc.v2.head_min_score, exp.v2_head_min_score, `${presetName}: v2.head_min_score`);
+      assert.equal(sc.v2.min_proven_samples, exp.v2_min_proven_samples, `${presetName}: v2.min_proven_samples`);
+      assert.equal(sc.v2.tier_hysteresis_margin, exp.v2_tier_hysteresis_margin, `${presetName}: v2.tier_hysteresis_margin`);
+      assert.equal(sc.v2.demote_confirm_ticks, exp.v2_demote_confirm_ticks, `${presetName}: v2.demote_confirm_ticks`);
+      assert.equal(sc.v2.promote_confirm_ticks, exp.v2_promote_confirm_ticks, `${presetName}: v2.promote_confirm_ticks`);
+      assert.equal(sc.v2.min_hold_seconds, exp.v2_min_hold_seconds, `${presetName}: v2.min_hold_seconds`);
+    }
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 18: unmount() clears state.accountNames, cancels pending navigateToRoute timer & pendingAutoOpenSettingsTab, and settings.observer filters own-node mutations', async () => {
+  let replaceStateCalls = 0;
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      if (url.endsWith('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: '2026-12-10T06:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '42': {
+                account_id: 42,
+                health_grade: 'degraded',
+                health_score: 62,
+                total_requests: 20,
+                success_count: 18,
+                error_count: 2,
+                error_rate_pct: 10.0,
+                success_rate_pct: 90.0,
+                ttft_sample_count: 18,
+                ttft_p50_ms: 1200,
+                ttft_p95_ms: 9500,
+                health_reasons: [],
+              },
+            },
+          },
+        });
+      }
+      if (url.includes('/admin-key')) {
+        return jsonResponse({ code: 0, data: { configured: false } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  // Spy on history.replaceState before loader wraps it
+  const origReplaceState = h.window.history.replaceState;
+  h.window.history.replaceState = function (...args) {
+    replaceStateCalls += 1;
+    return origReplaceState.apply(this, args);
+  };
+
+  // Add a native sidebar link to /admin/settings
+  const navLink = h.document.createElement('a');
+  navLink.setAttribute('href', '/admin/settings');
+  let navClicked = false;
+  navLink.click = () => {
+    navClicked = true;
+    h.window.location.pathname = '/admin/settings';
+  };
+  h.document.body.appendChild(navLink);
+
+  try {
+    // Part A: Populate accountNames with a known name, then trigger navigateToRoute + immediate unmount
+    h.setAccountRows([{ id: 42, name: 'Sensitive-Account-Before-Unmount' }]);
+    h.boot();
+    await wait(240);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(toolbar, 'toolbar should be mounted');
+
+    // Trigger navigateToRoute('/admin/settings', '#plugin-account-quality') via toolbar action
+    const dimSettingsBtn = h.document.createElement('button');
+    dimSettingsBtn.setAttribute('data-s2p-action', 'open-dim-settings');
+    toolbar.dispatchEvent({ type: 'click', target: dimSettingsBtn });
+    assert.equal(navClicked, true, 'navigateToRoute should click native sidebar link');
+
+    // Immediately navigate to an unrelated route -> triggers unmount() before 120ms timer fires
+    h.window.location.pathname = '/admin/dashboard';
+    h.window.history.pushState({}, '', '/admin/dashboard');
+    await wait(200);
+
+    assert.equal(replaceStateCalls, 0, 'cancelled navigateToRoute timer must never call history.replaceState after unmount');
+
+    // Navigate to /admin/settings WITHOUT hash -> pendingAutoOpenSettingsTab must have been cleared by unmount
+    const settingsContainer = h.document.createElement('div');
+    const settingsForm = h.document.createElement('form');
+    const tabsShell = h.document.createElement('div');
+    tabsShell.className = 'settings-tabs-shell';
+    const tabsEl = h.document.createElement('div');
+    tabsEl.className = 'settings-tabs';
+    const nativeTab = h.document.createElement('button');
+    nativeTab.className = 'settings-tab settings-tab-active';
+    tabsEl.appendChild(nativeTab);
+    tabsShell.appendChild(tabsEl);
+    settingsForm.appendChild(tabsShell);
+    settingsContainer.appendChild(settingsForm);
+    h.document.body.appendChild(settingsContainer);
+
+    h.window.location.hash = '';
+    h.window.location.pathname = '/admin/settings';
+    h.window.history.pushState({}, '', '/admin/settings');
+    await wait(120);
+
+    const settingsPanel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(settingsPanel, 'settings panel should mount on /admin/settings');
+    assert.equal(settingsPanel.hidden, true, 'pendingAutoOpenSettingsTab must be cleared on unmount so tab stays inactive without hash');
+
+    // Part B: Verify settings.observer ignores own-node childList additions/removals on document.body
+    const rafBeforeOwnMutation = h.getRafCount();
+    const ownNode = h.document.createElement('div');
+    ownNode.setAttribute('data-s2p-plugin', 'account-quality');
+    h.document.body.appendChild(ownNode);
+    ownNode.remove();
+    await wait(60);
+    assert.equal(h.getRafCount(), rafBeforeOwnMutation, 'settings.observer must ignore own-node childList mutations');
+
+    // Part C: Return to /admin/accounts with a nameless row #42 -> state.accountNames must have been cleared
+    for (const ch of h.tbody.children.slice()) ch.remove();
+    const namelessTr = h.document.createElement('tr');
+    namelessTr.setAttribute('data-row-id', '42');
+    const tdId = h.document.createElement('td');
+    tdId.textContent = '#42';
+    const tdAct = h.document.createElement('td');
+    tdAct.textContent = '编辑';
+    namelessTr.appendChild(tdId);
+    namelessTr.appendChild(tdAct);
+    h.tbody.appendChild(namelessTr);
+
+    h.window.location.pathname = '/admin/accounts';
+    h.window.history.pushState({}, '', '/admin/accounts');
+    await wait(240);
+
+    const toolbar2 = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(toolbar2, 'toolbar should remount on /admin/accounts');
+    const rankBtn = h.document.createElement('button');
+    rankBtn.setAttribute('data-s2p-action', 'ranking');
+    toolbar2.dispatchEvent({ type: 'click', target: rankBtn });
+    await wait(40);
+
+    const popover = h.document.querySelector('.s2p-aq-popover');
+    assert.ok(popover, 'ranking popover should open');
+    assert.match(popover.innerHTML, /账号 #42/, 'nameless row after remount should fall back to 账号 #42');
+    assert.doesNotMatch(popover.innerHTML, /Sensitive-Account-Before-Unmount/, 'unmount() must clear stale state.accountNames entries');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 19: 404 auto-unmount removes plugin DOM + proxy CSS + restores virtual-scroll colspan, while normal SPA route unmount preserves proxy CSS', async () => {
+  let return404 = false;
+  let batchFetchCount = 0;
+
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      if (url.endsWith('/config')) {
+        if (return404) return jsonResponse({ code: 404, message: 'plugin disabled' }, 404);
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      }
+      if (url.endsWith('/metrics/batch')) {
+        batchFetchCount += 1;
+        if (return404) return jsonResponse({ code: 404, message: 'plugin disabled' }, 404);
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            generated_at: '2026-12-10T06:00:00Z',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '101': {
+                account_id: 101,
+                health_grade: 'healthy',
+                health_score: 96,
+                total_requests: 30,
+                success_count: 30,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 30,
+                ttft_p50_ms: 600,
+                ttft_p95_ms: 1100,
+                health_reasons: [],
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    },
+  });
+
+  // Simulate proxy-injected stylesheet in <head>
+  const proxyCss = h.document.createElement('link');
+  proxyCss.setAttribute('rel', 'stylesheet');
+  proxyCss.setAttribute('href', '/plugins/account-quality/assets/loader.css?v=1.2.0');
+  proxyCss.setAttribute('data-s2p-plugin-css', 'account-quality');
+  h.document.head.appendChild(proxyCss);
+
+  // Add account row + virtual-scroll spacer row (native colspan=2)
+  h.setAccountRows([{ id: 101, name: 'acc-101' }]);
+  const spacerTr = h.document.createElement('tr');
+  spacerTr.setAttribute('aria-hidden', 'true');
+  const spacerTd = h.document.createElement('td');
+  spacerTd.setAttribute('colspan', '2');
+  spacerTr.appendChild(spacerTd);
+  h.tbody.appendChild(spacerTr);
+
+  try {
+    h.boot();
+    await wait(240);
+
+    assert.ok(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length > 0, 'plugin DOM should mount');
+    assert.equal(spacerTd.getAttribute('colspan'), '7', 'virtual-scroll spacer colspan should expand by 5 injected columns');
+    assert.equal(spacerTd.getAttribute('data-s2p-orig-colspan'), '2', 'original colspan should be recorded');
+    assert.equal(h.document.querySelectorAll('link[data-s2p-plugin-css="account-quality"]').length, 1, 'proxy CSS link should be kept without duplication');
+
+    // 1. Normal SPA route transition away from plugin route must clean DOM & colspan, but PRESERVE proxy CSS (avoids FOUC)
+    h.window.location.pathname = '/admin/dashboard';
+    h.window.history.pushState({}, '', '/admin/dashboard');
+    await wait(80);
+
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'SPA unmount must remove plugin DOM');
+    assert.equal(spacerTd.getAttribute('colspan'), '2', 'SPA unmount must restore virtual-scroll colspan');
+    assert.equal(spacerTd.getAttribute('data-s2p-orig-colspan'), null, 'SPA unmount must remove data-s2p-orig-colspan');
+    assert.equal(h.document.querySelectorAll('link[data-s2p-plugin-css="account-quality"]').length, 1, 'SPA unmount must preserve proxy-injected CSS link to avoid FOUC');
+
+    // 2. Return to /admin/accounts and trigger backend 404 (plugin disabled) -> permanent teardown removes EVERYTHING including proxy CSS
+    return404 = true;
+    h.window.location.pathname = '/admin/accounts';
+    h.window.history.pushState({}, '', '/admin/accounts');
+    await wait(240);
+
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, '404 auto-unmount must remove all plugin DOM nodes');
+    assert.equal(h.document.querySelectorAll('link[data-s2p-plugin-css="account-quality"]').length, 0, '404 auto-unmount must remove proxy-injected CSS link');
+    assert.equal(spacerTd.getAttribute('colspan'), '2', '404 auto-unmount must restore virtual-scroll colspan');
+
+    // 3. Subsequent host DOM mutations must not trigger new fetches or injections
+    const fetchesAfter404 = batchFetchCount;
+    h.setAccountRows([{ id: 202, name: 'acc-202' }]);
+    await wait(200);
+    assert.equal(batchFetchCount, fetchesAfter404, 'observer and runtime must stay disconnected after 404 teardown');
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'no plugin DOM should be injected after 404 teardown');
+  } finally {
+    h.teardown();
+  }
+});

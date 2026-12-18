@@ -1,0 +1,2312 @@
+package scoring
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
+
+	"sub2api-plugin-host/internal/telemetry"
+)
+
+const (
+	overviewCacheTTL            = 10 * time.Second
+	overviewSingleflightTimeout = 15 * time.Second
+	overviewCacheKeyFull        = "full"
+	maxApplyAccountIDs     = 200
+	maxManualSampleBatch   = 200
+	defaultCurveStep       = 2
+	overviewCurveStep      = 2
+	maxManualLatencyMs     = 300000
+	testLookbackDays       = 7
+	minTestWindowHours     = 24
+)
+
+// Compile-time assertions for cross-package interfaces.
+var (
+	_ telemetry.ScoreEnricher = (*Service)(nil)
+	_ SchedulerRunner         = (*Service)(nil)
+)
+
+// OverviewFilter filters GET /api/plugins/account-quality/scoring/overview results.
+type OverviewFilter struct {
+	Platform        string
+	Status          string
+	IncludeDisabled bool
+	Refresh         bool
+}
+
+// LatencySamplesSummary is returned by GET /api/plugins/account-quality/latency-samples.
+type LatencySamplesSummary struct {
+	UpdatedAt        string                           `json:"updated_at"`
+	AccountCount     int                              `json:"account_count"`
+	TotalSamples     int                              `json:"total_samples"`
+	SamplesByAccount map[string][]ManualLatencySample `json:"samples_by_account"`
+}
+
+// Service orchestrates dynamic scoring, curve preview, priority sync, daily reports,
+// manual latency sample ingestion, and fail-open telemetry batch enrichment.
+type Service struct {
+	repo       FeatureRepository
+	store      *Store
+	cfgStore   *telemetry.ConfigStore
+	syncClient PrioritySyncClient
+	logger     *slog.Logger
+
+	overviewCache *telemetry.TTLCache[*ScoringOverviewResponse]
+	sfGroup       singleflight.Group
+	dailySFGroup  singleflight.Group
+	nowFunc       func() time.Time
+
+	applyMu           sync.Mutex
+	hookMu            sync.RWMutex
+	onPriorityApplied func()
+}
+
+// NewService creates the scoring orchestration service.
+func NewService(
+	repo FeatureRepository,
+	store *Store,
+	cfgStore *telemetry.ConfigStore,
+	syncClient PrioritySyncClient,
+	logger *slog.Logger,
+) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	svc := &Service{
+		repo:          repo,
+		store:         store,
+		cfgStore:      cfgStore,
+		syncClient:    syncClient,
+		logger:        logger,
+		overviewCache: telemetry.NewTTLCache[*ScoringOverviewResponse](16),
+		nowFunc:       func() time.Time { return time.Now().UTC() },
+	}
+	if store != nil {
+		if mgr, ok := syncClient.(RuntimeAdminKeyManager); ok {
+			if savedKey, err := store.LoadAdminAPIKey(); err != nil {
+				logger.Warn("failed to load persisted admin api key", "error", err)
+			} else if savedKey != "" {
+				mgr.SetRuntimeAPIKey(savedKey)
+			}
+		}
+	}
+	return svc
+}
+
+// SetOnPriorityApplied registers a callback triggered after live priority updates succeed
+// (used to invalidate telemetrySvc batch cache immediately).
+func (s *Service) SetOnPriorityApplied(fn func()) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.onPriorityApplied = fn
+}
+
+func (s *Service) notifyPriorityApplied() {
+	s.hookMu.RLock()
+	fn := s.onPriorityApplied
+	s.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// InvalidateCache clears all cached scoring snapshots.
+func (s *Service) InvalidateCache() {
+	s.overviewCache.Clear()
+}
+
+// AutoApplyReady reports whether both opt-in gates for background priority sync are satisfied:
+// scoring.enabled == true && scoring.scheduling.mode == "auto" && SUB2API_ADMIN_API_KEY configured.
+func (s *Service) AutoApplyReady() bool {
+	sc := s.cfgStore.Get().EffectiveScoring()
+	return sc.Enabled &&
+		sc.Scheduling.Mode == "auto" &&
+		s.syncClient != nil &&
+		s.syncClient.HasDefaultAPIKey()
+}
+
+// PurgeAll deletes all local scoring state, daily snapshots, audit logs, and manual latency samples.
+func (s *Service) PurgeAll() error {
+	s.InvalidateCache()
+	if mgr, ok := s.syncClient.(RuntimeAdminKeyManager); ok {
+		mgr.SetRuntimeAPIKey("")
+	}
+	if s.store == nil {
+		return nil
+	}
+	return s.store.PurgeAll()
+}
+
+// GetAdminKeyStatus returns non-sensitive metadata about the currently active Sub2API Admin API Key.
+func (s *Service) GetAdminKeyStatus() AdminKeyStatus {
+	if mgr, ok := s.syncClient.(RuntimeAdminKeyManager); ok {
+		source, masked, uiCfg, envCfg := mgr.AdminKeyInfo()
+		return AdminKeyStatus{
+			Configured:     source != "none",
+			Source:         source,
+			MaskedKey:      masked,
+			UIConfigured:   uiCfg,
+			EnvConfigured:  envCfg,
+			AutoApplyReady: s.AutoApplyReady(),
+		}
+	}
+	hasKey := s.syncClient != nil && s.syncClient.HasDefaultAPIKey()
+	source := "none"
+	if hasKey {
+		source = "env"
+	}
+	return AdminKeyStatus{
+		Configured:     hasKey,
+		Source:         source,
+		EnvConfigured:  hasKey,
+		AutoApplyReady: s.AutoApplyReady(),
+	}
+}
+
+// SetAdminAPIKey optionally verifies a Sub2API Admin API Key against Sub2API, persists it locally
+// with 0600 permissions, and activates it immediately in memory for background auto-apply.
+func (s *Service) SetAdminAPIKey(ctx context.Context, apiKey string, verify bool) (AdminKeyStatus, error) {
+	trimmed := strings.TrimSpace(apiKey)
+	if trimmed == "" {
+		return AdminKeyStatus{}, fmt.Errorf("%w: api_key must not be empty", telemetry.ErrInvalidArgument)
+	}
+	if len(trimmed) > 512 {
+		return AdminKeyStatus{}, fmt.Errorf("%w: api_key is too long", telemetry.ErrInvalidArgument)
+	}
+	mgr, ok := s.syncClient.(RuntimeAdminKeyManager)
+	if !ok {
+		return AdminKeyStatus{}, errors.New("runtime admin api key management is not supported")
+	}
+	if verify {
+		if err := mgr.VerifyAdminAPIKey(ctx, trimmed); err != nil {
+			return AdminKeyStatus{}, err
+		}
+	}
+	if s.store != nil {
+		if err := s.store.SaveAdminAPIKey(trimmed); err != nil {
+			return AdminKeyStatus{}, err
+		}
+	}
+	mgr.SetRuntimeAPIKey(trimmed)
+	s.InvalidateCache()
+	status := s.GetAdminKeyStatus()
+	status.Verified = verify
+	return status, nil
+}
+
+// ClearAdminAPIKey removes the UI-configured Admin API Key from disk and memory
+// (falling back to env SUB2API_ADMIN_API_KEY if configured).
+func (s *Service) ClearAdminAPIKey() (AdminKeyStatus, error) {
+	if s.store != nil {
+		if err := s.store.SaveAdminAPIKey(""); err != nil {
+			return AdminKeyStatus{}, err
+		}
+	}
+	if mgr, ok := s.syncClient.(RuntimeAdminKeyManager); ok {
+		mgr.SetRuntimeAPIKey("")
+	}
+	s.InvalidateCache()
+	return s.GetAdminKeyStatus(), nil
+}
+
+// EnrichBatch implements telemetry.ScoreEnricher with strict fail-open semantics.
+// When scoring is disabled or an upstream DB error occurs, returns original metrics untouched.
+func (s *Service) EnrichBatch(
+	ctx context.Context,
+	metrics map[string]telemetry.AccountQualityMetric,
+	_ map[int64]telemetry.AccountRuntimeRow,
+	_ time.Time,
+) map[string]telemetry.AccountQualityMetric {
+	if len(metrics) == 0 {
+		return metrics
+	}
+	if !s.cfgStore.Get().EffectiveScoring().Enabled {
+		return metrics
+	}
+
+	overview, err := s.GetOverview(ctx, OverviewFilter{IncludeDisabled: true})
+	if err != nil {
+		s.logger.Warn("scoring enrich failed; returning base telemetry metrics", "error", err)
+		return metrics
+	}
+
+	byID := make(map[int64]AccountScoringOverviewItem, len(overview.Accounts))
+	for _, item := range overview.Accounts {
+		byID[item.AccountID] = item
+	}
+
+	out := make(map[string]telemetry.AccountQualityMetric, len(metrics))
+	for k, m := range metrics {
+		item, ok := byID[m.AccountID]
+		if ok {
+			cur := item.CurrentPriority
+			score := item.DynamicScore
+			proj := item.ProjectedPriority
+			delta := item.PriorityDelta
+			m.CurrentPriority = &cur
+			m.DynamicScore = &score
+			m.ProjectedPriority = &proj
+			m.PriorityDelta = &delta
+			m.LatencyMsLatest = copyInt64Ptr(item.LatencyMsLatest)
+			m.LatencyMsAgeSec = copyInt64Ptr(item.LatencyMsAgeSec)
+			m.LatencySource = item.LatencySource
+			m.ProbeRecommended = item.ProbeRecommended
+			m.ScoreBreakdown = item.ScoreBreakdown.ToLite()
+			if item.ScoreBreakdown.TPSEnabled {
+				m.TPSPenalty = item.ScoreBreakdown.TPSPenalty
+			}
+			if item.ScoreBreakdown.TTFTEnabled {
+				m.TTFTPenalty = item.ScoreBreakdown.TTFTPenalty
+			}
+		}
+		out[k] = m
+	}
+	return out
+}
+
+// GetOverview returns live pool dynamic scores, curve preview, hysteresis status, and summary KPIs.
+func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*ScoringOverviewResponse, error) {
+	var full *ScoringOverviewResponse
+
+	if !filter.Refresh {
+		if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok {
+			full = cached
+		}
+	}
+
+	if full == nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		sfKey := overviewCacheKeyFull
+		if filter.Refresh {
+			sfKey = fmt.Sprintf("refresh-%d", time.Now().UnixNano())
+		}
+		// Detach caller context inside singleflight so one cancelling HTTP client cannot poison
+		// coalesced peers, while still enforcing a bounded evaluation timeout and letting
+		// cancelling callers return promptly via select.
+		ch := s.sfGroup.DoChan(sfKey, func() (any, error) {
+			if !filter.Refresh {
+				if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok {
+					return cached, nil
+				}
+			}
+			workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), overviewSingleflightTimeout)
+			defer cancel()
+			now := s.nowFunc().UTC().Truncate(time.Second)
+			// Strictly read-only: UI refreshes and EnrichBatch must never mutate EMA or state.json.
+			evalRes, evalErr := s.evaluatePool(workCtx, now, false, false)
+			if evalErr != nil {
+				return nil, evalErr
+			}
+			resp := s.buildOverviewResponse(evalRes, now)
+			s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+			return resp, nil
+		})
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.Err != nil {
+				return nil, res.Err
+			}
+			full = res.Val.(*ScoringOverviewResponse)
+		}
+	}
+
+	return filterOverviewResponse(full, filter), nil
+}
+
+// PreviewCurve simulates candidate curve or Engine v2 discrete tier parameters
+// (and optional draft dimension/weight/v2 overrides) against current pool scores without mutating state.
+func (s *Service) PreviewCurve(ctx context.Context, req CurvePreviewRequest) (*CurvePreviewResponse, error) {
+	savedAqCfg := s.cfgStore.Get()
+	savedSc := savedAqCfg.EffectiveScoring()
+
+	algVer := strings.ToLower(strings.TrimSpace(req.AlgorithmVersion))
+	switch algVer {
+	case "":
+		if req.V2 != nil {
+			algVer = telemetry.AlgorithmVersionV2
+		} else {
+			algVer = savedSc.EffectiveAlgorithmVersion()
+		}
+	case telemetry.AlgorithmVersionV1, telemetry.AlgorithmVersionV2:
+	default:
+		return nil, fmt.Errorf("%w: algorithm_version must be v1 or v2 (got %q)", telemetry.ErrInvalidArgument, req.AlgorithmVersion)
+	}
+
+	if req.V2 != nil {
+		if err := telemetry.ValidateScoringV2Config(*req.V2); err != nil {
+			return nil, fmt.Errorf("%w: %v", telemetry.ErrInvalidArgument, err)
+		}
+	}
+
+	curveProvided := strings.TrimSpace(req.Curve.Type) != "" ||
+		req.Curve.PriorityMin != 0 ||
+		req.Curve.PriorityMax != 0 ||
+		req.Curve.HeadScoreThreshold != 0 ||
+		req.Curve.HeadPriorityCeil != 0
+	effectiveCurve := req.Curve
+	if algVer == telemetry.AlgorithmVersionV1 || curveProvided {
+		if err := telemetry.ValidatePriorityCurve(req.Curve); err != nil {
+			return nil, fmt.Errorf("%w: %v", telemetry.ErrInvalidArgument, err)
+		}
+	} else {
+		effectiveCurve = savedSc.Curve
+	}
+
+	step := req.Step
+	if step == 0 {
+		step = defaultCurveStep
+	}
+	if step < 1 || step > 10 {
+		return nil, fmt.Errorf("%w: step must be between 1 and 10 (got %d)", telemetry.ErrInvalidArgument, step)
+	}
+	includeAccounts := true
+	if req.IncludeAccounts != nil {
+		includeAccounts = *req.IncludeAccounts
+	}
+
+	missingPolicyOverride := strings.TrimSpace(req.MissingActiveDataPolicy)
+	hasDraftOverrides := req.Dimensions != nil ||
+		req.Weights != nil ||
+		req.CacheRate != nil ||
+		req.TPS != nil ||
+		req.TTFTPenalty != nil ||
+		req.AllowDurationFallback != nil ||
+		missingPolicyOverride != "" ||
+		req.V2 != nil ||
+		(strings.TrimSpace(req.AlgorithmVersion) != "" && algVer != savedSc.EffectiveAlgorithmVersion())
+
+	if hasDraftOverrides {
+		tempAqCfg := savedAqCfg
+		tempSc := tempAqCfg.EffectiveScoring()
+		tempSc.AlgorithmVersion = algVer
+		tempSc.Curve = effectiveCurve
+		if req.V2 != nil {
+			v2Copy := *req.V2
+			tempSc.V2 = &v2Copy
+		}
+		if req.Dimensions != nil {
+			effDims := tempSc.EffectiveDimensions()
+			merged := telemetry.ScoringDimensionsCfg{
+				Reliability: telemetry.BoolPtr(effDims.Reliability),
+				TTFT:        telemetry.BoolPtr(effDims.TTFT),
+				Latency:     telemetry.BoolPtr(effDims.Latency),
+				Stability:   telemetry.BoolPtr(effDims.Stability),
+				CacheRate:   telemetry.BoolPtr(effDims.CacheRate),
+			}
+			if req.Dimensions.Reliability != nil {
+				merged.Reliability = telemetry.BoolPtr(*req.Dimensions.Reliability)
+			}
+			if req.Dimensions.TTFT != nil {
+				merged.TTFT = telemetry.BoolPtr(*req.Dimensions.TTFT)
+			}
+			if req.Dimensions.Latency != nil {
+				merged.Latency = telemetry.BoolPtr(*req.Dimensions.Latency)
+			}
+			if req.Dimensions.Stability != nil {
+				merged.Stability = telemetry.BoolPtr(*req.Dimensions.Stability)
+			}
+			if req.Dimensions.CacheRate != nil {
+				merged.CacheRate = telemetry.BoolPtr(*req.Dimensions.CacheRate)
+			}
+			tempSc.Dimensions = &merged
+		}
+		if req.Weights != nil {
+			tempSc.Weights = *req.Weights
+		}
+		if req.CacheRate != nil {
+			tempSc.CacheRate = *req.CacheRate
+		}
+		if req.TPS != nil {
+			tempSc.TPS = *req.TPS
+			if req.TPS.Enabled != nil {
+				v := *req.TPS.Enabled
+				tempSc.TPS.Enabled = &v
+			}
+		}
+		if req.TTFTPenalty != nil {
+			tempSc.TTFTPenalty = *req.TTFTPenalty
+			if req.TTFTPenalty.Enabled != nil {
+				v := *req.TTFTPenalty.Enabled
+				tempSc.TTFTPenalty.Enabled = &v
+			}
+		}
+		if req.AllowDurationFallback != nil {
+			v := *req.AllowDurationFallback
+			tempSc.Latency.AllowDurationFallback = &v
+		}
+		if missingPolicyOverride != "" {
+			tempSc.Scheduling.MissingActiveDataPolicy = missingPolicyOverride
+		}
+		if err := telemetry.ValidateScoringConfig(tempSc); err != nil {
+			return nil, fmt.Errorf("%w: %v", telemetry.ErrInvalidArgument, err)
+		}
+		tempAqCfg.Scoring = &tempSc
+
+		now := s.nowFunc().UTC().Truncate(time.Second)
+		evalRes, err := s.evaluatePoolWithConfig(ctx, tempAqCfg, now, false, false)
+		if err != nil {
+			return nil, err
+		}
+		items := filterAccountsSlice(evalRes.items, OverviewFilter{IncludeDisabled: false})
+		pinnedSet := toPinnedSet(tempSc.Scheduling.PinnedAccountIDs)
+		missingPolicy := tempSc.EffectiveMissingActiveDataPolicy()
+		holdSet := make(map[int64]bool)
+		for _, item := range items {
+			b := item.ScoreBreakdown
+			if !b.HasActiveEvidence && b.HardCap == nil && b.RuntimePenalty == 0 && b.TPSPenalty == 0 && b.TTFTPenalty == 0 && missingPolicy == telemetry.MissingPolicyHoldPriority {
+				holdSet[item.AccountID] = true
+			}
+		}
+		if algVer == telemetry.AlgorithmVersionV2 {
+			resp := SimulateV2TierImpact(items, tempSc, effectiveCurve, pinnedSet, holdSet, step, includeAccounts)
+			return &resp, nil
+		}
+		resp := SimulateCurveImpactWithHold(items, effectiveCurve, pinnedSet, holdSet, step, includeAccounts)
+		resp.AlgorithmVersion = telemetry.AlgorithmVersionV1
+		return &resp, nil
+	}
+
+	// Read-only fast path: reuse cached overview if warm, otherwise evaluate without mutating state.json.
+	var items []AccountScoringOverviewItem
+	if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok {
+		items = filterAccountsSlice(cached.Accounts, OverviewFilter{IncludeDisabled: false})
+	} else {
+		now := s.nowFunc().UTC().Truncate(time.Second)
+		evalRes, err := s.evaluatePool(ctx, now, false, false)
+		if err != nil {
+			return nil, err
+		}
+		items = filterAccountsSlice(evalRes.items, OverviewFilter{IncludeDisabled: false})
+	}
+
+	pinnedSet := toPinnedSet(savedSc.Scheduling.PinnedAccountIDs)
+	holdSet := make(map[int64]bool)
+	for _, item := range items {
+		if item.HysteresisStatus == HysteresisInsufficientData {
+			holdSet[item.AccountID] = true
+		}
+	}
+	if algVer == telemetry.AlgorithmVersionV2 {
+		resp := SimulateV2TierImpact(items, savedSc, effectiveCurve, pinnedSet, holdSet, step, includeAccounts)
+		return &resp, nil
+	}
+	resp := SimulateCurveImpactWithHold(items, effectiveCurve, pinnedSet, holdSet, step, includeAccounts)
+	resp.AlgorithmVersion = telemetry.AlgorithmVersionV1
+	return &resp, nil
+}
+
+// ApplyScheduling runs dry-run or live priority projection sync via Sub2API Admin API.
+// Defaults dry_run=true when req.DryRun is nil.
+func (s *Service) ApplyScheduling(
+	ctx context.Context,
+	req PriorityApplyRequest,
+	auth ForwardedAuth,
+	trigger string,
+) (*PriorityAuditRecord, error) {
+	dryRun := true
+	if req.DryRun != nil {
+		dryRun = *req.DryRun
+	}
+	if trigger == "" {
+		trigger = "manual"
+	}
+
+	targetFilter, err := normalizeApplyAccountIDs(req.AccountIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	if !dryRun {
+		if auth.BearerToken == "" && auth.APIKey == "" && (s.syncClient == nil || !s.syncClient.HasDefaultAPIKey()) {
+			return nil, ErrAdminCredentialRequired
+		}
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	forceIgnoreCooldown := req.ForceIgnoreCooldown && trigger == "manual"
+	bypassDwell := trigger == "manual"
+	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, bypassDwell, false)
+	if err != nil {
+		return nil, err
+	}
+
+	plans := buildPriorityPlans(evalRes.items, evalRes.scCfg, targetFilter)
+
+	var changes []PriorityApplyChange
+	var execErr error
+	if s.syncClient != nil {
+		changes, execErr = s.syncClient.ExecutePriorityPlan(ctx, plans, auth, dryRun)
+	} else {
+		changes = buildDryRunChangesFallback(plans, dryRun)
+		if !dryRun {
+			execErr = ErrAdminCredentialRequired
+		}
+	}
+	if changes == nil {
+		changes = []PriorityApplyChange{}
+	}
+
+	summary := summarizeApplyChanges(plans, changes)
+
+	// Persist updated state.json ONLY on live apply runs (never mutate EMA/state during dry-run preview).
+	// Commit hysteresis anchors & timestamps ONLY for accounts whose priority actually applied.
+	if !dryRun {
+		for _, ch := range changes {
+			if ch.Status != "applied" {
+				continue
+			}
+			key := strconv.FormatInt(ch.AccountID, 10)
+			st := evalRes.stateFile.Accounts[key]
+			if appliedHyst, ok := evalRes.hystStates[ch.AccountID]; ok {
+				st = appliedHyst
+			}
+			st.AccountID = ch.AccountID
+			newPrio := ch.NewPriority
+			appliedScore := ch.DynamicScore
+			appliedAt := now
+			st.LastAppliedPriority = &newPrio
+			st.LastAppliedScore = &appliedScore
+			st.LastAppliedAt = &appliedAt
+			st.LastPriorityChangeAt = &appliedAt
+			st.LastProjectedPriority = newPrio
+			if evalRes.scCfg.EffectiveAlgorithmVersion() != telemetry.AlgorithmVersionV2 {
+				st.LastHeadTierIndex = headTierIndex(newPrio, evalRes.scCfg.Curve)
+			}
+			evalRes.stateFile.Accounts[key] = st
+		}
+		evalRes.stateFile.UpdatedAt = now
+		if s.store != nil {
+			if saveErr := s.store.SaveState(evalRes.stateFile); saveErr != nil {
+				s.logger.Warn("failed to persist scoring state after apply", "error", saveErr)
+			}
+		}
+	}
+
+	actorType := auth.AuthType
+	if actorType == "" {
+		if trigger == "auto" {
+			actorType = "scheduler"
+		} else {
+			actorType = "unknown"
+		}
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		if dryRun {
+			reason = "dry-run priority projection"
+		} else {
+			reason = "priority sync apply"
+		}
+	}
+
+	rec := PriorityAuditRecord{
+		RunID:              generateRunID(now),
+		ExecutedAt:         now.Format(time.RFC3339),
+		Trigger:            trigger,
+		DryRun:             dryRun,
+		ActorAuthType:      actorType,
+		Reason:             reason,
+		ActiveDimensions:   evalRes.scCfg.ActiveDimensionIDs(),
+		DimensionProfile:   evalRes.scCfg.DimensionProfile(),
+		EffectiveWeights:   evalRes.scCfg.EffectiveWeightsMap(),
+		ScoringProfileHash: evalRes.scCfg.ScoringProfileHash(),
+		Summary:            summary,
+		Changes:            changes,
+	}
+
+	if s.store != nil {
+		if auditErr := s.store.AppendAudit(rec); auditErr != nil {
+			s.logger.Warn("failed to append priority audit record", "error", auditErr)
+		}
+	}
+
+	if !dryRun && summary.Applied > 0 {
+		s.InvalidateCache()
+		s.notifyPriorityApplied()
+	}
+
+	if execErr != nil {
+		return &rec, execErr
+	}
+	return &rec, nil
+}
+
+type sharedDailyContext struct {
+	accounts      []telemetry.AccountRuntimeRow
+	accountIDs    []int64
+	opsEnabled    bool
+	hasOpsEnabled bool
+	manualFile    LatencySamplesFile
+	hasManualFile bool
+}
+
+// GetDailyReport computes or serves a cached daily evaluation report for a given calendar date & timezone.
+func (s *Service) GetDailyReport(ctx context.Context, dateStr, tzStr string, refresh bool) (*DailyReport, error) {
+	aqCfg := s.cfgStore.Get()
+	scCfg := aqCfg.EffectiveScoring()
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	return s.getDailyReport(ctx, aqCfg, scCfg, dateStr, tzStr, refresh, now, nil)
+}
+
+func (s *Service) getDailyReport(
+	ctx context.Context,
+	aqCfg telemetry.AccountQualityConfig,
+	scCfg telemetry.ScoringConfig,
+	dateStr, tzStr string,
+	refresh bool,
+	now time.Time,
+	shared *sharedDailyContext,
+) (*DailyReport, error) {
+	tz := strings.TrimSpace(tzStr)
+	if tz == "" {
+		tz = scCfg.Daily.DefaultTimezone
+	}
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid timezone %q: %v", telemetry.ErrInvalidArgument, tz, err)
+	}
+
+	nowLocal := now.In(loc)
+
+	dateStr = strings.TrimSpace(dateStr)
+	if dateStr == "" {
+		dateStr = nowLocal.Format("2006-01-02")
+	}
+	if err := ValidateDateKey(dateStr); err != nil {
+		return nil, fmt.Errorf("%w: %v", telemetry.ErrInvalidArgument, err)
+	}
+
+	parsedDate, _ := time.Parse("2006-01-02", dateStr)
+	dayStartLocal := time.Date(parsedDate.Year(), parsedDate.Month(), parsedDate.Day(), 0, 0, 0, 0, loc)
+	dayEndLocal := dayStartLocal.AddDate(0, 0, 1)
+
+	todayStartLocal := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	maxAllowedDay := todayStartLocal.AddDate(0, 0, 1)
+	if dayStartLocal.After(maxAllowedDay) {
+		return nil, fmt.Errorf("%w: date %q cannot be more than 1 day in the future", telemetry.ErrInvalidArgument, dateStr)
+	}
+
+	curPolicyHash := ComputeDailyPolicyHash(aqCfg)
+
+	// Check local snapshot cache unless refresh=true
+	if !refresh {
+		if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
+			return cached, nil
+		}
+	}
+
+	sfKey := fmt.Sprintf("daily:%s:%s:%s:%t", dateStr, tz, curPolicyHash, refresh)
+	val, sfErr, _ := s.dailySFGroup.Do(sfKey, func() (any, error) {
+		if !refresh {
+			if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
+				return cached, nil
+			}
+		}
+
+		dayStartUTC := dayStartLocal.UTC()
+		dayEndUTC := dayEndLocal.UTC()
+
+		var accounts []telemetry.AccountRuntimeRow
+		var accountIDs []int64
+		if shared != nil {
+			accounts = shared.accounts
+			accountIDs = shared.accountIDs
+		} else {
+			var err error
+			accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			accountIDs = make([]int64, 0, len(accounts))
+			for _, a := range accounts {
+				accountIDs = append(accountIDs, a.ID)
+			}
+		}
+
+		exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
+
+		var (
+			opsEnabled   bool
+			hourlyUsage  map[int64][]HourlyUsageRow
+			hourlyErrors map[int64][]HourlyErrorRow
+			schedTests   map[int64]ScheduledTestAggRow
+			modelStats   []AccountModelStatsRow
+			manualFile   LatencySamplesFile
+		)
+
+		type dailyModelStatsProvider interface {
+			QueryAccountModelStatsBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]AccountModelStatsRow, error)
+		}
+
+		g, gctx := errgroup.WithContext(ctx)
+		if shared != nil && shared.hasOpsEnabled {
+			opsEnabled = shared.opsEnabled
+		} else {
+			g.Go(func() error {
+				v, err := s.repo.IsOpsMonitoringEnabled(gctx)
+				if err != nil {
+					return err
+				}
+				opsEnabled = v
+				return nil
+			})
+		}
+		g.Go(func() error {
+			v, err := s.repo.QueryHourlyUsageBatch(gctx, accountIDs, dayStartUTC, dayEndUTC)
+			if err != nil {
+				return err
+			}
+			hourlyUsage = v
+			return nil
+		})
+		g.Go(func() error {
+			v, err := s.repo.QueryHourlyErrorsBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
+			if err != nil {
+				return err
+			}
+			hourlyErrors = v
+			return nil
+		})
+		g.Go(func() error {
+			v, err := s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, dayStartUTC)
+			if err != nil {
+				return err
+			}
+			schedTests = v
+			return nil
+		})
+		g.Go(func() error {
+			mp, ok := s.repo.(dailyModelStatsProvider)
+			if !ok {
+				return nil
+			}
+			v, mErr := mp.QueryAccountModelStatsBatch(gctx, accountIDs, dayStartUTC, dayEndUTC)
+			if mErr != nil {
+				// Fail-open: fall back to absolute daily TTFT/cache bounds if model baseline query fails.
+				s.logger.Warn("failed to load daily per-model stats", "date", dateStr, "error", mErr)
+				return nil
+			}
+			modelStats = v
+			return nil
+		})
+		if shared != nil && shared.hasManualFile {
+			manualFile = shared.manualFile
+		} else {
+			g.Go(func() error {
+				if s.store == nil {
+					return nil
+				}
+				v, loadErr := s.store.LoadLatencySamples()
+				if loadErr != nil {
+					s.logger.Warn("failed to load manual latency samples for daily report", "error", loadErr)
+					return nil
+				}
+				manualFile = v
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+
+		if !exemptEnabled && len(hourlyErrors) > 0 {
+			hourlyErrors = foldHourlyExemptErrors(hourlyErrors)
+		}
+
+		manualByID := filterManualSamplesByWindow(manualFile, dayStartUTC, dayEndUTC)
+		report := BuildDailyReport(DailyBuildInput{
+			Date:                 dateStr,
+			Timezone:             tz,
+			DayStart:             dayStartUTC,
+			DayEnd:               dayEndUTC,
+			Now:                  now,
+			OpsMonitoringEnabled: opsEnabled,
+			Config:               aqCfg,
+			Accounts:             accounts,
+			HourlyUsage:          hourlyUsage,
+			HourlyErrors:         hourlyErrors,
+			ScheduledTests:       schedTests,
+			ManualSamples:        manualByID,
+			ModelStats:           modelStats,
+		})
+		if report != nil {
+			report.CacheHit = false
+			// Persist snapshot when using default timezone so non-default queries never overwrite default snapshot.
+			if s.store != nil && tz == scCfg.Daily.DefaultTimezone {
+				if saveErr := s.store.SaveDailyReport(report, scCfg.Daily.RetentionDays); saveErr != nil {
+					s.logger.Warn("failed to persist daily report snapshot", "date", dateStr, "error", saveErr)
+				}
+			}
+		}
+		return report, nil
+	})
+	if sfErr != nil {
+		return nil, sfErr
+	}
+	rep := val.(*DailyReport)
+	if rep == nil {
+		return nil, nil
+	}
+	cp := *rep
+	return &cp, nil
+}
+
+func (s *Service) loadMatchingDailyCache(
+	dateStr, tz, curPolicyHash string,
+	todayTTLSec int,
+	now time.Time,
+) (*DailyReport, bool) {
+	if s.store == nil {
+		return nil, false
+	}
+	cached, found, loadErr := s.store.LoadDailyReport(dateStr, tz)
+	if loadErr != nil {
+		s.logger.Warn("failed to read cached daily report; recomputing", "date", dateStr, "error", loadErr)
+		return nil, false
+	}
+	if !found || cached == nil {
+		return nil, false
+	}
+	if cached.DailyPolicyHash != curPolicyHash {
+		return nil, false
+	}
+	if cached.IsFinalized {
+		cp := *cached
+		cp.CacheHit = true
+		return &cp, true
+	}
+	if genAt, parseErr := time.Parse(time.RFC3339, cached.GeneratedAt); parseErr == nil {
+		ttl := time.Duration(todayTTLSec) * time.Second
+		if ttl > 0 && now.Sub(genAt) < ttl {
+			cp := *cached
+			cp.CacheHit = true
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+// GetPeriodReport loads/computes per-day reports across the resolved period range using bounded
+// concurrency (4 workers, sharing pre-fetched accounts/ops/manual-samples across missing days and
+// reusing finalized matching-policy v2 daily snapshots on disk with zero DB hits)
+// and returns a unified multi-day period evaluation report.
+func (s *Service) GetPeriodReport(
+	ctx context.Context,
+	preset, startDateStr, endDateStr, tzStr string,
+	refresh bool,
+) (*PeriodReport, error) {
+	aqCfg := s.cfgStore.Get()
+	scCfg := aqCfg.EffectiveScoring()
+	now := s.nowFunc().UTC().Truncate(time.Second)
+
+	rng, err := ResolvePeriodRange(preset, startDateStr, endDateStr, tzStr, scCfg.Daily.DefaultTimezone, now)
+	if err != nil {
+		return nil, err
+	}
+
+	accounts, err := s.repo.QueryAllActiveAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	curPolicyHash := ComputeDailyPolicyHash(aqCfg)
+	dailyReports := make([]*DailyReport, len(rng.Dates))
+	isMultiDay := len(rng.Dates) > 1
+
+	// Fast pass: serve finalized matching-policy snapshots (and valid TTL snapshots when !refresh)
+	// directly from disk before touching any shared DB queries.
+	// On multi-day ranges with refresh=true, immutable finalized snapshots with matching policy
+	// are still reused so clicking refresh on 30d/62d only recomputes today / non-finalized / missing days.
+	pendingIdx := make([]int, 0, len(rng.Dates))
+	for i, dateStr := range rng.Dates {
+		if !refresh {
+			if cached, ok := s.loadMatchingDailyCache(dateStr, rng.Timezone, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
+				dailyReports[i] = cached
+				continue
+			}
+		} else if isMultiDay && s.store != nil {
+			if cached, found, loadErr := s.store.LoadDailyReport(dateStr, rng.Timezone); loadErr == nil && found && cached != nil && cached.IsFinalized && cached.DailyPolicyHash == curPolicyHash {
+				cp := *cached
+				cp.CacheHit = true
+				dailyReports[i] = &cp
+				continue
+			}
+		}
+		pendingIdx = append(pendingIdx, i)
+	}
+
+	if len(pendingIdx) > 0 {
+		accountIDs := make([]int64, 0, len(accounts))
+		for _, a := range accounts {
+			accountIDs = append(accountIDs, a.ID)
+		}
+		shared := &sharedDailyContext{
+			accounts:   accounts,
+			accountIDs: accountIDs,
+		}
+		// Pre-fetch opsEnabled and manual latency samples ONCE for all pending days.
+		preG, preCtx := errgroup.WithContext(ctx)
+		preG.Go(func() error {
+			v, err := s.repo.IsOpsMonitoringEnabled(preCtx)
+			if err != nil {
+				return err
+			}
+			shared.opsEnabled = v
+			shared.hasOpsEnabled = true
+			return nil
+		})
+		preG.Go(func() error {
+			if s.store == nil {
+				shared.hasManualFile = true
+				return nil
+			}
+			v, loadErr := s.store.LoadLatencySamples()
+			if loadErr != nil {
+				s.logger.Warn("failed to load manual latency samples for period report", "error", loadErr)
+				shared.hasManualFile = true
+				return nil
+			}
+			shared.manualFile = v
+			shared.hasManualFile = true
+			return nil
+		})
+		if err := preG.Wait(); err != nil {
+			return nil, err
+		}
+
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(4)
+		for _, idx := range pendingIdx {
+			slot := idx
+			d := rng.Dates[slot]
+			g.Go(func() error {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				rep, err := s.getDailyReport(gctx, aqCfg, scCfg, d, rng.Timezone, refresh, now, shared)
+				if err != nil {
+					return err
+				}
+				dailyReports[slot] = rep
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+	}
+
+	return BuildPeriodReport(PeriodBuildInput{
+		Preset:       rng.Preset,
+		StartDate:    rng.StartDate,
+		EndDate:      rng.EndDate,
+		Dates:        rng.Dates,
+		Timezone:     rng.Timezone,
+		Now:          now,
+		Config:       aqCfg,
+		Accounts:     accounts,
+		DailyReports: dailyReports,
+	}), nil
+}
+
+// ListDailyDates lists all locally persisted daily snapshots in reverse chronological order.
+func (s *Service) ListDailyDates() ([]DailyDateIndexItem, error) {
+	if s.store == nil {
+		return []DailyDateIndexItem{}, nil
+	}
+	return s.store.ListDailyDates()
+}
+
+// ListAudit returns up to limit recent priority sync / dry-run audit records.
+func (s *Service) ListAudit(limit int) ([]PriorityAuditRecord, error) {
+	if s.store == nil {
+		return []PriorityAuditRecord{}, nil
+	}
+	return s.store.ListAudit(limit)
+}
+
+// AddLatencySamples validates and persists operator/probe latency samples locally, then invalidates cache.
+func (s *Service) AddLatencySamples(samples []ManualLatencySample) (int, error) {
+	if len(samples) == 0 {
+		return 0, fmt.Errorf("%w: samples must not be empty", telemetry.ErrInvalidArgument)
+	}
+	if len(samples) > maxManualSampleBatch {
+		return 0, fmt.Errorf("%w: samples exceeds maximum batch size of %d", telemetry.ErrInvalidArgument, maxManualSampleBatch)
+	}
+	for i, sample := range samples {
+		if sample.AccountID <= 0 {
+			return 0, fmt.Errorf("%w: samples[%d].account_id must be positive", telemetry.ErrInvalidArgument, i)
+		}
+		if sample.LatencyMs < 0 || sample.LatencyMs > maxManualLatencyMs {
+			return 0, fmt.Errorf("%w: samples[%d].latency_ms must be between 0 and %d", telemetry.ErrInvalidArgument, i, maxManualLatencyMs)
+		}
+		if err := validateManualSampleStatus(sample.Status); err != nil {
+			return 0, fmt.Errorf("%w: samples[%d].status: %v", telemetry.ErrInvalidArgument, i, err)
+		}
+	}
+	if s.store == nil {
+		return 0, fmt.Errorf("scoring store not initialized")
+	}
+	accepted, err := s.store.AddLatencySamples(samples, s.nowFunc().UTC())
+	if err != nil {
+		return 0, err
+	}
+	s.InvalidateCache()
+	return accepted, nil
+}
+
+// GetLatencySamples returns stored manual latency samples (optionally filtered to one account).
+func (s *Service) GetLatencySamples(accountID int64) (*LatencySamplesSummary, error) {
+	if accountID < 0 {
+		return nil, fmt.Errorf("%w: account_id must be positive", telemetry.ErrInvalidArgument)
+	}
+	if s.store == nil {
+		return &LatencySamplesSummary{
+			SamplesByAccount: map[string][]ManualLatencySample{},
+		}, nil
+	}
+	file, err := s.store.LoadLatencySamples()
+	if err != nil {
+		return nil, err
+	}
+	filtered := make(map[string][]ManualLatencySample)
+	total := 0
+	if accountID > 0 {
+		key := strconv.FormatInt(accountID, 10)
+		if list, ok := file.SamplesByAccount[key]; ok && len(list) > 0 {
+			cp := append([]ManualLatencySample(nil), list...)
+			filtered[key] = cp
+			total = len(cp)
+		}
+	} else {
+		for k, list := range file.SamplesByAccount {
+			cp := append([]ManualLatencySample(nil), list...)
+			filtered[k] = cp
+			total += len(cp)
+		}
+	}
+	updatedAt := ""
+	if !file.UpdatedAt.IsZero() {
+		updatedAt = file.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return &LatencySamplesSummary{
+		UpdatedAt:        updatedAt,
+		AccountCount:     len(filtered),
+		TotalSamples:     total,
+		SamplesByAccount: filtered,
+	}, nil
+}
+
+// RunScheduledTick executes one background scoring cycle for SchedulerRunner.
+// In auto mode with SUB2API_ADMIN_API_KEY configured, runs live ApplyScheduling("auto").
+// Otherwise refreshes EMA state in dry-run mode with zero writes to Sub2API.
+func (s *Service) RunScheduledTick(ctx context.Context) error {
+	sc := s.cfgStore.Get().EffectiveScoring()
+	if !sc.Enabled {
+		return nil
+	}
+	if s.AutoApplyReady() {
+		dryRun := false
+		_, err := s.ApplyScheduling(
+			ctx,
+			PriorityApplyRequest{
+				DryRun: &dryRun,
+				Reason: "scheduled auto-apply",
+			},
+			ForwardedAuth{AuthType: "scheduler"},
+			"auto",
+		)
+		return err
+	}
+	// In dry-run mode, advance EMA & persist ScoringProfileHash cleanly on the fixed scheduler cadence.
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	evalRes, err := s.evaluatePool(ctx, now, false, true)
+	if err != nil {
+		return err
+	}
+	resp := s.buildOverviewResponse(evalRes, now)
+	s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+// Internal Pool Evaluation & Helper Functions
+// -----------------------------------------------------------------------------
+
+type poolEvalResult struct {
+	items      []AccountScoringOverviewItem
+	stateFile  ScoringStateFile
+	hystStates map[int64]AccountScoringState
+	opsEnabled bool
+	aqCfg      telemetry.AccountQualityConfig
+	scCfg      telemetry.ScoringConfig
+}
+
+func (s *Service) evaluatePool(
+	ctx context.Context,
+	now time.Time,
+	forceIgnoreCooldown bool,
+	persistState bool,
+) (*poolEvalResult, error) {
+	return s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, false, persistState)
+}
+
+func (s *Service) evaluatePoolWithConfig(
+	ctx context.Context,
+	aqCfg telemetry.AccountQualityConfig,
+	now time.Time,
+	forceIgnoreCooldown bool,
+	persistState bool,
+) (*poolEvalResult, error) {
+	return s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, false, persistState)
+}
+
+func (s *Service) evaluatePoolWithConfigOpts(
+	ctx context.Context,
+	aqCfg telemetry.AccountQualityConfig,
+	now time.Time,
+	forceIgnoreCooldown bool,
+	bypassDwell bool,
+	persistState bool,
+) (*poolEvalResult, error) {
+	scCfg := aqCfg.EffectiveScoring()
+	curProfileHash := scCfg.ScoringProfileHash()
+	isV2 := scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2
+
+	accounts, err := s.repo.QueryAllActiveAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accountIDs := make([]int64, 0, len(accounts))
+	for _, a := range accounts {
+		accountIDs = append(accountIDs, a.ID)
+	}
+
+	shortStart := now.Add(-time.Duration(scCfg.Windows.ShortMinutes) * time.Minute)
+	medStart := now.Add(-time.Duration(scCfg.Windows.MediumMinutes) * time.Minute)
+	longStart := now.Add(-time.Duration(scCfg.Windows.LongMinutes) * time.Minute)
+
+	testWindowStart := now.Add(-minTestWindowHours * time.Hour)
+	if longStart.Before(testWindowStart) {
+		testWindowStart = longStart
+	}
+	testLookback := now.Add(-testLookbackDays * 24 * time.Hour)
+
+	var (
+		opsEnabled     bool
+		usageMap       map[int64]MultiWindowUsageRow
+		errorMap       map[int64]MultiWindowErrorRow
+		schedTestMap   map[int64]ScheduledTestAggRow
+		groupMap       map[int64][]int64
+		modelStatsRows []AccountModelStatsRow
+		manualFile     LatencySamplesFile
+		stateFile      ScoringStateFile
+	)
+
+	type accountGroupsProvider interface {
+		QueryAccountGroupsMap(ctx context.Context, accountIDs []int64) (map[int64][]int64, error)
+	}
+	type modelStatsProvider interface {
+		QueryAccountModelStatsBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]AccountModelStatsRow, error)
+	}
+
+	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		v, err := s.repo.IsOpsMonitoringEnabled(gctx)
+		if err != nil {
+			return err
+		}
+		opsEnabled = v
+		return nil
+	})
+	g.Go(func() error {
+		v, err := s.repo.QueryUsageMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs)
+		if err != nil {
+			return err
+		}
+		usageMap = v
+		return nil
+	})
+	g.Go(func() error {
+		v, err := s.repo.QueryErrorsMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
+		if err != nil {
+			return err
+		}
+		errorMap = v
+		return nil
+	})
+	g.Go(func() error {
+		v, err := s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, testWindowStart, now, testLookback)
+		if err != nil {
+			return err
+		}
+		schedTestMap = v
+		return nil
+	})
+	g.Go(func() error {
+		gp, ok := s.repo.(accountGroupsProvider)
+		if !ok {
+			return nil
+		}
+		v, grpErr := gp.QueryAccountGroupsMap(gctx, accountIDs)
+		if grpErr != nil {
+			// Fail-open: fall back to platform-level peer priority detection if account_groups query fails.
+			s.logger.Warn("failed to load account groups map for peer priority check", "error", grpErr)
+			return nil
+		}
+		groupMap = v
+		return nil
+	})
+	if isV2 {
+		g.Go(func() error {
+			mp, ok := s.repo.(modelStatsProvider)
+			if !ok {
+				return nil
+			}
+			v, mErr := mp.QueryAccountModelStatsBatch(gctx, accountIDs, longStart, now)
+			if mErr != nil {
+				// Fail-open: fall back to absolute TTFT/cache thresholds if model stats query fails.
+				s.logger.Warn("failed to load per-model stats for v2 peer baselines", "error", mErr)
+				return nil
+			}
+			modelStatsRows = v
+			return nil
+		})
+	}
+	g.Go(func() error {
+		if s.store == nil {
+			return nil
+		}
+		v, loadErr := s.store.LoadLatencySamples()
+		if loadErr != nil {
+			s.logger.Warn("failed to load manual latency samples", "error", loadErr)
+			return nil
+		}
+		manualFile = v
+		return nil
+	})
+	g.Go(func() error {
+		if s.store == nil {
+			stateFile = ScoringStateFile{SchemaVersion: 1, Accounts: make(map[string]AccountScoringState)}
+			return nil
+		}
+		v, recovered, primaryErr, loadErr := s.store.loadStateDetailed()
+		if loadErr != nil {
+			s.logger.Warn("failed to load scoring state; starting fresh", "error", loadErr)
+			stateFile = ScoringStateFile{SchemaVersion: 1, Accounts: make(map[string]AccountScoringState)}
+			return nil
+		}
+		if recovered {
+			s.logger.Warn("corrupt or missing scoring state.json; recovered from state.json.bak",
+				"state_path", s.store.StatePath(),
+				"backup_path", s.store.StateBackupPath(),
+				"primary_error", primaryErr,
+			)
+		}
+		stateFile = v
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	if stateFile.Accounts == nil {
+		stateFile.Accounts = make(map[string]AccountScoringState)
+	}
+	profileChanged := stateFile.ScoringProfileHash != "" && stateFile.ScoringProfileHash != curProfileHash
+
+	if isV2 {
+		return s.finalizeEvaluatePoolV2(
+			accounts, usageMap, errorMap, schedTestMap, groupMap, modelStatsRows,
+			manualFile, stateFile, opsEnabled, aqCfg, scCfg, curProfileHash,
+			profileChanged, testWindowStart, testLookback, now,
+			forceIgnoreCooldown, bypassDwell, persistState,
+		)
+	}
+
+	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
+	probeBudgetRemaining := computeRemainingProbeBudget(stateFile, scCfg.AntiStarvation.ProbeBudgetPerHour, now)
+	probeP := scCfg.AntiStarvation.ProbePriority
+	if probeP <= 0 {
+		probeP = 180
+	}
+	peerMinPrioByGroup, peerMinPrioByPlatform := computePeerMinPriorities(accounts, groupMap)
+
+	items := make([]AccountScoringOverviewItem, 0, len(accounts))
+	hystStates := make(map[int64]AccountScoringState, len(accounts))
+	for _, acc := range accounts {
+		idStr := strconv.FormatInt(acc.ID, 10)
+		uRow := usageMap[acc.ID]
+		eRow := errorMap[acc.ID]
+		shortWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Short, eRow.Short), exemptEnabled)
+		medWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Medium, eRow.Medium), exemptEnabled)
+		longWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Long, eRow.Long), exemptEnabled)
+
+		manualSamples := manualFile.SamplesByAccount[idStr]
+		latSig := mergeLatencySignal(
+			schedTestMap[acc.ID],
+			manualSamples,
+			shortWin,
+			testWindowStart,
+			testLookback,
+			now,
+		)
+
+		prevState := stateFile.Accounts[idStr]
+		prevState.AccountID = acc.ID
+		if profileChanged {
+			// Reset EMA, head-tier baseline, and score anchor when scoring dimension/weight profile changes,
+			// while preserving priority application & anti-starvation cooldown timestamps.
+			prevState.HasEMA = false
+			prevState.EMAScore = 0
+			prevState.LastRawScore = 0
+			prevState.LastAppliedScore = nil
+			prevState.LastHeadTierIndex = -1
+		}
+
+		evalOut, afterEvalState := EvaluateAccount(AccountEvalInput{
+			Account:                  acc,
+			OpsMonitoringEnabled:     opsEnabled,
+			IncludeRecoveredFailover: aqCfg.IncludeRecoveredFailovers,
+			AuthImmediateUnhealthy:   aqCfg.AuthErrorImmediateUnhealthy,
+			Thresholds:               aqCfg.Thresholds,
+			Short:                    shortWin,
+			Medium:                   medWin,
+			Long:                     longWin,
+			Latency:                  latSig,
+		}, prevState, scCfg, now)
+
+		var targetRaw int
+		if !profileChanged && acc.Priority > 0 {
+			targetRaw = MapScoreToPriorityWithState(evalOut.DynamicScore, acc.Priority, scCfg.Curve)
+		} else {
+			targetRaw = MapScoreToPriority(evalOut.DynamicScore, scCfg.Curve)
+		}
+
+		isRateLimited := acc.RateLimitResetAt != nil && acc.RateLimitResetAt.After(now)
+		isOverloaded := acc.OverloadUntil != nil && acc.OverloadUntil.After(now)
+		isTempUnsched := acc.TempUnschedulableUntil != nil && acc.TempUnschedulableUntil.After(now)
+		longAllAuthFailed := longWin.ErrorAuthCount > 0 && longWin.SuccessCount == 0
+		recentAuthErr := aqCfg.AuthErrorImmediateUnhealthy && (shortWin.ErrorAuthCount > 0 || medWin.ErrorAuthCount > 0 || longAllAuthFailed)
+
+		// Track auth error lock timestamp so AuthLockMinutes protects against premature recovery of dead keys.
+		if recentAuthErr || sliceContainsString(evalOut.Reasons, "probe_auth_failed") {
+			t := now
+			afterEvalState.LastAuthErrorAt = &t
+		} else if shortWin.SuccessCount >= 2 && shortWin.ErrorAuthCount == 0 {
+			afterEvalState.LastAuthErrorAt = nil
+		}
+
+		peerMinPrio := resolvePeerMinPriority(acc, groupMap[acc.ID], peerMinPrioByGroup, peerMinPrioByPlatform)
+		peerHasHead := peerMinPrio > 0 && peerMinPrio < acc.Priority && peerMinPrio <= probeP
+
+		hystOut, finalState := ApplyHysteresis(HysteresisInput{
+			AccountID:            acc.ID,
+			CurrentPriority:      acc.Priority,
+			TargetPriorityRaw:    targetRaw,
+			DynamicScore:         evalOut.DynamicScore,
+			PrevEMAScore:         prevState.EMAScore,
+			HasPrevEMA:           prevState.HasEMA,
+			LastAppliedScore:     copyFloat64Ptr(prevState.LastAppliedScore),
+			IsFatal:              evalOut.IsFatal,
+			IsBalanceExhausted:   evalOut.IsBalanceExhausted,
+			ProbeAllFailed:       evalOut.ProbeAllFailed,
+			IsPinned:             pinnedSet[acc.ID],
+			SkipPriorityAdjust:   evalOut.SkipPriorityAdjust,
+			AccountRuntimeStatus: acc.Status,
+			Schedulable:          acc.Schedulable,
+			IsRateLimitedNow:     isRateLimited,
+			IsOverloadedNow:      isOverloaded,
+			IsTempUnschedNow:     isTempUnsched,
+			RecentAuthError:      recentAuthErr,
+			ShortWindowRequests:  shortWin.TotalRequests(),
+			MediumWindowRequests: medWin.TotalRequests(),
+			LongWindowRequests:   longWin.TotalRequests(),
+			PeerHasHeadTraffic:   peerHasHead,
+			ForceIgnoreCooldown:  forceIgnoreCooldown,
+			ProbeBudgetRemaining: probeBudgetRemaining,
+		}, afterEvalState, scCfg, now)
+
+		if hystOut.ConsumedProbeBudget && probeBudgetRemaining > 0 {
+			probeBudgetRemaining--
+		}
+
+		seenAt := now
+		finalState.AccountID = acc.ID
+		finalState.LastSeenActiveAt = &seenAt
+		finalState.LastHeadTierIndex = headTierIndex(hystOut.ProjectedPriority, scCfg.Curve)
+		hystStates[acc.ID] = finalState
+
+		// For accounts not applying a priority change in this tick, persist EMA & observed state
+		// WITHOUT committing simulated LastPriorityChangeAt / ProbeTriggeredAt / unapplied LastProjectedPriority.
+		obsState := afterEvalState
+		obsState.AccountID = acc.ID
+		if obsState.LastProjectedPriority <= 0 {
+			obsState.LastProjectedPriority = acc.Priority
+		}
+		obsState.LastHeadTierIndex = headTierIndex(acc.Priority, scCfg.Curve)
+		obsState.LastSeenActiveAt = &seenAt
+		tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
+		if tailThresh <= 0 {
+			tailThresh = 500
+		}
+		effectiveTailThresh := tailThresh
+		if peerHasHead && medWin.TotalRequests() == 0 && probeP+100 < effectiveTailThresh {
+			effectiveTailThresh = probeP + 100
+		}
+		hystUpdateDemotedTracking(&obsState, acc.Priority, effectiveTailThresh, now)
+		if obsState.DemotedSince != nil && prevState.DemotedSince == nil &&
+			prevState.LastAppliedPriority != nil && *prevState.LastAppliedPriority == acc.Priority {
+			if prevState.LastAppliedAt != nil && prevState.LastAppliedAt.Before(now) {
+				t := prevState.LastAppliedAt.UTC()
+				obsState.DemotedSince = &t
+			} else if prevState.LastPriorityChangeAt != nil && prevState.LastPriorityChangeAt.Before(now) {
+				t := prevState.LastPriorityChangeAt.UTC()
+				obsState.DemotedSince = &t
+			}
+		}
+		stateFile.Accounts[idStr] = obsState
+
+		passRatePct := computeTestPassRatePct(latSig)
+		probeRec := evalOut.ProbeRecommended || hystOut.ProbeRecommended
+		probeReason := evalOut.ProbeReason
+		if probeReason == "" {
+			probeReason = hystOut.ProbeReason
+		}
+
+		longU := uRow.Long
+		longTotalInput := telemetry.ComputeCacheTotalInputTokens(longU.InputTokens, longU.CacheCreationTokens, longU.CacheReadTokens)
+		cacheHitRatePct := copyFloat64Ptr(evalOut.Breakdown.CacheHitRatePct)
+		if cacheHitRatePct == nil {
+			cacheHitRatePct = telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
+		}
+		longTPSEff, longTPSAvg, longTPSP50, longTPSSamples, longTPSSrc := telemetry.ResolveEffectiveTPS(
+			longU.TPSSampleCount, longU.TPSOutputTokens, longU.TPSDecodeMs, longU.TPSP50,
+			longU.E2ETPSSampleCount, longU.E2ETPSOutputTokens, longU.E2ETPSDurationMs,
+		)
+		effTPS := copyFloat64Ptr(evalOut.Breakdown.TPSValue)
+		if effTPS == nil {
+			effTPS = longTPSEff
+		}
+		avgTPS := copyFloat64Ptr(evalOut.Breakdown.TPSAvg)
+		if avgTPS == nil {
+			avgTPS = longTPSAvg
+		}
+		p50TPS := copyFloat64Ptr(evalOut.Breakdown.TPSP50)
+		if p50TPS == nil {
+			p50TPS = longTPSP50
+		}
+		tpsSrc := evalOut.Breakdown.TPSSource
+		if tpsSrc == "" {
+			tpsSrc = longTPSSrc
+		}
+		tpsSamp := evalOut.Breakdown.TPSSampleCount
+		if tpsSamp == 0 {
+			tpsSamp = longTPSSamples
+		}
+
+		items = append(items, AccountScoringOverviewItem{
+			AccountID:                acc.ID,
+			Name:                     acc.Name,
+			Platform:                 acc.Platform,
+			Type:                     acc.Type,
+			Status:                   acc.Status,
+			Schedulable:              acc.Schedulable,
+			CurrentPriority:          acc.Priority,
+			DynamicScore:             evalOut.DynamicScore,
+			RawScore:                 evalOut.RawScore,
+			EMAScore:                 evalOut.EMAScore,
+			Confidence:               evalOut.ConfidenceLabel,
+			ScoreBreakdown:           evalOut.Breakdown,
+			WindowSamples: WindowSampleSummary{
+				ShortRequests:  shortWin.TotalRequests(),
+				MediumRequests: medWin.TotalRequests(),
+				LongRequests:   longWin.TotalRequests(),
+			},
+			LatencyMsLatest:          copyInt64Ptr(evalOut.LatencyMsLatest),
+			LatencyMsAvg:             copyInt64Ptr(latSig.AvgLatencyMs),
+			LatencyMsP50:             copyInt64Ptr(latSig.P50LatencyMs),
+			LatencyMsP95:             copyInt64Ptr(latSig.P95LatencyMs),
+			LatencyMsAgeSec:          copyInt64Ptr(evalOut.LatencyMsAgeSec),
+			LatencySource:            evalOut.LatencySource,
+			ScheduledTestPassRatePct: passRatePct,
+			CacheHitRatePct:          cacheHitRatePct,
+			InputTokens:              longU.InputTokens,
+			CacheReadTokens:          longU.CacheReadTokens,
+			CacheCreationTokens:      longU.CacheCreationTokens,
+			CacheTotalInputTokens:    longTotalInput,
+			OutputTokens:             longU.OutputTokens,
+			TPSSampleCount:           tpsSamp,
+			TPSAvg:                   avgTPS,
+			TPSP50:                   p50TPS,
+			TPSEffective:             effTPS,
+			TPSSource:                tpsSrc,
+			TPSPenalty:               evalOut.Breakdown.TPSPenalty,
+			TTFTPenalty:              evalOut.Breakdown.TTFTPenalty,
+			ProbeRecommended:         probeRec,
+			ProbeReason:              probeReason,
+			TargetPriorityRaw:        targetRaw,
+			ProjectedPriority:        hystOut.ProjectedPriority,
+			PriorityDelta:            hystOut.PriorityDelta,
+			PriorityDirection:        hystOut.PriorityDirection,
+			PriorityAction:           hystOut.PriorityAction,
+			HysteresisStatus:         hystOut.HysteresisStatus,
+			CooldownRemainingSec:     hystOut.CooldownRemainingSec,
+			Pinned:                   pinnedSet[acc.ID],
+			DemotedSince:             formatTimeOpt(finalState.DemotedSince),
+			LastAppliedAt:            formatTimeOpt(finalState.LastAppliedAt),
+			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
+			Reasons:                  mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
+		})
+	}
+
+	stateFile.UpdatedAt = now
+	stateFile.ScoringProfileHash = curProfileHash
+	if persistState && s.store != nil {
+		if saveErr := s.store.SaveState(stateFile); saveErr != nil {
+			s.logger.Warn("failed to persist scoring state", "error", saveErr)
+		}
+	}
+
+	return &poolEvalResult{
+		items:      items,
+		stateFile:  stateFile,
+		hystStates: hystStates,
+		opsEnabled: opsEnabled,
+		aqCfg:      aqCfg,
+		scCfg:      scCfg,
+	}, nil
+}
+
+func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *ScoringOverviewResponse {
+	completeness := telemetry.DataCompleteness{OpsMonitoringEnabled: true}
+	if !res.opsEnabled {
+		completeness = telemetry.DataCompleteness{
+			OpsMonitoringEnabled: false,
+			Warning:              telemetry.OpsDisabledWarning,
+		}
+	}
+	curvePts := GenerateCurvePoints(res.scCfg.Curve, overviewCurveStep)
+	if res.scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
+		curvePts = GenerateV2TierCurvePoints(res.scCfg, overviewCurveStep)
+	}
+	return &ScoringOverviewResponse{
+		GeneratedAt:              now.Format(time.RFC3339),
+		AlgorithmVersion:         res.scCfg.EffectiveAlgorithmVersion(),
+		Mode:                     res.scCfg.Scheduling.Mode,
+		AutoApplyReady:           s.AutoApplyReady(),
+		ActiveDimensions:         res.scCfg.ActiveDimensionIDs(),
+		DisabledDimensions:       res.scCfg.DisabledDimensionIDs(),
+		DimensionProfile:         res.scCfg.DimensionProfile(),
+		EffectiveWeights:         res.scCfg.EffectiveWeightsMap(),
+		ScoringProfileHash:       res.scCfg.ScoringProfileHash(),
+		MissingActiveSignalCount: countMissingActiveSignals(res.items),
+		DataCompleteness:         completeness,
+		Summary:                  computeOverviewSummary(res.items, res.scCfg),
+		CurvePreview:             curvePts,
+		ConfigSnapshot:           res.scCfg.Clone(),
+		Accounts:                 res.items,
+	}
+}
+
+func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter) *ScoringOverviewResponse {
+	filteredAccounts := filterAccountsSlice(full.Accounts, filter)
+	var activeDims, disabledDims []string
+	if len(full.ActiveDimensions) > 0 {
+		activeDims = append([]string(nil), full.ActiveDimensions...)
+	}
+	if len(full.DisabledDimensions) > 0 {
+		disabledDims = append([]string(nil), full.DisabledDimensions...)
+	}
+	return &ScoringOverviewResponse{
+		GeneratedAt:              full.GeneratedAt,
+		AlgorithmVersion:         full.AlgorithmVersion,
+		Mode:                     full.Mode,
+		AutoApplyReady:           full.AutoApplyReady,
+		ActiveDimensions:         activeDims,
+		DisabledDimensions:       disabledDims,
+		DimensionProfile:         full.DimensionProfile,
+		EffectiveWeights:         copyFloatMap(full.EffectiveWeights),
+		ScoringProfileHash:       full.ScoringProfileHash,
+		MissingActiveSignalCount: countMissingActiveSignals(filteredAccounts),
+		DataCompleteness:         full.DataCompleteness,
+		Summary:                  computeOverviewSummary(filteredAccounts, full.ConfigSnapshot),
+		CurvePreview:             full.CurvePreview,
+		ConfigSnapshot:           full.ConfigSnapshot.Clone(),
+		Accounts:                 filteredAccounts,
+	}
+}
+
+func countMissingActiveSignals(accounts []AccountScoringOverviewItem) int {
+	cnt := 0
+	for _, a := range accounts {
+		if !a.ScoreBreakdown.HasActiveEvidence {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func copyFloatMap(in map[string]float64) map[string]float64 {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]float64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func filterAccountsSlice(accounts []AccountScoringOverviewItem, filter OverviewFilter) []AccountScoringOverviewItem {
+	platform := strings.ToLower(strings.TrimSpace(filter.Platform))
+	status := strings.ToLower(strings.TrimSpace(filter.Status))
+
+	out := make([]AccountScoringOverviewItem, 0, len(accounts))
+	for _, a := range accounts {
+		if !filter.IncludeDisabled && status == "" && strings.EqualFold(a.Status, "disabled") {
+			continue
+		}
+		if platform != "" && !strings.EqualFold(a.Platform, platform) {
+			continue
+		}
+		if status != "" && !strings.EqualFold(a.Status, status) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func computeOverviewSummary(accounts []AccountScoringOverviewItem, scCfg telemetry.ScoringConfig) ScoringOverviewSummary {
+	sum := ScoringOverviewSummary{
+		TotalAccounts: len(accounts),
+	}
+	if len(accounts) == 0 {
+		return sum
+	}
+	latencyEnabled := scCfg.EffectiveDimensions().Latency
+	staleCutoffSec := int64(scCfg.Latency.HalfLifeHours * 3600)
+	var scoreSum float64
+	var totalCacheRead, totalCacheInput int64
+	var tpsWeightedSum float64
+	var tpsWeightTotal int64
+	tpsWarn := scCfg.TPS.WarnTPS
+	if tpsWarn <= 0 {
+		tpsWarn = 25.0
+	}
+	for _, a := range accounts {
+		sum.ScoredAccounts++
+		scoreSum += a.DynamicScore
+		totalCacheRead += a.CacheReadTokens
+		totalCacheInput += a.CacheTotalInputTokens
+		if a.TPSEffective != nil && a.TPSSampleCount > 0 {
+			tpsWeightedSum += (*a.TPSEffective) * float64(a.TPSSampleCount)
+			tpsWeightTotal += a.TPSSampleCount
+			if a.TPSPenalty > 0 || (a.TPSSampleCount >= int64(maxInt(scCfg.TPS.MinSamples, 1)) && *a.TPSEffective < tpsWarn) {
+				sum.LowTPSCount++
+			}
+		}
+		if a.Pinned {
+			sum.PinnedCount++
+		}
+		if a.ProbeRecommended {
+			sum.ProbeRecommendedCount++
+		}
+		if a.HysteresisStatus == HysteresisStarvationProbe || a.HysteresisStatus == HysteresisCanaryProbing {
+			sum.StarvationProbeCount++
+		}
+		if a.CircuitBrokenByPlugin || a.HysteresisStatus == HysteresisCircuitBroken {
+			sum.CircuitBrokenCount++
+		}
+		if a.TTFTPenalty > 0 || a.ScoreBreakdown.TTFTPenalty > 0 {
+			sum.HighTTFTCount++
+		}
+		if latencyEnabled && (a.LatencySource == LatencySourceNone || (a.LatencyMsAgeSec != nil && staleCutoffSec > 0 && *a.LatencyMsAgeSec > staleCutoffSec)) {
+			sum.StaleLatencyCount++
+		}
+		schedWouldChange := a.TargetSchedulable != nil && *a.TargetSchedulable != a.Schedulable
+		if !a.Pinned && (a.ProjectedPriority != a.CurrentPriority || schedWouldChange) {
+			sum.PendingChangesCount++
+			if a.PriorityDelta < 0 || (a.TargetSchedulable != nil && *a.TargetSchedulable) {
+				sum.PromoteCount++
+			} else if a.PriorityDelta > 0 || (a.TargetSchedulable != nil && !*a.TargetSchedulable) {
+				sum.DemoteCount++
+			}
+		}
+	}
+	if sum.ScoredAccounts > 0 {
+		sum.AvgDynamicScore = round2(scoreSum / float64(sum.ScoredAccounts))
+	}
+	sum.AvgCacheHitRatePct = telemetry.ComputeCacheHitRatePct(totalCacheRead, totalCacheInput)
+	if tpsWeightTotal > 0 {
+		v := round2(tpsWeightedSum / float64(tpsWeightTotal))
+		sum.AvgTPS = &v
+	}
+	return sum
+}
+
+func buildPriorityPlans(
+	items []AccountScoringOverviewItem,
+	scCfg telemetry.ScoringConfig,
+	targetFilter map[int64]bool,
+) []PriorityChangePlan {
+	plans := make([]PriorityChangePlan, 0, len(items))
+	eligibleIndices := make([]int, 0, len(items))
+
+	for _, item := range items {
+		if len(targetFilter) > 0 && !targetFilter[item.AccountID] {
+			continue
+		}
+		var targetSched *bool
+		if item.TargetSchedulable != nil && *item.TargetSchedulable != item.Schedulable {
+			targetSched = copyBoolPtr(item.TargetSchedulable)
+		}
+		schedChanged := targetSched != nil
+		isPluginCBManaged := item.CircuitBrokenByPlugin || (targetSched != nil && *targetSched)
+
+		plan := PriorityChangePlan{
+			AccountID:         item.AccountID,
+			AccountName:       item.Name,
+			OldPriority:       item.CurrentPriority,
+			NewPriority:       item.ProjectedPriority,
+			PriorityDelta:     item.PriorityDelta,
+			OldSchedulable:    item.Schedulable,
+			TargetSchedulable: targetSched,
+			DynamicScore:      item.DynamicScore,
+			Action:            item.PriorityAction,
+		}
+		switch {
+		case item.Pinned:
+			plan.NewPriority = item.CurrentPriority
+			plan.PriorityDelta = 0
+			plan.TargetSchedulable = nil
+			plan.Action = PriorityActionPinned
+			plan.SkipReason = "pinned"
+		case strings.EqualFold(item.Status, "disabled"):
+			plan.NewPriority = item.CurrentPriority
+			plan.PriorityDelta = 0
+			plan.TargetSchedulable = nil
+			plan.Action = PriorityActionKeep
+			plan.SkipReason = "account_disabled"
+		case scCfg.Scheduling.OnlySchedulable && !item.Schedulable && !isPluginCBManaged:
+			plan.NewPriority = item.CurrentPriority
+			plan.PriorityDelta = 0
+			plan.TargetSchedulable = nil
+			plan.Action = PriorityActionKeep
+			plan.SkipReason = "not_schedulable"
+		case item.ProjectedPriority == item.CurrentPriority && !schedChanged:
+			plan.TargetSchedulable = nil
+			plan.Action = PriorityActionKeep
+			if item.HysteresisStatus != "" {
+				plan.SkipReason = item.HysteresisStatus
+			} else {
+				plan.SkipReason = "unchanged"
+			}
+		default:
+			eligibleIndices = append(eligibleIndices, len(plans))
+		}
+		plans = append(plans, plan)
+	}
+
+	// Enforce max_changes_per_run prioritizing circuit-break / schedulable actions and largest |priority_delta| first.
+	maxChanges := scCfg.Scheduling.MaxChangesPerRun
+	if maxChanges > 0 && len(eligibleIndices) > maxChanges {
+		sort.Slice(eligibleIndices, func(i, j int) bool {
+			pi := plans[eligibleIndices[i]]
+			pj := plans[eligibleIndices[j]]
+			ci := pi.Action == PriorityActionCircuitBreak || pi.TargetSchedulable != nil
+			cj := pj.Action == PriorityActionCircuitBreak || pj.TargetSchedulable != nil
+			if ci != cj {
+				return ci
+			}
+			di := absInt(pi.PriorityDelta)
+			dj := absInt(pj.PriorityDelta)
+			if di != dj {
+				return di > dj
+			}
+			return pi.AccountID < pj.AccountID
+		})
+		for _, idx := range eligibleIndices[maxChanges:] {
+			plans[idx].NewPriority = plans[idx].OldPriority
+			plans[idx].PriorityDelta = 0
+			plans[idx].TargetSchedulable = nil
+			plans[idx].Action = PriorityActionKeep
+			plans[idx].SkipReason = "max_changes_per_run_exceeded"
+		}
+	}
+
+	return plans
+}
+
+func buildDryRunChangesFallback(plans []PriorityChangePlan, dryRun bool) []PriorityApplyChange {
+	changes := make([]PriorityApplyChange, 0, len(plans))
+	for _, p := range plans {
+		ch := newBaseApplyChange(p)
+		if p.SkipReason != "" {
+			ch.Status = "skipped"
+			ch.Reason = p.SkipReason
+		} else if dryRun {
+			ch.Status = "dry_run"
+			ch.Reason = defaultPriorityChangeReasonForPlan(p)
+		} else {
+			ch.Status = "failed"
+			ch.Reason = "sync_client_unavailable"
+		}
+		changes = append(changes, ch)
+	}
+	return changes
+}
+
+func summarizeApplyChanges(plans []PriorityChangePlan, changes []PriorityApplyChange) PriorityAuditSummary {
+	s := PriorityAuditSummary{
+		TotalEvaluated: len(plans),
+	}
+	for _, p := range plans {
+		if p.SkipReason == "" {
+			s.Eligible++
+		}
+	}
+	for _, ch := range changes {
+		switch ch.Status {
+		case "applied":
+			s.Applied++
+		case "dry_run":
+			s.DryRunPlanned++
+		case "failed":
+			s.Failed++
+		default:
+			s.Skipped++
+		}
+	}
+	return s
+}
+
+func combineWindowTelemetry(u WindowUsageStats, e WindowErrorStats) WindowTelemetry {
+	return WindowTelemetry{
+		SuccessCount:            u.SuccessCount,
+		ErrorCount:              e.ErrorCount,
+		ExemptErrorCount:        e.ExemptErrorCount,
+		RecoveredFailoverCount:  e.RecoveredFailoverCount,
+		ClientVisibleErrorCount: e.ClientVisibleErrorCount,
+		ErrorAuthCount:          e.ErrorAuthCount,
+		ErrorAuthRecovered:      e.ErrorAuthRecovered,
+		ErrorHardAuthCount:      e.ErrorHardAuthCount,
+		ErrorTimeoutCount:       e.ErrorTimeoutCount,
+		ErrorTimeoutRecovered:   e.ErrorTimeoutRecovered,
+		Error5xxCount:           e.Error5xxCount,
+		Error5xxRecovered:       e.Error5xxRecovered,
+		Error429Count:           e.Error429Count,
+		Error429Recovered:       e.Error429Recovered,
+		ErrorOther4xxCount:       e.ErrorOther4xxCount,
+		ErrorOther4xxRecovered:   e.ErrorOther4xxRecovered,
+		ErrorOtherCount:          e.ErrorOtherCount,
+		ErrorOtherRecovered:      e.ErrorOtherRecovered,
+		LastErrorAt:              e.LastErrorAt,
+		TTFTSampleCount:          u.TTFTSampleCount,
+		TTFTAvgMs:                u.TTFTAvgMs,
+		TTFTP50Ms:                u.TTFTP50Ms,
+		TTFTP95Ms:                u.TTFTP95Ms,
+		TTFTSlowCount:            u.TTFTSlowCount,
+		TTFTSlowSpanSec:          u.TTFTSlowSpanSec,
+		DurationP50Ms:            u.DurationP50Ms,
+		DurationP95Ms:            u.DurationP95Ms,
+		OutputTokens:             u.OutputTokens,
+		TPSSampleCount:           u.TPSSampleCount,
+		TPSP50:                   u.TPSP50,
+		TPSOutputTokens:          u.TPSOutputTokens,
+		TPSDecodeMs:              u.TPSDecodeMs,
+		E2ETPSSampleCount:        u.E2ETPSSampleCount,
+		E2ETPSOutputTokens:       u.E2ETPSOutputTokens,
+		E2ETPSDurationMs:         u.E2ETPSDurationMs,
+		InputTokens:              u.InputTokens,
+		CacheReadTokens:          u.CacheReadTokens,
+		CacheCreationTokens:      u.CacheCreationTokens,
+		CacheEligibleRequests:    u.CacheEligibleRequests,
+		CacheEligibleInputTokens: u.CacheEligibleInputTokens,
+	}
+}
+
+func mergeLatencySignal(
+	pgRow ScheduledTestAggRow,
+	manual []ManualLatencySample,
+	shortWin WindowTelemetry,
+	windowStart, lookback, now time.Time,
+) LatencySignal {
+	sig := LatencySignal{
+		Source:                 LatencySourceNone,
+		WindowTotalCount:       pgRow.WindowTotalCount,
+		WindowSuccessCount:     pgRow.WindowSuccessCount,
+		WindowFailCount:        pgRow.WindowFailCount,
+		AvgLatencyMs:           copyInt64Ptr(pgRow.AvgLatencyMs),
+		P50LatencyMs:           copyInt64Ptr(pgRow.P50LatencyMs),
+		P95LatencyMs:           copyInt64Ptr(pgRow.P95LatencyMs),
+		RecentBalanceFailCount: pgRow.RecentBalanceFailCount,
+		LatestBalanceFailAt:    pgRow.LatestBalanceFailAt,
+	}
+
+	// Collect PG latest
+	if pgRow.LatestCreatedAt != nil {
+		t := pgRow.LatestCreatedAt.UTC()
+		sig.LatestTestedAt = &t
+		sig.LatestLatencyMs = copyInt64Ptr(pgRow.LatestLatencyMs)
+		sig.LatestStatus = pgRow.LatestStatus
+		sig.LatestErrorMessage = pgRow.LatestErrorMessage
+		sig.Source = LatencySourceScheduledTest
+	}
+
+	recent := make([]ScheduledTestSample, 0, len(pgRow.RecentSamples)+len(manual))
+	recent = append(recent, pgRow.RecentSamples...)
+
+	var manualWinSuccessLatencies []int64
+	var manualWinTotal, manualWinSuccess, manualWinFail int64
+	var manualLatest *ManualLatencySample
+
+	for i := range manual {
+		m := manual[i]
+		ts := m.TestedAt.UTC()
+		if ts.Before(lookback) || ts.After(now.Add(time.Minute)) {
+			continue
+		}
+		recent = append(recent, ScheduledTestSample{
+			LatencyMs:    m.LatencyMs,
+			Status:       m.Status,
+			ErrorMessage: m.ErrorMessage,
+			CreatedAt:    ts,
+		})
+		if manualLatest == nil || ts.After(manualLatest.TestedAt.UTC()) {
+			cp := m
+			cp.TestedAt = ts
+			manualLatest = &cp
+		}
+		if !ts.Before(windowStart) {
+			manualWinTotal++
+			if m.Status == "success" {
+				manualWinSuccess++
+				if m.LatencyMs > 0 {
+					manualWinSuccessLatencies = append(manualWinSuccessLatencies, m.LatencyMs)
+				}
+			} else {
+				manualWinFail++
+			}
+		}
+	}
+
+	// Pick fresher latest sample between PG scheduled_test_results and local manual samples.
+	if manualLatest != nil {
+		if sig.LatestTestedAt == nil || !manualLatest.TestedAt.Before(*sig.LatestTestedAt) {
+			t := manualLatest.TestedAt.UTC()
+			lat := manualLatest.LatencyMs
+			sig.LatestTestedAt = &t
+			sig.LatestLatencyMs = &lat
+			sig.LatestStatus = manualLatest.Status
+			sig.LatestErrorMessage = manualLatest.ErrorMessage
+			sig.Source = LatencySourceManualSample
+		}
+	}
+
+	// Merge window aggregates if manual samples exist in window.
+	if manualWinTotal > 0 {
+		pgSucc := sig.WindowSuccessCount
+		sig.WindowTotalCount += manualWinTotal
+		sig.WindowSuccessCount += manualWinSuccess
+		sig.WindowFailCount += manualWinFail
+
+		if len(manualWinSuccessLatencies) > 0 {
+			sort.Slice(manualWinSuccessLatencies, func(i, j int) bool {
+				return manualWinSuccessLatencies[i] < manualWinSuccessLatencies[j]
+			})
+			manAvg := meanInt64(manualWinSuccessLatencies)
+			manP50 := percentileInt64Sorted(manualWinSuccessLatencies, 0.50)
+			manP95 := percentileInt64Sorted(manualWinSuccessLatencies, 0.95)
+
+			if pgSucc <= 0 || sig.AvgLatencyMs == nil {
+				sig.AvgLatencyMs = &manAvg
+				sig.P50LatencyMs = &manP50
+				sig.P95LatencyMs = &manP95
+			} else {
+				totalSucc := float64(pgSucc) + float64(len(manualWinSuccessLatencies))
+				wAvg := int64(math.Round((float64(*sig.AvgLatencyMs)*float64(pgSucc) + float64(manAvg)*float64(len(manualWinSuccessLatencies))) / totalSucc))
+				sig.AvgLatencyMs = &wAvg
+				if sig.P50LatencyMs != nil {
+					wP50 := int64(math.Round((float64(*sig.P50LatencyMs)*float64(pgSucc) + float64(manP50)*float64(len(manualWinSuccessLatencies))) / totalSucc))
+					sig.P50LatencyMs = &wP50
+				} else {
+					sig.P50LatencyMs = &manP50
+				}
+				if sig.P95LatencyMs != nil {
+					if manP95 > *sig.P95LatencyMs {
+						sig.P95LatencyMs = &manP95
+					}
+				} else {
+					sig.P95LatencyMs = &manP95
+				}
+			}
+		}
+	}
+
+	sort.Slice(recent, func(i, j int) bool {
+		return recent[i].CreatedAt.After(recent[j].CreatedAt)
+	})
+	if len(recent) > 5 {
+		recent = recent[:5]
+	}
+	sig.RecentSamples = recent
+
+	// Conservative online recovery count after a failed probe.
+	if sig.LatestTestedAt != nil && sig.LatestStatus != "" && sig.LatestStatus != "success" {
+		if shortWin.SuccessCount > 0 && shortWin.ErrorAuthCount == 0 && shortWin.ErrorCount == 0 {
+			sig.OnlineSuccessPostTest = shortWin.SuccessCount
+		}
+	}
+
+	return sig
+}
+
+func computeTestPassRatePct(sig LatencySignal) *float64 {
+	if sig.WindowTotalCount <= 0 {
+		return nil
+	}
+	v := round2(float64(sig.WindowSuccessCount) * 100.0 / float64(sig.WindowTotalCount))
+	return &v
+}
+
+func computeRemainingProbeBudget(stateFile ScoringStateFile, budgetPerHour int, now time.Time) int {
+	if budgetPerHour <= 0 {
+		return 0
+	}
+	used := 0
+	cutoff := now.Add(-1 * time.Hour)
+	for _, st := range stateFile.Accounts {
+		if st.ProbeTriggeredAt != nil && !st.ProbeTriggeredAt.Before(cutoff) {
+			used++
+		}
+	}
+	rem := budgetPerHour - used
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func filterManualSamplesByWindow(file LatencySamplesFile, start, end time.Time) map[int64][]ManualLatencySample {
+	out := make(map[int64][]ManualLatencySample)
+	for idStr, list := range file.SamplesByAccount {
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		for _, s := range list {
+			ts := s.TestedAt.UTC()
+			if !ts.Before(start) && ts.Before(end) {
+				out[id] = append(out[id], s)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeApplyAccountIDs(raw []int64) (map[int64]bool, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[int64]bool, len(raw))
+	for _, id := range raw {
+		if id <= 0 {
+			continue
+		}
+		out[id] = true
+	}
+	if len(out) > maxApplyAccountIDs {
+		return nil, fmt.Errorf("%w: account_ids exceeds maximum limit of %d", telemetry.ErrInvalidArgument, maxApplyAccountIDs)
+	}
+	return out, nil
+}
+
+func validateManualSampleStatus(status string) error {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "success", "ok", "failed", "error", "timeout":
+		return nil
+	default:
+		return fmt.Errorf("invalid status %q (expected success, failed, error, or timeout)", status)
+	}
+}
+
+func toPinnedSet(ids []int64) map[int64]bool {
+	m := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			m[id] = true
+		}
+	}
+	return m
+}
+
+func mergeStringSlices(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func generateRunID(now time.Time) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("apply-%s-%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(b[:]))
+}
+
+func formatTimeOpt(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.UTC().Format(time.RFC3339)
+	return &s
+}
+
+func copyBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func copyFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func foldHourlyExemptErrors(in map[int64][]HourlyErrorRow) map[int64][]HourlyErrorRow {
+	out := make(map[int64][]HourlyErrorRow, len(in))
+	for accID, rows := range in {
+		cp := make([]HourlyErrorRow, len(rows))
+		for i, r := range rows {
+			if r.ExemptErrorCount > 0 {
+				r.ErrorCount += r.ExemptErrorCount
+				r.ClientVisibleErrorCount += r.ExemptErrorCount
+				r.ErrorOtherCount += r.ExemptErrorCount
+				r.ExemptErrorCount = 0
+			}
+			cp[i] = r
+		}
+		out[accID] = cp
+	}
+	return out
+}
+
+func sliceContainsString(ss []string, target string) bool {
+	for _, s := range ss {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func computePeerMinPriorities(
+	accounts []telemetry.AccountRuntimeRow,
+	groupMap map[int64][]int64,
+) (byGroup map[int64]int, byPlatform map[string]int) {
+	byGroup = make(map[int64]int)
+	byPlatform = make(map[string]int)
+	for _, acc := range accounts {
+		if !acc.Schedulable || !strings.EqualFold(strings.TrimSpace(acc.Status), "active") || acc.Priority <= 0 {
+			continue
+		}
+		plat := strings.ToLower(strings.TrimSpace(acc.Platform))
+		if plat != "" {
+			if cur, ok := byPlatform[plat]; !ok || acc.Priority < cur {
+				byPlatform[plat] = acc.Priority
+			}
+		}
+		for _, gid := range groupMap[acc.ID] {
+			if cur, ok := byGroup[gid]; !ok || acc.Priority < cur {
+				byGroup[gid] = acc.Priority
+			}
+		}
+	}
+	return byGroup, byPlatform
+}
+
+func resolvePeerMinPriority(
+	acc telemetry.AccountRuntimeRow,
+	groups []int64,
+	byGroup map[int64]int,
+	byPlatform map[string]int,
+) int {
+	best := 0
+	if len(groups) > 0 {
+		for _, gid := range groups {
+			if p, ok := byGroup[gid]; ok && p > 0 && (best == 0 || p < best) {
+				best = p
+			}
+		}
+		return best
+	}
+	plat := strings.ToLower(strings.TrimSpace(acc.Platform))
+	return byPlatform[plat]
+}

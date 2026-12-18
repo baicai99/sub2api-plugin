@@ -1,0 +1,14 @@
+# Local environment secrets
+.env
+*.env.local
+
+# Build / package artifacts & local runtime data
+dist/
+data/
+
+# OS & editor artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

@@ -1,0 +1,918 @@
+package telemetry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Exported single-source-of-truth SQL fragments for text output throughput (TPS) aggregation.
+// Reused across telemetry queries, multi-window scoring queries, and daily hourly buckets.
+const (
+	// TPSDecodeValidSQL matches valid streaming text responses with measurable post-TTFT decode time.
+	TPSDecodeValidSQL = `COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0 AND COALESCE(output_tokens, 0) >= 32 AND first_token_ms IS NOT NULL AND first_token_ms > 0 AND duration_ms IS NOT NULL AND (duration_ms - first_token_ms) >= 200`
+	// TPSDecodeExprSQL computes clamped single-request decode Tokens/s.
+	TPSDecodeExprSQL = `LEAST((output_tokens::DOUBLE PRECISION * 1000.0) / (duration_ms - first_token_ms)::DOUBLE PRECISION, 500.0)`
+	// TPSE2EValidSQL matches non-streaming text responses lacking TTFT as a guarded end-to-end fallback.
+	TPSE2EValidSQL = `COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0 AND COALESCE(output_tokens, 0) >= 64 AND (first_token_ms IS NULL OR first_token_ms <= 0) AND duration_ms IS NOT NULL AND duration_ms >= 500`
+)
+
+// UsageAggRow holds per-account usage_logs aggregation results.
+type UsageAggRow struct {
+	AccountID                int64
+	SuccessCount             int64
+	TTFTSampleCount          int64
+	TTFTAvgMs                *int
+	TTFTP50Ms                *int
+	TTFTP95Ms                *int
+	TTFTP99Ms                *int
+	DurationP50Ms            *int
+	DurationP95Ms            *int
+	OutputTokens             int64
+	TPSSampleCount           int64
+	TPSP50                   *float64
+	TPSOutputTokens          int64
+	TPSDecodeMs              int64
+	E2ETPSSampleCount        int64
+	E2ETPSOutputTokens       int64
+	E2ETPSDurationMs         int64
+	InputTokens              int64
+	CacheReadTokens          int64
+	CacheCreationTokens      int64
+	CacheEligibleRequests    int64
+	CacheEligibleInputTokens int64
+	CacheHitRequests         int64
+}
+
+// ErrorAggRow holds per-account ops_error_logs MECE counts and latest error metadata.
+type ErrorAggRow struct {
+	AccountID               int64
+	ErrorCount              int64
+	RecoveredFailoverCount  int64
+	ClientVisibleErrorCount int64
+	ErrorTimeoutCount       int64
+	Error429Count           int64
+	ErrorAuthCount          int64
+	Error5xxCount           int64
+	ErrorOther4xxCount      int64
+	ErrorOtherCount         int64
+	ExemptErrorCount        int64
+	LastErrorAt             *time.Time
+	LastErrorStatus         *int
+	LastErrorType           string
+	LastErrorRecovered      bool
+	LastErrorSummary        string
+}
+
+// AccountRuntimeRow holds live account status and metadata from accounts table.
+type AccountRuntimeRow struct {
+	ID                      int64
+	Name                    string
+	Platform                string
+	Type                    string
+	Status                  string
+	Priority                int
+	Schedulable             bool
+	ErrorMessage            *string
+	RateLimitResetAt        *time.Time
+	OverloadUntil           *time.Time
+	TempUnschedulableUntil  *time.Time
+	TempUnschedulableReason *string
+	LastUsedAt              *time.Time
+}
+
+// TimeseriesUsageBucket holds per-bucket usage_logs stats.
+type TimeseriesUsageBucket struct {
+	BucketIndex         int
+	SuccessCount        int64
+	TTFTAvgMs           *int
+	TTFTP50Ms           *int
+	TTFTP95Ms           *int
+	OutputTokens        int64
+	TPSSampleCount      int64
+	TPSP50              *float64
+	TPSOutputTokens     int64
+	TPSDecodeMs         int64
+	E2ETPSSampleCount   int64
+	E2ETPSOutputTokens  int64
+	E2ETPSDurationMs    int64
+	InputTokens         int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+}
+
+// TimeseriesErrorBucket holds per-bucket ops_error_logs stats.
+type TimeseriesErrorBucket struct {
+	BucketIndex            int
+	ErrorCount             int64
+	RecoveredFailoverCount int64
+	ExemptErrorCount       int64
+}
+
+// ModelUsageRow holds per-model usage_logs stats for an account.
+type ModelUsageRow struct {
+	Model                 string
+	SuccessCount          int64
+	TTFTSampleCount       int64
+	TTFTAvgMs             *int
+	TTFTP50Ms             *int
+	TTFTP95Ms             *int
+	OutputTokens          int64
+	TPSSampleCount        int64
+	TPSP50                *float64
+	TPSOutputTokens       int64
+	TPSDecodeMs           int64
+	E2ETPSSampleCount     int64
+	E2ETPSOutputTokens    int64
+	E2ETPSDurationMs      int64
+	InputTokens           int64
+	CacheReadTokens       int64
+	CacheCreationTokens   int64
+	CacheEligibleRequests int64
+}
+
+// ModelErrorRow holds per-model error counts for an account.
+type ModelErrorRow struct {
+	Model            string
+	ErrorCount       int64
+	ExemptErrorCount int64
+}
+
+type exemptNonUpstreamCtxKey struct{}
+
+// withExemptNonUpstream attaches the effective exempt_non_upstream flag to ctx so PostgresRepo
+// SQL queries apply (is_exempt AND $N::BOOL) accurately without breaking the Repository interface.
+func withExemptNonUpstream(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, exemptNonUpstreamCtxKey{}, enabled)
+}
+
+// exemptNonUpstreamFromCtx returns the exempt_non_upstream policy from ctx (defaults to true).
+func exemptNonUpstreamFromCtx(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	if v, ok := ctx.Value(exemptNonUpstreamCtxKey{}).(bool); ok {
+		return v
+	}
+	return true
+}
+
+// Repository defines all read-only PostgreSQL telemetry queries.
+type Repository interface {
+	Ping(ctx context.Context) error
+	IsOpsMonitoringEnabled(ctx context.Context) (bool, error)
+	QueryAccountsRuntime(ctx context.Context, accountIDs []int64) (map[int64]AccountRuntimeRow, error)
+	QueryUsageBatch(ctx context.Context, accountIDs []int64, start, end time.Time) (map[int64]UsageAggRow, error)
+	QueryErrorsBatch(ctx context.Context, accountIDs []int64, start, end time.Time, includeRecovered bool) (map[int64]ErrorAggRow, error)
+	QueryTimeseriesUsage(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64) ([]TimeseriesUsageBucket, error)
+	QueryTimeseriesErrors(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64, includeRecovered bool) ([]TimeseriesErrorBucket, error)
+	QueryErrorBreakdown(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool) ([]ErrorBreakdownItem, error)
+	QueryModelUsage(ctx context.Context, accountID int64, start, end time.Time) ([]ModelUsageRow, error)
+	QueryModelErrors(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool) ([]ModelErrorRow, error)
+	QueryRecentErrors(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool, limit int) ([]RecentErrorItem, error)
+}
+
+// PostgresRepo executes strictly read-only queries against Sub2API's PostgreSQL database.
+type PostgresRepo struct {
+	pool *pgxpool.Pool
+}
+
+// NewReadOnlyPool creates a pgxpool with default_transaction_read_only=on and statement_timeout=3000ms.
+func NewReadOnlyPool(ctx context.Context, dsn string, maxConns, minConns int32) (*pgxpool.Pool, error) {
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse database DSN: %w", err)
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	// STRICT RED LINE: enforce read-only sessions and 3s statement timeout on every connection.
+	poolCfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "3000"
+	poolCfg.ConnConfig.RuntimeParams["application_name"] = "sub2api-plugin-host"
+
+	if maxConns > 0 {
+		poolCfg.MaxConns = maxConns
+	}
+	if minConns >= 0 {
+		poolCfg.MinConns = minConns
+	}
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("init read-only pgxpool: %w", err)
+	}
+	return pool, nil
+}
+
+// NewPostgresRepo wraps a read-only pgxpool.
+func NewPostgresRepo(pool *pgxpool.Pool) *PostgresRepo {
+	return &PostgresRepo{pool: pool}
+}
+
+// Pool exposes the underlying strictly read-only pgxpool for incremental extension repos.
+func (r *PostgresRepo) Pool() *pgxpool.Pool {
+	return r.pool
+}
+
+func (r *PostgresRepo) Ping(ctx context.Context) error {
+	var one int
+	return r.pool.QueryRow(ctx, "SELECT 1").Scan(&one)
+}
+
+func (r *PostgresRepo) IsOpsMonitoringEnabled(ctx context.Context) (bool, error) {
+	var val string
+	err := r.pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'ops_monitoring_enabled' LIMIT 1`).Scan(&val)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Sub2API defaults ops_monitoring_enabled to true (fail-open).
+			return true, nil
+		}
+		return true, err
+	}
+	v := strings.ToLower(strings.TrimSpace(val))
+	switch v {
+	case "false", "0", "off", "no":
+		return false, nil
+	default:
+		return true, nil
+	}
+}
+
+func (r *PostgresRepo) QueryAccountsRuntime(ctx context.Context, accountIDs []int64) (map[int64]AccountRuntimeRow, error) {
+	out := make(map[int64]AccountRuntimeRow, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return out, nil
+	}
+	const q = `
+SELECT
+  id,
+  name,
+  platform,
+  type,
+  status,
+  COALESCE(priority, 50) AS priority,
+  schedulable,
+  error_message,
+  rate_limit_reset_at,
+  overload_until,
+  temp_unschedulable_until,
+  temp_unschedulable_reason,
+  last_used_at
+FROM accounts
+WHERE id = ANY($1)
+  AND deleted_at IS NULL`
+
+	rows, err := r.pool.Query(ctx, q, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row AccountRuntimeRow
+		if err := rows.Scan(
+			&row.ID,
+			&row.Name,
+			&row.Platform,
+			&row.Type,
+			&row.Status,
+			&row.Priority,
+			&row.Schedulable,
+			&row.ErrorMessage,
+			&row.RateLimitResetAt,
+			&row.OverloadUntil,
+			&row.TempUnschedulableUntil,
+			&row.TempUnschedulableReason,
+			&row.LastUsedAt,
+		); err != nil {
+			return nil, err
+		}
+		out[row.ID] = row
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryUsageBatch(ctx context.Context, accountIDs []int64, start, end time.Time) (map[int64]UsageAggRow, error) {
+	out := make(map[int64]UsageAggRow, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return out, nil
+	}
+	const q = `
+SELECT
+  account_id,
+  COUNT(*) AS success_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  ROUND((percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p99_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+  COUNT(*) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0) AS cache_eligible_requests,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0), 0)::BIGINT AS cache_eligible_input_tokens,
+  COUNT(*) FILTER (WHERE COALESCE(cache_read_tokens, 0) > 0) AS cache_hit_requests
+FROM usage_logs
+WHERE account_id = ANY($1)
+  AND created_at >= $2 AND created_at < $3
+GROUP BY account_id`
+
+	rows, err := r.pool.Query(ctx, q, accountIDs, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row UsageAggRow
+		if err := rows.Scan(
+			&row.AccountID,
+			&row.SuccessCount,
+			&row.TTFTSampleCount,
+			&row.TTFTAvgMs,
+			&row.TTFTP50Ms,
+			&row.TTFTP95Ms,
+			&row.TTFTP99Ms,
+			&row.DurationP50Ms,
+			&row.DurationP95Ms,
+			&row.OutputTokens,
+			&row.TPSSampleCount,
+			&row.TPSP50,
+			&row.TPSOutputTokens,
+			&row.TPSDecodeMs,
+			&row.E2ETPSSampleCount,
+			&row.E2ETPSOutputTokens,
+			&row.E2ETPSDurationMs,
+			&row.InputTokens,
+			&row.CacheReadTokens,
+			&row.CacheCreationTokens,
+			&row.CacheEligibleRequests,
+			&row.CacheEligibleInputTokens,
+			&row.CacheHitRequests,
+		); err != nil {
+			return nil, err
+		}
+		out[row.AccountID] = row
+	}
+	return out, rows.Err()
+}
+
+// ClassifiedEventsCTE is exported so extension repositories reuse the exact single-source-of-truth
+// MECE 6-bucket + multi-hop failover CTE without SQL duplication.
+const ClassifiedEventsCTE = classifiedEventsCTE
+
+// classifiedEventsCTE is the single-source-of-truth SQL CTE implementing multi-hop failover
+// expansion via LATERAL jsonb_array_elements, MECE 6-bucket error classification, and
+// production-calibrated non-upstream error exemption (1:1 parity with ClassifyErrorPolicy).
+// Parameters:
+//
+//	$1: account_ids (BIGINT[])
+//	$2: window_start (TIMESTAMPTZ)
+//	$3: window_end (TIMESTAMPTZ)
+//	$4: include_recovered (BOOL)
+const classifiedEventsCTE = `
+WITH raw_events AS (
+  SELECT
+    o.id AS log_id,
+    CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT ELSE 0 END AS account_id,
+    COALESCE(
+      CASE WHEN (ev->>'upstream_status_code') ~ '^[0-9]+$' THEN (ev->>'upstream_status_code')::INT ELSE NULL END,
+      o.upstream_status_code,
+      o.status_code,
+      0
+    ) AS err_status,
+    COALESCE(NULLIF(ev->>'kind', ''), '') AS err_kind,
+    COALESCE(NULLIF(ev->>'stage', ''), '') AS err_stage,
+    COALESCE(o.error_phase, '') AS err_phase,
+    COALESCE(NULLIF(o.error_type, ''), NULLIF(ev->>'kind', ''), 'upstream_error') AS err_type,
+    COALESCE(o.error_owner, '') AS err_owner,
+    COALESCE(NULLIF(ev->>'message', ''), NULLIF(ev->>'detail', ''), NULLIF(o.upstream_error_message, ''), NULLIF(o.error_message, ''), NULLIF(o.upstream_error_detail, ''), '') AS err_msg,
+    concat_ws(' ',
+      NULLIF(ev->>'message', ''),
+      NULLIF(ev->>'detail', ''),
+      NULLIF(o.upstream_error_message, ''),
+      CASE WHEN COALESCE(ev->>'message', '') = '' AND COALESCE(ev->>'detail', '') = ''
+        THEN NULLIF(o.upstream_error_detail, '') ELSE NULL END,
+      NULLIF(o.error_message, '')
+    ) AS err_match_text,
+    (COALESCE(o.status_code, 0) < 400) AS is_recovered,
+    COALESCE(o.network_error_type, '') AS net_err_type,
+    COALESCE(NULLIF(o.model, ''), 'unknown') AS model,
+    COALESCE(o.request_id, '') AS request_id,
+    o.created_at
+  FROM ops_error_logs o
+  CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
+  WHERE o.created_at >= $2 AND o.created_at < $3
+    AND o.upstream_errors IS NOT NULL
+    AND jsonb_typeof(o.upstream_errors) = 'array'
+    AND jsonb_array_length(o.upstream_errors) > 0
+    AND COALESCE(o.is_count_tokens, false) = false
+    AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
+    AND (ev->>'account_id') ~ '^[0-9]+$'
+
+  UNION ALL
+
+  SELECT
+    o.id AS log_id,
+    o.account_id,
+    COALESCE(o.upstream_status_code, o.status_code, 0) AS err_status,
+    '' AS err_kind,
+    '' AS err_stage,
+    COALESCE(o.error_phase, '') AS err_phase,
+    COALESCE(NULLIF(o.error_type, ''), 'error') AS err_type,
+    COALESCE(o.error_owner, '') AS err_owner,
+    COALESCE(NULLIF(o.upstream_error_message, ''), NULLIF(o.error_message, ''), NULLIF(o.upstream_error_detail, ''), '') AS err_msg,
+    concat_ws(' ',
+      NULLIF(o.upstream_error_message, ''),
+      NULLIF(o.upstream_error_detail, ''),
+      NULLIF(o.error_message, '')
+    ) AS err_match_text,
+    (COALESCE(o.status_code, 0) < 400) AS is_recovered,
+    COALESCE(o.network_error_type, '') AS net_err_type,
+    COALESCE(NULLIF(o.model, ''), 'unknown') AS model,
+    COALESCE(o.request_id, '') AS request_id,
+    o.created_at
+  FROM ops_error_logs o
+  WHERE o.created_at >= $2 AND o.created_at < $3
+    AND o.account_id = ANY($1)
+    AND (o.upstream_errors IS NULL OR jsonb_typeof(o.upstream_errors) <> 'array' OR jsonb_array_length(o.upstream_errors) = 0)
+    AND COALESCE(o.status_code, 0) >= 400
+    AND COALESCE(o.is_count_tokens, false) = false
+    AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
+),
+categorized AS (
+  SELECT
+    *,
+    CASE
+      WHEN err_status IN (408, 504, 524)
+        OR err_kind IN ('request_error', 'first_output_timeout')
+        OR net_err_type <> ''
+        THEN 'timeout'
+      WHEN err_status = 429 OR err_type = 'rate_limit_error'
+        THEN '429'
+      WHEN err_status = 403
+        AND (
+          lower(err_match_text) ~ '(\yerror[[:space:]]*code:[[:space:]]*(1010|1020)\y|blocked access based on your browser''?s signature)'
+          OR err_kind IN ('stream_failed_after_output', 'stream_failed')
+          OR (
+            err_stage <> 'account_auth'
+            AND err_phase <> 'account_auth'
+            AND err_kind <> 'credential_failover'
+            AND err_type NOT IN ('authentication_error', 'permission_error', 'forbidden_error')
+            AND lower(err_match_text) ~ '` + TransientRelay403SQLPattern + `'
+            AND NOT (lower(err_match_text) ~ '` + HardAuthMessageSQLPattern + `')
+          )
+        )
+        THEN '5xx'
+      WHEN err_status IN (401, 403)
+        OR err_stage = 'account_auth'
+        OR err_kind = 'credential_failover'
+        OR err_phase = 'account_auth'
+        OR err_type IN ('authentication_error', 'permission_error', 'forbidden_error')
+        THEN 'auth'
+      WHEN (err_status IN (0, 200, 502, 503)
+          AND lower(err_match_text) ~ '` + TimeoutMessageSQLPattern + `')
+        OR (err_status = 499
+          AND lower(err_match_text) ~ '` + Timeout499MessageSQLPattern + `')
+        THEN 'timeout'
+      WHEN (err_status >= 500 AND err_status < 600)
+        OR err_type IN ('overloaded_error', 'service_unavailable', 'service_unavailable_error')
+        THEN '5xx'
+      WHEN err_status >= 400 AND err_status < 500
+        THEN '4xx'
+      ELSE 'other'
+    END AS err_category
+  FROM raw_events
+  WHERE account_id = ANY($1)
+    AND ($4::BOOL = true OR is_recovered = false)
+),
+policy_eval AS (
+  SELECT
+    *,
+    (
+      err_category = 'auth'
+      AND (
+        err_stage = 'account_auth'
+        OR err_kind = 'credential_failover'
+        OR err_phase = 'account_auth'
+        OR err_type IN ('authentication_error', 'permission_error', 'forbidden_error')
+        OR lower(err_match_text) ~ '` + HardAuthMessageSQLPattern + `'
+      )
+    ) AS is_hard_auth,
+    CASE
+      WHEN lower(err_match_text) ~ '` + BalanceInsufficientSQLPattern + `'
+        THEN 'balance_insufficient'
+      WHEN err_status IN (400, 404)
+        AND lower(err_match_text) ~ '` + ModelUnsupportedSQLPattern + `'
+        THEN 'model_unsupported'
+      WHEN err_status IN (400, 403, 502)
+        AND lower(err_match_text) ~ '(usage policy|flagged as potentially violating|内容审计命中风险规则|违反了我们的内容政策|违反了关于潜在欺诈|i''m sorry, i can''t help with that request|cyber_policy)'
+        THEN 'content_policy'
+      WHEN (err_status IN (400, 403, 413, 422, 502)
+          AND lower(err_match_text) ~ '(encrypted (function output )?content.*could not be (verified|decrypted|decoded)|cannot prove ownership of opaque conversation state|function_call_output requires item_reference|invalid .*signature.*thinking|does not support top-level tool|does not support.*temperature|does not support.*prefill|invalid type for ''input''|one of "input" or "previous_response_id"|string should have at least|invalid json request body|request payload is too large|model is required|image data is invalid|mask/markup 暂不支持|context_length_exceeded|maximum context length|too many tokens|invalid value:)')
+        OR (lower(btrim(err_owner)) = 'client'
+          AND err_category NOT IN ('timeout', 'auth', '429', '5xx'))
+        THEN 'client_invalid_request'
+      WHEN err_category = '4xx'
+        AND err_status >= 400 AND err_status < 500
+        AND err_status NOT IN (401, 403, 408, 429)
+        THEN 'client_4xx'
+      ELSE ''
+    END AS exempt_reason
+  FROM categorized
+),
+classified AS (
+  SELECT DISTINCT ON (log_id, account_id)
+    *,
+    (exempt_reason <> '') AS is_exempt
+  FROM policy_eval
+  ORDER BY
+    log_id,
+    account_id,
+    (exempt_reason <> '') ASC,
+    CASE err_category
+      WHEN 'auth' THEN 1
+      WHEN 'timeout' THEN 2
+      WHEN '5xx' THEN 3
+      WHEN '429' THEN 4
+      WHEN 'other' THEN 5
+      ELSE 6
+    END ASC
+)`
+
+func (r *PostgresRepo) QueryErrorsBatch(ctx context.Context, accountIDs []int64, start, end time.Time, includeRecovered bool) (map[int64]ErrorAggRow, error) {
+	out := make(map[int64]ErrorAggRow, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return out, nil
+	}
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+
+	const suffix = `,
+agg AS (
+  SELECT
+    account_id,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL)) AS error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND is_recovered) AS recovered_failover_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND NOT is_recovered) AS client_visible_error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = 'timeout') AS error_timeout_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = '429') AS error_429_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = 'auth') AS error_auth_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = '5xx') AS error_5xx_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = '4xx') AS error_other_4xx_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND err_category = 'other') AS error_other_count,
+    COUNT(*) FILTER (WHERE is_exempt AND $5::BOOL) AS exempt_error_count
+  FROM classified
+  GROUP BY account_id
+),
+latest AS (
+  SELECT DISTINCT ON (account_id)
+    account_id,
+    created_at,
+    err_status,
+    err_type,
+    is_recovered,
+    err_msg
+  FROM classified
+  WHERE NOT (is_exempt AND $5::BOOL)
+  ORDER BY account_id, created_at DESC
+)
+SELECT
+  a.account_id,
+  a.error_count,
+  a.recovered_failover_count,
+  a.client_visible_error_count,
+  a.error_timeout_count,
+  a.error_429_count,
+  a.error_auth_count,
+  a.error_5xx_count,
+  a.error_other_4xx_count,
+  a.error_other_count,
+  a.exempt_error_count,
+  l.created_at,
+  l.err_status,
+  COALESCE(l.err_type, ''),
+  COALESCE(l.is_recovered, false),
+  COALESCE(l.err_msg, '')
+FROM agg a
+LEFT JOIN latest l ON l.account_id = a.account_id`
+
+	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, accountIDs, start, end, includeRecovered, exemptEnabled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row ErrorAggRow
+		if err := rows.Scan(
+			&row.AccountID,
+			&row.ErrorCount,
+			&row.RecoveredFailoverCount,
+			&row.ClientVisibleErrorCount,
+			&row.ErrorTimeoutCount,
+			&row.Error429Count,
+			&row.ErrorAuthCount,
+			&row.Error5xxCount,
+			&row.ErrorOther4xxCount,
+			&row.ErrorOtherCount,
+			&row.ExemptErrorCount,
+			&row.LastErrorAt,
+			&row.LastErrorStatus,
+			&row.LastErrorType,
+			&row.LastErrorRecovered,
+			&row.LastErrorSummary,
+		); err != nil {
+			return nil, err
+		}
+		out[row.AccountID] = row
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryTimeseriesUsage(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64) ([]TimeseriesUsageBucket, error) {
+	const q = `
+SELECT
+  FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / $4)::INT AS bucket_idx,
+  COUNT(*) AS success_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens
+FROM usage_logs
+WHERE account_id = $1
+  AND created_at >= $2 AND created_at < $3
+GROUP BY bucket_idx
+ORDER BY bucket_idx ASC`
+
+	rows, err := r.pool.Query(ctx, q, accountID, start, end, bucketSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TimeseriesUsageBucket
+	for rows.Next() {
+		var b TimeseriesUsageBucket
+		if err := rows.Scan(
+			&b.BucketIndex,
+			&b.SuccessCount,
+			&b.TTFTAvgMs,
+			&b.TTFTP50Ms,
+			&b.TTFTP95Ms,
+			&b.OutputTokens,
+			&b.TPSSampleCount,
+			&b.TPSP50,
+			&b.TPSOutputTokens,
+			&b.TPSDecodeMs,
+			&b.E2ETPSSampleCount,
+			&b.E2ETPSOutputTokens,
+			&b.E2ETPSDurationMs,
+			&b.InputTokens,
+			&b.CacheReadTokens,
+			&b.CacheCreationTokens,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryTimeseriesErrors(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64, includeRecovered bool) ([]TimeseriesErrorBucket, error) {
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+	const suffix = `
+SELECT
+  FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / $5)::INT AS bucket_idx,
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL)) AS error_count,
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND is_recovered) AS recovered_failover_count,
+  COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
+FROM classified
+GROUP BY bucket_idx
+ORDER BY bucket_idx ASC`
+
+	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, bucketSeconds, exemptEnabled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TimeseriesErrorBucket
+	for rows.Next() {
+		var b TimeseriesErrorBucket
+		if err := rows.Scan(&b.BucketIndex, &b.ErrorCount, &b.RecoveredFailoverCount, &b.ExemptErrorCount); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryErrorBreakdown(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool) ([]ErrorBreakdownItem, error) {
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+	const suffix = `
+SELECT
+  err_category,
+  err_status,
+  err_type,
+  (is_exempt AND $5::BOOL) AS eff_exempt,
+  CASE WHEN $5::BOOL THEN exempt_reason ELSE '' END AS eff_exempt_reason,
+  COUNT(*) AS cnt,
+  COUNT(*) FILTER (WHERE is_recovered) AS recovered_cnt
+FROM classified
+GROUP BY
+  err_category,
+  err_status,
+  err_type,
+  (is_exempt AND $5::BOOL),
+  CASE WHEN $5::BOOL THEN exempt_reason ELSE '' END
+ORDER BY eff_exempt ASC, cnt DESC, err_status ASC
+LIMIT 50`
+
+	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ErrorBreakdownItem, 0)
+	for rows.Next() {
+		var item ErrorBreakdownItem
+		if err := rows.Scan(&item.Category, &item.StatusCode, &item.ErrorType, &item.Exempt, &item.ExemptReason, &item.Count, &item.RecoveredCount); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryModelUsage(ctx context.Context, accountID int64, start, end time.Time) ([]ModelUsageRow, error) {
+	const q = `
+SELECT
+  COALESCE(NULLIF(model, ''), 'unknown') AS model_name,
+  COUNT(*) AS success_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+  COUNT(*) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0) AS cache_eligible_requests
+FROM usage_logs
+WHERE account_id = $1
+  AND created_at >= $2 AND created_at < $3
+GROUP BY model_name`
+
+	rows, err := r.pool.Query(ctx, q, accountID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ModelUsageRow
+	for rows.Next() {
+		var item ModelUsageRow
+		if err := rows.Scan(
+			&item.Model,
+			&item.SuccessCount,
+			&item.TTFTSampleCount,
+			&item.TTFTAvgMs,
+			&item.TTFTP50Ms,
+			&item.TTFTP95Ms,
+			&item.OutputTokens,
+			&item.TPSSampleCount,
+			&item.TPSP50,
+			&item.TPSOutputTokens,
+			&item.TPSDecodeMs,
+			&item.E2ETPSSampleCount,
+			&item.E2ETPSOutputTokens,
+			&item.E2ETPSDurationMs,
+			&item.InputTokens,
+			&item.CacheReadTokens,
+			&item.CacheCreationTokens,
+			&item.CacheEligibleRequests,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryModelErrors(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool) ([]ModelErrorRow, error) {
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+	const suffix = `
+SELECT
+  model,
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL)) AS error_count,
+  COUNT(*) FILTER (WHERE is_exempt AND $5::BOOL) AS exempt_error_count
+FROM classified
+GROUP BY model`
+
+	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ModelErrorRow
+	for rows.Next() {
+		var item ModelErrorRow
+		if err := rows.Scan(&item.Model, &item.ErrorCount, &item.ExemptErrorCount); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresRepo) QueryRecentErrors(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool, limit int) ([]RecentErrorItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+	const suffix = `
+SELECT
+  created_at,
+  request_id,
+  model,
+  err_status,
+  err_category,
+  err_type,
+  is_recovered,
+  (is_exempt AND $6::BOOL) AS eff_exempt,
+  CASE WHEN $6::BOOL THEN exempt_reason ELSE '' END AS eff_exempt_reason,
+  err_msg
+FROM classified
+ORDER BY created_at DESC
+LIMIT $5`
+
+	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, limit, exemptEnabled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]RecentErrorItem, 0, limit)
+	for rows.Next() {
+		var (
+			createdAt time.Time
+			item      RecentErrorItem
+			msg       string
+		)
+		if err := rows.Scan(
+			&createdAt,
+			&item.RequestID,
+			&item.Model,
+			&item.StatusCode,
+			&item.ErrorCategory,
+			&item.ErrorType,
+			&item.RecoveredByFailover,
+			&item.Exempt,
+			&item.ExemptReason,
+			&msg,
+		); err != nil {
+			return nil, err
+		}
+		item.OccurredAt = createdAt.UTC().Format(time.RFC3339)
+		item.Message = SanitizeAndTruncate(msg, 300)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}

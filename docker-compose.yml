@@ -1,0 +1,283 @@
+# =============================================================================
+# Sub2API Official Local Deployment + Standalone Plugin Host (Zero Invasion)
+# =============================================================================
+# Runs the unmodified official Sub2API image alongside PostgreSQL 18, Redis 8,
+# and the standalone `plugin-host` sidecar/reverse-proxy for zero-source-mod
+# plugins (install / enable / disable / uninstall independently of Sub2API).
+#
+# Ports (loopback by default):
+#   - http://127.0.0.1:8088  -> Plugin-enhanced Sub2API (via plugin-host)
+#   - http://127.0.0.1:8080  -> Pristine stock Sub2API (direct, unmodified)
+#
+# Quick Start:
+#   1. cp .env.example .env && chmod 600 .env   (fill secrets)
+#   2. docker compose up -d --build
+#   3. Verify: http://127.0.0.1:8088/api/plugins/health
+# =============================================================================
+
+services:
+  # ===========================================================================
+  # Sub2API Application (100% Official, Unmodified Image, Zero Extra Mounts)
+  # ===========================================================================
+  sub2api:
+    image: ${SUB2API_IMAGE:-weishaw/sub2api:0.2.25}
+    container_name: sub2api
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 100000
+        hard: 100000
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${SUB2API_PORT:-${SERVER_PORT:-8080}}:8080"
+    volumes:
+      # Official Sub2API persistent data volume only (zero extra plugin mounts)
+      - sub2api_data:/app/data
+    environment:
+      # Auto Setup (REQUIRED for Docker deployment)
+      - AUTO_SETUP=true
+
+      # Server Configuration
+      - SERVER_HOST=0.0.0.0
+      - SERVER_PORT=8080
+      - SERVER_MODE=${SERVER_MODE:-release}
+      - ENABLE_SERVER_TIMING=${ENABLE_SERVER_TIMING:-true}
+      - RUN_MODE=${RUN_MODE:-standard}
+      - OPS_ENABLED=${OPS_ENABLED:-true}
+
+      # Logging Configuration
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FORMAT=${LOG_FORMAT:-json}
+      - LOG_SERVICE_NAME=${LOG_SERVICE_NAME:-sub2api}
+      - LOG_ENV=${LOG_ENV:-development}
+      - LOG_OUTPUT_TO_STDOUT=${LOG_OUTPUT_TO_STDOUT:-true}
+      - LOG_OUTPUT_TO_FILE=${LOG_OUTPUT_TO_FILE:-true}
+
+      # Database Configuration (PostgreSQL)
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_USER=${POSTGRES_USER:-sub2api}
+      - DATABASE_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      - DATABASE_DBNAME=${POSTGRES_DB:-sub2api}
+      - DATABASE_SSLMODE=disable
+      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-50}
+      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-10}
+      - DATABASE_CONN_MAX_LIFETIME_MINUTES=${DATABASE_CONN_MAX_LIFETIME_MINUTES:-30}
+      - DATABASE_CONN_MAX_IDLE_TIME_MINUTES=${DATABASE_CONN_MAX_IDLE_TIME_MINUTES:-5}
+
+      # Redis Configuration
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_USERNAME=${REDIS_USERNAME:-}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - REDIS_DB=${REDIS_DB:-0}
+      - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-1024}
+      - REDIS_MIN_IDLE_CONNS=${REDIS_MIN_IDLE_CONNS:-10}
+      - REDIS_ENABLE_TLS=${REDIS_ENABLE_TLS:-false}
+
+      # Admin Account (auto-created on first run)
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+
+      # JWT & TOTP Secrets (fixed so sessions survive container restarts)
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_EXPIRE_HOUR=${JWT_EXPIRE_HOUR:-24}
+      - TOTP_ENCRYPTION_KEY=${TOTP_ENCRYPTION_KEY:?TOTP_ENCRYPTION_KEY is required}
+
+      # Setup & Security (local dev friendly)
+      - SETUP_MIGRATION_TIMEOUT_SECONDS=${SETUP_MIGRATION_TIMEOUT_SECONDS:-0}
+      - SECURITY_URL_ALLOWLIST_ENABLED=${SECURITY_URL_ALLOWLIST_ENABLED:-false}
+      - SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP=${SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP:-true}
+      - SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS=${SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS:-true}
+
+      # Timezone
+      - TZ=${TZ:-Asia/Shanghai}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - sub2api-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-T",
+          "5",
+          "-O",
+          "/dev/null",
+          "http://localhost:8080/health",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ===========================================================================
+  # Standalone Plugin Host (Zero-Invasion Sidecar & Edge Injector)
+  # ===========================================================================
+  plugin-host:
+    build:
+      context: ./plugin-host
+      dockerfile: Dockerfile
+    image: sub2api-plugin-host:local
+    container_name: sub2api-plugin-host
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PLUGIN_HOST_PORT:-8088}:8088"
+    volumes:
+      # Isolated plugin state, installed packages & config (writable by uid 10001)
+      - plugin_host_data:/data
+      # Read-only source plugins directory for first-boot auto-enable / install
+      - ./plugins:/plugins-src:ro
+    environment:
+      - LISTEN_ADDR=:8088
+      - SUB2API_UPSTREAM_URL=http://sub2api:8080
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_USER=${POSTGRES_USER:-sub2api}
+      - DATABASE_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      - DATABASE_DBNAME=${POSTGRES_DB:-sub2api}
+      - DATABASE_SSLMODE=disable
+      - PLUGIN_DATA_DIR=/data
+      - PLUGIN_SOURCE_DIR=/plugins-src
+      - AUTO_ENABLE_PLUGINS=${AUTO_ENABLE_PLUGINS:-account-quality}
+      - PLUGIN_CTL_TOKEN=${PLUGIN_CTL_TOKEN:?PLUGIN_CTL_TOKEN is required}
+      - SUB2API_ADMIN_API_KEY=${SUB2API_ADMIN_API_KEY:-}
+      - LOG_LEVEL=${PLUGIN_HOST_LOG_LEVEL:-info}
+      - TZ=${TZ:-Asia/Shanghai}
+    depends_on:
+      sub2api:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - sub2api-network
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-T",
+          "3",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:8088/api/plugins/health",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ===========================================================================
+  # PostgreSQL 18 Database
+  # ===========================================================================
+  postgres:
+    image: postgres:18-alpine
+    container_name: sub2api-postgres
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 100000
+        hard: 100000
+    command: >
+      postgres
+      -c max_connections=${POSTGRES_MAX_CONNECTIONS:-100}
+      -c shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}
+      -c effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-1GB}
+      -c maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-64MB}
+    ports:
+      # Loopback-only host exposure for local plugin development & verification
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      # Required on postgres:18-alpine so data persists inside the named volume
+      - PGDATA=/var/lib/postgresql/data
+      - POSTGRES_USER=${POSTGRES_USER:-sub2api}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      - POSTGRES_DB=${POSTGRES_DB:-sub2api}
+      - TZ=${TZ:-Asia/Shanghai}
+    networks:
+      - sub2api-network
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-sub2api} -d ${POSTGRES_DB:-sub2api} && psql -U ${POSTGRES_USER:-sub2api} -d ${POSTGRES_DB:-sub2api} -Atqc 'SELECT 1' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
+
+  # ===========================================================================
+  # Redis 8 Cache
+  # ===========================================================================
+  redis:
+    image: redis:8-alpine
+    container_name: sub2api-redis
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 100000
+        hard: 100000
+    ports:
+      # Loopback-only host exposure for local plugin development & verification
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1"
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD:-}
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - REDISCLI_AUTH=${REDIS_PASSWORD:-}
+    networks:
+      - sub2api-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  sub2api_data:
+    name: sub2api_data
+    driver: local
+  plugin_host_data:
+    name: sub2api_plugin_host_data
+    driver: local
+  postgres_data:
+    name: sub2api_postgres_data
+    driver: local
+  redis_data:
+    name: sub2api_redis_data
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  sub2api-network:
+    name: sub2api-network
+    driver: bridge

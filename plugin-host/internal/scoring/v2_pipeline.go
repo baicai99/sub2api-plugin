@@ -1,0 +1,620 @@
+package scoring
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"sub2api-plugin-host/internal/telemetry"
+)
+
+func (s *Service) finalizeEvaluatePoolV2(
+	accounts []telemetry.AccountRuntimeRow,
+	usageMap map[int64]MultiWindowUsageRow,
+	errorMap map[int64]MultiWindowErrorRow,
+	schedTestMap map[int64]ScheduledTestAggRow,
+	groupMap map[int64][]int64,
+	modelStatsRows []AccountModelStatsRow,
+	manualFile LatencySamplesFile,
+	stateFile ScoringStateFile,
+	opsEnabled bool,
+	aqCfg telemetry.AccountQualityConfig,
+	scCfg telemetry.ScoringConfig,
+	curProfileHash string,
+	profileChanged bool,
+	testWindowStart, testLookback, now time.Time,
+	forceIgnoreCooldown, bypassDwell, persistState bool,
+) (*poolEvalResult, error) {
+	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
+	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
+	v2Cfg := scCfg.EffectiveV2()
+	probeBudgetRemaining := computeRemainingProbeBudget(stateFile, scCfg.AntiStarvation.ProbeBudgetPerHour, now)
+	modelBaselines := ComputeModelPeerBaselines(modelStatsRows)
+
+	type preparedAcc struct {
+		acc            telemetry.AccountRuntimeRow
+		idStr          string
+		uRow           MultiWindowUsageRow
+		eRow           MultiWindowErrorRow
+		shortWin       WindowTelemetry
+		medWin         WindowTelemetry
+		longWin        WindowTelemetry
+		latSig         LatencySignal
+		prevState      AccountScoringState
+		evalOut        V2EvalOutput
+		afterEvalState AccountScoringState
+		groupKeys      []string
+	}
+
+	groupKeysFor := func(acc telemetry.AccountRuntimeRow) []string {
+		if gids := groupMap[acc.ID]; len(gids) > 0 {
+			keys := make([]string, 0, len(gids))
+			for _, gid := range gids {
+				keys = append(keys, fmt.Sprintf("g:%d", gid))
+			}
+			return keys
+		}
+		plat := strings.ToLower(strings.TrimSpace(acc.Platform))
+		if plat == "" {
+			plat = "unknown"
+		}
+		return []string{"p:" + plat}
+	}
+
+	// Pass 0: Merge scheduled/manual latency signals and compute per-group passing probe
+	// latency medians (zero extra SQL) for group-peer normalized LatencyMS scoring.
+	dimsEff := scCfg.EffectiveDimensions()
+	halfLifeH := scCfg.Latency.HalfLifeHours
+	if halfLifeH <= 0 {
+		halfLifeH = 6.0
+	}
+	maxAgeH := scCfg.Latency.MaxAgeHours
+	if maxAgeH < halfLifeH {
+		maxAgeH = 48.0
+	}
+	latSigByID := make(map[int64]LatencySignal, len(accounts))
+	gKeysByID := make(map[int64][]string, len(accounts))
+	groupProbeVals := make(map[string][]float64)
+	for _, acc := range accounts {
+		idStr := strconv.FormatInt(acc.ID, 10)
+		uRow := usageMap[acc.ID]
+		eRow := errorMap[acc.ID]
+		shortWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Short, eRow.Short), exemptEnabled)
+		latSig := mergeLatencySignal(
+			schedTestMap[acc.ID],
+			manualFile.SamplesByAccount[idStr],
+			shortWin,
+			testWindowStart,
+			testLookback,
+			now,
+		)
+		latSigByID[acc.ID] = latSig
+		gKeys := groupKeysFor(acc)
+		gKeysByID[acc.ID] = gKeys
+
+		stNorm := strings.ToLower(strings.TrimSpace(acc.Status))
+		if dimsEff.Latency && acc.Schedulable && (stNorm == "" || stNorm == "active") {
+			if latVal, _, _, ok := ComputeV2ProbeLatencyValue(latSig, now, halfLifeH, maxAgeH); ok && latVal > 0 {
+				for _, gk := range gKeys {
+					groupProbeVals[gk] = append(groupProbeVals[gk], latVal)
+				}
+			}
+		}
+	}
+	groupProbeMedians := make(map[string]float64, len(groupProbeVals))
+	for gk, vals := range groupProbeVals {
+		if len(vals) >= 2 {
+			groupProbeMedians[gk] = v2MedianFloat64(vals)
+		}
+	}
+	groupProbeMedianFor := func(gKeys []string) *float64 {
+		var meds []float64
+		for _, gk := range gKeys {
+			if m, ok := groupProbeMedians[gk]; ok && m > 0 {
+				meds = append(meds, m)
+			}
+		}
+		if len(meds) == 0 {
+			return nil
+		}
+		v := v2MedianFloat64(meds)
+		return &v
+	}
+
+	// Pass 1: Stage 2 (Health State) + Stage 3 (Adaptive Pool & Model-Normalized Score).
+	prepared := make([]preparedAcc, 0, len(accounts))
+	tierCandidates := make([]V2TierCandidate, 0, len(accounts))
+
+	// Pre-count currently active canaries & cold-start explorations per group from persisted state.
+	activeCanariesByGroup := make(map[string]int)
+
+	for _, acc := range accounts {
+		idStr := strconv.FormatInt(acc.ID, 10)
+		uRow := usageMap[acc.ID]
+		eRow := errorMap[acc.ID]
+		shortWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Short, eRow.Short), exemptEnabled)
+		medWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Medium, eRow.Medium), exemptEnabled)
+		longWin := engApplyExemptPolicyWindow(combineWindowTelemetry(uRow.Long, eRow.Long), exemptEnabled)
+
+		latSig := latSigByID[acc.ID]
+		gKeys := gKeysByID[acc.ID]
+
+		prevState := stateFile.Accounts[idStr]
+		prevState.AccountID = acc.ID
+		if profileChanged {
+			// Reset EMA, score anchor, tier memory, and dwell counter on profile/version change
+			// while preserving cooldown & auth-lock safety timestamps.
+			prevState.HasEMA = false
+			prevState.EMAScore = 0
+			prevState.LastRawScore = 0
+			prevState.LastAppliedScore = nil
+			prevState.LastHeadTierIndex = -1
+			prevState.AssignedTier = ""
+			prevState.PendingTargetTier = ""
+			prevState.PendingTargetPrio = 0
+			prevState.PendingDwellTicks = 0
+			prevState.PendingTTFTCircuitBreakTicks = 0
+		}
+
+		v2Out, afterEvalState := EvaluateAccountV2(V2EvalInput{
+			Base: AccountEvalInput{
+				Account:                  acc,
+				OpsMonitoringEnabled:     opsEnabled,
+				IncludeRecoveredFailover: aqCfg.IncludeRecoveredFailovers,
+				AuthImmediateUnhealthy:   aqCfg.AuthErrorImmediateUnhealthy,
+				Thresholds:               aqCfg.Thresholds,
+				Short:                    shortWin,
+				Medium:                   medWin,
+				Long:                     longWin,
+				Latency:                  latSig,
+			},
+			AccountModelStats:      modelBaselines.ByAccount[acc.ID],
+			ModelPeerBaselines:     modelBaselines,
+			GroupProbeMedianMs:     groupProbeMedianFor(gKeys),
+			BurstSuccesses:         uRow.BurstSuccessCount,
+			BurstTTFTSampleCount:   uRow.BurstTTFTSampleCount,
+			BurstTTFTAvgMs:         uRow.BurstTTFTAvgMs,
+			BurstHardErrors:        eRow.BurstHardErrorCount,
+			BurstVisibleHardErrors: eRow.BurstVisibleHardErrorCount,
+		}, prevState, scCfg, now)
+
+		// Maintain AuthLock timestamp ONLY on confirmed auth failures (never isolated blips).
+		if v2Out.Health.ConfirmedAuthDead {
+			t := now
+			afterEvalState.LastAuthErrorAt = &t
+		} else if shortWin.SuccessCount >= 2 && shortWin.ErrorAuthCount == 0 {
+			afterEvalState.LastAuthErrorAt = nil
+		}
+
+		if prevState.CanaryStartedAt != nil || prevState.ExploreStartedAt != nil {
+			for _, gk := range gKeys {
+				activeCanariesByGroup[gk]++
+			}
+		}
+
+		prepared = append(prepared, preparedAcc{
+			acc:            acc,
+			idStr:          idStr,
+			uRow:           uRow,
+			eRow:           eRow,
+			shortWin:       shortWin,
+			medWin:         medWin,
+			longWin:        longWin,
+			latSig:         latSig,
+			prevState:      prevState,
+			evalOut:        v2Out,
+			afterEvalState: afterEvalState,
+			groupKeys:      gKeys,
+		})
+
+		tierCandidates = append(tierCandidates, V2TierCandidate{
+			Account:  acc,
+			GroupIDs: groupMap[acc.ID],
+			Eval:     v2Out,
+			PrevTier: prevState.AssignedTier,
+			IsPinned: pinnedSet[acc.ID],
+		})
+	}
+
+	// Pass 2: Stage 4a — Group-Relative 6-Tier Discrete Slot Allocation.
+	assignments := AssignV2GroupTiers(tierCandidates, scCfg)
+
+	// Pass 3: Stage 4b — Dwell-Time Anti-Flap Controller & Group-Relative Bounded Canary.
+	// Pre-count per-group active schedulable, usable non-DEAD, and already plugin-disabled counts
+	// to enforce BOTH last-in-group blackout protection AND max-group-disable-pct blast-radius cap.
+	remainingSchedByGroup := make(map[string]int)
+	usableNonDeadByGroup := make(map[string]int)
+	pluginDisabledByGroup := make(map[string]int)
+	for i := range prepared {
+		p := &prepared[i]
+		stNorm := strings.ToLower(strings.TrimSpace(p.acc.Status))
+		if (stNorm == "" || stNorm == "active") && p.evalOut.Health.State != HealthStateDead {
+			if p.acc.Schedulable {
+				for _, gk := range p.groupKeys {
+					remainingSchedByGroup[gk]++
+					usableNonDeadByGroup[gk]++
+				}
+			} else if p.prevState.CircuitBrokenByPlugin {
+				for _, gk := range p.groupKeys {
+					usableNonDeadByGroup[gk]++
+					pluginDisabledByGroup[gk]++
+				}
+			}
+		}
+	}
+
+	// Evaluate worst-stalled accounts first when claiming limited group circuit-break slots,
+	// then active probes/explorers, then fair LRU order for cold-start exploration candidates
+	// (never-explored first -> oldest LastExploredAt -> highest historical EMA -> AccountID ASC),
+	// while keeping final items slice in deterministic input order.
+	evalOrder := make([]int, len(prepared))
+	for i := range prepared {
+		evalOrder[i] = i
+	}
+	sort.SliceStable(evalOrder, func(a, b int) bool {
+		pa, pb := &prepared[evalOrder[a]], &prepared[evalOrder[b]]
+		if pa.evalOut.Health.SevereTTFTCircuitBreak != pb.evalOut.Health.SevereTTFTCircuitBreak {
+			return pa.evalOut.Health.SevereTTFTCircuitBreak
+		}
+		if pa.evalOut.Health.SevereTTFTCircuitBreak {
+			var avgA, avgB int
+			if pa.shortWin.TTFTAvgMs != nil {
+				avgA = *pa.shortWin.TTFTAvgMs
+			}
+			if pb.shortWin.TTFTAvgMs != nil {
+				avgB = *pb.shortWin.TTFTAvgMs
+			}
+			if avgA != avgB {
+				return avgA > avgB
+			}
+			return pa.acc.ID < pb.acc.ID
+		}
+		activeA := pa.prevState.CanaryStartedAt != nil || pa.prevState.ExploreStartedAt != nil
+		activeB := pb.prevState.CanaryStartedAt != nil || pb.prevState.ExploreStartedAt != nil
+		if activeA != activeB {
+			return activeA
+		}
+		// Fair LRU ordering for unprobed IDLE exploration candidates.
+		idleA := pa.evalOut.Health.State == HealthStateIdle && !pa.evalOut.Eval.Breakdown.ProbeAvailable
+		idleB := pb.evalOut.Health.State == HealthStateIdle && !pb.evalOut.Eval.Breakdown.ProbeAvailable
+		if idleA && idleB {
+			aNever := pa.prevState.LastExploredAt == nil
+			bNever := pb.prevState.LastExploredAt == nil
+			if aNever != bNever {
+				return aNever
+			}
+			if !aNever && !bNever && !pa.prevState.LastExploredAt.Equal(*pb.prevState.LastExploredAt) {
+				return pa.prevState.LastExploredAt.Before(*pb.prevState.LastExploredAt)
+			}
+			if pa.prevState.EMAScore != pb.prevState.EMAScore {
+				return pa.prevState.EMAScore > pb.prevState.EMAScore
+			}
+		}
+		return pa.acc.ID < pb.acc.ID
+	})
+
+	maxGroupDisablePct := v2Cfg.TTFTCircuitBreakMaxGroupDisablePct
+	if maxGroupDisablePct <= 0 {
+		maxGroupDisablePct = 50
+	}
+
+	ttftEnabled := dimsEff.TTFT
+	pureProbeMode := dimsEff.Latency && !dimsEff.Reliability && !dimsEff.TTFT && !dimsEff.Stability && !dimsEff.CacheRate && !scCfg.EffectiveAllowDurationFallback()
+	allowColdStartExplore := !pureProbeMode && v2Cfg.EffectiveColdStartExploreEnabled()
+	items := make([]AccountScoringOverviewItem, len(prepared))
+	hystStates := make(map[int64]AccountScoringState, len(prepared))
+
+	for _, i := range evalOrder {
+		p := &prepared[i]
+		acc := p.acc
+		assign := assignments[acc.ID]
+		p.evalOut.Eval.Breakdown.AssignedTier = assign.Tier
+
+		isRateLimited := acc.RateLimitResetAt != nil && acc.RateLimitResetAt.After(now)
+		isOverloaded := acc.OverloadUntil != nil && acc.OverloadUntil.After(now)
+		isTempUnsched := acc.TempUnschedulableUntil != nil && acc.TempUnschedulableUntil.After(now)
+		shortHardErrs := p.shortWin.ErrorAuthCount + p.shortWin.ErrorTimeoutCount + p.shortWin.Error5xxCount
+		longHardErrs := p.longWin.ErrorAuthCount + p.longWin.ErrorTimeoutCount + p.longWin.Error5xxCount
+
+		// Check max active canaries/explorations across all groups this account belongs to (excluding self if already probing).
+		maxGrpCanaries := 0
+		for _, gk := range p.groupKeys {
+			cnt := activeCanariesByGroup[gk]
+			if (p.prevState.CanaryStartedAt != nil || p.prevState.ExploreStartedAt != nil) && cnt > 0 {
+				cnt--
+			}
+			if cnt > maxGrpCanaries {
+				maxGrpCanaries = cnt
+			}
+		}
+
+		// Group blackout protection + blast-radius cap:
+		// 1) Disabling this account must leave >= 1 active schedulable non-DEAD peer in EVERY group.
+		// 2) Total plugin-disabled accounts in EVERY group must remain <= floor(usable * maxGroupDisablePct / 100).
+		groupHasOtherSched := len(p.groupKeys) > 0
+		groupCapExceeded := false
+		for _, gk := range p.groupKeys {
+			minNeeded := 1
+			if acc.Schedulable {
+				minNeeded = 2
+			}
+			if remainingSchedByGroup[gk] < minNeeded {
+				groupHasOtherSched = false
+			}
+			usable := usableNonDeadByGroup[gk]
+			maxAllowed := int(math.Floor(float64(usable) * float64(maxGroupDisablePct) / 100.0))
+			if pluginDisabledByGroup[gk]+1 > maxAllowed {
+				groupCapExceeded = true
+			}
+		}
+
+		ctrlOut, finalState := ApplyV2Control(V2ControlInput{
+			AccountID:                    acc.ID,
+			CurrentPriority:              acc.Priority,
+			Assignment:                   assign,
+			Eval:                         p.evalOut,
+			IsPinned:                     pinnedSet[acc.ID],
+			AccountRuntimeStatus:         acc.Status,
+			Schedulable:                  acc.Schedulable,
+			IsRateLimitedNow:             isRateLimited,
+			IsOverloadedNow:              isOverloaded,
+			IsTempUnschedNow:             isTempUnsched,
+			ShortWindowRequests:          p.shortWin.TotalRequests(),
+			ShortWindowSuccesses:         p.shortWin.SuccessCount,
+			ShortWindowHardErrors:        shortHardErrs,
+			ShortWindowTTFTSamples:       p.shortWin.TTFTSampleCount,
+			ShortWindowTTFTAvgMs:         p.shortWin.TTFTAvgMs,
+			ShortWindowTTFTSlowCount:     p.shortWin.TTFTSlowCount,
+			BurstHardErrors:              p.eRow.BurstHardErrorCount,
+			BurstTTFTSamples:             p.uRow.BurstTTFTSampleCount,
+			BurstTTFTAvgMs:               p.uRow.BurstTTFTAvgMs,
+			BurstTTFTSlowCount:           p.uRow.BurstTTFTSlowCount,
+			LongWindowSuccesses:          p.longWin.SuccessCount,
+			LongWindowHardErrors:         longHardErrs,
+			TTFTEnabled:                  ttftEnabled,
+			AllowColdStartExplore:        allowColdStartExplore,
+			GroupHasOtherSchedulablePeer: groupHasOtherSched,
+			GroupCircuitBreakCapExceeded: groupCapExceeded,
+			ForceIgnoreCooldown:          forceIgnoreCooldown,
+			BypassDwell:                  bypassDwell,
+			GroupCanariesActive:          maxGrpCanaries,
+			ProbeBudgetRemaining:         probeBudgetRemaining,
+		}, p.afterEvalState, scCfg, now)
+
+		if ctrlOut.Hysteresis.ConsumedProbeBudget && probeBudgetRemaining > 0 {
+			probeBudgetRemaining--
+		}
+		if ctrlOut.ConsumedSlot && p.prevState.CanaryStartedAt == nil && p.prevState.ExploreStartedAt == nil {
+			for _, gk := range p.groupKeys {
+				activeCanariesByGroup[gk]++
+			}
+		}
+		if ctrlOut.DisabledSchedulable && acc.Schedulable {
+			for _, gk := range p.groupKeys {
+				if remainingSchedByGroup[gk] > 0 {
+					remainingSchedByGroup[gk]--
+				}
+				pluginDisabledByGroup[gk]++
+			}
+		}
+
+		// Sync displayed health/tier cleanly when holding inside a plugin-managed circuit break
+		// or when confirmed circuit break escalates to T5 Quarantine (with or without schedulable=false).
+		displayHealthState := p.evalOut.Health.State
+		displayTier := assign.Tier
+		if finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable) ||
+			ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak {
+			displayHealthState = HealthStateQuarantined
+			displayTier = TierQuarantine
+			p.evalOut.Eval.Breakdown.HealthState = displayHealthState
+			p.evalOut.Eval.Breakdown.AssignedTier = displayTier
+		}
+
+		seenAt := now
+		finalState.AccountID = acc.ID
+		finalState.LastSeenActiveAt = &seenAt
+		finalState.LastHeadTierIndex = v2HeadTierIndex(displayTier)
+		hystStates[acc.ID] = finalState
+
+		// For accounts not applying a priority/schedulable change in this tick, persist EMA, dwell
+		// confirmation progress, circuit-break confirmation progress, manual override clears, and
+		// demoted tracking WITHOUT prematurely committing simulated LastPriorityChangeAt / new CircuitBrokenByPlugin.
+		obsState := p.afterEvalState
+		obsState.AccountID = acc.ID
+		obsState.HealthState = displayHealthState
+		if obsState.LastProjectedPriority <= 0 {
+			obsState.LastProjectedPriority = acc.Priority
+		}
+		obsState.LastHeadTierIndex = v2HeadTierIndex(v2InferTierFromPriority(acc.Priority, v2Cfg.Tiers))
+		obsState.LastSeenActiveAt = &seenAt
+		// Propagate dwell & TTFT circuit-break confirmation progress so scheduled ticks accumulate cleanly.
+		// When a confirmed circuit-break action is pending apply, preserve prev confirmation count in
+		// obsState so dry-run previews stay stably confirmed and transient Admin API failures retry promptly.
+		obsState.PendingTargetTier = finalState.PendingTargetTier
+		obsState.PendingTargetPrio = finalState.PendingTargetPrio
+		obsState.PendingDwellTicks = finalState.PendingDwellTicks
+		if ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak {
+			obsState.PendingTTFTCircuitBreakTicks = p.prevState.PendingTTFTCircuitBreakTicks
+		} else {
+			obsState.PendingTTFTCircuitBreakTicks = finalState.PendingTTFTCircuitBreakTicks
+		}
+		// Propagate manual override clearance when operator re-enabled or disabled an account
+		// that was previously circuit-broken by the plugin.
+		stNorm := strings.ToLower(strings.TrimSpace(acc.Status))
+		if p.prevState.CircuitBrokenByPlugin && !finalState.CircuitBrokenByPlugin && (acc.Schedulable || stNorm == "error" || stNorm == "disabled") {
+			obsState.CircuitBrokenByPlugin = false
+			obsState.CircuitBrokenAt = nil
+			obsState.CircuitBreakResumeAt = nil
+			obsState.CircuitBreakReason = ""
+			obsState.CanaryFromCircuitBreak = false
+		}
+		// Propagate cold-start exploration completion when priority stayed identical (e.g. explored at P=1
+		// and graduated directly into T1 Primary P=1) or when pinned/disabled cleared an active slot.
+		if p.prevState.ExploreStartedAt != nil && finalState.ExploreStartedAt == nil && !ctrlOut.Hysteresis.Changed {
+			obsState.ExploreStartedAt = nil
+			obsState.ExploreCooldownUntil = finalState.ExploreCooldownUntil
+			obsState.LastExploredAt = finalState.LastExploredAt
+			obsState.ExploreFailCount = finalState.ExploreFailCount
+			obsState.ExploreBaselineSucc = 0
+			obsState.ExploreBaselineHardErrs = 0
+			obsState.AssignedTier = finalState.AssignedTier
+		}
+		// Propagate canary completion, abort, expiration, or pin clearance when priority stayed identical
+		// so a finished canary cannot permanently wedge the group's MaxCanariesPerGroup slot.
+		if p.prevState.CanaryStartedAt != nil && finalState.CanaryStartedAt == nil && !ctrlOut.Hysteresis.Changed {
+			obsState.CanaryStartedAt = nil
+			obsState.CanaryFromCircuitBreak = false
+			obsState.CanaryCooldownUntil = finalState.CanaryCooldownUntil
+			obsState.CanaryFailCount = finalState.CanaryFailCount
+			obsState.CircuitBreakFailCount = finalState.CircuitBreakFailCount
+			obsState.CanaryBaselineSucc = 0
+			obsState.CanaryBaselineHardErrs = 0
+			obsState.ProbeTriggeredAt = finalState.ProbeTriggeredAt
+			obsState.DemotedSince = finalState.DemotedSince
+			obsState.AssignedTier = finalState.AssignedTier
+		}
+		// Reset circuit-break failure backoff once real online healthy traffic succeeds cleanly.
+		if p.evalOut.Health.State == HealthStateHealthy && p.shortWin.SuccessCount >= 3 && shortHardErrs == 0 && !p.evalOut.Health.SevereTTFTCircuitBreak {
+			obsState.CircuitBreakFailCount = 0
+		}
+		syncV2DemotedSince(&obsState, p.prevState, acc.Priority, v2Cfg.Tiers.Quarantine, now)
+		stateFile.Accounts[p.idStr] = obsState
+
+		passRatePct := computeTestPassRatePct(p.latSig)
+		probeRec := p.evalOut.Eval.ProbeRecommended || ctrlOut.Hysteresis.ProbeRecommended
+		probeReason := p.evalOut.Eval.ProbeReason
+		if probeReason == "" {
+			probeReason = ctrlOut.Hysteresis.ProbeReason
+		}
+
+		longU := p.uRow.Long
+		longTotalInput := telemetry.ComputeCacheTotalInputTokens(longU.InputTokens, longU.CacheCreationTokens, longU.CacheReadTokens)
+		cacheHitRatePct := copyFloat64Ptr(p.evalOut.Eval.Breakdown.CacheHitRatePct)
+		if cacheHitRatePct == nil {
+			cacheHitRatePct = telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
+		}
+		longTPSEff, longTPSAvg, longTPSP50, longTPSSamples, longTPSSrc := telemetry.ResolveEffectiveTPS(
+			longU.TPSSampleCount, longU.TPSOutputTokens, longU.TPSDecodeMs, longU.TPSP50,
+			longU.E2ETPSSampleCount, longU.E2ETPSOutputTokens, longU.E2ETPSDurationMs,
+		)
+		effTPS := copyFloat64Ptr(p.evalOut.Eval.Breakdown.TPSValue)
+		if effTPS == nil {
+			effTPS = longTPSEff
+		}
+		avgTPS := copyFloat64Ptr(p.evalOut.Eval.Breakdown.TPSAvg)
+		if avgTPS == nil {
+			avgTPS = longTPSAvg
+		}
+		p50TPS := copyFloat64Ptr(p.evalOut.Eval.Breakdown.TPSP50)
+		if p50TPS == nil {
+			p50TPS = longTPSP50
+		}
+		tpsSrc := p.evalOut.Eval.Breakdown.TPSSource
+		if tpsSrc == "" {
+			tpsSrc = longTPSSrc
+		}
+		tpsSamp := p.evalOut.Eval.Breakdown.TPSSampleCount
+		if tpsSamp == 0 {
+			tpsSamp = longTPSSamples
+		}
+
+		items[i] = AccountScoringOverviewItem{
+			AccountID:                acc.ID,
+			Name:                     acc.Name,
+			Platform:                 acc.Platform,
+			Type:                     acc.Type,
+			Status:                   acc.Status,
+			Schedulable:              acc.Schedulable,
+			CurrentPriority:          acc.Priority,
+			DynamicScore:             p.evalOut.Eval.DynamicScore,
+			RawScore:                 p.evalOut.Eval.RawScore,
+			EMAScore:                 p.evalOut.Eval.EMAScore,
+			Confidence:               p.evalOut.Eval.ConfidenceLabel,
+			ScoreBreakdown:           p.evalOut.Eval.Breakdown,
+			WindowSamples: WindowSampleSummary{
+				ShortRequests:  p.shortWin.TotalRequests(),
+				MediumRequests: p.medWin.TotalRequests(),
+				LongRequests:   p.longWin.TotalRequests(),
+			},
+			LatencyMsLatest:          copyInt64Ptr(p.evalOut.Eval.LatencyMsLatest),
+			LatencyMsAvg:             copyInt64Ptr(p.latSig.AvgLatencyMs),
+			LatencyMsP50:             copyInt64Ptr(p.latSig.P50LatencyMs),
+			LatencyMsP95:             copyInt64Ptr(p.latSig.P95LatencyMs),
+			LatencyMsAgeSec:          copyInt64Ptr(p.evalOut.Eval.LatencyMsAgeSec),
+			LatencySource:            p.evalOut.Eval.LatencySource,
+			ScheduledTestPassRatePct: passRatePct,
+			CacheHitRatePct:          cacheHitRatePct,
+			InputTokens:              longU.InputTokens,
+			CacheReadTokens:          longU.CacheReadTokens,
+			CacheCreationTokens:      longU.CacheCreationTokens,
+			CacheTotalInputTokens:    longTotalInput,
+			OutputTokens:             longU.OutputTokens,
+			TPSSampleCount:           tpsSamp,
+			TPSAvg:                   avgTPS,
+			TPSP50:                   p50TPS,
+			TPSEffective:             effTPS,
+			TPSSource:                tpsSrc,
+			TPSPenalty:               p.evalOut.Eval.Breakdown.TPSPenalty,
+			TTFTPenalty:              p.evalOut.Eval.Breakdown.TTFTPenalty,
+			ProbeRecommended:         probeRec,
+			ProbeReason:              probeReason,
+			TargetPriorityRaw:        ctrlOut.Hysteresis.TargetPriorityRaw,
+			ProjectedPriority:        ctrlOut.Hysteresis.ProjectedPriority,
+			PriorityDelta:            ctrlOut.Hysteresis.PriorityDelta,
+			PriorityDirection:        ctrlOut.Hysteresis.PriorityDirection,
+			PriorityAction:           ctrlOut.Hysteresis.PriorityAction,
+			HysteresisStatus:         ctrlOut.Hysteresis.HysteresisStatus,
+			CooldownRemainingSec:     ctrlOut.Hysteresis.CooldownRemainingSec,
+			Pinned:                   pinnedSet[acc.ID],
+			DemotedSince:             formatTimeOpt(finalState.DemotedSince),
+			LastAppliedAt:            formatTimeOpt(finalState.LastAppliedAt),
+			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
+			HealthState:              displayHealthState,
+			AssignedTier:             displayTier,
+			GroupLeaderScore:         copyFloat64Ptr(assign.GroupLeaderScore),
+			GroupRank:                assign.GroupRank,
+			GroupPoolSize:            assign.GroupPoolSize,
+			GroupPercentile:          assign.GroupPercentile,
+			ModelTTFTRatio:           copyFloat64Ptr(p.evalOut.Eval.Breakdown.ModelTTFTRatio),
+			DwellProgress:            ctrlOut.DwellProgress,
+			CanaryState:              ctrlOut.CanaryState,
+			CircuitBrokenByPlugin:    finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable),
+			CircuitBreakResumeAt:     formatTimeOpt(finalState.CircuitBreakResumeAt),
+			CircuitBreakReason:       finalState.CircuitBreakReason,
+			TargetSchedulable:        copyBoolPtr(ctrlOut.Hysteresis.TargetSchedulable),
+			ShortTTFTAvgMs:           copyIntPtr(p.shortWin.TTFTAvgMs),
+			Reasons:                  mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
+		}
+	}
+
+	stateFile.UpdatedAt = now
+	stateFile.ScoringProfileHash = curProfileHash
+	if persistState && s.store != nil {
+		if saveErr := s.store.SaveState(stateFile); saveErr != nil {
+			s.logger.Warn("failed to persist scoring state", "error", saveErr)
+		}
+	}
+
+	return &poolEvalResult{
+		items:      items,
+		stateFile:  stateFile,
+		hystStates: hystStates,
+		opsEnabled: opsEnabled,
+		aqCfg:      aqCfg,
+		scCfg:      scCfg,
+	}, nil
+}
+
+func v2HeadTierIndex(tier string) int {
+	switch tier {
+	case TierPrimary:
+		return 0
+	case TierSecondary:
+		return 1
+	default:
+		return -1
+	}
+}

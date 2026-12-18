@@ -1,0 +1,572 @@
+package scoring
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultSyncRequestTimeout = 5 * time.Second
+	defaultSyncConcurrency    = 4
+)
+
+var (
+	// ErrAdminCredentialRequired is returned when live priority apply is requested
+	// without any forwarded Bearer token, forwarded API key, or default SUB2API_ADMIN_API_KEY.
+	ErrAdminCredentialRequired = errors.New("admin credential required for live priority apply")
+
+	// ErrUpstreamAuthFailed is returned when Sub2API Admin API rejects a priority update
+	// with HTTP 401, 403, or 423, immediately aborting remaining account updates.
+	ErrUpstreamAuthFailed = errors.New("sub2api admin api authentication or compliance failed")
+
+	// ErrUpstreamUnreachable is returned when Sub2API cannot be reached to verify credentials.
+	ErrUpstreamUnreachable = errors.New("sub2api upstream unreachable")
+)
+
+// UpstreamAuthError is a typed error returned when Sub2API Admin API rejects a request
+// with a fatal authentication or compliance HTTP status (401, 403, 423).
+type UpstreamAuthError struct {
+	StatusCode int
+}
+
+func (e *UpstreamAuthError) Error() string {
+	return fmt.Sprintf("%s (status=%d)", ErrUpstreamAuthFailed.Error(), e.StatusCode)
+}
+
+func (e *UpstreamAuthError) Unwrap() error {
+	return ErrUpstreamAuthFailed
+}
+
+// HTTPStatusCode returns the upstream HTTP status code that triggered this auth error.
+func (e *UpstreamAuthError) HTTPStatusCode() int {
+	return e.StatusCode
+}
+
+var (
+	_ PrioritySyncClient     = (*Sub2APIAdminClient)(nil)
+	_ RuntimeAdminKeyManager = (*Sub2APIAdminClient)(nil)
+)
+
+// Sub2APIAdminClient safely synchronizes projected account priorities to Sub2API
+// strictly through its official Admin HTTP API (PUT /api/v1/admin/accounts/{id}).
+type Sub2APIAdminClient struct {
+	upstreamURL    string
+	defaultAPIKey  string
+	mu             sync.RWMutex
+	runtimeAPIKey  string
+	httpClient     *http.Client
+	requestTimeout time.Duration
+	maxConcurrency int
+}
+
+// NewSub2APIAdminClient creates a new Sub2API Admin API priority sync client.
+func NewSub2APIAdminClient(upstreamURL, defaultAPIKey string) *Sub2APIAdminClient {
+	return &Sub2APIAdminClient{
+		upstreamURL:   strings.TrimRight(strings.TrimSpace(upstreamURL), "/"),
+		defaultAPIKey: strings.TrimSpace(defaultAPIKey),
+		httpClient: &http.Client{
+			Timeout: defaultSyncRequestTimeout,
+		},
+		requestTimeout: defaultSyncRequestTimeout,
+		maxConcurrency: defaultSyncConcurrency,
+	}
+}
+
+// SetRuntimeAPIKey updates the UI-configured Admin API Key in memory (takes precedence over env).
+func (c *Sub2APIAdminClient) SetRuntimeAPIKey(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.runtimeAPIKey = strings.TrimSpace(key)
+	c.mu.Unlock()
+}
+
+func (c *Sub2APIAdminClient) effectiveDefaultAPIKey() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	rt := c.runtimeAPIKey
+	c.mu.RUnlock()
+	if rt != "" {
+		return rt
+	}
+	return strings.TrimSpace(c.defaultAPIKey)
+}
+
+// HasDefaultAPIKey reports whether a UI-configured or env fallback SUB2API_ADMIN_API_KEY is available.
+func (c *Sub2APIAdminClient) HasDefaultAPIKey() bool {
+	return c.effectiveDefaultAPIKey() != ""
+}
+
+// AdminKeyInfo reports non-sensitive status metadata about configured Admin API keys.
+func (c *Sub2APIAdminClient) AdminKeyInfo() (source string, masked string, uiConfigured bool, envConfigured bool) {
+	if c == nil {
+		return "none", "", false, false
+	}
+	c.mu.RLock()
+	rt := c.runtimeAPIKey
+	c.mu.RUnlock()
+	envKey := strings.TrimSpace(c.defaultAPIKey)
+	uiConfigured = rt != ""
+	envConfigured = envKey != ""
+	switch {
+	case uiConfigured:
+		return "ui", maskAPIKey(rt), true, envConfigured
+	case envConfigured:
+		return "env", maskAPIKey(envKey), false, true
+	default:
+		return "none", "", false, false
+	}
+}
+
+// VerifyAdminAPIKey validates a candidate Sub2API Admin API Key against Sub2API's admin accounts endpoint.
+func (c *Sub2APIAdminClient) VerifyAdminAPIKey(ctx context.Context, apiKey string) error {
+	trimmed := strings.TrimSpace(apiKey)
+	if trimmed == "" {
+		return ErrAdminCredentialRequired
+	}
+	if c == nil || c.upstreamURL == "" {
+		return ErrUpstreamUnreachable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultSyncRequestTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	targetURL := fmt.Sprintf("%s/api/v1/admin/accounts?page=1&page_size=1", c.upstreamURL)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUpstreamUnreachable, err)
+	}
+	req.Header.Set("x-api-key", trimmed)
+	req.Header.Set("Accept", "application/json")
+
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUpstreamUnreachable, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusLocked {
+		return nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return &UpstreamAuthError{StatusCode: resp.StatusCode}
+	}
+	return fmt.Errorf("%w (status=%d)", ErrUpstreamUnreachable, resp.StatusCode)
+}
+
+func maskAPIKey(key string) string {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return ""
+	}
+	runes := []rune(k)
+	if len(runes) <= 8 {
+		return "****"
+	}
+	return string(runes[:4]) + "****" + string(runes[len(runes)-4:])
+}
+
+type priorityUpdatePayload struct {
+	Priority int `json:"priority"`
+}
+
+type schedulableUpdatePayload struct {
+	Schedulable bool `json:"schedulable"`
+}
+
+// ExecutePriorityPlan executes a priority change plan in either dry-run or live mode.
+// When dryRun is true, zero HTTP requests are performed.
+func (c *Sub2APIAdminClient) ExecutePriorityPlan(
+	ctx context.Context,
+	plan []PriorityChangePlan,
+	auth ForwardedAuth,
+	dryRun bool,
+) ([]PriorityApplyChange, error) {
+	changes := make([]PriorityApplyChange, len(plan))
+
+	// Dry-Run guardrail: never touch credentials or issue any network call.
+	if dryRun {
+		for i, item := range plan {
+			changes[i] = newBaseApplyChange(item)
+			if item.SkipReason != "" {
+				changes[i].Status = "skipped"
+				changes[i].Reason = item.SkipReason
+			} else {
+				changes[i].Status = "dry_run"
+				changes[i].Reason = defaultPriorityChangeReasonForPlan(item)
+			}
+		}
+		return changes, nil
+	}
+
+	// Live apply: resolve credentials BEFORE issuing any upstream HTTP request.
+	headerName, headerValue, ok := resolveSyncAuthHeader(auth, c.effectiveDefaultAPIKey())
+	if !ok {
+		return nil, ErrAdminCredentialRequired
+	}
+	if c == nil || c.upstreamURL == "" {
+		return nil, errors.New("sub2api upstream url is not configured")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	eligibleIndices := make([]int, 0, len(plan))
+	for i, item := range plan {
+		changes[i] = newBaseApplyChange(item)
+		if item.SkipReason != "" {
+			changes[i].Status = "skipped"
+			changes[i].Reason = item.SkipReason
+			continue
+		}
+		eligibleIndices = append(eligibleIndices, i)
+	}
+
+	if len(eligibleIndices) == 0 {
+		return changes, nil
+	}
+
+	concurrency := c.maxConcurrency
+	if concurrency <= 0 {
+		concurrency = defaultSyncConcurrency
+	}
+	sem := make(chan struct{}, concurrency)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var (
+		aborted     atomic.Bool
+		abortMu     sync.Mutex
+		abortStatus int
+		wg          sync.WaitGroup
+	)
+
+	recordAbort := func(statusCode int) {
+		abortMu.Lock()
+		if abortStatus == 0 {
+			abortStatus = statusCode
+		}
+		abortMu.Unlock()
+		aborted.Store(true)
+		cancelRun()
+	}
+
+	getAbortStatus := func() int {
+		abortMu.Lock()
+		defer abortMu.Unlock()
+		return abortStatus
+	}
+
+	for _, idx := range eligibleIndices {
+		// Fast-path skip launching new HTTP calls if batch already aborted.
+		if aborted.Load() {
+			changes[idx].Status = "failed"
+			changes[idx].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+			continue
+		}
+		if ctx.Err() != nil {
+			changes[idx].Status = "failed"
+			changes[idx].Reason = "context_canceled"
+			continue
+		}
+
+		// Acquire semaphore slot while respecting cancellation/abort.
+		select {
+		case sem <- struct{}{}:
+		case <-runCtx.Done():
+			changes[idx].Status = "failed"
+			if aborted.Load() {
+				changes[idx].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+			} else {
+				changes[idx].Reason = "context_canceled"
+			}
+			continue
+		}
+
+		// Re-check abort immediately after acquiring semaphore so queued items do not fire.
+		if aborted.Load() {
+			<-sem
+			changes[idx].Status = "failed"
+			changes[idx].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+			continue
+		}
+
+		wg.Add(1)
+		go func(i int, item PriorityChangePlan) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if aborted.Load() {
+				changes[i].Status = "failed"
+				changes[i].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+				return
+			}
+
+			// Idempotent ordering for both circuit-break OFF (priority=600 then schedulable=false)
+			// and gradual recovery ON (priority=150 then schedulable=true):
+			// 1) Update priority FIRST (when priority changes or no schedulable toggle is requested),
+			// 2) Toggle schedulable SECOND (only after priority succeeds).
+			// If step 2 fails transiently, priority is already safe and the next tick retries step 2 cleanly.
+			needPriority := item.NewPriority != item.OldPriority || item.TargetSchedulable == nil
+			lastStatusCode := 0
+
+			if needPriority {
+				statusCode, err := c.putAccountPriority(runCtx, item.AccountID, item.NewPriority, headerName, headerValue)
+				if err != nil {
+					changes[i].Status = "failed"
+					changes[i].HTTPStatus = statusCode
+					if aborted.Load() {
+						changes[i].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+					} else if errors.Is(err, context.Canceled) {
+						changes[i].Reason = "context_canceled"
+					} else if errors.Is(err, context.DeadlineExceeded) {
+						changes[i].Reason = "request_timeout"
+					} else {
+						changes[i].Reason = "request_error"
+					}
+					return
+				}
+				lastStatusCode = statusCode
+				changes[i].HTTPStatus = statusCode
+				if statusCode < 200 || statusCode >= 300 {
+					if isFatalUpstreamAuthStatus(statusCode) {
+						changes[i].Status = "failed"
+						changes[i].Reason = fmt.Sprintf("upstream_auth_failed_%d", statusCode)
+						recordAbort(statusCode)
+						return
+					}
+					changes[i].Status = "failed"
+					changes[i].Reason = fmt.Sprintf("upstream_http_%d", statusCode)
+					return
+				}
+			}
+
+			if item.TargetSchedulable != nil {
+				statusCode, err := c.postAccountSchedulable(runCtx, item.AccountID, *item.TargetSchedulable, headerName, headerValue)
+				if err != nil {
+					changes[i].Status = "failed"
+					changes[i].HTTPStatus = statusCode
+					if aborted.Load() {
+						changes[i].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+					} else if errors.Is(err, context.Canceled) {
+						changes[i].Reason = "context_canceled"
+					} else if errors.Is(err, context.DeadlineExceeded) {
+						changes[i].Reason = "request_timeout"
+					} else {
+						changes[i].Reason = "schedulable_request_error"
+					}
+					return
+				}
+				lastStatusCode = statusCode
+				changes[i].HTTPStatus = statusCode
+				if statusCode < 200 || statusCode >= 300 {
+					if isFatalUpstreamAuthStatus(statusCode) {
+						changes[i].Status = "failed"
+						changes[i].Reason = fmt.Sprintf("upstream_auth_failed_%d", statusCode)
+						recordAbort(statusCode)
+						return
+					}
+					changes[i].Status = "failed"
+					changes[i].Reason = fmt.Sprintf("schedulable_upstream_http_%d", statusCode)
+					return
+				}
+			}
+
+			changes[i].HTTPStatus = lastStatusCode
+			changes[i].Status = "applied"
+			changes[i].Reason = defaultPriorityChangeReasonForPlan(item)
+		}(idx, plan[idx])
+	}
+
+	wg.Wait()
+
+	if aborted.Load() {
+		return changes, &UpstreamAuthError{StatusCode: getAbortStatus()}
+	}
+	return changes, nil
+}
+
+func (c *Sub2APIAdminClient) putAccountPriority(
+	ctx context.Context,
+	accountID int64,
+	newPriority int,
+	headerName, headerValue string,
+) (int, error) {
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultSyncRequestTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	bodyBytes, err := json.Marshal(priorityUpdatePayload{Priority: newPriority})
+	if err != nil {
+		return 0, err
+	}
+
+	targetURL := fmt.Sprintf("%s/api/v1/admin/accounts/%d", c.upstreamURL, accountID)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, targetURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(headerName, headerValue)
+
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	return resp.StatusCode, nil
+}
+
+func (c *Sub2APIAdminClient) postAccountSchedulable(
+	ctx context.Context,
+	accountID int64,
+	schedulable bool,
+	headerName, headerValue string,
+) (int, error) {
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultSyncRequestTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	bodyBytes, err := json.Marshal(schedulableUpdatePayload{Schedulable: schedulable})
+	if err != nil {
+		return 0, err
+	}
+
+	targetURL := fmt.Sprintf("%s/api/v1/admin/accounts/%d/schedulable", c.upstreamURL, accountID)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set(headerName, headerValue)
+
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	return resp.StatusCode, nil
+}
+
+func resolveSyncAuthHeader(auth ForwardedAuth, defaultAPIKey string) (name, value string, ok bool) {
+	if tok := strings.TrimSpace(auth.BearerToken); tok != "" {
+		if len(tok) >= 7 && strings.EqualFold(tok[:7], "bearer ") {
+			return "Authorization", tok, true
+		}
+		return "Authorization", "Bearer " + tok, true
+	}
+	if key := strings.TrimSpace(auth.APIKey); key != "" {
+		return "x-api-key", key, true
+	}
+	if key := strings.TrimSpace(defaultAPIKey); key != "" {
+		return "x-api-key", key, true
+	}
+	return "", "", false
+}
+
+func isFatalUpstreamAuthStatus(code int) bool {
+	return code == http.StatusUnauthorized ||
+		code == http.StatusForbidden ||
+		code == http.StatusLocked
+}
+
+func newBaseApplyChange(item PriorityChangePlan) PriorityApplyChange {
+	ch := PriorityApplyChange{
+		AccountID:     item.AccountID,
+		AccountName:   item.AccountName,
+		OldPriority:   item.OldPriority,
+		NewPriority:   item.NewPriority,
+		PriorityDelta: item.PriorityDelta,
+		DynamicScore:  item.DynamicScore,
+	}
+	if item.TargetSchedulable != nil {
+		oldS := item.OldSchedulable
+		newS := *item.TargetSchedulable
+		ch.OldSchedulable = &oldS
+		ch.NewSchedulable = &newS
+		ch.SchedulableChanged = newS != oldS
+	}
+	return ch
+}
+
+func defaultPriorityChangeReasonForPlan(item PriorityChangePlan) string {
+	if item.TargetSchedulable != nil {
+		if !*item.TargetSchedulable {
+			return "ttft_circuit_break_disabled"
+		}
+		return "circuit_break_gradual_recovery"
+	}
+	return defaultPriorityChangeReason(item.Action)
+}
+
+func defaultPriorityChangeReason(action string) string {
+	switch strings.TrimSpace(action) {
+	case PriorityActionPromote:
+		return "score_promoted"
+	case PriorityActionDemote:
+		return "score_demoted"
+	case PriorityActionProbeRecover:
+		return "anti_starvation_probe"
+	case PriorityActionCircuitBreak:
+		return "ttft_circuit_break"
+	case PriorityActionPinned:
+		return "pinned"
+	case PriorityActionKeep:
+		return "keep"
+	case "":
+		return "priority_sync"
+	default:
+		return action
+	}
+}

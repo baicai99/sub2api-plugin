@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "account-quality",
+  "name": "账号质量监控 (Account Quality)",
+  "version": "1.2.0",
+  "description": "在账号管理页面实时展示各账号 TTFT、错误率、健康等级、动态评分与优先级投影，提供智能调度/每日充值评估面板与系统设置曲线调参。",
+  "author": "sub2api-plugin-team",
+  "compatible_sub2api": ">=0.2.0",
+  "capabilities": [
+    "telemetry.postgres.readonly",
+    "scoring.dynamic.readonly",
+    "ui.route.inject:/admin/accounts",
+    "ui.route.inject:/admin/settings"
+  ],
+  "frontend": {
+    "entry_js": "assets/loader.js",
+    "entry_css": "assets/loader.css",
+    "mount_routes": ["/admin/accounts", "/admin/settings"]
+  },
+  "default_config": {
+    "default_window": "1h",
+    "auto_refresh_seconds": 30,
+    "include_recovered_failovers": true,
+    "auth_error_immediate_unhealthy": true,
+    "min_sample_count": 8,
+    "thresholds": {
+      "ttft_p95_good_ms": 8000,
+      "ttft_p95_warn_ms": 20000,
+      "error_rate_good_pct": 5.0,
+      "error_rate_warn_pct": 15.0
+    }
+  }
+}
