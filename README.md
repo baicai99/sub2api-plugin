@@ -142,4 +142,4 @@ make plugin-install ARCHIVE=dist/account-quality.tar.gz
 
 ## 6. 开源协议
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) 开源。
