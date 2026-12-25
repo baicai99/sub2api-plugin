@@ -95,17 +95,54 @@ LIMIT 2000`
 }
 
 // QueryAccountsForWindow returns all non-deleted accounts PLUS any soft-deleted accounts
-// that recorded usage_logs or ops_error_logs (including multi-hop upstream_errors) within [start, end).
-// Uses existing indexes (idx_usage_logs_account_created_at, idx_ops_error_logs_created_at) so historical
-// daily/period reports reconcile 100% with Sub2API native totals while tagging deleted accounts via IsDeleted.
+// that recorded usage_logs or non-noise ops_error_logs (including multi-hop upstream_errors)
+// within [start, end). Uses a single materialized index scan on ops_error_logs and per-deleted-account
+// index-only probes on usage_logs so even 62d windows stay well below statement_timeout.
 func (r *PostgresFeatureRepo) QueryAccountsForWindow(
 	ctx context.Context,
 	start, end time.Time,
 ) ([]telemetry.AccountRuntimeRow, error) {
-	if r.pool == nil {
+	if r.pool == nil || !end.After(start) {
 		return nil, nil
 	}
 	const q = `
+WITH deleted_usage_ids AS (
+  SELECT a.id AS account_id
+  FROM accounts a
+  WHERE a.deleted_at IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM usage_logs u
+      WHERE u.account_id = a.id
+        AND u.created_at >= $1 AND u.created_at < $2
+    )
+),
+ops_window AS MATERIALIZED (
+  SELECT o.account_id, o.status_code, o.upstream_errors
+  FROM ops_error_logs o
+  WHERE o.created_at >= $1 AND o.created_at < $2
+    AND COALESCE(o.is_count_tokens, false) = false
+    AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
+),
+ops_err_ids AS (
+  SELECT DISTINCT o.account_id
+  FROM ops_window o
+  WHERE o.account_id IS NOT NULL
+    AND COALESCE(o.status_code, 0) >= 400
+    AND (o.upstream_errors IS NULL OR jsonb_typeof(o.upstream_errors) <> 'array' OR jsonb_array_length(o.upstream_errors) = 0)
+  UNION
+  SELECT DISTINCT (ev->>'account_id')::BIGINT AS account_id
+  FROM ops_window o
+  CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
+  WHERE o.upstream_errors IS NOT NULL
+    AND jsonb_typeof(o.upstream_errors) = 'array'
+    AND jsonb_array_length(o.upstream_errors) > 0
+    AND (ev->>'account_id') ~ '^[0-9]+$'
+),
+window_deleted_ids AS (
+  SELECT account_id FROM deleted_usage_ids
+  UNION
+  SELECT account_id FROM ops_err_ids
+)
 SELECT
   a.id,
   a.name,
@@ -123,26 +160,7 @@ SELECT
   (a.deleted_at IS NOT NULL) AS is_deleted
 FROM accounts a
 WHERE a.deleted_at IS NULL
-   OR EXISTS (
-     SELECT 1 FROM usage_logs u
-     WHERE u.account_id = a.id
-       AND u.created_at >= $1 AND u.created_at < $2
-   )
-   OR EXISTS (
-     SELECT 1 FROM ops_error_logs o
-     WHERE o.account_id = a.id
-       AND o.created_at >= $1 AND o.created_at < $2
-   )
-   OR a.id IN (
-     SELECT DISTINCT (ev->>'account_id')::BIGINT
-     FROM ops_error_logs o
-     CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
-     WHERE o.created_at >= $1 AND o.created_at < $2
-       AND o.upstream_errors IS NOT NULL
-       AND jsonb_typeof(o.upstream_errors) = 'array'
-       AND jsonb_array_length(o.upstream_errors) > 0
-       AND (ev->>'account_id') ~ '^[0-9]+$'
-   )
+   OR a.id IN (SELECT account_id FROM window_deleted_ids)
 ORDER BY (a.deleted_at IS NOT NULL) ASC, COALESCE(a.priority, 50) ASC, a.id ASC
 LIMIT 2000`
 
@@ -922,8 +940,8 @@ WITH base AS (
     AND created_at >= $2 AND created_at < $3
 )
 SELECT
-  COALESCE(account_id, 0)::BIGINT AS account_id,
-  COALESCE(period_idx, -1)::INT AS period_idx,
+  CASE WHEN GROUPING(account_id) = 1 THEN 0 ELSE account_id END::BIGINT AS account_id,
+  CASE WHEN GROUPING(period_idx) = 1 THEN -1 ELSE period_idx END::INT AS period_idx,
   COUNT(*) AS success_count,
   COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
   ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
@@ -989,7 +1007,7 @@ func (r *PostgresFeatureRepo) QueryPeriodExactQuantilesBatch(
 
 	const q = `
 SELECT
-  COALESCE(account_id, 0)::BIGINT AS account_id,
+  CASE WHEN GROUPING(account_id) = 1 THEN 0 ELSE account_id END::BIGINT AS account_id,
   -1::INT AS period_idx,
   COUNT(*) AS success_count,
   COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,

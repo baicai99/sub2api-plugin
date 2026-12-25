@@ -1115,7 +1115,15 @@
         return { level: 'degraded', text: '错误率 ' + formatRate(m.error_rate_pct, true) + ' 高于健康阈值（≥ ' + goodErr + '%）' };
       case 'elevated_ttft_p95':
         return { level: 'degraded', text: 'TTFT P95 为 ' + formatLatency(m.ttft_p95_ms) + '，高于健康阈值（≥ ' + formatLatency(goodTtft) + '）' };
-      case 'high_ttft_avg':
+      case 'high_ttft_avg': {
+        // Window-level health reason: strictly read window-scoped m.ttft_avg_ms / m.ttft_penalty (never 6h score_breakdown).
+        var winTtftPen = (m && m.ttft_penalty > 0) ? m.ttft_penalty : 0;
+        var winTtftAvg = formatLatency(m && m.ttft_avg_ms);
+        return {
+          level: 'degraded',
+          text: '首字 TTFT 均值 ' + winTtftAvg + ' 超过强制扣分红线（> 10s）' + (winTtftPen > 0 ? ('，已强制扣 ' + Number(winTtftPen).toFixed(1) + ' 分') : '')
+        };
+      }
       case 'high_ttft_avg_penalty':
       case 'high_ttft_avg_degraded': {
         var ttftPenVal = (m && m.score_breakdown && m.score_breakdown.ttft_penalty > 0) ? m.score_breakdown.ttft_penalty : (m && m.ttft_penalty > 0 ? m.ttft_penalty : 0);
@@ -1182,10 +1190,20 @@
         return { level: 'degraded', text: '触发同组熔断比例上限保护：保持可调度并打入 T5(P600) 垫底，防止同组连片停用' };
       case 'v2_ttft_circuit_break_keep_schedulable_last_in_group':
         return { level: 'degraded', text: '同组最后 1 个可用账号保底不关闭调度，仅压至 T5(P600) 垫底' };
-      case 'low_tps':
+      case 'low_tps': {
+        // Window-level health reason: strictly read window-scoped m.tps_effective / m.tps_penalty (never 6h score_breakdown).
+        var warnTpsW = (th && th.tps_warn > 0) ? th.tps_warn : 25;
+        var tpsValStrW = (m && m.tps_effective != null && isFinite(Number(m.tps_effective))) ? (Number(m.tps_effective).toFixed(1) + ' TPS') : '偏低';
+        var penValW = (m && m.tps_penalty > 0) ? m.tps_penalty : 0;
+        return {
+          level: 'degraded',
+          text: '输出吞吐速度 ' + tpsValStrW + ' 低于扣分线（< ' + warnTpsW + ' TPS）' + (penValW > 0 ? ('，已扣 ' + Number(penValW).toFixed(1) + ' 分') : '')
+        };
+      }
       case 'low_tps_penalty': {
         var warnTps = (th && th.tps_warn > 0) ? th.tps_warn : 25;
-        var tpsValStr = (m && m.tps_effective != null && isFinite(Number(m.tps_effective))) ? (Number(m.tps_effective).toFixed(1) + ' TPS') : '偏低';
+        var scTpsRaw = (m && m.score_breakdown && m.score_breakdown.tps_value != null && isFinite(Number(m.score_breakdown.tps_value))) ? m.score_breakdown.tps_value : (m && m.tps_effective);
+        var tpsValStr = (scTpsRaw != null && isFinite(Number(scTpsRaw))) ? (Number(scTpsRaw).toFixed(1) + ' TPS') : '偏低';
         var penVal = (m && m.score_breakdown && m.score_breakdown.tps_penalty > 0) ? m.score_breakdown.tps_penalty : (m && m.tps_penalty > 0 ? m.tps_penalty : 0);
         return {
           level: 'degraded',
@@ -6055,15 +6073,19 @@
               col4Html = '<div class="s2p-aq-period-bars" title="4 时段稳定性：凌晨/上午/下午高峰/晚间高峰">' + (miniBars || '—') + '</div>';
             }
 
-            var deletedTagHtml = (a.is_deleted || a.status === 'deleted')
+            var isDeletedAcc = !!(a.is_deleted || a.status === 'deleted');
+            var deletedTagHtml = isDeletedAcc
               ? ' <span class="s2p-aq-chip s2p-aq-chip-other" title="该账号已软删除，历史流量计入全池对账，不参与充值推荐">已删除</span>'
               : '';
+            var accNameElHtml = isDeletedAcc
+              ? '<span class="s2p-aq-acc-name-deleted" style="font-weight:600;color:var(--s2p-text-muted);cursor:default" title="该账号已软删除，无法查看实时详情">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</span>'
+              : '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '" title="' + escapeHtml(a.name || ('#' + a.account_id)) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>';
             return '<tr>' +
               '<td>' +
                 '<div class="s2p-aq-acc-cell-row">' +
                   expandBtnHtml +
                   '<div class="s2p-aq-acc-cell-info">' +
-                    '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '" title="' + escapeHtml(a.name || ('#' + a.account_id)) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>' +
+                    accNameElHtml +
                     '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + deletedTagHtml + '</div>' +
                   '</div>' +
                 '</div>' +
@@ -6360,10 +6382,15 @@
               schedBadgeHtml = '<span class="s2p-aq-chip s2p-aq-chip-auth" title="插件已停用调度，隔离期满后自动渐进恢复' + (a.circuit_break_resume_at ? (' · 预计恢复 ' + escapeHtml(a.circuit_break_resume_at)) : '') + '">已停用(待恢复)</span>';
             }
 
+            var ovIsDeleted = !!(a.is_deleted || a.status === 'deleted');
+            var ovAccNameHtml = ovIsDeleted
+              ? '<span class="s2p-aq-acc-name-deleted" style="font-weight:600;color:var(--s2p-text-muted);cursor:default" title="该账号已软删除，无法查看实时详情">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</span>'
+              : '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>';
+
             return '<tr>' +
               '<td>' +
-                '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>' +
-                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + '</div>' +
+                ovAccNameHtml +
+                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + (ovIsDeleted ? ' <span class="s2p-aq-chip s2p-aq-chip-other">已删除</span>' : '') + '</div>' +
               '</td>' +
               '<td>' + prioColHtml + '</td>' +
               '<td>' + scoreColHtml + '</td>' +
@@ -6372,7 +6399,7 @@
                 '<div style="font-weight:600">' + escapeHtml(latVal) + '</div>' +
                 '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(latSrc + (latAge ? ' · ' + latAge : '')) + '</div>' +
                 (a.scheduled_test_pass_rate_pct != null && isFinite(Number(a.scheduled_test_pass_rate_pct))
-                  ? '<div style="font-size:10px;color:var(--s2p-text-muted)" title="' + escapeHtml('窗口内全部定时测速通过率' + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? ('（含余额不足失败 ' + a.scheduled_test_balance_fail_count + ' 次，评分已豁免）') : '')) + '">通过率 ' + escapeHtml(Number(a.scheduled_test_pass_rate_pct).toFixed(1) + '%') + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? (' · 余额错' + escapeHtml(a.scheduled_test_balance_fail_count)) : '') + '</div>'
+                  ? '<div style="font-size:10px;color:var(--s2p-text-muted)" title="' + escapeHtml('窗口内全部定时测速通过率' + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? ('（含余额不足失败 ' + a.scheduled_test_balance_fail_count + ' 次；已豁免故障死号误判 / 日评已豁免）') : '')) + '">通过率 ' + escapeHtml(Number(a.scheduled_test_pass_rate_pct).toFixed(1) + '%') + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? (' · 余额错' + escapeHtml(a.scheduled_test_balance_fail_count)) : '') + '</div>'
                   : '') +
               '</td>' +
               '<td>' +

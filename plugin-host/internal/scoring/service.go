@@ -740,6 +740,11 @@ func (s *Service) getDailyReport(
 			var err error
 			if wp, ok := s.repo.(windowAccountsProvider); ok {
 				accounts, err = wp.QueryAccountsForWindow(ctx, dayStartUTC, dayEndUTC)
+				if err != nil {
+					// Fail-open: never return HTTP 500 if soft-deleted window discovery times out.
+					s.logger.Warn("failed to load window accounts for daily report; falling back to active accounts", "date", dateStr, "error", err)
+					accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+				}
 			} else {
 				accounts, err = s.repo.QueryAllActiveAccounts(ctx)
 			}
@@ -966,6 +971,11 @@ func (s *Service) GetPeriodReport(
 	var accounts []telemetry.AccountRuntimeRow
 	if wp, ok := s.repo.(windowAccountsProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
 		accounts, err = wp.QueryAccountsForWindow(ctx, periodStartUTC, periodEndUTC)
+		if err != nil {
+			// Fail-open: never return HTTP 500 if soft-deleted window discovery times out on long ranges.
+			s.logger.Warn("failed to load window accounts for period report; falling back to active accounts", "preset", rng.Preset, "error", err)
+			accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+		}
 	} else {
 		accounts, err = s.repo.QueryAllActiveAccounts(ctx)
 	}
@@ -1009,12 +1019,16 @@ func (s *Service) GetPeriodReport(
 	}
 	var periodExactQuantiles []ExactUsageQuantileRow
 
+	// Single-day period ranges (e.g. preset=yesterday / today / 1d custom) already receive
+	// exact full-day & pool quantiles from dailyReports[0], avoiding a duplicate DB scan.
+	needPeriodExactQuery := isMultiDay && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC)
+
 	if len(pendingIdx) > 0 {
 		shared := &sharedDailyContext{
 			accounts:   accounts,
 			accountIDs: accountIDs,
 		}
-		// Pre-fetch opsEnabled, manual latency samples, and exact period quantiles in parallel.
+		// Pre-fetch opsEnabled, manual latency samples, and (for multi-day ranges) exact period quantiles in parallel.
 		preG, preCtx := errgroup.WithContext(ctx)
 		preG.Go(func() error {
 			v, err := s.repo.IsOpsMonitoringEnabled(preCtx)
@@ -1040,19 +1054,21 @@ func (s *Service) GetPeriodReport(
 			shared.hasManualFile = true
 			return nil
 		})
-		preG.Go(func() error {
-			qp, ok := s.repo.(periodExactQuantilesProvider)
-			if !ok || periodStartUTC.IsZero() || !periodEndUTC.After(periodStartUTC) {
+		if needPeriodExactQuery {
+			preG.Go(func() error {
+				qp, ok := s.repo.(periodExactQuantilesProvider)
+				if !ok {
+					return nil
+				}
+				v, qErr := qp.QueryPeriodExactQuantilesBatch(preCtx, accountIDs, periodStartUTC, periodEndUTC)
+				if qErr != nil {
+					s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+					return nil
+				}
+				periodExactQuantiles = v
 				return nil
-			}
-			v, qErr := qp.QueryPeriodExactQuantilesBatch(preCtx, accountIDs, periodStartUTC, periodEndUTC)
-			if qErr != nil {
-				s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
-				return nil
-			}
-			periodExactQuantiles = v
-			return nil
-		})
+			})
+		}
 		if err := preG.Wait(); err != nil {
 			return nil, err
 		}
@@ -1077,11 +1093,13 @@ func (s *Service) GetPeriodReport(
 		if err := g.Wait(); err != nil {
 			return nil, err
 		}
-	} else if qp, ok := s.repo.(periodExactQuantilesProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
-		if v, qErr := qp.QueryPeriodExactQuantilesBatch(ctx, accountIDs, periodStartUTC, periodEndUTC); qErr != nil {
-			s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
-		} else {
-			periodExactQuantiles = v
+	} else if needPeriodExactQuery {
+		if qp, ok := s.repo.(periodExactQuantilesProvider); ok {
+			if v, qErr := qp.QueryPeriodExactQuantilesBatch(ctx, accountIDs, periodStartUTC, periodEndUTC); qErr != nil {
+				s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+			} else {
+				periodExactQuantiles = v
+			}
 		}
 	}
 

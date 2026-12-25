@@ -4112,10 +4112,12 @@ test('Scenario 20: Prod data fixes — window vs 6h penalty isolation, Drawer sc
     p7dBtn.setAttribute('data-s2p-period-preset', '7d');
     schedDrawer.dispatchEvent({ type: 'click', target: p7dBtn });
     await wait(120);
-    // P1-3 & P2-8: Period tab shows eligible cache rate (可缓存 81.5%) AND deleted account badge (已删除 / 已删除不参评)
+    // P1-3 & P2-8: Period tab shows eligible cache rate (可缓存 81.5%), deleted badge, AND soft-deleted account renders non-clickable <span> (no data-s2p-sched-open-detail button!)
     assert.match(schedDrawer.innerHTML, /可缓存 81\.5%/);
     assert.match(schedDrawer.innerHTML, /已删除/);
     assert.match(schedDrawer.innerHTML, /已删除不参评/);
+    assert.match(schedDrawer.innerHTML, /s2p-aq-acc-name-deleted[^>]*>pro-spectrarouter<\/span>/);
+    assert.equal(schedDrawer.innerHTML.includes('data-s2p-sched-open-detail="159"'), false, 'soft-deleted account must NOT render clickable detail button that triggers 404');
 
     // P2-8: Filter while opsEnabled=false -> computeFilteredEvalStats returns 100.0% success rate (not —) while keeping Ops 监控未开
     const dailySearch = schedDrawer.querySelector('[data-s2p-sched-search="daily"]');
@@ -4125,7 +4127,7 @@ test('Scenario 20: Prod data fixes — window vs 6h penalty isolation, Drawer sc
     assert.match(dailyRes.innerHTML, /100\.00%/);
     assert.match(dailyRes.innerHTML, /Ops 监控未开（错误率暂缺）/);
 
-    // P1-6 & P1-7: Switch to Overview tab -> verify 6h cache + 15m/1h/6h scoring cache tooltip & truthful scheduled test pass rate 75.0% · 余额错18
+    // P1-6 & P1-7 & Minor #4: Switch to Overview tab -> verify 6h cache + 15m/1h/6h scoring cache tooltip & truthful scheduled test pass rate + refined balance-fail exemption copy
     const ovTab = h.document.createElement('button');
     ovTab.setAttribute('data-s2p-sched-tab', 'overview');
     schedDrawer.dispatchEvent({ type: 'click', target: ovTab });
@@ -4134,6 +4136,98 @@ test('Scenario 20: Prod data fixes — window vs 6h penalty isolation, Drawer sc
     assert.match(ovRes.innerHTML, /6h全量缓存率 76\.3%/);
     assert.match(ovRes.innerHTML, /评分窗\(15m\/1h\/6h\)可缓存率 78\.4%/);
     assert.match(ovRes.innerHTML, /通过率 75\.0% · 余额错18/);
+    assert.match(ovRes.innerHTML, /已豁免故障死号误判 \/ 日评已豁免/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 21: describeReason isolates window health_reasons (high_ttft_avg, low_tps) from 6h score_breakdown penalties', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '7d',
+            auto_refresh_seconds: 0,
+            include_recovered_failovers: true,
+            auth_error_immediate_unhealthy: true,
+            min_sample_count: 8,
+            thresholds: { ttft_p95_good_ms: 8000, ttft_p95_warn_ms: 20000, error_rate_good_pct: 5, error_rate_warn_pct: 15 },
+            scoring: { enabled: true, algorithm_version: 'v2', preset: 'balanced', tps: { enabled: true, good_tps: 30, warn_tps: 25, max_penalty: 25, min_samples: 3 }, ttft_penalty: { enabled: true, warn_ms: 10000, max_penalty: 35, min_samples: 3 } }
+          }
+        });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '7d',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            items: {
+              '201': {
+                account_id: 201,
+                health_grade: 'degraded',
+                health_score: 62,
+                health_reasons: ['high_ttft_avg', 'low_tps'],
+                total_requests: 200,
+                success_count: 200,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 200,
+                ttft_avg_ms: 11200,
+                ttft_p50_ms: 9500,
+                ttft_p95_ms: 18000,
+                ttft_penalty: 7.5,
+                output_tokens: 40000,
+                tps_sample_count: 200,
+                tps_avg: 20.5,
+                tps_p50: 20.0,
+                tps_effective: 20.2,
+                tps_source: 'decode',
+                tps_penalty: 6.1,
+                // 6h score_breakdown has completely different (much worse) penalties that MUST NOT overwrite window health_reasons!
+                dynamic_score: 55.0,
+                current_priority: 10,
+                projected_priority: 200,
+                priority_delta: 190,
+                score_breakdown: {
+                  reliability: 100, ttft: 50, latency: 80, stability: 70, cache_rate: 80,
+                  raw_score: 55.0, ema_score: 55.0, confidence: 0.9, penalty: 0,
+                  tps_value: 11.1, tps_penalty: 22.9,
+                  ttft_penalty: 31.4, ttft_penalty_avg_ms: 19800
+                }
+              }
+            }
+          }
+        });
+      }
+      if (u.includes('/api/v1/plugins')) {
+        return jsonResponse({ code: 0, data: { items: [{ id: 'account-quality', version: '1.3.0', enabled: true }] } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    h.setAccountRows([{ id: 201, name: 'window-isolated-201' }]);
+    h.boot();
+    await wait(160);
+
+    // Hover over injected cell to render tooltip containing describeReason(health_reasons)
+    const tdTps = h.tbody.children[0].querySelector('td[data-s2p-col="tps"]');
+    h.document.dispatchMouseOver(tdTps);
+    await wait(260);
+    const tip = h.document.querySelector('.s2p-aq-tooltip');
+    assert.ok(tip, 'tooltip should render on hover');
+    // Must show 7d window values (11.2s / 7.5 分, 20.2 TPS / 6.1 分), NEVER 6h score_breakdown values (19.8s / 31.4 分, 22.9 分)!
+    assert.match(tip.innerHTML, /11\.2s.*7\.5 分/);
+    assert.match(tip.innerHTML, /20\.2 TPS.*6\.1 分/);
+    assert.equal(tip.innerHTML.includes('31.4 分'), false, 'high_ttft_avg reason must NOT read 6h score_breakdown.ttft_penalty');
+    assert.equal(tip.innerHTML.includes('22.9 分'), false, 'low_tps reason must NOT read 6h score_breakdown.tps_penalty');
   } finally {
     h.teardown();
   }

@@ -281,6 +281,10 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 			exactRow = &cp
 		}
 		rep := buildAccountPeriodReport(acc, dates, dayByDate, accDayMap, exactRow, opsEnabled, in.Config, sc, now)
+		if (acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted")) &&
+			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 {
+			continue
+		}
 		accountReports = append(accountReports, rep)
 	}
 
@@ -360,6 +364,12 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		poolSummary.TTFTP95Ms = copyIntPtr(poolExact.TTFTP95Ms)
 		if poolExact.TPSP50 != nil {
 			poolSummary.TPSP50 = copyFloat64Ptr(poolExact.TPSP50)
+		}
+	} else if len(dates) == 1 {
+		// Single-day period reuses exact pool quantiles already computed on the daily report.
+		if dr := dayByDate[dates[0]]; dr != nil {
+			poolSummary.TTFTP95Ms = copyIntPtr(dr.PoolSummary.TTFTP95Ms)
+			poolSummary.TPSP50 = copyFloat64Ptr(dr.PoolSummary.TPSP50)
 		}
 	}
 	if scoreCount > 0 {
@@ -712,7 +722,21 @@ func buildAccountPeriodReport(
 	totalReqs := succCount + errs.Total
 	totalCacheInput := usage.totalCacheInputTokens()
 	if exactRow != nil {
-		usage.applyExactQuantiles(*exactRow)
+		clamped := *exactRow
+		// Guard against slight TTL-cache skew between cached partial-today daily snapshots and live exact SQL:
+		// never report sample counts exceeding the aggregated success_count.
+		if succCount >= 0 {
+			if clamped.TTFTSampleCount > succCount {
+				clamped.TTFTSampleCount = succCount
+			}
+			if clamped.TPSSampleCount > succCount {
+				clamped.TPSSampleCount = succCount
+			}
+			if clamped.E2ETPSSampleCount > succCount {
+				clamped.E2ETPSSampleCount = succCount
+			}
+		}
+		usage.applyExactQuantiles(clamped)
 	}
 
 	var latAvgPtr, latP95Ptr *int64
@@ -1381,15 +1405,16 @@ func evaluatePeriodRechargeDecision(
 	// C2: Insufficient Data.
 	if confidence == ConfidenceInsufficientData {
 		insuffReasons := make([]string, 0, 2)
+		balNote := formatBalanceFailSuffix(totals.TestBalanceFailCount)
 		if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
-				"周期内在线流量不足（仅 %d 次，低于评估门槛 %d 次，活跃 %d/%d 天），保持中性不参评；另检测到定时测速通过率偏低（%.0f%%，%d/%d），请核查测速模型配置或通道状态",
-				totals.TotalRequests, minDecisionReqs, crossDay.ActiveDays, daysCount, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount,
+				"周期内在线流量不足（仅 %d 次，低于评估门槛 %d 次，活跃 %d/%d 天），保持中性不参评；另检测到定时测速通过率偏低（%.0f%%，%d/%d%s），请核查测速模型配置或通道状态",
+				totals.TotalRequests, minDecisionReqs, crossDay.ActiveDays, daysCount, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, balNote,
 			))
 		} else if totals.TestTotalCount > 0 {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
-				"周期内在线流量不足（仅 %d 次，低于评估门槛 %d 次，活跃 %d/%d 天），保持中性不参评（定时测速通过 %d/%d 仅供参考）",
-				totals.TotalRequests, minDecisionReqs, crossDay.ActiveDays, daysCount, totals.TestPassCount, totals.TestTotalCount,
+				"周期内在线流量不足（仅 %d 次，低于评估门槛 %d 次，活跃 %d/%d 天），保持中性不参评（定时测速通过 %d/%d%s 仅供参考）",
+				totals.TotalRequests, minDecisionReqs, crossDay.ActiveDays, daysCount, totals.TestPassCount, totals.TestTotalCount, balNote,
 			))
 		} else {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
@@ -1588,8 +1613,8 @@ func buildPeriodAnomalyAttribution(
 	}
 	if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 80.0 {
 		notes = append(notes, fmt.Sprintf(
-			"定时测速通过率 %.0f%% (%d/%d)",
-			*totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount,
+			"定时测速通过率 %.0f%% (%d/%d)%s",
+			*totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, formatBalanceFailSuffix(totals.TestBalanceFailCount),
 		))
 	}
 	if totals.TPSSampleCount >= 3 && totals.TPSEffective != nil {
@@ -1641,12 +1666,15 @@ func buildChinesePeriodSummary(
 	rec RechargeRecommendation,
 	topCats []errorCatCount,
 ) string {
+	if acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted") {
+		return "账号已软删除，历史流量计入全池对账，不参与评估"
+	}
 	if rec.Tier == RechargeTierExcludedDisabled {
 		return "账号已手动停用，周期内不参与质量评估"
 	}
 	if rec.Tier == RechargeTierInsufficientData {
 		if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 {
-			return fmt.Sprintf("周期内请求仅 %d 次（活跃 %d/%d 天）暂不评估；定时测速通过率 %.0f%% (%d/%d)，请核查测速配置", totals.TotalRequests, crossDay.ActiveDays, crossDay.TotalDays, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount)
+			return fmt.Sprintf("周期内请求仅 %d 次（活跃 %d/%d 天）暂不评估；定时测速通过率 %.0f%% (%d/%d)%s，请核查测速配置", totals.TotalRequests, crossDay.ActiveDays, crossDay.TotalDays, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, formatBalanceFailSuffix(totals.TestBalanceFailCount))
 		}
 		return fmt.Sprintf("周期内请求仅 %d 次（活跃 %d/%d 天），样本不足暂不评估", totals.TotalRequests, crossDay.ActiveDays, crossDay.TotalDays)
 	}

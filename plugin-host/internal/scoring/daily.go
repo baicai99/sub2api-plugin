@@ -340,6 +340,12 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 			exactDay = &cp
 		}
 		rep, pTTFTWeights, pTPSOut, pTPSMs := buildAccountDailyReport(acc, in, sc, modelBaselines, exactDay, accPeriodExact[acc.ID], isPartial, tz, now)
+		// Do not pollute single-day snapshots with soft-deleted accounts that had zero activity on this day
+		// (e.g. when GetPeriodReport shares a multi-day account list across daily builders).
+		if (acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted")) &&
+			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 {
+			continue
+		}
 		accountReports = append(accountReports, rep)
 
 		for i := range dailyPeriods {
@@ -480,12 +486,9 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 				eq.TPSSampleCount, eq.TPSOutputTokens, eq.TPSDecodeMs, eq.TPSP50,
 				eq.E2ETPSSampleCount, eq.E2ETPSOutputTokens, eq.E2ETPSDurationMs,
 			)
+			// Keep sample count, weighted avg, and P50 strictly on the same exact SQL cohort.
 			ps.TPSSampleCount = eqSamples
-			if acc.tpsOutputTokens > 0 && acc.tpsDecodeMs > 0 {
-				ps.TPSAvg = telemetry.ComputeWeightedTPS(acc.tpsOutputTokens, acc.tpsDecodeMs)
-			} else {
-				ps.TPSAvg = eqAvg
-			}
+			ps.TPSAvg = eqAvg
 			ps.TPSP50 = eqP50
 		} else {
 			if acc.tpsOutputTokens > 0 && acc.tpsDecodeMs > 0 {
@@ -1676,15 +1679,16 @@ func evaluateRechargeDecision(
 	// C2: Insufficient Data (independent neutral tier to protect unused/low-traffic backup channels).
 	if confidence == ConfidenceInsufficientData {
 		insuffReasons := make([]string, 0, 2)
+		balNote := formatBalanceFailSuffix(totals.TestBalanceFailCount)
 		if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
-				"当日在线流量不足（仅 %d 次，低于评估门槛 %d 次），保持中性不参评；另检测到定时测速通过率偏低（%.0f%%，%d/%d），请核查测速模型配置或通道状态",
-				totals.TotalRequests, minDecisionReqs, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount,
+				"当日在线流量不足（仅 %d 次，低于评估门槛 %d 次），保持中性不参评；另检测到定时测速通过率偏低（%.0f%%，%d/%d%s），请核查测速模型配置或通道状态",
+				totals.TotalRequests, minDecisionReqs, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, balNote,
 			))
 		} else if totals.TestTotalCount > 0 {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
-				"当日在线流量不足（仅 %d 次，低于评估门槛 %d 次），保持中性不参评（定时测速通过 %d/%d 仅供参考）",
-				totals.TotalRequests, minDecisionReqs, totals.TestPassCount, totals.TestTotalCount,
+				"当日在线流量不足（仅 %d 次，低于评估门槛 %d 次），保持中性不参评（定时测速通过 %d/%d%s 仅供参考）",
+				totals.TotalRequests, minDecisionReqs, totals.TestPassCount, totals.TestTotalCount, balNote,
 			))
 		} else {
 			insuffReasons = append(insuffReasons, fmt.Sprintf(
@@ -1927,8 +1931,8 @@ func buildDailyAnomalyAttribution(
 	// Scheduled test anomaly note.
 	if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 80.0 {
 		notes = append(notes, fmt.Sprintf(
-			"定时测速通过率 %.0f%% (%d/%d)",
-			*totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount,
+			"定时测速通过率 %.0f%% (%d/%d)%s",
+			*totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, formatBalanceFailSuffix(totals.TestBalanceFailCount),
 		))
 	}
 
@@ -2086,6 +2090,13 @@ func formatHourRanges(hours []int) string {
 	return strings.Join(parts, "、")
 }
 
+func formatBalanceFailSuffix(balFail int64) string {
+	if balFail <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("（含余额不足 %d 次）", balFail)
+}
+
 func buildChineseAnomalySummary(
 	acc telemetry.AccountRuntimeRow,
 	totals DailyAccountTotals,
@@ -2097,12 +2108,15 @@ func buildChineseAnomalySummary(
 	rec RechargeRecommendation,
 	topCats []errorCatCount,
 ) string {
+	if acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted") {
+		return "账号已软删除，历史流量计入全池对账，不参与评估"
+	}
 	if rec.Tier == RechargeTierExcludedDisabled {
 		return "账号已手动停用，当日不参与质量评估"
 	}
 	if rec.Tier == RechargeTierInsufficientData {
 		if totals.TestTotalCount > 0 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 {
-			return fmt.Sprintf("当日请求仅 %d 次暂不评估；定时测速通过率 %.0f%% (%d/%d)，请核查测速配置", totals.TotalRequests, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount)
+			return fmt.Sprintf("当日请求仅 %d 次暂不评估；定时测速通过率 %.0f%% (%d/%d)%s，请核查测速配置", totals.TotalRequests, *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount, formatBalanceFailSuffix(totals.TestBalanceFailCount))
 		}
 		return fmt.Sprintf("当日请求仅 %d 次，样本不足暂不评估", totals.TotalRequests)
 	}

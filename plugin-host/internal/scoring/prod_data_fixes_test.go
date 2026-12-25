@@ -2,7 +2,9 @@ package scoring
 
 import (
 	"context"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -468,5 +470,172 @@ func TestProdFix_P17_ScheduledTestPassRateIncludesBalanceFailsWhileScoringExempt
 	}
 	if d102.RechargeRecommendation.Tier == RechargeTierStopTopup {
 		t.Fatalf("P1-7 daily exemption failed: balance-only test failures must NOT trigger stop_topup, got %+v", d102.RechargeRecommendation)
+	}
+	if !strings.Contains(d102.AnomalyAttribution.Summary, "含余额不足 72 次") {
+		t.Fatalf("Minor #4 failed: expected balance-fail suffix in daily summary, got %q", d102.AnomalyAttribution.Summary)
+	}
+}
+
+type windowFailOpenTestRepo struct {
+	*mockFeatureRepo
+	windowAccErr       error
+	windowAccounts     []telemetry.AccountRuntimeRow
+	dailyExactCalls    int
+	periodExactCalls   int
+	dailyExactRows     []ExactUsageQuantileRow
+	periodExactRows    []ExactUsageQuantileRow
+}
+
+func (r *windowFailOpenTestRepo) QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error) {
+	if r.windowAccErr != nil {
+		return nil, r.windowAccErr
+	}
+	if len(r.windowAccounts) > 0 {
+		return r.windowAccounts, nil
+	}
+	return r.QueryAllActiveAccounts(ctx)
+}
+
+func (r *windowFailOpenTestRepo) QueryDailyExactQuantilesBatch(ctx context.Context, accountIDs []int64, dayStart, dayEnd time.Time) ([]ExactUsageQuantileRow, error) {
+	r.dailyExactCalls++
+	return r.dailyExactRows, nil
+}
+
+func (r *windowFailOpenTestRepo) QueryPeriodExactQuantilesBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]ExactUsageQuantileRow, error) {
+	r.periodExactCalls++
+	return r.periodExactRows, nil
+}
+
+// TestProdFix_BlindReviewRegressions verifies all blind-review fixes:
+// - Blocker 1: QueryAccountsForWindow timeout/error fails open to QueryAllActiveAccounts (no HTTP 500)
+// - Major 2: Multi-day shared.accounts soft-deleted account with 0 requests/0 exempt errors does NOT pollute single-day snapshot
+// - Major 4: Soft-deleted account Chinese anomaly summary in Daily & Period reports says soft-deleted (not manually disabled)
+// - Minor 1: 4-period pool TPSSampleCount & TPSAvg share the exact same cohort when poolPeriodExact[i] is present
+// - Minor 2: Single-day GetPeriodReport reuses dailyReports[0] exact quantiles (0 QueryPeriodExactQuantilesBatch calls),
+//            and multi-day TTL skew clamps TPSSampleCount <= SuccessCount
+func TestProdFix_BlindReviewRegressions(t *testing.T) {
+	_, baseRepo, syncClient, store, cfgStore := newTestServiceHarness(t)
+	now := time.Date(2026, 12, 25, 6, 0, 0, 0, time.UTC)
+
+	// 1. Blocker 1: QueryAccountsForWindow fails -> GetDailyReport and GetPeriodReport fail open to active accounts.
+	extRepo := &windowFailOpenTestRepo{
+		mockFeatureRepo: baseRepo,
+		windowAccErr:    errors.New("canceling statement due to statement timeout"),
+		dailyExactRows: []ExactUsageQuantileRow{
+			{AccountID: 101, PeriodIdx: -1, SuccessCount: 25, TTFTSampleCount: 25, TTFTP95Ms: dailyIntPtr(9876), TPSSampleCount: 20, TPSP50: dailyFloatPtr(44.5), TPSOutputTokens: 20000, TPSDecodeMs: 500000},
+			{AccountID: 0, PeriodIdx: -1, SuccessCount: 25, TTFTSampleCount: 25, TTFTP95Ms: dailyIntPtr(9876), TPSSampleCount: 20, TPSP50: dailyFloatPtr(44.5), TPSOutputTokens: 20000, TPSDecodeMs: 500000},
+		},
+	}
+	baseRepo.hourlyUsage = map[int64][]HourlyUsageRow{
+		101: {
+			{AccountID: 101, HourIdx: 12, SuccessCount: 25, TTFTSampleCount: 25, TTFTAvgMs: dailyIntPtr(2000), TTFTP50Ms: dailyIntPtr(1800), TTFTP95Ms: dailyIntPtr(3000), TPSSampleCount: 20, TPSP50: dailyFloatPtr(44.5), TPSOutputTokens: 20000, TPSDecodeMs: 500000},
+		},
+	}
+	svc := NewService(extRepo, store, cfgStore, syncClient, nil)
+	svc.nowFunc = func() time.Time { return now }
+
+	dailyRep, err := svc.GetDailyReport(context.Background(), "2026-12-24", "Asia/Shanghai", true)
+	if err != nil {
+		t.Fatalf("Blocker 1 failed: GetDailyReport returned error instead of failing open: %v", err)
+	}
+	if dailyRep.PoolSummary.TTFTP95Ms == nil || *dailyRep.PoolSummary.TTFTP95Ms != 9876 {
+		t.Fatalf("expected daily exact pool TTFT P95 = 9876, got %v", dailyRep.PoolSummary.TTFTP95Ms)
+	}
+
+	// Minor 2: Single-day GetPeriodReport (preset=yesterday) reuses cached dailyReports[0] with 0 QueryPeriodExactQuantilesBatch calls!
+	periodYesterday, err := svc.GetPeriodReport(context.Background(), PeriodPresetYesterday, "", "", "Asia/Shanghai", false)
+	if err != nil {
+		t.Fatalf("Blocker 1 failed: GetPeriodReport returned error instead of failing open: %v", err)
+	}
+	if extRepo.periodExactCalls != 0 {
+		t.Fatalf("Minor 2 failed: single-day preset=yesterday should reuse dailyReports[0] without calling QueryPeriodExactQuantilesBatch, got %d calls", extRepo.periodExactCalls)
+	}
+	if periodYesterday.PoolSummary.TTFTP95Ms == nil || *periodYesterday.PoolSummary.TTFTP95Ms != 9876 {
+		t.Fatalf("Minor 2 failed: single-day period did not inherit DailyPoolSummary.TTFTP95Ms=9876, got %v", periodYesterday.PoolSummary.TTFTP95Ms)
+	}
+
+	// 2. Major 2 & Major 4: Zero-traffic soft-deleted account in shared.accounts must NOT pollute single-day report,
+	//    while an active-traffic soft-deleted account IS included with soft-deleted Chinese summary (not "已手动停用").
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	dayStart := time.Date(2026, 12, 24, 0, 0, 0, 0, loc).UTC()
+	dayEnd := dayStart.Add(24 * time.Hour)
+	accsWithDeleted := []telemetry.AccountRuntimeRow{
+		{ID: 101, Name: "active-101", Platform: "openai", Status: "active", Priority: 1, Schedulable: true},
+		{ID: 159, Name: "deleted-with-traffic", Platform: "openai", Status: "active", Priority: 50, IsDeleted: true},
+		{ID: 160, Name: "deleted-zero-on-this-day", Platform: "openai", Status: "active", Priority: 50, IsDeleted: true},
+	}
+	dRep := BuildDailyReport(DailyBuildInput{
+		Date:                 "2026-12-24",
+		Timezone:             "Asia/Shanghai",
+		DayStart:             dayStart,
+		DayEnd:               dayEnd,
+		Now:                  now,
+		OpsMonitoringEnabled: true,
+		Config:               telemetry.DefaultConfig(),
+		Accounts:             accsWithDeleted,
+		HourlyUsage: map[int64][]HourlyUsageRow{
+			101: {{AccountID: 101, HourIdx: 14, SuccessCount: 100, TTFTSampleCount: 100, TTFTAvgMs: dailyIntPtr(1500), TTFTP50Ms: dailyIntPtr(1200), TTFTP95Ms: dailyIntPtr(2500), TPSSampleCount: 100, TPSP50: dailyFloatPtr(50.0), TPSOutputTokens: 50000, TPSDecodeMs: 1000000}},
+			159: {{AccountID: 159, HourIdx: 14, SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: dailyIntPtr(1500), TTFTP50Ms: dailyIntPtr(1200), TTFTP95Ms: dailyIntPtr(2500), E2ETPSSampleCount: 20, E2ETPSOutputTokens: 4000, E2ETPSDurationMs: 200000}},
+		},
+		ExactQuantiles: []ExactUsageQuantileRow{
+			// Minor 1: Pool afternoon exact row has 100 streaming samples (50000/1000000 = 50.0 TPS) + 20 e2e samples.
+			// ResolveEffectiveTPS selects the streaming cohort (100 samples, 50.0 TPS) so TPSSampleCount and TPSAvg match 100%!
+			{AccountID: 0, PeriodIdx: 2, SuccessCount: 120, TTFTSampleCount: 120, TTFTP95Ms: dailyIntPtr(2500), TPSSampleCount: 100, TPSP50: dailyFloatPtr(50.0), TPSOutputTokens: 50000, TPSDecodeMs: 1000000, E2ETPSSampleCount: 20, E2ETPSOutputTokens: 4000, E2ETPSDurationMs: 200000},
+		},
+	})
+
+	if dRep.PoolSummary.TotalAccounts != 2 || len(dRep.Accounts) != 2 {
+		t.Fatalf("Major 2 failed: zero-traffic soft-deleted #160 polluted daily report: total_accounts=%d len=%d, want 2",
+			dRep.PoolSummary.TotalAccounts, len(dRep.Accounts))
+	}
+	if dRep.PoolSummary.TierCounts[RechargeTierExcludedDisabled] != 1 {
+		t.Fatalf("Major 2 failed: excluded_disabled tier count = %d, want 1 (only #159, not #160)",
+			dRep.PoolSummary.TierCounts[RechargeTierExcludedDisabled])
+	}
+	var found159 *DailyAccountReport
+	for i := range dRep.Accounts {
+		if dRep.Accounts[i].AccountID == 160 {
+			t.Fatal("Major 2 failed: #160 should not appear in daily report accounts")
+		}
+		if dRep.Accounts[i].AccountID == 159 {
+			found159 = &dRep.Accounts[i]
+		}
+	}
+	if found159 == nil || found159.AnomalyAttribution.Summary != "账号已软删除，历史流量计入全池对账，不参与评估" {
+		t.Fatalf("Major 4 failed: daily soft-deleted summary = %q, want soft-deleted text", found159.AnomalyAttribution.Summary)
+	}
+	// Minor 1: Afternoon pool summary must have TPSSampleCount=100 AND TPSAvg=50.0 (same exact SQL cohort, not mixed E2E 45.0).
+	aft := dRep.PeriodSummary[2]
+	if aft.TPSSampleCount != 100 || aft.TPSAvg == nil || *aft.TPSAvg != 50.0 {
+		t.Fatalf("Minor 1 failed: afternoon pool TPS cohort mismatch: samples=%d avg=%v, want 100 and 50.0", aft.TPSSampleCount, aft.TPSAvg)
+	}
+
+	// 3. Major 2, Major 4, and Minor 2 (TTL skew clamp) on PeriodReport:
+	pRep := BuildPeriodReport(PeriodBuildInput{
+		Preset:       PeriodPreset7D,
+		StartDate:    "2026-12-23",
+		EndDate:      "2026-12-24",
+		Dates:        []string{"2026-12-23", "2026-12-24"},
+		Timezone:     "Asia/Shanghai",
+		Now:          now,
+		Config:       telemetry.DefaultConfig(),
+		Accounts:     accsWithDeleted,
+		DailyReports: []*DailyReport{nil, dRep},
+		ExactQuantiles: []ExactUsageQuantileRow{
+			// Simulate live DB having 105 TPS samples while cached daily snapshot had 100 successes (TTL skew)
+			{AccountID: 101, PeriodIdx: -1, SuccessCount: 105, TTFTSampleCount: 105, TTFTP95Ms: dailyIntPtr(2600), TPSSampleCount: 105, TPSP50: dailyFloatPtr(51.0), TPSOutputTokens: 52500, TPSDecodeMs: 1050000},
+		},
+	})
+	if pRep.PoolSummary.TotalAccounts != 2 || len(pRep.Accounts) != 2 {
+		t.Fatalf("Major 2 failed in period report: zero-traffic soft-deleted #160 leaked: total=%d", pRep.PoolSummary.TotalAccounts)
+	}
+	for _, a := range pRep.Accounts {
+		if a.AccountID == 159 && a.AnomalyAttribution.Summary != "账号已软删除，历史流量计入全池对账，不参与评估" {
+			t.Fatalf("Major 4 failed: period soft-deleted summary = %q", a.AnomalyAttribution.Summary)
+		}
+		if a.AccountID == 101 && a.Totals.TPSSampleCount > a.Totals.SuccessCount {
+			t.Fatalf("Minor 2 failed: period TPSSampleCount (%d) exceeded SuccessCount (%d) under TTL skew",
+				a.Totals.TPSSampleCount, a.Totals.SuccessCount)
+		}
 	}
 }

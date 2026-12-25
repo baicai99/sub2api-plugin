@@ -34,6 +34,24 @@ func TestPostgresFeatureRepo_EmptyAccountIDsShortCircuit(t *testing.T) {
 	if m, err := repo.QueryAccountModelStatsBatch(ctx, nil, now.Add(-6*time.Hour), now); err != nil || len(m) != 0 {
 		t.Fatalf("QueryAccountModelStatsBatch empty failed: len=%d err=%v", len(m), err)
 	}
+	if m, err := repo.QueryAccountsForWindow(ctx, now.Add(-24*time.Hour), now); err != nil || len(m) != 0 {
+		t.Fatalf("QueryAccountsForWindow nil pool failed: len=%d err=%v", len(m), err)
+	}
+	if m, err := repo.QueryAccountsForWindow(ctx, now, now.Add(-1*time.Hour)); err != nil || len(m) != 0 {
+		t.Fatalf("QueryAccountsForWindow reversed range failed: len=%d err=%v", len(m), err)
+	}
+	if m, err := repo.QueryDailyExactQuantilesBatch(ctx, nil, now.Add(-24*time.Hour), now); err != nil || len(m) != 0 {
+		t.Fatalf("QueryDailyExactQuantilesBatch empty failed: len=%d err=%v", len(m), err)
+	}
+	if m, err := repo.QueryDailyExactQuantilesBatch(ctx, []int64{1}, now.Add(-24*time.Hour), now); err != nil || len(m) != 0 {
+		t.Fatalf("QueryDailyExactQuantilesBatch nil pool failed: len=%d err=%v", len(m), err)
+	}
+	if m, err := repo.QueryPeriodExactQuantilesBatch(ctx, nil, now.Add(-7*24*time.Hour), now); err != nil || len(m) != 0 {
+		t.Fatalf("QueryPeriodExactQuantilesBatch empty failed: len=%d err=%v", len(m), err)
+	}
+	if m, err := repo.QueryPeriodExactQuantilesBatch(ctx, []int64{1}, now.Add(-7*24*time.Hour), now); err != nil || len(m) != 0 {
+		t.Fatalf("QueryPeriodExactQuantilesBatch nil pool failed: len=%d err=%v", len(m), err)
+	}
 }
 
 // TestPostgresFeatureRepo_LiveReadOnlySQLVerification executes all 6 strictly read-only
