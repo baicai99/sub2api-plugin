@@ -897,10 +897,11 @@ func TestDailyCalibration_StrongTopupTTFTJitterSmoothStabilityAndProbeBalanceExe
 		t.Fatalf("expected smooth daily StabilityScore >= 95 when degraded hours are 74.5, got %.2f", st.StabilityScore)
 	}
 
-	// 4. Manual probe failure with INSUFFICIENT_BALANCE is exempted cleanly
+	// 4. Manual probe failure with INSUFFICIENT_BALANCE is truthfully counted in totals & balanceFail
+	// while exempted from non-balance scoring pass-rate calculations (P1-7).
 	dayStart := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
 	dayEnd := dayStart.Add(24 * time.Hour)
-	tot, pass, fail, avgMs, _ := mergeDailyLatencyTests(
+	tot, pass, fail, balFail, avgMs, _ := mergeDailyLatencyTests(
 		ScheduledTestAggRow{},
 		[]ManualLatencySample{
 			{AccountID: 165, LatencyMs: 800, Status: "failed", ErrorMessage: `API returned 403: {"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"}`, TestedAt: dayStart.Add(time.Hour)},
@@ -908,8 +909,12 @@ func TestDailyCalibration_StrongTopupTTFTJitterSmoothStabilityAndProbeBalanceExe
 		},
 		dayStart, dayEnd,
 	)
-	if tot != 1 || pass != 1 || fail != 0 || avgMs == nil || *avgMs != 3000 {
-		t.Fatalf("expected balance-failed manual probe exempted: got tot=%d pass=%d fail=%d avg=%v", tot, pass, fail, avgMs)
+	if tot != 2 || pass != 1 || fail != 1 || balFail != 1 || avgMs == nil || *avgMs != 3000 {
+		t.Fatalf("expected balance-failed manual probe counted in totals & balFail: got tot=%d pass=%d fail=%d balFail=%d avg=%v", tot, pass, fail, balFail, avgMs)
+	}
+	effTot, effPass := effectiveNonBalanceTestStats(tot, pass, balFail, true)
+	if effTot != 1 || effPass == nil || *effPass != 100.0 {
+		t.Fatalf("expected balance failure exempted in scoring pass rate: got effTot=%d effPass=%v", effTot, effPass)
 	}
 }
 

@@ -14,10 +14,18 @@ import (
 // Exported single-source-of-truth SQL fragments for text output throughput (TPS) aggregation.
 // Reused across telemetry queries, multi-window scoring queries, and daily hourly buckets.
 const (
-	// TPSDecodeValidSQL matches valid streaming text responses with measurable post-TTFT decode time.
-	TPSDecodeValidSQL = `COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0 AND COALESCE(output_tokens, 0) >= 32 AND first_token_ms IS NOT NULL AND first_token_ms > 0 AND duration_ms IS NOT NULL AND (duration_ms - first_token_ms) >= 200`
-	// TPSDecodeExprSQL computes clamped single-request decode Tokens/s.
-	TPSDecodeExprSQL = `LEAST((output_tokens::DOUBLE PRECISION * 1000.0) / (duration_ms - first_token_ms)::DOUBLE PRECISION, 500.0)`
+	// TPSDecodeValidSQL matches valid streaming text responses (output_tokens >= 32, first_token_ms > 0, duration_ms >= 200).
+	// Reasoning / buffered pseudo-streaming requests whose post-TTFT decode_ms collapses are NOT dropped;
+	// TPSEffectiveMsExprSQL falls them back to end-to-end duration_ms so both TPSP50 and TPSAvg stay aligned.
+	TPSDecodeValidSQL = `COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0 AND COALESCE(output_tokens, 0) >= 32 AND first_token_ms IS NOT NULL AND first_token_ms > 0 AND duration_ms IS NOT NULL AND duration_ms >= 200`
+	// TPSEffectiveMsExprSQL resolves the effective denominator (ms) for a streaming TPS sample:
+	// post-TTFT decode_ms = (duration_ms - first_token_ms) when physically trustworthy
+	// (>= max(500ms, 15% of duration_ms) and not >200 TPS with TTFT > 3*decode_ms),
+	// otherwise full end-to-end duration_ms. Uses multiplication to guarantee zero division-by-zero risk.
+	TPSEffectiveMsExprSQL = `(CASE WHEN (duration_ms - first_token_ms) >= GREATEST(500, (duration_ms::BIGINT * 15) / 100) AND NOT ((output_tokens::DOUBLE PRECISION * 1000.0) > (200.0 * (duration_ms - first_token_ms)::DOUBLE PRECISION) AND first_token_ms::BIGINT > 3 * (duration_ms - first_token_ms)::BIGINT) THEN (duration_ms - first_token_ms)::BIGINT ELSE duration_ms::BIGINT END)`
+	// TPSDecodeExprSQL computes single-request effective Tokens/s using the exact same denominator as TPSEffectiveMsExprSQL,
+	// guarded only by an extreme dirty-data sanity cap (2000 TPS).
+	TPSDecodeExprSQL = `LEAST((output_tokens::DOUBLE PRECISION * 1000.0) / GREATEST(` + TPSEffectiveMsExprSQL + `::DOUBLE PRECISION, 1.0), 2000.0)`
 	// TPSE2EValidSQL matches non-streaming text responses lacking TTFT as a guarded end-to-end fallback.
 	TPSE2EValidSQL = `COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0 AND COALESCE(output_tokens, 0) >= 64 AND (first_token_ms IS NULL OR first_token_ms <= 0) AND duration_ms IS NOT NULL AND duration_ms >= 500`
 )
@@ -84,6 +92,7 @@ type AccountRuntimeRow struct {
 	TempUnschedulableUntil  *time.Time
 	TempUnschedulableReason *string
 	LastUsedAt              *time.Time
+	IsDeleted               bool
 }
 
 // TimeseriesUsageBucket holds per-bucket usage_logs stats.
@@ -320,7 +329,7 @@ SELECT
   COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
   COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
@@ -659,7 +668,7 @@ SELECT
   COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
   COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
@@ -786,7 +795,7 @@ SELECT
   COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
   COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,

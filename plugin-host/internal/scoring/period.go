@@ -209,32 +209,53 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		dailyTrend = append(dailyTrend, buildPeriodPoolDayBucket(d, dayByDate[d]))
 	}
 
-	// Build account index: prefer in.Accounts (current active accounts), fall back to union from DailyReports.
+	// Build account index: start from in.Accounts and merge any historical (e.g. soft-deleted)
+	// accounts present in loaded DailyReports so pool totals always reconcile 100%.
 	accounts := append([]telemetry.AccountRuntimeRow(nil), in.Accounts...)
-	if len(accounts) == 0 {
-		seen := make(map[int64]telemetry.AccountRuntimeRow)
-		for _, d := range dates {
-			dr := dayByDate[d]
-			if dr == nil {
+	seen := make(map[int64]bool, len(accounts))
+	for _, a := range accounts {
+		seen[a.ID] = true
+	}
+	var extraAccounts []telemetry.AccountRuntimeRow
+	for _, d := range dates {
+		dr := dayByDate[d]
+		if dr == nil {
+			continue
+		}
+		for _, da := range dr.Accounts {
+			if seen[da.AccountID] {
 				continue
 			}
-			for _, da := range dr.Accounts {
-				seen[da.AccountID] = telemetry.AccountRuntimeRow{
-					ID:       da.AccountID,
-					Name:     da.Name,
-					Platform: da.Platform,
-					Type:     da.Type,
-					Status:   da.Status,
-					Priority: da.CurrentPriority,
-				}
-			}
+			seen[da.AccountID] = true
+			extraAccounts = append(extraAccounts, telemetry.AccountRuntimeRow{
+				ID:        da.AccountID,
+				Name:      da.Name,
+				Platform:  da.Platform,
+				Type:      da.Type,
+				Status:    da.Status,
+				Priority:  da.CurrentPriority,
+				IsDeleted: da.IsDeleted || strings.EqualFold(strings.TrimSpace(da.Status), "deleted"),
+			})
 		}
-		for _, row := range seen {
-			accounts = append(accounts, row)
-		}
-		sort.Slice(accounts, func(i, j int) bool {
-			return accounts[i].ID < accounts[j].ID
+	}
+	if len(extraAccounts) > 0 {
+		sort.Slice(extraAccounts, func(i, j int) bool {
+			return extraAccounts[i].ID < extraAccounts[j].ID
 		})
+		accounts = append(accounts, extraAccounts...)
+	}
+
+	// Index exact period SQL quantiles by account_id (0 = pool-wide rollup).
+	accExact := make(map[int64]ExactUsageQuantileRow, len(accounts))
+	var poolExact *ExactUsageQuantileRow
+	for i := range in.ExactQuantiles {
+		q := in.ExactQuantiles[i]
+		if q.AccountID == 0 {
+			cp := q
+			poolExact = &cp
+		} else {
+			accExact[q.AccountID] = q
+		}
 	}
 
 	// Pre-index per-day DailyAccountReport by (date -> accountID -> *DailyAccountReport).
@@ -254,7 +275,12 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 	// Build per-account PeriodAccountReport.
 	accountReports := make([]PeriodAccountReport, 0, len(accounts))
 	for _, acc := range accounts {
-		rep := buildAccountPeriodReport(acc, dates, dayByDate, accDayMap, opsEnabled, in.Config, sc, now)
+		var exactRow *ExactUsageQuantileRow
+		if q, ok := accExact[acc.ID]; ok {
+			cp := q
+			exactRow = &cp
+		}
+		rep := buildAccountPeriodReport(acc, dates, dayByDate, accDayMap, exactRow, opsEnabled, in.Config, sc, now)
 		accountReports = append(accountReports, rep)
 	}
 
@@ -292,6 +318,8 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		poolSummary.TotalExemptErrors += rep.Totals.ExemptErrorCount
 		poolSummary.TotalCacheReadTokens += rep.Totals.CacheReadTokens
 		poolSummary.TotalCacheInputTokens += rep.Totals.CacheTotalInputTokens
+		poolSummary.TotalTPSOutputTokens += rep.Totals.TPSOutputTokens
+		poolSummary.TotalTPSDecodeMs += rep.Totals.TPSDecodeMs
 		if rep.Totals.TPSEffective != nil && rep.Totals.TPSSampleCount > 0 {
 			poolTPSSum += (*rep.Totals.TPSEffective) * float64(rep.Totals.TPSSampleCount)
 			poolTPSW += rep.Totals.TPSSampleCount
@@ -320,8 +348,19 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		poolSummary.TotalCacheReadTokens,
 		poolSummary.TotalCacheInputTokens,
 	)
-	if poolTPSW > 0 {
+	if poolSummary.TotalTPSOutputTokens > 0 && poolSummary.TotalTPSDecodeMs > 0 {
+		poolSummary.OverallTPSAvg = telemetry.ComputeWeightedTPS(
+			poolSummary.TotalTPSOutputTokens,
+			poolSummary.TotalTPSDecodeMs,
+		)
+	} else if poolTPSW > 0 {
 		poolSummary.OverallTPSAvg = dailyFloatPtr(round2(poolTPSSum / float64(poolTPSW)))
+	}
+	if poolExact != nil {
+		poolSummary.TTFTP95Ms = copyIntPtr(poolExact.TTFTP95Ms)
+		if poolExact.TPSP50 != nil {
+			poolSummary.TPSP50 = copyFloat64Ptr(poolExact.TPSP50)
+		}
 	}
 	if scoreCount > 0 {
 		poolSummary.AvgPeriodScore = dailyFloatPtr(round2(scoreSum / float64(scoreCount)))
@@ -410,7 +449,9 @@ func buildPeriodPoolDayBucket(date string, dr *DailyReport) PeriodPoolDayBucket 
 			b.AvailabilityPct = dailyFloatPtr(round2(float64(b.SuccessCount) / float64(b.TotalRequests) * 100.0))
 		}
 	}
-	if ttftP95W > 0 {
+	if dr.PoolSummary.TTFTP95Ms != nil {
+		b.TTFTP95Ms = copyIntPtr(dr.PoolSummary.TTFTP95Ms)
+	} else if ttftP95W > 0 {
 		b.TTFTP95Ms = dailyIntPtr(int(math.Round(ttftP95Sum / float64(ttftP95W))))
 	}
 	if b.CacheHitRatePct == nil && cacheInput > 0 {
@@ -452,6 +493,7 @@ func buildAccountPeriodReport(
 	dates []string,
 	dayByDate map[string]*DailyReport,
 	accDayMap map[string]map[int64]*DailyAccountReport,
+	exactRow *ExactUsageQuantileRow,
 	opsEnabled bool,
 	aqCfg telemetry.AccountQualityConfig,
 	sc telemetry.ScoringConfig,
@@ -464,6 +506,7 @@ func buildAccountPeriodReport(
 		testTotal        int64
 		testPass         int64
 		testFail         int64
+		testBalanceFail  int64
 		latAvgSum        float64
 		latAvgW          int64
 		latP95Sum        float64
@@ -588,6 +631,7 @@ func buildAccountPeriodReport(
 		testTotal += t.TestTotalCount
 		testPass += t.TestPassCount
 		testFail += t.TestFailCount
+		testBalanceFail += t.TestBalanceFailCount
 		pw := t.TestPassCount
 		if pw <= 0 {
 			pw = t.TestTotalCount
@@ -667,6 +711,9 @@ func buildAccountPeriodReport(
 
 	totalReqs := succCount + errs.Total
 	totalCacheInput := usage.totalCacheInputTokens()
+	if exactRow != nil {
+		usage.applyExactQuantiles(*exactRow)
+	}
 
 	var latAvgPtr, latP95Ptr *int64
 	if latAvgW > 0 {
@@ -677,6 +724,12 @@ func buildAccountPeriodReport(
 	}
 
 	pTPSEff, pTPSAvg, pTPSP50, pTPSSamples, pTPSSrc := usage.resolveTPS()
+	pTPSOut := usage.tpsOutputTokens
+	pTPSMs := usage.tpsDecodeMs
+	if pTPSSrc == telemetry.TPSSourceE2EFallback {
+		pTPSOut = usage.e2eTPSOutputTokens
+		pTPSMs = usage.e2eTPSDurationMs
+	}
 	var pModelRatioPtr *float64
 	if modelRatioW > 0 {
 		r := round2(modelRatioSum / float64(modelRatioW))
@@ -687,35 +740,42 @@ func buildAccountPeriodReport(
 		pTPSSamples, pTPSEff, pTPSSrc, usage.ttftSamples, pTTFTAvg,
 	)
 	totals := PeriodAccountTotals{
-		TotalRequests:           totalReqs,
-		SuccessCount:            succCount,
-		ErrorCount:              errs.Total,
-		ExemptErrorCount:        errs.Exempt,
-		ClientVisibleErrorCount: errs.Visible,
-		RecoveredFailoverCount:  errs.Recovered,
-		TTFTAvgMs:               pTTFTAvg,
-		TTFTP50Ms:               usage.ttftP50(),
-		TTFTP95Ms:               usage.ttftP95(),
-		DurationP50Ms:           usage.durP50(),
-		DurationP95Ms:           usage.durP95(),
-		TestTotalCount:          testTotal,
-		TestPassCount:           testPass,
-		TestFailCount:           testFail,
-		LatencyMsAvg:            latAvgPtr,
-		LatencyMsP95:            latP95Ptr,
-		CacheHitRatePct:         telemetry.ComputeCacheHitRatePct(usage.cacheReadTokens, totalCacheInput),
-		InputTokens:             usage.inputTokens,
-		CacheReadTokens:         usage.cacheReadTokens,
-		CacheCreationTokens:     usage.cacheCreationTokens,
-		CacheTotalInputTokens:   totalCacheInput,
-		OutputTokens:            usage.outputTokens,
-		TPSSampleCount:          pTPSSamples,
-		TPSAvg:                  pTPSAvg,
-		TPSP50:                  pTPSP50,
-		TPSEffective:            pTPSEff,
-		TPSPenalty:              round2(pTPSPenalty),
-		TTFTPenalty:             round2(pTTFTPenalty),
-		ModelTTFTRatio:          pModelRatioPtr,
+		TotalRequests:            totalReqs,
+		SuccessCount:             succCount,
+		ErrorCount:               errs.Total,
+		ExemptErrorCount:         errs.Exempt,
+		ClientVisibleErrorCount:  errs.Visible,
+		RecoveredFailoverCount:   errs.Recovered,
+		TTFTAvgMs:                pTTFTAvg,
+		TTFTP50Ms:                usage.ttftP50(),
+		TTFTP95Ms:                usage.ttftP95(),
+		DurationP50Ms:            usage.durP50(),
+		DurationP95Ms:            usage.durP95(),
+		TestTotalCount:           testTotal,
+		TestPassCount:            testPass,
+		TestFailCount:            testFail,
+		TestBalanceFailCount:     testBalanceFail,
+		LatencyMsAvg:             latAvgPtr,
+		LatencyMsP95:             latP95Ptr,
+		CacheHitRatePct:          telemetry.ComputeCacheHitRatePct(usage.cacheReadTokens, totalCacheInput),
+		CacheEligibleHitRatePct:  telemetry.ComputeCacheHitRatePct(usage.cacheReadTokens, usage.cacheEligibleInput),
+		InputTokens:              usage.inputTokens,
+		CacheReadTokens:          usage.cacheReadTokens,
+		CacheCreationTokens:      usage.cacheCreationTokens,
+		CacheTotalInputTokens:    totalCacheInput,
+		CacheEligibleRequests:    usage.cacheEligibleReqs,
+		CacheEligibleInputTokens: usage.cacheEligibleInput,
+		OutputTokens:             usage.outputTokens,
+		TPSSampleCount:           pTPSSamples,
+		TPSAvg:                   pTPSAvg,
+		TPSP50:                   pTPSP50,
+		TPSEffective:             pTPSEff,
+		TPSSource:                pTPSSrc,
+		TPSOutputTokens:          pTPSOut,
+		TPSDecodeMs:              pTPSMs,
+		TPSPenalty:               round2(pTPSPenalty),
+		TTFTPenalty:              round2(pTTFTPenalty),
+		ModelTTFTRatio:           pModelRatioPtr,
 	}
 	if totalReqs > 0 {
 		if opsEnabled {
@@ -783,12 +843,18 @@ func buildAccountPeriodReport(
 
 	attribution := buildPeriodAnomalyAttribution(acc, totals, errs, crossDay, rec)
 
+	reportStatus := acc.Status
+	if acc.IsDeleted {
+		reportStatus = "deleted"
+	}
+
 	return PeriodAccountReport{
 		AccountID:              acc.ID,
 		Name:                   acc.Name,
 		Platform:               acc.Platform,
 		Type:                   acc.Type,
-		Status:                 acc.Status,
+		Status:                 reportStatus,
+		IsDeleted:              acc.IsDeleted,
 		CurrentPriority:        acc.Priority,
 		PeriodScore:            periodScorePtr,
 		PeriodGrade:            grade,
@@ -1057,7 +1123,11 @@ func computePeriodCompositeScore(
 	fCov := 0.0
 	probeAvail := false
 	probeScore := 0.0
-	if totals.TestTotalCount > 0 {
+	effTestTotal, effTestPassRate := effectiveNonBalanceTestStats(
+		totals.TestTotalCount, totals.TestPassCount, totals.TestBalanceFailCount,
+		sc.Reliability.EffectiveExemptNonUpstream(),
+	)
+	if effTestTotal > 0 {
 		probeAvail = true
 		activeScale := crossDay.ActiveDays
 		if activeScale < 1 {
@@ -1070,8 +1140,11 @@ func computePeriodCompositeScore(
 		} else if totalReqs > 0 {
 			onlineTaper = 1.0 - float64(totalReqs)/float64(onlineThresh)
 		}
-		fCov = math.Min(1.0, float64(totals.TestTotalCount)/4.0) * onlineTaper
-		passRatio := float64(totals.TestPassCount) / float64(totals.TestTotalCount)
+		fCov = math.Min(1.0, float64(effTestTotal)/4.0) * onlineTaper
+		passRatio := float64(totals.TestPassCount) / float64(effTestTotal)
+		if passRatio > 1.0 {
+			passRatio = 1.0
+		}
 		if totals.LatencyMsAvg != nil && *totals.LatencyMsAvg > 0 {
 			probeGood, probeWarn := dailyProbeDelayBounds(sc.Latency)
 			latScore := dailyDelayKernel(
@@ -1168,7 +1241,7 @@ func computePeriodCompositeScore(
 	if crossDay.ActiveDays >= 2 && crossDay.QualifiedDays >= 2 && float64(crossDay.UnhealthyDays)/float64(crossDay.QualifiedDays) >= 0.50 {
 		score = math.Min(score, 45.0)
 	}
-	if totalReqs > 0 && totals.TestTotalCount >= 2 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 && totals.SuccessCount < 20 {
+	if totalReqs > 0 && effTestTotal >= 2 && effTestPassRate != nil && *effTestPassRate < 50.0 && totals.SuccessCount < 20 {
 		score = math.Min(score, 45.0)
 	}
 
@@ -1209,7 +1282,17 @@ func evaluatePeriodRechargeDecision(
 
 	volumeTier := periodVolumeTier(totals.TotalRequests, minDecisionReqs, strongTopupMinReqs, activeScale)
 
-	// C0: Manually disabled accounts are excluded.
+	// C0: Soft-deleted and manually disabled accounts are strictly excluded from recharge decisions.
+	if acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted") {
+		return RechargeRecommendation{
+			Tier:       RechargeTierExcludedDisabled,
+			Label:      "已删除不参评",
+			Grade:      "NA",
+			Confidence: "excluded",
+			VolumeTier: volumeTier,
+			Reasons:    []string{"账号已软删除，历史流量计入全池对账，但不参与周期充值评估"},
+		}, false
+	}
 	if strings.EqualFold(strings.TrimSpace(acc.Status), "disabled") {
 		return RechargeRecommendation{
 			Tier:       RechargeTierExcludedDisabled,
@@ -1273,8 +1356,12 @@ func evaluatePeriodRechargeDecision(
 		if totals.TotalRequests > 0 && availPct < 85.0 {
 			stopReasons = append(stopReasons, fmt.Sprintf("周期可用率过低（%.1f%% < 85%%）", availPct))
 		}
-		if totals.TestTotalCount >= 2 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 && totals.SuccessCount < 20 {
-			stopReasons = append(stopReasons, fmt.Sprintf("定时测速通过率过低（%.0f%%，%d/%d）且在线成功数不足", *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount))
+		effTestTotal, effTestPassRate := effectiveNonBalanceTestStats(
+			totals.TestTotalCount, totals.TestPassCount, totals.TestBalanceFailCount,
+			sc.Reliability.EffectiveExemptNonUpstream(),
+		)
+		if effTestTotal >= 2 && effTestPassRate != nil && *effTestPassRate < 50.0 && totals.SuccessCount < 20 {
+			stopReasons = append(stopReasons, fmt.Sprintf("定时测速通过率过低（%.0f%%，%d/%d）且在线成功数不足", *effTestPassRate, totals.TestPassCount, effTestTotal))
 		}
 	}
 

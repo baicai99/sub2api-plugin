@@ -14,7 +14,7 @@ import (
 
 const (
 	dailyReportSchemaVersion = 2
-	dailyEvalRuleVersion     = 6
+	dailyEvalRuleVersion     = 7
 
 	dailyTPSBlockStrongTopup   = 25.0
 	dailyTPSReduceObserve      = 18.0
@@ -285,6 +285,30 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 	modelBaselines := ComputeModelPeerBaselines(in.ModelStats)
 	accountReports := make([]DailyAccountReport, 0, len(in.Accounts))
 
+	// Index exact SQL quantiles (per-account full day, per-account 4-period, pool 4-period, pool full day).
+	accDayExact := make(map[int64]ExactUsageQuantileRow, len(in.Accounts))
+	accPeriodExact := make(map[int64]map[int]ExactUsageQuantileRow, len(in.Accounts))
+	var poolPeriodExact [4]*ExactUsageQuantileRow
+	var poolDayExact *ExactUsageQuantileRow
+	for i := range in.ExactQuantiles {
+		q := in.ExactQuantiles[i]
+		switch {
+		case q.AccountID == 0 && q.PeriodIdx == -1:
+			cp := q
+			poolDayExact = &cp
+		case q.AccountID == 0 && q.PeriodIdx >= 0 && q.PeriodIdx < len(dailyPeriods):
+			cp := q
+			poolPeriodExact[q.PeriodIdx] = &cp
+		case q.AccountID > 0 && q.PeriodIdx == -1:
+			accDayExact[q.AccountID] = q
+		case q.AccountID > 0 && q.PeriodIdx >= 0 && q.PeriodIdx < len(dailyPeriods):
+			if accPeriodExact[q.AccountID] == nil {
+				accPeriodExact[q.AccountID] = make(map[int]ExactUsageQuantileRow, 4)
+			}
+			accPeriodExact[q.AccountID][q.PeriodIdx] = q
+		}
+	}
+
 	// Pool-level period accumulators.
 	type poolPeriodAcc struct {
 		totalReqs       int64
@@ -300,6 +324,8 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		cacheTotalInput int64
 		outputTokens    int64
 		tpsSamples      int64
+		tpsOutputTokens int64
+		tpsDecodeMs     int64
 		tpsAvgSum       float64
 		tpsAvgW         int64
 		tpsP50Sum       float64
@@ -308,7 +334,12 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 	poolPeriods := make([]poolPeriodAcc, len(dailyPeriods))
 
 	for _, acc := range in.Accounts {
-		rep, pTTFTWeights := buildAccountDailyReport(acc, in, sc, modelBaselines, isPartial, tz, now)
+		var exactDay *ExactUsageQuantileRow
+		if q, ok := accDayExact[acc.ID]; ok {
+			cp := q
+			exactDay = &cp
+		}
+		rep, pTTFTWeights, pTPSOut, pTPSMs := buildAccountDailyReport(acc, in, sc, modelBaselines, exactDay, accPeriodExact[acc.ID], isPartial, tz, now)
 		accountReports = append(accountReports, rep)
 
 		for i := range dailyPeriods {
@@ -321,6 +352,8 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 			poolPeriods[i].cacheTotalInput += ps.CacheTotalInputTokens
 			poolPeriods[i].outputTokens += ps.OutputTokens
 			poolPeriods[i].tpsSamples += ps.TPSSampleCount
+			poolPeriods[i].tpsOutputTokens += pTPSOut[i]
+			poolPeriods[i].tpsDecodeMs += pTPSMs[i]
 			if ps.TPSAvg != nil && ps.TPSSampleCount > 0 {
 				poolPeriods[i].tpsAvgSum += (*ps.TPSAvg) * float64(ps.TPSSampleCount)
 				poolPeriods[i].tpsAvgW += ps.TPSSampleCount
@@ -414,6 +447,12 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 	} else if poolTPSWeight > 0 {
 		poolSummary.OverallTPSAvg = dailyFloatPtr(round2(poolTPSWeightedSum / float64(poolTPSWeight)))
 	}
+	if poolDayExact != nil {
+		poolSummary.TTFTP95Ms = copyIntPtr(poolDayExact.TTFTP95Ms)
+		if poolDayExact.TPSP50 != nil {
+			poolSummary.TPSP50 = copyFloat64Ptr(poolDayExact.TPSP50)
+		}
+	}
 	if scoreCount > 0 {
 		poolSummary.AvgDailyScore = dailyFloatPtr(round2(scoreSum / float64(scoreCount)))
 	}
@@ -435,11 +474,31 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 			OutputTokens:          acc.outputTokens,
 			TPSSampleCount:        acc.tpsSamples,
 		}
-		if acc.tpsAvgW > 0 {
-			ps.TPSAvg = dailyFloatPtr(round2(acc.tpsAvgSum / float64(acc.tpsAvgW)))
-		}
-		if acc.tpsP50W > 0 {
-			ps.TPSP50 = dailyFloatPtr(round2(acc.tpsP50Sum / float64(acc.tpsP50W)))
+		if eq := poolPeriodExact[i]; eq != nil {
+			ps.TTFTP95Ms = copyIntPtr(eq.TTFTP95Ms)
+			_, eqAvg, eqP50, eqSamples, _ := telemetry.ResolveEffectiveTPS(
+				eq.TPSSampleCount, eq.TPSOutputTokens, eq.TPSDecodeMs, eq.TPSP50,
+				eq.E2ETPSSampleCount, eq.E2ETPSOutputTokens, eq.E2ETPSDurationMs,
+			)
+			ps.TPSSampleCount = eqSamples
+			if acc.tpsOutputTokens > 0 && acc.tpsDecodeMs > 0 {
+				ps.TPSAvg = telemetry.ComputeWeightedTPS(acc.tpsOutputTokens, acc.tpsDecodeMs)
+			} else {
+				ps.TPSAvg = eqAvg
+			}
+			ps.TPSP50 = eqP50
+		} else {
+			if acc.tpsOutputTokens > 0 && acc.tpsDecodeMs > 0 {
+				ps.TPSAvg = telemetry.ComputeWeightedTPS(acc.tpsOutputTokens, acc.tpsDecodeMs)
+			} else if acc.tpsAvgW > 0 {
+				ps.TPSAvg = dailyFloatPtr(round2(acc.tpsAvgSum / float64(acc.tpsAvgW)))
+			}
+			if acc.tpsP50W > 0 {
+				ps.TPSP50 = dailyFloatPtr(round2(acc.tpsP50Sum / float64(acc.tpsP50W)))
+			}
+			if acc.ttftWeight > 0 {
+				ps.TTFTP95Ms = dailyIntPtr(int(math.Round(acc.ttftP95Sum / float64(acc.ttftWeight))))
+			}
 		}
 		if poolSummary.TotalRequests > 0 {
 			ps.SharePct = round2(float64(acc.totalReqs) / float64(poolSummary.TotalRequests) * 100.0)
@@ -447,9 +506,6 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		if acc.totalReqs > 0 && in.OpsMonitoringEnabled {
 			ps.ErrorRatePct = dailyFloatPtr(round2(float64(acc.errorCount) / float64(acc.totalReqs) * 100.0))
 			ps.HardErrorRatePct = dailyFloatPtr(round2(float64(acc.hardErrors) / float64(acc.totalReqs) * 100.0))
-		}
-		if acc.ttftWeight > 0 {
-			ps.TTFTP95Ms = dailyIntPtr(int(math.Round(acc.ttftP95Sum / float64(acc.ttftWeight))))
 		}
 		if acc.scoreWeight > 0 {
 			ps.PeriodScore = dailyFloatPtr(round2(acc.scoreSum / float64(acc.scoreWeight)))
@@ -634,15 +690,85 @@ func (w *weightedLatencyAgg) merge(other weightedLatencyAgg) {
 	w.e2eTPSDurationMs += other.e2eTPSDurationMs
 }
 
+func (w *weightedLatencyAgg) applyExactQuantiles(row ExactUsageQuantileRow) {
+	w.ttftSamples = row.TTFTSampleCount
+	w.ttftAvgSum, w.ttftAvgW = 0, 0
+	w.ttftP50Sum, w.ttftP50W = 0, 0
+	w.ttftP95Sum, w.ttftP95W = 0, 0
+	tw := row.TTFTSampleCount
+	if tw <= 0 {
+		tw = row.SuccessCount
+	}
+	if tw > 0 {
+		if row.TTFTAvgMs != nil {
+			w.ttftAvgSum = float64(*row.TTFTAvgMs) * float64(tw)
+			w.ttftAvgW = tw
+		}
+		if row.TTFTP50Ms != nil {
+			w.ttftP50Sum = float64(*row.TTFTP50Ms) * float64(tw)
+			w.ttftP50W = tw
+		}
+		if row.TTFTP95Ms != nil {
+			w.ttftP95Sum = float64(*row.TTFTP95Ms) * float64(tw)
+			w.ttftP95W = tw
+		}
+	}
+	w.durP50Sum, w.durP50W = 0, 0
+	w.durP95Sum, w.durP95W = 0, 0
+	dw := row.SuccessCount
+	if dw > 0 {
+		if row.DurationP50Ms != nil {
+			w.durP50Sum = float64(*row.DurationP50Ms) * float64(dw)
+			w.durP50W = dw
+		}
+		if row.DurationP95Ms != nil {
+			w.durP95Sum = float64(*row.DurationP95Ms) * float64(dw)
+			w.durP95W = dw
+		}
+	}
+	w.tpsSamples = row.TPSSampleCount
+	w.tpsOutputTokens = row.TPSOutputTokens
+	w.tpsDecodeMs = row.TPSDecodeMs
+	w.tpsP50Sum, w.tpsP50W = 0, 0
+	if row.TPSP50 != nil && row.TPSSampleCount > 0 {
+		w.tpsP50Sum = (*row.TPSP50) * float64(row.TPSSampleCount)
+		w.tpsP50W = row.TPSSampleCount
+	}
+	w.e2eTPSSamples = row.E2ETPSSampleCount
+	w.e2eTPSOutputTokens = row.E2ETPSOutputTokens
+	w.e2eTPSDurationMs = row.E2ETPSDurationMs
+}
+
+func effectiveNonBalanceTestStats(total, pass, balanceFail int64, exemptEnabled bool) (int64, *float64) {
+	effTotal := total
+	if exemptEnabled && balanceFail > 0 {
+		effTotal -= balanceFail
+		if effTotal < 0 {
+			effTotal = 0
+		}
+	}
+	if effTotal <= 0 {
+		return 0, nil
+	}
+	effPass := pass
+	if effPass > effTotal {
+		effPass = effTotal
+	}
+	v := round2(float64(effPass) * 100.0 / float64(effTotal))
+	return effTotal, &v
+}
+
 func buildAccountDailyReport(
 	acc telemetry.AccountRuntimeRow,
 	in DailyBuildInput,
 	sc telemetry.ScoringConfig,
 	modelBaselines ModelPeerBaselines,
+	exactDay *ExactUsageQuantileRow,
+	exactPeriods map[int]ExactUsageQuantileRow,
 	isPartialDay bool,
 	tz string,
 	now time.Time,
-) (DailyAccountReport, [4]int64) {
+) (DailyAccountReport, [4]int64, [4]int64, [4]int64) {
 	// 1. Build 24 zero-filled hourly buckets.
 	hourlyUsageByH := make([]weightedLatencyAgg, 24)
 	hourlySuccess := make([]int64, 24)
@@ -746,10 +872,15 @@ func buildAccountDailyReport(
 	}
 
 	dayTotalReqs := daySuccess + dayErrs.Total
+	if exactDay != nil {
+		dayUsage.applyExactQuantiles(*exactDay)
+	}
 
 	// 2. Aggregate 4 operational periods.
 	periods := make([]PeriodStats, len(dailyPeriods))
 	var periodTTFTWeights [4]int64
+	var periodTPSOut [4]int64
+	var periodTPSMs [4]int64
 	for i, pd := range dailyPeriods {
 		var pUsage weightedLatencyAgg
 		var pErrs dailyErrorCounts
@@ -759,9 +890,21 @@ func buildAccountDailyReport(
 			pErrs.add(hourlyErrs[h])
 			pUsage.merge(hourlyUsageByH[h])
 		}
+		if exactPeriods != nil {
+			if eq, ok := exactPeriods[i]; ok {
+				pUsage.applyExactQuantiles(eq)
+			}
+		}
 		pTotal := pSucc + pErrs.Total
 		pTotalCacheInput := pUsage.totalCacheInputTokens()
-		_, pTPSAvg, pTPSP50, pTPSSamples, _ := pUsage.resolveTPS()
+		_, pTPSAvg, pTPSP50, pTPSSamples, pTPSSrc := pUsage.resolveTPS()
+		if pTPSSrc == telemetry.TPSSourceE2EFallback {
+			periodTPSOut[i] = pUsage.e2eTPSOutputTokens
+			periodTPSMs[i] = pUsage.e2eTPSDurationMs
+		} else {
+			periodTPSOut[i] = pUsage.tpsOutputTokens
+			periodTPSMs[i] = pUsage.tpsDecodeMs
+		}
 		ps := PeriodStats{
 			Period:                pd.Key,
 			Label:                 pd.Label,
@@ -801,7 +944,7 @@ func buildAccountDailyReport(
 	}
 
 	// 3. Merge scheduled_test_results + in-day manual latency samples.
-	testTotal, testPass, testFail, latAvg, latP95 := mergeDailyLatencyTests(
+	testTotal, testPass, testFail, testBalanceFail, latAvg, latP95 := mergeDailyLatencyTests(
 		in.ScheduledTests[acc.ID],
 		in.ManualSamples[acc.ID],
 		in.DayStart,
@@ -846,6 +989,7 @@ func buildAccountDailyReport(
 		TestTotalCount:           testTotal,
 		TestPassCount:            testPass,
 		TestFailCount:            testFail,
+		TestBalanceFailCount:     testBalanceFail,
 		LatencyMsAvg:             latAvg,
 		LatencyMsP95:             latP95,
 		CacheHitRatePct:          telemetry.ComputeCacheHitRatePct(dayUsage.cacheReadTokens, dayTotalCacheInput),
@@ -943,12 +1087,18 @@ func buildAccountDailyReport(
 	// 7. MECE Anomaly Attribution & Chinese operator summary.
 	attribution := buildDailyAnomalyAttribution(acc, totals, dayErrs, periods, hourly, stability, rec)
 
+	reportStatus := acc.Status
+	if acc.IsDeleted {
+		reportStatus = "deleted"
+	}
+
 	return DailyAccountReport{
 		AccountID:              acc.ID,
 		Name:                   acc.Name,
 		Platform:               acc.Platform,
 		Type:                   acc.Type,
-		Status:                 acc.Status,
+		Status:                 reportStatus,
+		IsDeleted:              acc.IsDeleted,
 		CurrentPriority:        acc.Priority,
 		DailyScore:             dailyScorePtr,
 		DailyGrade:             grade,
@@ -958,17 +1108,18 @@ func buildAccountDailyReport(
 		Periods:                periods,
 		Hourly:                 hourly,
 		AnomalyAttribution:     attribution,
-	}, periodTTFTWeights
+	}, periodTTFTWeights, periodTPSOut, periodTPSMs
 }
 
 func mergeDailyLatencyTests(
 	st ScheduledTestAggRow,
 	manual []ManualLatencySample,
 	dayStart, dayEnd time.Time,
-) (total, pass, fail int64, avgMs, p95Ms *int64) {
+) (total, pass, fail, balanceFail int64, avgMs, p95Ms *int64) {
 	total = st.WindowTotalCount
 	pass = st.WindowSuccessCount
 	fail = st.WindowFailCount
+	balanceFail = st.WindowBalanceFailCount
 
 	var manualSuccessLatencies []int64
 	for _, s := range manual {
@@ -976,9 +1127,6 @@ func mergeDailyLatencyTests(
 			continue
 		}
 		isSucc := strings.EqualFold(strings.TrimSpace(s.Status), "success")
-		if !isSucc && telemetry.IsBalanceInsufficientMessage(s.ErrorMessage) {
-			continue
-		}
 		total++
 		if isSucc {
 			pass++
@@ -987,11 +1135,14 @@ func mergeDailyLatencyTests(
 			}
 		} else {
 			fail++
+			if telemetry.IsBalanceInsufficientMessage(s.ErrorMessage) {
+				balanceFail++
+			}
 		}
 	}
 
 	if len(manualSuccessLatencies) == 0 {
-		return total, pass, fail, st.AvgLatencyMs, st.P95LatencyMs
+		return total, pass, fail, balanceFail, st.AvgLatencyMs, st.P95LatencyMs
 	}
 
 	// Compute manual latency stats.
@@ -1003,7 +1154,7 @@ func mergeDailyLatencyTests(
 	mP95 := percentileInt64Unsorted(manualSuccessLatencies, 0.95)
 
 	if st.AvgLatencyMs == nil || st.WindowSuccessCount <= 0 {
-		return total, pass, fail, dailyInt64Ptr(mAvg), dailyInt64Ptr(mP95)
+		return total, pass, fail, balanceFail, dailyInt64Ptr(mAvg), dailyInt64Ptr(mP95)
 	}
 
 	// Blend scheduled-test and manual latency stats.
@@ -1032,7 +1183,7 @@ func mergeDailyLatencyTests(
 		blendedP95 = mP95
 	}
 
-	return total, pass, fail, dailyInt64Ptr(blendedAvg), dailyInt64Ptr(blendedP95)
+	return total, pass, fail, balanceFail, dailyInt64Ptr(blendedAvg), dailyInt64Ptr(blendedP95)
 }
 
 func computeDailyStability(hourly []HourlyAccountBucket, periods []PeriodStats) DailyStabilityMetrics {
@@ -1257,7 +1408,11 @@ func computeDailyCompositeScore(
 	fCov := 0.0
 	probeAvail := false
 	probeScore := 0.0
-	if totals.TestTotalCount > 0 {
+	effTestTotal, effTestPassRate := effectiveNonBalanceTestStats(
+		totals.TestTotalCount, totals.TestPassCount, totals.TestBalanceFailCount,
+		sc.Reliability.EffectiveExemptNonUpstream(),
+	)
+	if effTestTotal > 0 {
 		probeAvail = true
 		onlineTaper := 1.0
 		if totalReqs >= 50 {
@@ -1265,8 +1420,11 @@ func computeDailyCompositeScore(
 		} else if totalReqs > 0 {
 			onlineTaper = 1.0 - float64(totalReqs)/50.0
 		}
-		fCov = math.Min(1.0, float64(totals.TestTotalCount)/4.0) * onlineTaper
-		passRatio := float64(totals.TestPassCount) / float64(totals.TestTotalCount)
+		fCov = math.Min(1.0, float64(effTestTotal)/4.0) * onlineTaper
+		passRatio := float64(totals.TestPassCount) / float64(effTestTotal)
+		if passRatio > 1.0 {
+			passRatio = 1.0
+		}
 		if totals.LatencyMsAvg != nil && *totals.LatencyMsAvg > 0 {
 			probeGood, probeWarn := dailyProbeDelayBounds(sc.Latency)
 			latScore := dailyDelayKernel(
@@ -1368,7 +1526,7 @@ func computeDailyCompositeScore(
 	if persistentErr {
 		dayScore = math.Min(dayScore, 25.0)
 	}
-	if totalReqs > 0 && totals.TestTotalCount >= 2 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 && totals.SuccessCount < 20 {
+	if totalReqs > 0 && effTestTotal >= 2 && effTestPassRate != nil && *effTestPassRate < 50.0 && totals.SuccessCount < 20 {
 		dayScore = math.Min(dayScore, 45.0)
 	}
 
@@ -1406,7 +1564,17 @@ func evaluateRechargeDecision(
 
 	volumeTier := dailyVolumeTier(totals.TotalRequests, minDecisionReqs, strongTopupMinReqs)
 
-	// C0: Manually disabled accounts are excluded.
+	// C0: Soft-deleted and manually disabled accounts are strictly excluded from recharge decisions.
+	if acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted") {
+		return RechargeRecommendation{
+			Tier:       RechargeTierExcludedDisabled,
+			Label:      "已删除不参评",
+			Grade:      "NA",
+			Confidence: "excluded",
+			VolumeTier: volumeTier,
+			Reasons:    []string{"账号已软删除，历史流量计入全池对账，但不参与日级充值评估"},
+		}, false
+	}
 	if strings.EqualFold(strings.TrimSpace(acc.Status), "disabled") {
 		return RechargeRecommendation{
 			Tier:       RechargeTierExcludedDisabled,
@@ -1483,8 +1651,12 @@ func evaluateRechargeDecision(
 		if totals.TotalRequests > 0 && availPct < 85.0 {
 			stopReasons = append(stopReasons, fmt.Sprintf("当日可用率过低（%.1f%% < 85%%）", availPct))
 		}
-		if totals.TestTotalCount >= 2 && totals.TestPassRatePct != nil && *totals.TestPassRatePct < 50.0 && totals.SuccessCount < 20 {
-			stopReasons = append(stopReasons, fmt.Sprintf("定时测速通过率过低（%.0f%%，%d/%d）且在线成功数不足", *totals.TestPassRatePct, totals.TestPassCount, totals.TestTotalCount))
+		effTestTotal, effTestPassRate := effectiveNonBalanceTestStats(
+			totals.TestTotalCount, totals.TestPassCount, totals.TestBalanceFailCount,
+			sc.Reliability.EffectiveExemptNonUpstream(),
+		)
+		if effTestTotal >= 2 && effTestPassRate != nil && *effTestPassRate < 50.0 && totals.SuccessCount < 20 {
+			stopReasons = append(stopReasons, fmt.Sprintf("定时测速通过率过低（%.0f%%，%d/%d）且在线成功数不足", *effTestPassRate, totals.TestPassCount, effTestTotal))
 		}
 	}
 

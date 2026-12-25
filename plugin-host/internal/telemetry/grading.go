@@ -244,6 +244,31 @@ func ComputeCacheHitRatePct(cacheReadTokens, totalInputTokens int64) *float64 {
 	return &pct
 }
 
+// ComputeEffectiveTPSMs mirrors TPSEffectiveMsExprSQL 1:1 in pure Go for unit tests and verification.
+// For a valid streaming request (outputTokens >= 32, firstTokenMs > 0, durationMs >= 200), returns
+// post-TTFT decode_ms when trustworthy, or falls back to end-to-end durationMs when decode_ms
+// collapses (reasoning / buffered pseudo-streaming).
+func ComputeEffectiveTPSMs(outputTokens, firstTokenMs, durationMs int64) (effectiveMs int64, usedE2EFallback bool) {
+	if durationMs <= 0 {
+		return 0, true
+	}
+	if firstTokenMs <= 0 {
+		return durationMs, true
+	}
+	decodeMs := durationMs - firstTokenMs
+	minDecodeMs := (durationMs * TPSDecodeMinRatioPct) / 100
+	if minDecodeMs < TPSDecodeMinMs {
+		minDecodeMs = TPSDecodeMinMs
+	}
+	if decodeMs >= minDecodeMs {
+		anomaly := float64(outputTokens)*1000.0 > TPSDecodeAnomalyCap*float64(decodeMs) && firstTokenMs > 3*decodeMs
+		if !anomaly {
+			return decodeMs, false
+		}
+	}
+	return durationMs, true
+}
+
 // ComputeWeightedTPS returns token-weighted output throughput (Tokens/s) rounded to 2 decimal places
 // and clamped to [0, TPSMaxSanityCap]. Returns nil when outputTokens <= 0 or durationMs <= 0.
 func ComputeWeightedTPS(outputTokens, durationMs int64) *float64 {

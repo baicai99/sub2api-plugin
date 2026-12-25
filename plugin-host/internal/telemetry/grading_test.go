@@ -1374,3 +1374,109 @@ func TestSharedSQLRegexPatterns_ParityWithClassifiedEventsCTE(t *testing.T) {
 			cat, exempt, reason, Category4xx, ExemptReasonModelUnsupported)
 	}
 }
+
+func TestComputeEffectiveTPSMs_ReasoningAndPseudoStreamingFallback(t *testing.T) {
+	cases := []struct {
+		name      string
+		outTok    int64
+		ttftMs    int64
+		durMs     int64
+		wantMs    int64
+		wantE2E   bool
+		minTPS    float64
+		maxTPS    float64
+	}{
+		{
+			// Prod #481 sample 1503542: buffered reasoning (dec=363ms, dur=31694ms) previously clamped to 500 TPS!
+			name:    "buffered_reasoning_ratio_collapse_481",
+			outTok:  1320,
+			ttftMs:  31331,
+			durMs:   31694,
+			wantMs:  31694,
+			wantE2E: true,
+			minTPS:  41.0,
+			maxTPS:  42.0,
+		},
+		{
+			// Prod #481 sample 1503545: dec=153ms (<200ms), previously silently dropped!
+			name:    "buffered_reasoning_lt200ms_not_dropped_481",
+			outTok:  315,
+			ttftMs:  17591,
+			durMs:   17744,
+			wantMs:  17744,
+			wantE2E: true,
+			minTPS:  17.5,
+			maxTPS:  18.0,
+		},
+		{
+			// Anomaly guard: dec_ms >= 15% of dur_ms (20% here, 2000ms vs 10000ms) BUT decode_tps=250 > 200 AND ttft=8000 > 3*2000
+			name:    "anomaly_high_decode_tps_with_dominant_ttft",
+			outTok:  500,
+			ttftMs:  8000,
+			durMs:   10000,
+			wantMs:  10000,
+			wantE2E: true,
+			minTPS:  49.9,
+			maxTPS:  50.1,
+		},
+		{
+			// Normal streaming: dec_ms = 12000ms (80% of 15000ms), 600 tokens -> 50.0 decode TPS
+			name:    "normal_streaming_keeps_decode_ms",
+			outTok:  600,
+			ttftMs:  3000,
+			durMs:   15000,
+			wantMs:  12000,
+			wantE2E: false,
+			minTPS:  49.9,
+			maxTPS:  50.1,
+		},
+		{
+			// Legitimate fast model (gemini-4-hydrogen): ttft=21116, dec=46098 (68.6% ratio), out=15514 -> 336.5 TPS preserved!
+			name:    "legitimate_fast_model_not_penalized_or_clamped_at_500",
+			outTok:  15514,
+			ttftMs:  21116,
+			durMs:   67214,
+			wantMs:  46098,
+			wantE2E: false,
+			minTPS:  336.0,
+			maxTPS:  337.0,
+		},
+		{
+			// Dirty data: first_token_ms >= duration_ms -> safe E2E fallback, no div-by-zero
+			name:    "dirty_ttft_ge_duration_safe_fallback",
+			outTok:  100,
+			ttftMs:  5000,
+			durMs:   5000,
+			wantMs:  5000,
+			wantE2E: true,
+			minTPS:  19.9,
+			maxTPS:  20.1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMs, usedE2E := ComputeEffectiveTPSMs(tc.outTok, tc.ttftMs, tc.durMs)
+			if gotMs != tc.wantMs || usedE2E != tc.wantE2E {
+				t.Fatalf("ComputeEffectiveTPSMs(%d,%d,%d) = (%d, %v), want (%d, %v)",
+					tc.outTok, tc.ttftMs, tc.durMs, gotMs, usedE2E, tc.wantMs, tc.wantE2E)
+			}
+			tps := ComputeWeightedTPS(tc.outTok, gotMs)
+			if tps == nil || *tps < tc.minTPS || *tps > tc.maxTPS {
+				t.Fatalf("ComputeWeightedTPS(%d, %d) = %v, want in [%.1f, %.1f]",
+					tc.outTok, gotMs, tps, tc.minTPS, tc.maxTPS)
+			}
+		})
+	}
+
+	// Verify SQL constants stay aligned and do not drop decode_ms < 200ms or blind-cap at 500.0.
+	if strings.Contains(TPSDecodeValidSQL, "(duration_ms - first_token_ms) >= 200") {
+		t.Fatalf("TPSDecodeValidSQL must not silently drop streaming requests with decode_ms < 200ms")
+	}
+	if !strings.Contains(TPSDecodeExprSQL, TPSEffectiveMsExprSQL) {
+		t.Fatalf("TPSDecodeExprSQL must reuse TPSEffectiveMsExprSQL so P50 and Avg share identical effective duration")
+	}
+	if strings.Contains(TPSDecodeExprSQL, "500.0") {
+		t.Fatalf("TPSDecodeExprSQL must not blindly clamp at 500.0")
+	}
+}

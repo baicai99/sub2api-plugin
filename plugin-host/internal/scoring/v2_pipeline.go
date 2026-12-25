@@ -492,10 +492,10 @@ func (s *Service) finalizeEvaluatePoolV2(
 
 		longU := p.uRow.Long
 		longTotalInput := telemetry.ComputeCacheTotalInputTokens(longU.InputTokens, longU.CacheCreationTokens, longU.CacheReadTokens)
-		cacheHitRatePct := copyFloat64Ptr(p.evalOut.Eval.Breakdown.CacheHitRatePct)
-		if cacheHitRatePct == nil {
-			cacheHitRatePct = telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
-		}
+		// Strict reconciliation: overview CacheHitRatePct matches 6h raw CacheReadTokens / CacheTotalInputTokens,
+		// while ScoringCacheHitRatePct carries the 15m/1h/6h adaptive weighted eligible scoring rate.
+		cacheHitRatePct := telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
+		scoringCacheHitRatePct := copyFloat64Ptr(p.evalOut.Eval.Breakdown.CacheHitRatePct)
 		longTPSEff, longTPSAvg, longTPSP50, longTPSSamples, longTPSSrc := telemetry.ResolveEffectiveTPS(
 			longU.TPSSampleCount, longU.TPSOutputTokens, longU.TPSDecodeMs, longU.TPSP50,
 			longU.E2ETPSSampleCount, longU.E2ETPSOutputTokens, longU.E2ETPSDurationMs,
@@ -520,6 +520,12 @@ func (s *Service) finalizeEvaluatePoolV2(
 		if tpsSamp == 0 {
 			tpsSamp = longTPSSamples
 		}
+		tpsOutTok := longU.TPSOutputTokens
+		tpsEffMs := longU.TPSDecodeMs
+		if tpsSrc == telemetry.TPSSourceE2EFallback || (tpsOutTok == 0 && longU.E2ETPSOutputTokens > 0) {
+			tpsOutTok = longU.E2ETPSOutputTokens
+			tpsEffMs = longU.E2ETPSDurationMs
+		}
 
 		items[i] = AccountScoringOverviewItem{
 			AccountID:                acc.ID,
@@ -539,24 +545,28 @@ func (s *Service) finalizeEvaluatePoolV2(
 				MediumRequests: p.medWin.TotalRequests(),
 				LongRequests:   p.longWin.TotalRequests(),
 			},
-			LatencyMsLatest:          copyInt64Ptr(p.evalOut.Eval.LatencyMsLatest),
-			LatencyMsAvg:             copyInt64Ptr(p.latSig.AvgLatencyMs),
-			LatencyMsP50:             copyInt64Ptr(p.latSig.P50LatencyMs),
-			LatencyMsP95:             copyInt64Ptr(p.latSig.P95LatencyMs),
-			LatencyMsAgeSec:          copyInt64Ptr(p.evalOut.Eval.LatencyMsAgeSec),
-			LatencySource:            p.evalOut.Eval.LatencySource,
-			ScheduledTestPassRatePct: passRatePct,
-			CacheHitRatePct:          cacheHitRatePct,
-			InputTokens:              longU.InputTokens,
-			CacheReadTokens:          longU.CacheReadTokens,
-			CacheCreationTokens:      longU.CacheCreationTokens,
-			CacheTotalInputTokens:    longTotalInput,
-			OutputTokens:             longU.OutputTokens,
-			TPSSampleCount:           tpsSamp,
-			TPSAvg:                   avgTPS,
-			TPSP50:                   p50TPS,
-			TPSEffective:             effTPS,
-			TPSSource:                tpsSrc,
+			LatencyMsLatest:               copyInt64Ptr(p.evalOut.Eval.LatencyMsLatest),
+			LatencyMsAvg:                  copyInt64Ptr(p.latSig.AvgLatencyMs),
+			LatencyMsP50:                  copyInt64Ptr(p.latSig.P50LatencyMs),
+			LatencyMsP95:                  copyInt64Ptr(p.latSig.P95LatencyMs),
+			LatencyMsAgeSec:               copyInt64Ptr(p.evalOut.Eval.LatencyMsAgeSec),
+			LatencySource:                 p.evalOut.Eval.LatencySource,
+			ScheduledTestPassRatePct:      passRatePct,
+			ScheduledTestBalanceFailCount: p.latSig.WindowBalanceFailCount,
+			CacheHitRatePct:               cacheHitRatePct,
+			ScoringCacheHitRatePct:        scoringCacheHitRatePct,
+			InputTokens:                   longU.InputTokens,
+			CacheReadTokens:               longU.CacheReadTokens,
+			CacheCreationTokens:           longU.CacheCreationTokens,
+			CacheTotalInputTokens:         longTotalInput,
+			OutputTokens:                  longU.OutputTokens,
+			TPSSampleCount:                tpsSamp,
+			TPSAvg:                        avgTPS,
+			TPSP50:                        p50TPS,
+			TPSEffective:                  effTPS,
+			TPSSource:                     tpsSrc,
+			TPSOutputTokens:               tpsOutTok,
+			TPSDecodeMs:                   tpsEffMs,
 			TPSPenalty:               p.evalOut.Eval.Breakdown.TPSPenalty,
 			TTFTPenalty:              p.evalOut.Eval.Breakdown.TTFTPenalty,
 			ProbeRecommended:         probeRec,

@@ -99,9 +99,10 @@ type ScheduledTestAggRow struct {
 	LatestStatus       string
 	LatestErrorMessage string
 	LatestCreatedAt    *time.Time
-	WindowTotalCount   int64
-	WindowSuccessCount int64
-	WindowFailCount    int64
+	WindowTotalCount       int64
+	WindowSuccessCount     int64
+	WindowFailCount        int64
+	WindowBalanceFailCount int64
 	AvgLatencyMs           *int64
 	P50LatencyMs           *int64
 	P95LatencyMs           *int64
@@ -222,6 +223,29 @@ type HourlyErrorRow struct {
 	ErrorOtherCount         int64
 }
 
+// ExactUsageQuantileRow holds exact window-level SQL quantiles and TPS aggregates
+// computed directly in PostgreSQL without averaging sub-window quantiles.
+// AccountID == 0 denotes the pool-wide rollup; PeriodIdx in [0..3] denotes one of the
+// 4 operational daily periods (00-06, 06-12, 12-18, 18-24), and PeriodIdx == -1 denotes full window.
+type ExactUsageQuantileRow struct {
+	AccountID          int64
+	PeriodIdx          int
+	SuccessCount       int64
+	TTFTSampleCount    int64
+	TTFTAvgMs          *int
+	TTFTP50Ms          *int
+	TTFTP95Ms          *int
+	DurationP50Ms      *int
+	DurationP95Ms      *int
+	TPSSampleCount     int64
+	TPSP50             *float64
+	TPSOutputTokens    int64
+	TPSDecodeMs        int64
+	E2ETPSSampleCount  int64
+	E2ETPSOutputTokens int64
+	E2ETPSDurationMs   int64
+}
+
 // AccountModelStatsRow holds per-(account_id, model) read-only usage aggregates
 // used for model-normalized TTFT and cache peer baseline evaluation (Engine v2).
 type AccountModelStatsRow struct {
@@ -333,10 +357,11 @@ type LatencySignal struct {
 	LatestErrorMessage    string
 	LatestTestedAt        *time.Time
 	Source                string // LatencySource*
-	WindowTotalCount      int64
-	WindowSuccessCount    int64
-	WindowFailCount       int64
-	AvgLatencyMs          *int64
+	WindowTotalCount       int64
+	WindowSuccessCount     int64
+	WindowFailCount        int64
+	WindowBalanceFailCount int64
+	AvgLatencyMs           *int64
 	P50LatencyMs          *int64
 	P95LatencyMs          *int64
 	RecentSamples          []ScheduledTestSample
@@ -440,9 +465,10 @@ func (b ScoreBreakdown) ToLite() *telemetry.ScoreBreakdownLite {
 		Reliability:        b.ReliabilityScore,
 		TTFT:               b.TTFTScore,
 		Latency:            b.LatencyCombinedScore,
-		Stability:          b.StabilityScore,
-		CacheRate:          b.CacheRateScore,
-		RawScore:           b.RawScore,
+		Stability:              b.StabilityScore,
+		CacheRate:              b.CacheRateScore,
+		ScoringCacheHitRatePct: copyFloat64Ptr(b.CacheHitRatePct),
+		RawScore:               b.RawScore,
 		EMAScore:           b.EMAScore,
 		Confidence:         b.Confidence,
 		Penalty:            b.RuntimePenalty,
@@ -687,18 +713,22 @@ type AccountScoringOverviewItem struct {
 	LatencyMsP95             *int64              `json:"latency_ms_p95"`
 	LatencyMsAgeSec          *int64              `json:"latency_ms_age_sec"`
 	LatencySource            string              `json:"latency_source"`
-	ScheduledTestPassRatePct *float64            `json:"scheduled_test_pass_rate_pct"`
-	CacheHitRatePct          *float64            `json:"cache_hit_rate_pct"`
-	InputTokens              int64               `json:"input_tokens,omitempty"`
-	CacheReadTokens          int64               `json:"cache_read_tokens,omitempty"`
-	CacheCreationTokens      int64               `json:"cache_creation_tokens,omitempty"`
-	CacheTotalInputTokens    int64               `json:"cache_total_input_tokens,omitempty"`
-	OutputTokens             int64               `json:"output_tokens,omitempty"`
-	TPSSampleCount           int64               `json:"tps_sample_count,omitempty"`
-	TPSAvg                   *float64            `json:"tps_avg,omitempty"`
-	TPSP50                   *float64            `json:"tps_p50,omitempty"`
-	TPSEffective             *float64            `json:"tps_effective,omitempty"`
-	TPSSource                string              `json:"tps_source,omitempty"`
+	ScheduledTestPassRatePct      *float64            `json:"scheduled_test_pass_rate_pct"`
+	ScheduledTestBalanceFailCount int64               `json:"scheduled_test_balance_fail_count,omitempty"`
+	CacheHitRatePct               *float64            `json:"cache_hit_rate_pct"`
+	ScoringCacheHitRatePct        *float64            `json:"scoring_cache_hit_rate_pct,omitempty"`
+	InputTokens                   int64               `json:"input_tokens,omitempty"`
+	CacheReadTokens               int64               `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens           int64               `json:"cache_creation_tokens,omitempty"`
+	CacheTotalInputTokens         int64               `json:"cache_total_input_tokens,omitempty"`
+	OutputTokens                  int64               `json:"output_tokens,omitempty"`
+	TPSSampleCount                int64               `json:"tps_sample_count,omitempty"`
+	TPSAvg                        *float64            `json:"tps_avg,omitempty"`
+	TPSP50                        *float64            `json:"tps_p50,omitempty"`
+	TPSEffective                  *float64            `json:"tps_effective,omitempty"`
+	TPSSource                     string              `json:"tps_source,omitempty"`
+	TPSOutputTokens               int64               `json:"tps_output_tokens,omitempty"`
+	TPSDecodeMs                   int64               `json:"tps_decode_ms,omitempty"`
 	TPSPenalty               float64             `json:"tps_penalty,omitempty"`
 	TTFTPenalty              float64             `json:"ttft_penalty,omitempty"`
 	ProbeRecommended         bool                `json:"probe_recommended"`
@@ -859,9 +889,10 @@ type DailyAccountTotals struct {
 	TTFTP95Ms               *int     `json:"ttft_p95_ms"`
 	DurationP50Ms           *int     `json:"duration_p50_ms"`
 	DurationP95Ms           *int     `json:"duration_p95_ms"`
-	TestTotalCount          int64    `json:"test_total_count"`
-	TestPassCount           int64    `json:"test_pass_count"`
-	TestFailCount           int64    `json:"test_fail_count"`
+	TestTotalCount           int64    `json:"test_total_count"`
+	TestPassCount            int64    `json:"test_pass_count"`
+	TestFailCount            int64    `json:"test_fail_count"`
+	TestBalanceFailCount     int64    `json:"test_balance_fail_count,omitempty"`
 	TestPassRatePct          *float64 `json:"test_pass_rate_pct"`
 	LatencyMsAvg             *int64   `json:"latency_ms_avg"`
 	LatencyMsP95             *int64   `json:"latency_ms_p95"`
@@ -925,6 +956,7 @@ type DailyAccountReport struct {
 	Platform               string                  `json:"platform"`
 	Type                   string                  `json:"type"`
 	Status                 string                  `json:"status"`
+	IsDeleted              bool                    `json:"is_deleted,omitempty"`
 	CurrentPriority        int                     `json:"current_priority"`
 	DailyScore             *float64                `json:"daily_score"`
 	DailyGrade             string                  `json:"daily_grade"`
@@ -952,6 +984,8 @@ type DailyPoolSummary struct {
 	TotalCacheReadTokens    int64          `json:"total_cache_read_tokens,omitempty"`
 	TotalCacheInputTokens   int64          `json:"total_cache_input_tokens,omitempty"`
 	OverallTPSAvg           *float64       `json:"overall_tps_avg,omitempty"`
+	TPSP50                  *float64       `json:"tps_p50,omitempty"`
+	TTFTP95Ms               *int           `json:"ttft_p95_ms,omitempty"`
 	TotalTPSOutputTokens    int64          `json:"total_tps_output_tokens,omitempty"`
 	TotalTPSDecodeMs        int64          `json:"total_tps_decode_ms,omitempty"`
 	LowTPSAccounts          int            `json:"low_tps_accounts,omitempty"`
@@ -1005,6 +1039,7 @@ type DailyBuildInput struct {
 	ScheduledTests       map[int64]ScheduledTestAggRow
 	ManualSamples        map[int64][]ManualLatencySample
 	ModelStats           []AccountModelStatsRow
+	ExactQuantiles       []ExactUsageQuantileRow
 }
 
 // -----------------------------------------------------------------------------
@@ -1065,23 +1100,30 @@ type PeriodAccountTotals struct {
 	TTFTP95Ms               *int     `json:"ttft_p95_ms"`
 	DurationP50Ms           *int     `json:"duration_p50_ms"`
 	DurationP95Ms           *int     `json:"duration_p95_ms"`
-	TestTotalCount          int64    `json:"test_total_count"`
-	TestPassCount           int64    `json:"test_pass_count"`
-	TestFailCount           int64    `json:"test_fail_count"`
-	TestPassRatePct         *float64 `json:"test_pass_rate_pct"`
-	LatencyMsAvg            *int64   `json:"latency_ms_avg"`
-	LatencyMsP95            *int64   `json:"latency_ms_p95"`
-	CacheHitRatePct         *float64 `json:"cache_hit_rate_pct,omitempty"`
-	InputTokens             int64    `json:"input_tokens,omitempty"`
-	CacheReadTokens         int64    `json:"cache_read_tokens,omitempty"`
-	CacheCreationTokens     int64    `json:"cache_creation_tokens,omitempty"`
-	CacheTotalInputTokens   int64    `json:"cache_total_input_tokens,omitempty"`
-	OutputTokens            int64    `json:"output_tokens,omitempty"`
-	TPSSampleCount          int64    `json:"tps_sample_count,omitempty"`
-	TPSAvg                  *float64 `json:"tps_avg,omitempty"`
-	TPSP50                  *float64 `json:"tps_p50,omitempty"`
-	TPSEffective            *float64 `json:"tps_effective,omitempty"`
-	TPSPenalty              float64  `json:"tps_penalty,omitempty"`
+	TestTotalCount           int64    `json:"test_total_count"`
+	TestPassCount            int64    `json:"test_pass_count"`
+	TestFailCount            int64    `json:"test_fail_count"`
+	TestBalanceFailCount     int64    `json:"test_balance_fail_count,omitempty"`
+	TestPassRatePct          *float64 `json:"test_pass_rate_pct"`
+	LatencyMsAvg             *int64   `json:"latency_ms_avg"`
+	LatencyMsP95             *int64   `json:"latency_ms_p95"`
+	CacheHitRatePct          *float64 `json:"cache_hit_rate_pct,omitempty"`
+	CacheEligibleHitRatePct  *float64 `json:"cache_eligible_hit_rate_pct,omitempty"`
+	InputTokens              int64    `json:"input_tokens,omitempty"`
+	CacheReadTokens          int64    `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens      int64    `json:"cache_creation_tokens,omitempty"`
+	CacheTotalInputTokens    int64    `json:"cache_total_input_tokens,omitempty"`
+	CacheEligibleRequests    int64    `json:"cache_eligible_requests,omitempty"`
+	CacheEligibleInputTokens int64    `json:"cache_eligible_input_tokens,omitempty"`
+	OutputTokens             int64    `json:"output_tokens,omitempty"`
+	TPSSampleCount           int64    `json:"tps_sample_count,omitempty"`
+	TPSAvg                   *float64 `json:"tps_avg,omitempty"`
+	TPSP50                   *float64 `json:"tps_p50,omitempty"`
+	TPSEffective             *float64 `json:"tps_effective,omitempty"`
+	TPSSource                string   `json:"tps_source,omitempty"`
+	TPSOutputTokens          int64    `json:"tps_output_tokens,omitempty"`
+	TPSDecodeMs              int64    `json:"tps_decode_ms,omitempty"`
+	TPSPenalty               float64  `json:"tps_penalty,omitempty"`
 	TTFTPenalty             float64  `json:"ttft_penalty,omitempty"`
 	ModelTTFTRatio          *float64 `json:"model_ttft_ratio,omitempty"`
 }
@@ -1134,6 +1176,7 @@ type PeriodAccountReport struct {
 	Platform               string                  `json:"platform"`
 	Type                   string                  `json:"type"`
 	Status                 string                  `json:"status"`
+	IsDeleted              bool                    `json:"is_deleted,omitempty"`
 	CurrentPriority        int                     `json:"current_priority"`
 	PeriodScore            *float64                `json:"period_score"`
 	PeriodGrade            string                  `json:"period_grade"`
@@ -1161,6 +1204,10 @@ type PeriodPoolSummary struct {
 	TotalCacheReadTokens    int64          `json:"total_cache_read_tokens,omitempty"`
 	TotalCacheInputTokens   int64          `json:"total_cache_input_tokens,omitempty"`
 	OverallTPSAvg           *float64       `json:"overall_tps_avg,omitempty"`
+	TPSP50                  *float64       `json:"tps_p50,omitempty"`
+	TTFTP95Ms               *int           `json:"ttft_p95_ms,omitempty"`
+	TotalTPSOutputTokens    int64          `json:"total_tps_output_tokens,omitempty"`
+	TotalTPSDecodeMs        int64          `json:"total_tps_decode_ms,omitempty"`
 	LowTPSAccounts          int            `json:"low_tps_accounts,omitempty"`
 	AvgPeriodScore          *float64       `json:"avg_period_score"`
 	TierCounts              map[string]int `json:"tier_counts"`
@@ -1193,8 +1240,9 @@ type PeriodBuildInput struct {
 	Timezone     string
 	Now          time.Time
 	Config       telemetry.AccountQualityConfig
-	Accounts     []telemetry.AccountRuntimeRow
-	DailyReports []*DailyReport
+	Accounts       []telemetry.AccountRuntimeRow
+	DailyReports   []*DailyReport
+	ExactQuantiles []ExactUsageQuantileRow
 }
 
 // -----------------------------------------------------------------------------

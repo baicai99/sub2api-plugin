@@ -2073,7 +2073,7 @@
     }
 
     function formatTPSSource(src) {
-      if (src === 'decode') return '纯生成 (Decode)';
+      if (src === 'decode') return '解码 TPS（推理/伪流式自动回退端到端 E2E）';
       if (src === 'e2e_fallback') return '端到端估算 (E2E)';
       return '—';
     }
@@ -2102,9 +2102,6 @@
 
     function getEffectiveMetricTPSPenalty(m) {
       if (!m) return 0;
-      if (m.score_breakdown && m.score_breakdown.tps_penalty != null && Number(m.score_breakdown.tps_penalty) > 0) {
-        return Number(m.score_breakdown.tps_penalty);
-      }
       return (m.tps_penalty != null && Number(m.tps_penalty) > 0) ? Number(m.tps_penalty) : 0;
     }
 
@@ -3503,9 +3500,10 @@
       var pillTone = getTPSVisualTier(counts.tpsAvg, counts.tpsSampleSum, th).pillTone;
       var activeCls = (state.popoverOpen && state.popoverTab === 'tps') ? ' s2p-aq-pill-active' : '';
       var lowNote = counts.lowTpsCount > 0 ? (' · ' + counts.lowTpsCount + ' 个低于 ' + th.warn_tps + ' TPS') : '';
-      var tip = '本页样本加权平均输出速度（有效样本 ' + counts.tpsSampleSum + ' 条' + lowNote + '），点击打开本页 TPS 速度排行';
+      var pageRows = state.visibleIds ? state.visibleIds.length : 0;
+      var tip = '本页（当前分页 ' + pageRows + ' 个账号）样本加权平均输出速度（有效样本 ' + counts.tpsSampleSum + ' 条' + lowNote + '；推理/伪流式已自动回退 E2E），点击打开本页 TPS 速度排行';
       return '<button type="button" class="s2p-aq-pill s2p-aq-tps-avg-pill ' + pillTone + activeCls + '" data-s2p-action="ranking-tps" title="' + escapeHtml(tip) + '">' +
-        'TPS ' + escapeHtml(counts.tpsAvg.toFixed(1)) + (counts.lowTpsCount > 0 ? (' (慢' + counts.lowTpsCount + ')') : '') +
+        '本页 TPS ' + escapeHtml(counts.tpsAvg.toFixed(1)) + (counts.lowTpsCount > 0 ? (' (慢' + counts.lowTpsCount + ')') : '') +
       '</button>';
     }
 
@@ -3516,9 +3514,10 @@
       var th = getCacheThresholds();
       var pillTone = getCacheVisualTier(counts.cacheAvgPct, counts.cacheTotalSum, th).pillTone;
       var activeCls = (state.popoverOpen && state.popoverTab === 'cache') ? ' s2p-aq-pill-active' : '';
-      var tip = '本页按输入 Token 加权的平均缓存命中率（缓存读 ' + formatCompactTokens(counts.cacheReadSum) + ' / 总输入 ' + formatCompactTokens(counts.cacheTotalSum) + '），点击打开本页缓存率排行';
+      var pageRows = state.visibleIds ? state.visibleIds.length : 0;
+      var tip = '本页（当前分页 ' + pageRows + ' 个账号）按输入 Token 加权的平均缓存命中率（缓存读 ' + formatCompactTokens(counts.cacheReadSum) + ' / 总输入 ' + formatCompactTokens(counts.cacheTotalSum) + '，分母含写缓存 cache_creation，即真实节省率口径），点击打开本页缓存率排行';
       return '<button type="button" class="s2p-aq-pill s2p-aq-cache-avg-pill ' + pillTone + activeCls + '" data-s2p-action="ranking-cache" title="' + escapeHtml(tip) + '">' +
-        '缓存 ' + escapeHtml(counts.cacheAvgPct.toFixed(1) + '%') +
+        '本页缓存 ' + escapeHtml(counts.cacheAvgPct.toFixed(1) + '%') +
       '</button>';
     }
 
@@ -3825,6 +3824,7 @@
               '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k"><span class="s2p-aq-cache-dot" style="background:#0ea5e9"></span>缓存写</span><span class="s2p-aq-tt-v">' + escapeHtml(formatCompactTokens(ttCacheCreate)) + ' <span class="s2p-aq-tt-dim-w">' + ttCreatePct.toFixed(0) + '%</span></span></div>' +
               '<div class="s2p-aq-tt-kv"><span class="s2p-aq-tt-k"><span class="s2p-aq-cache-dot" style="background:#94a3b8"></span>未命中输入</span><span class="s2p-aq-tt-v">' + escapeHtml(formatCompactTokens(ttCacheUncached)) + ' <span class="s2p-aq-tt-dim-w">' + ttUncachedPct.toFixed(0) + '%</span></span></div>' +
             '</div>' +
+            '<div class="s2p-aq-tt-row"><span class="s2p-aq-tt-k">口径说明: 分母含写缓存 cache_creation（真实节省率口径）</span></div>' +
             ttDiagHtml +
           '</div>';
       } else {
@@ -4391,7 +4391,7 @@
         cSubText =
           '读 ' + formatCompactTokens(cRead) + ' (' + rPct + '%) · ' +
           '写 ' + formatCompactTokens(cCreate) + ' (' + crPct + '%) · ' +
-          '未命中 ' + formatCompactTokens(cUncached) + ' (' + uPct + '%)';
+          '未命中 ' + formatCompactTokens(cUncached) + ' (' + uPct + '%) · 分母含写缓存';
         var cDiagHint = buildCacheDiagnosticHint(s.cache_hit_rate_pct, cCreate, cTot, cTh);
         if (cDiagHint) {
           cDiagHtml = '<div class="s2p-aq-cache-diag-hint">' + escapeHtml(cDiagHint) + '</div>';
@@ -4502,7 +4502,7 @@
       if (tpsPenVal > 0) {
         penText += ' · 低TPS罚分 -' + tpsPenVal.toFixed(1);
       }
-      var ttftPenVal = b.ttft_penalty && Number(b.ttft_penalty) > 0 ? Number(b.ttft_penalty) : (s.ttft_penalty && Number(s.ttft_penalty) > 0 ? Number(s.ttft_penalty) : 0);
+      var ttftPenVal = b.ttft_penalty && Number(b.ttft_penalty) > 0 ? Number(b.ttft_penalty) : 0;
       if (ttftPenVal > 0) {
         penText += ' · 高TTFT罚分 -' + ttftPenVal.toFixed(1);
       }
@@ -4512,7 +4512,7 @@
         var bTpsTh = getTPSThresholds();
         tpsAlertHtml +=
           '<div class="s2p-aq-tps-row-alert">' +
-            '<span><strong>TPS 低速扣分已触发：</strong>实测 ' + escapeHtml(bTpsVal) + '（低于扣分线 ' + escapeHtml(bTpsTh.warn_tps) + ' TPS）</span>' +
+            '<span><strong>TPS 低速扣分已触发（评分窗 15m/1h/6h）：</strong>实测 ' + escapeHtml(bTpsVal) + '（低于扣分线 ' + escapeHtml(bTpsTh.warn_tps) + ' TPS）</span>' +
             '<strong>-' + escapeHtml(tpsPenVal.toFixed(1)) + ' 分</strong>' +
           '</div>';
       }
@@ -4522,7 +4522,7 @@
           ? Number(state.config.scoring.ttft_penalty.warn_ms) : 10000;
         tpsAlertHtml +=
           '<div class="s2p-aq-tps-row-alert">' +
-            '<span><strong>首字 TTFT 强制扣分已触发：</strong>实测均值 ' + escapeHtml(bTtftAvg) + '（高于绝对红线 ' + escapeHtml(formatLatency(bTtftWarn)) + '）</span>' +
+            '<span><strong>首字 TTFT 强制扣分已触发（评分窗 15m/1h/6h）：</strong>实测均值 ' + escapeHtml(bTtftAvg) + '（高于绝对红线 ' + escapeHtml(formatLatency(bTtftWarn)) + '）</span>' +
             '<strong>-' + escapeHtml(ttftPenVal.toFixed(1)) + ' 分</strong>' +
           '</div>';
       }
@@ -4533,11 +4533,13 @@
            (s.projected_priority != null ? (' · ' + formatPriorityProjHtml(s.current_priority, s.projected_priority, s.priority_delta)) : ''));
 
       var cacheHeadHtml = '';
-      if ((Number(s.cache_total_input_tokens) || 0) > 0 && s.cache_hit_rate_pct != null && isFinite(Number(s.cache_hit_rate_pct))) {
+      if (b.scoring_cache_hit_rate_pct != null && isFinite(Number(b.scoring_cache_hit_rate_pct))) {
+        var scCacheTh = getCacheThresholds();
+        var scCacheCls = getCacheRateColorClassRaw(b.scoring_cache_hit_rate_pct, scCacheTh.min_input_tokens, scCacheTh);
         cacheHeadHtml =
-          '<span class="s2p-aq-section-hint">缓存命中: <strong class="' + getCacheRateColorClass(s) + '">' +
-            escapeHtml(Number(s.cache_hit_rate_pct).toFixed(1) + '%') +
-          '</strong> (' + escapeHtml(formatCompactTokens(s.cache_read_tokens) + '/' + formatCompactTokens(s.cache_total_input_tokens)) + ')</span>';
+          '<span class="s2p-aq-section-hint" title="15m/1h/6h 实时动态评分窗自适应加权可缓存命中率（分母含写缓存 cache_creation），独立于抽屉上方所选查看窗口">评分窗(15m/1h/6h)缓存: <strong class="' + scCacheCls + '">' +
+            escapeHtml(Number(b.scoring_cache_hit_rate_pct).toFixed(1) + '%') +
+          '</strong></span>';
       }
 
       var drawerTierMeta = getV2TierMeta(b.assigned_tier || s.assigned_tier);
@@ -5528,7 +5530,7 @@
         total_success: totalSuccess,
         total_errors: totalErrors,
         total_exempt_errors: totalExempt,
-        overall_success_rate_pct: (opsOn && totalReqs > 0) ? (totalSuccess * 100 / totalReqs) : null,
+        overall_success_rate_pct: totalReqs > 0 ? (totalSuccess * 100 / totalReqs) : null,
         overall_error_rate_pct: (opsOn && totalReqs > 0) ? (totalErrors * 100 / totalReqs) : null,
         overall_cache_hit_rate_pct: cacheInput > 0 ? (cacheRead * 100 / cacheInput) : null,
         total_cache_read_tokens: cacheRead,
@@ -5838,7 +5840,7 @@
         : (Number(ps.total_exempt_errors != null ? ps.total_exempt_errors : ps.exempt_error_count) || 0);
       var activeUsage = hasNameFilter ? computed.active_accounts_with_usage : (ps.active_accounts_with_usage || 0);
       var totalAccs = hasNameFilter ? computed.total_accounts : (ps.total_accounts || allAccounts.length);
-      var successRate = !opsEnabled ? null : (hasNameFilter ? computed.overall_success_rate_pct : ps.overall_success_rate_pct);
+      var successRate = hasNameFilter ? computed.overall_success_rate_pct : ps.overall_success_rate_pct;
       var errRate = !opsEnabled
         ? null
         : (hasNameFilter
@@ -5952,8 +5954,9 @@
               var dTipParts = [];
               if (hasDElig) dTipParts.push('可缓存口径 (评分基准) ' + Number(tot.cache_eligible_hit_rate_pct).toFixed(1) + '%');
               if (hasDTotRate) dTipParts.push('全量口径 ' + Number(tot.cache_hit_rate_pct).toFixed(1) + '%');
-              dTipParts.push('读 ' + formatCompactTokens(dRead) + ' / 写 ' + formatCompactTokens(dCreate) + ' / 未命中 ' + formatCompactTokens(dUncached) + ' (总 ' + formatCompactTokens(dTot) + ')');
-              dCacheInline = ' · <span class="' + dCacheCls + '" style="font-weight:600" title="' + escapeHtml(dTipParts.join(' · ')) + '">缓存 ' + escapeHtml(dDisplayRate.toFixed(1) + '%') + '</span>';
+              dTipParts.push('读 ' + formatCompactTokens(dRead) + ' / 写 ' + formatCompactTokens(dCreate) + ' / 未命中 ' + formatCompactTokens(dUncached) + ' (总 ' + formatCompactTokens(dTot) + '，分母含写缓存)');
+              var dScopeTag = hasDElig ? '可缓存 ' : '缓存 ';
+              dCacheInline = ' · <span class="' + dCacheCls + '" style="font-weight:600" title="' + escapeHtml(dTipParts.join(' · ')) + '">' + dScopeTag + escapeHtml(dDisplayRate.toFixed(1) + '%') + '</span>';
             }
 
             var dTpsInline = '';
@@ -6052,13 +6055,16 @@
               col4Html = '<div class="s2p-aq-period-bars" title="4 时段稳定性：凌晨/上午/下午高峰/晚间高峰">' + (miniBars || '—') + '</div>';
             }
 
+            var deletedTagHtml = (a.is_deleted || a.status === 'deleted')
+              ? ' <span class="s2p-aq-chip s2p-aq-chip-other" title="该账号已软删除，历史流量计入全池对账，不参与充值推荐">已删除</span>'
+              : '';
             return '<tr>' +
               '<td>' +
                 '<div class="s2p-aq-acc-cell-row">' +
                   expandBtnHtml +
                   '<div class="s2p-aq-acc-cell-info">' +
                     '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '" title="' + escapeHtml(a.name || ('#' + a.account_id)) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>' +
-                    '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + '</div>' +
+                    '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + deletedTagHtml + '</div>' +
                   '</div>' +
                 '</div>' +
               '</td>' +
@@ -6256,8 +6262,16 @@
                 return '<span class="s2p-aq-sub-pill s2p-aq-sub-pill-nodata" title="' + escapeHtml(dr.label + '：已启用但当前无有效数据') + '">' + escapeHtml(dr.shortLabel) + ' —</span>';
               }
               var pillTitle = dr.label + '子分 ' + Math.round(dr.score || 0);
-              if (dr.key === 'cache_rate' && a.cache_hit_rate_pct != null && isFinite(Number(a.cache_hit_rate_pct)) && (Number(a.cache_total_input_tokens) || 0) > 0) {
-                pillTitle = '缓存命中率 ' + Number(a.cache_hit_rate_pct).toFixed(1) + '% · 子分 ' + Math.round(dr.score || 0) + ' (读 ' + formatCompactTokens(a.cache_read_tokens) + ' / 总 ' + formatCompactTokens(a.cache_total_input_tokens) + ')';
+              if (dr.key === 'cache_rate') {
+                var cParts = [];
+                if (a.cache_hit_rate_pct != null && isFinite(Number(a.cache_hit_rate_pct)) && (Number(a.cache_total_input_tokens) || 0) > 0) {
+                  cParts.push('6h全量缓存率 ' + Number(a.cache_hit_rate_pct).toFixed(1) + '% (读 ' + formatCompactTokens(a.cache_read_tokens) + ' / 总 ' + formatCompactTokens(a.cache_total_input_tokens) + ', 分母含写缓存)');
+                }
+                if (a.scoring_cache_hit_rate_pct != null && isFinite(Number(a.scoring_cache_hit_rate_pct))) {
+                  cParts.push('评分窗(15m/1h/6h)可缓存率 ' + Number(a.scoring_cache_hit_rate_pct).toFixed(1) + '%');
+                }
+                cParts.push('子分 ' + Math.round(dr.score || 0));
+                pillTitle = cParts.join(' · ');
               }
               return '<span class="s2p-aq-sub-pill" title="' + escapeHtml(pillTitle) + '">' + escapeHtml(dr.shortLabel + ' ' + Math.round(dr.score || 0)) + '</span>';
             }).join('');
@@ -6357,6 +6371,9 @@
               '<td>' +
                 '<div style="font-weight:600">' + escapeHtml(latVal) + '</div>' +
                 '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(latSrc + (latAge ? ' · ' + latAge : '')) + '</div>' +
+                (a.scheduled_test_pass_rate_pct != null && isFinite(Number(a.scheduled_test_pass_rate_pct))
+                  ? '<div style="font-size:10px;color:var(--s2p-text-muted)" title="' + escapeHtml('窗口内全部定时测速通过率' + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? ('（含余额不足失败 ' + a.scheduled_test_balance_fail_count + ' 次，评分已豁免）') : '')) + '">通过率 ' + escapeHtml(Number(a.scheduled_test_pass_rate_pct).toFixed(1) + '%') + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? (' · 余额错' + escapeHtml(a.scheduled_test_balance_fail_count)) : '') + '</div>'
+                  : '') +
               '</td>' +
               '<td>' +
                 '<div style="display:flex;flex-wrap:wrap;gap:4px">' +
@@ -8064,7 +8081,7 @@
         '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
           '<div class="s2p-aq-sp-row-info">' +
             '<label class="s2p-aq-sp-row-label" for="s2p-sp-tps-enabled">启用低 TPS 自动扣分</label>' +
-            '<p class="s2p-aq-sp-row-hint">基于流式纯生成速度 output_tokens / (duration_ms - first_token_ms) 统计（过滤 &lt;32 output tokens 短回复与图视频请求）；高于扣分线不加不减，低于扣分线自动扣分降权。</p>' +
+            '<p class="s2p-aq-sp-row-hint">基于流式解码速度 output_tokens / (duration_ms - first_token_ms) 统计，对推理模型或缓冲伪流式自动回退端到端 E2E 口径（过滤 &lt;32 output tokens 短回复与图视频请求）；高于扣分线不加不减，低于扣分线自动扣分降权。</p>' +
           '</div>' +
           '<div class="s2p-aq-sp-row-ctrl">' +
             '<label class="s2p-aq-switch">' +

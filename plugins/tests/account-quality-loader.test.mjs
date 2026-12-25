@@ -3808,3 +3808,333 @@ test('Scenario 19: 404 auto-unmount removes plugin DOM + proxy CSS + restores vi
     h.teardown();
   }
 });
+
+test('Scenario 20: Prod data fixes — window vs 6h penalty isolation, Drawer scoring cache window, page-scoped pills, deleted account badge, overview pass rate, and opsEnabled=false filtered stats', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '7d',
+            auto_refresh_seconds: 0,
+            include_recovered_failovers: true,
+            auth_error_immediate_unhealthy: true,
+            min_sample_count: 8,
+            thresholds: { ttft_p95_good_ms: 8000, ttft_p95_warn_ms: 20000, error_rate_good_pct: 5, error_rate_warn_pct: 15 },
+            scoring: {
+              enabled: true,
+              algorithm_version: 'v2',
+              preset: 'balanced',
+              tps: { enabled: true, good_tps: 30, warn_tps: 25, max_penalty: 25, min_samples: 3 },
+              ttft_penalty: { enabled: true, warn_ms: 10000, max_penalty: 35, min_samples: 3 }
+            }
+          }
+        });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '7d',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            items: {
+              // Healthy in 7d (tps_penalty=0, ttft_penalty=0), but penalized in 6h score_breakdown!
+              '136': {
+                account_id: 136,
+                health_grade: 'healthy',
+                health_score: 90,
+                health_reasons: [],
+                total_requests: 500,
+                success_count: 500,
+                error_count: 0,
+                error_rate_pct: 0,
+                success_rate_pct: 100,
+                ttft_sample_count: 500,
+                ttft_avg_ms: 4200,
+                ttft_p50_ms: 3100,
+                ttft_p95_ms: 7500,
+                output_tokens: 150000,
+                tps_sample_count: 450,
+                tps_avg: 31.2,
+                tps_p50: 30.5,
+                tps_effective: 30.7,
+                tps_source: 'decode',
+                tps_penalty: 0,
+                ttft_penalty: 0,
+                cache_hit_rate_pct: 70.89,
+                cache_eligible_hit_rate_pct: 72.10,
+                input_tokens: 200000,
+                cache_read_tokens: 708900,
+                cache_creation_tokens: 91100,
+                cache_total_input_tokens: 1000000,
+                dynamic_score: 65.5,
+                current_priority: 10,
+                projected_priority: 200,
+                priority_delta: 190,
+                score_breakdown: {
+                  reliability: 100,
+                  ttft: 72,
+                  latency: 85,
+                  stability: 80,
+                  cache_rate: 40,
+                  scoring_cache_hit_rate_pct: 37.78,
+                  raw_score: 65.5,
+                  ema_score: 65.5,
+                  confidence: 0.9,
+                  penalty: 0,
+                  tps_value: 17.1,
+                  tps_penalty: 9.4,
+                  ttft_penalty: 18.2,
+                  ttft_penalty_avg_ms: 12500
+                }
+              }
+            }
+          }
+        });
+      }
+      if (u.includes('/accounts/136/detail')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '7d',
+            generated_at: '2026-12-25T06:30:00Z',
+            data_completeness: { ops_monitoring_enabled: true, warning: '' },
+            account_meta: { id: 136, name: 'pro-cicadas', platform: 'openai', type: 'oauth', status: 'active', schedulable: true },
+            summary: {
+              account_id: 136,
+              health_grade: 'healthy',
+              health_score: 90,
+              health_reasons: [],
+              total_requests: 500,
+              success_count: 500,
+              error_count: 0,
+              error_rate_pct: 0,
+              success_rate_pct: 100,
+              ttft_sample_count: 500,
+              ttft_avg_ms: 4200,
+              ttft_p50_ms: 3100,
+              ttft_p95_ms: 7500,
+              output_tokens: 150000,
+              tps_sample_count: 450,
+              tps_avg: 31.2,
+              tps_p50: 30.5,
+              tps_effective: 30.7,
+              tps_source: 'decode',
+              tps_penalty: 0,
+              ttft_penalty: 0,
+              cache_hit_rate_pct: 70.89,
+              cache_eligible_hit_rate_pct: 72.10,
+              input_tokens: 200000,
+              cache_read_tokens: 708900,
+              cache_creation_tokens: 91100,
+              cache_total_input_tokens: 1000000,
+              dynamic_score: 65.5,
+              current_priority: 10,
+              projected_priority: 200,
+              priority_delta: 190,
+              score_breakdown: {
+                reliability: 100,
+                ttft: 72,
+                latency: 85,
+                stability: 80,
+                cache_rate: 40,
+                scoring_cache_hit_rate_pct: 37.78,
+                raw_score: 65.5,
+                ema_score: 65.5,
+                confidence: 0.9,
+                penalty: 0,
+                tps_value: 17.1,
+                tps_penalty: 9.4,
+                ttft_penalty: 18.2,
+                ttft_penalty_avg_ms: 12500
+              }
+            },
+            timeseries: [],
+            error_breakdown: [],
+            model_breakdown: [],
+            recent_errors: []
+          }
+        });
+      }
+      if (u.includes('/period')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            preset: '7d',
+            start_date: '2026-12-19',
+            end_date: '2026-12-25',
+            days_count: 7,
+            timezone: 'Asia/Shanghai',
+            data_completeness: { ops_monitoring_enabled: false, warning: 'ops off' },
+            pool_summary: {
+              total_accounts: 2,
+              active_accounts_with_usage: 2,
+              total_requests: 732,
+              total_success: 732,
+              total_errors: 0,
+              overall_success_rate_pct: 100.0,
+              overall_cache_hit_rate_pct: 84.83,
+              total_cache_read_tokens: 1600000,
+              total_cache_input_tokens: 1886125,
+              avg_period_score: 88.0,
+              tier_counts: { strong_topup: 1, excluded_disabled: 1 }
+            },
+            daily_trend: [],
+            accounts: [
+              {
+                account_id: 136,
+                name: 'pro-cicadas',
+                platform: 'openai',
+                status: 'active',
+                period_score: 88.0,
+                period_grade: 'A',
+                rank_overall: 1,
+                recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓' },
+                totals: {
+                  total_requests: 500,
+                  success_count: 500,
+                  error_count: 0,
+                  cache_hit_rate_pct: 78.0,
+                  cache_eligible_hit_rate_pct: 81.5,
+                  cache_read_tokens: 780000,
+                  cache_total_input_tokens: 1000000,
+                  cache_eligible_input_tokens: 957055
+                },
+                cross_day_stability: { total_days: 7, active_days: 7, healthy_day_ratio: 1.0 },
+                daily_series: [],
+                anomaly_attribution: { summary: '运行稳定' }
+              },
+              {
+                account_id: 159,
+                name: 'pro-spectrarouter',
+                platform: 'openai',
+                status: 'deleted',
+                is_deleted: true,
+                period_score: null,
+                period_grade: 'NA',
+                rank_overall: null,
+                recharge_recommendation: { tier: 'excluded_disabled', label: '已删除不参评' },
+                totals: { total_requests: 232, success_count: 232, error_count: 0 },
+                cross_day_stability: { total_days: 7, active_days: 3, healthy_day_ratio: 0 },
+                daily_series: [],
+                anomaly_attribution: { summary: '已软删除' }
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v2',
+            mode: 'dry_run',
+            summary: { total_accounts: 1, scored_accounts: 1, avg_dynamic_score: 82.0 },
+            accounts: [
+              {
+                account_id: 120,
+                name: 'pro-niko',
+                platform: 'openai',
+                status: 'active',
+                current_priority: 10,
+                projected_priority: 10,
+                priority_delta: 0,
+                dynamic_score: 82.0,
+                latency_ms_latest: 1800,
+                latency_source: 'scheduled_test',
+                scheduled_test_pass_rate_pct: 75.0,
+                scheduled_test_balance_fail_count: 18,
+                cache_hit_rate_pct: 76.33,
+                scoring_cache_hit_rate_pct: 78.37,
+                cache_read_tokens: 763300,
+                cache_total_input_tokens: 1000000,
+                score_breakdown: { reliability_enabled: true, reliability_available: true, reliability_score: 95, cache_rate_enabled: true, cache_rate_available: true, cache_rate_score: 80 }
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/daily/dates')) {
+        return jsonResponse({ code: 0, data: { items: [] } });
+      }
+      if (u.includes('/api/v1/plugins')) {
+        return jsonResponse({ code: 0, data: { items: [{ id: 'account-quality', version: '1.3.0', enabled: true }] } });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    h.setAccountRows([{ id: 136, name: 'pro-cicadas' }]);
+    h.boot();
+    await wait(160);
+
+    // 1. P1-5: Healthy 7d row TPS cell MUST NOT show 6h score_breakdown.tps_penalty (-9.4分)!
+    const tdTps = h.tbody.children[0].querySelector('td[data-s2p-col="tps"]');
+    assert.match(tdTps.innerHTML, /30\.7 t\/s/);
+    assert.equal(tdTps.innerHTML.includes('s2p-aq-tps-pen-tag'), false, 'window TPS column must NOT display 6h score_breakdown penalty');
+
+    // 2. P2-8: Toolbar pills must explicitly show 本页 TPS and 本页缓存 with methodology tooltip
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.match(toolbar.innerHTML, /本页 TPS 30\.7/);
+    assert.match(toolbar.innerHTML, /本页缓存 70\.9%/);
+    assert.match(toolbar.innerHTML, /分母含写缓存/);
+    assert.match(toolbar.innerHTML, /自动回退 E2E/);
+
+    // 3. P2-8 & P1-5: Open Detail Drawer -> window TPS card has NO -9.4分, while Dynamic Scoring card
+    //    displays 6h scoring_cache_hit_rate_pct (37.8%) labeled 评分窗(15m/1h/6h)缓存 + 6h penalties!
+    h.document.dispatchClick(tdTps);
+    await wait(120);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(drawer, 'detail drawer should open');
+    assert.match(drawer.innerHTML, /评分窗\(15m\/1h\/6h\)缓存.*37\.8%/, 'dynamic breakdown card must show 6h scoring_cache_hit_rate_pct instead of 7d 70.9%');
+    assert.match(drawer.innerHTML, /解码 TPS（推理\/伪流式自动回退端到端 E2E）/);
+    assert.match(drawer.innerHTML, /分母含写缓存/);
+    assert.match(drawer.innerHTML, /低TPS罚分 -9\.4/);
+    assert.match(drawer.innerHTML, /高TTFT罚分 -18\.2/);
+
+    // Close detail drawer and open Scheduling / Period panel
+    const closeBtn = drawer.querySelector('[data-s2p-drawer-close="1"]');
+    drawer.dispatchEvent({ type: 'click', target: closeBtn });
+    await wait(40);
+
+    const schedBtn = h.document.createElement('button');
+    schedBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: schedBtn });
+    await wait(140);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(schedDrawer, 'scheduling drawer should open');
+    // Switch from default single-day preset to 7d period preset to verify /period rendering
+    const p7dBtn = h.document.createElement('button');
+    p7dBtn.setAttribute('data-s2p-period-preset', '7d');
+    schedDrawer.dispatchEvent({ type: 'click', target: p7dBtn });
+    await wait(120);
+    // P1-3 & P2-8: Period tab shows eligible cache rate (可缓存 81.5%) AND deleted account badge (已删除 / 已删除不参评)
+    assert.match(schedDrawer.innerHTML, /可缓存 81\.5%/);
+    assert.match(schedDrawer.innerHTML, /已删除/);
+    assert.match(schedDrawer.innerHTML, /已删除不参评/);
+
+    // P2-8: Filter while opsEnabled=false -> computeFilteredEvalStats returns 100.0% success rate (not —) while keeping Ops 监控未开
+    const dailySearch = schedDrawer.querySelector('[data-s2p-sched-search="daily"]');
+    dailySearch.value = 'pro-cicadas';
+    schedDrawer.dispatchEvent({ type: 'input', target: dailySearch });
+    const dailyRes = schedDrawer.querySelector('[data-s2p-sched-results="daily"]');
+    assert.match(dailyRes.innerHTML, /100\.00%/);
+    assert.match(dailyRes.innerHTML, /Ops 监控未开（错误率暂缺）/);
+
+    // P1-6 & P1-7: Switch to Overview tab -> verify 6h cache + 15m/1h/6h scoring cache tooltip & truthful scheduled test pass rate 75.0% · 余额错18
+    const ovTab = h.document.createElement('button');
+    ovTab.setAttribute('data-s2p-sched-tab', 'overview');
+    schedDrawer.dispatchEvent({ type: 'click', target: ovTab });
+    await wait(120);
+    const ovRes = schedDrawer.querySelector('[data-s2p-sched-results="overview"]');
+    assert.match(ovRes.innerHTML, /6h全量缓存率 76\.3%/);
+    assert.match(ovRes.innerHTML, /评分窗\(15m\/1h\/6h\)可缓存率 78\.4%/);
+    assert.match(ovRes.innerHTML, /通过率 75\.0% · 余额错18/);
+  } finally {
+    h.teardown();
+  }
+});

@@ -1308,14 +1308,14 @@ func v2EvaluateTPS(
 	}
 
 	if hasDecodeAny {
-		if hatW, ok := engSampleAwareWeights(nomWinW, decodeCounts, dampK); ok {
+		if hatW, ok := v2AdaptiveWindowWeights(decodeCounts, 50.0); ok {
 			v := round2(clampFloat(engWeightedSum(hatW, decodeEffs), 0, telemetry.TPSMaxSanityCap))
 			tpsValPtr = &v
-			if wP50, okP50 := engSampleAwareWeights(nomWinW, decodeP50Cnt, dampK); okP50 {
+			if wP50, okP50 := v2AdaptiveWindowWeights(decodeP50Cnt, 50.0); okP50 {
 				p := round2(clampFloat(engWeightedSum(wP50, decodeP50s), 0, telemetry.TPSMaxSanityCap))
 				tpsP50Ptr = &p
 			}
-			if wAvg, okAvg := engSampleAwareWeights(nomWinW, decodeAvgCnt, dampK); okAvg {
+			if wAvg, okAvg := v2AdaptiveWindowWeights(decodeAvgCnt, 50.0); okAvg {
 				a := round2(clampFloat(engWeightedSum(wAvg, decodeAvgs), 0, telemetry.TPSMaxSanityCap))
 				tpsAvgPtr = &a
 			}
@@ -1327,7 +1327,7 @@ func v2EvaluateTPS(
 			tpsSource = telemetry.TPSSourceDecode
 		}
 	} else if hasE2EAny {
-		if hatW, ok := engSampleAwareWeights(nomWinW, e2eCounts, dampK); ok {
+		if hatW, ok := v2AdaptiveWindowWeights(e2eCounts, 50.0); ok {
 			v := round2(clampFloat(engWeightedSum(hatW, e2eAvgs), 0, telemetry.TPSMaxSanityCap))
 			tpsValPtr = &v
 			avgCopy := v

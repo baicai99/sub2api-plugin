@@ -265,12 +265,8 @@ func (s *Service) EnrichBatch(
 			m.LatencySource = item.LatencySource
 			m.ProbeRecommended = item.ProbeRecommended
 			m.ScoreBreakdown = item.ScoreBreakdown.ToLite()
-			if item.ScoreBreakdown.TPSEnabled {
-				m.TPSPenalty = item.ScoreBreakdown.TPSPenalty
-			}
-			if item.ScoreBreakdown.TTFTEnabled {
-				m.TTFTPenalty = item.ScoreBreakdown.TTFTPenalty
-			}
+			// Do NOT overwrite window-scoped m.TPSPenalty / m.TTFTPenalty with 15m/1h/6h
+			// scoring penalties; dynamic scoring penalties stay in m.ScoreBreakdown.
 		}
 		out[k] = m
 	}
@@ -738,8 +734,15 @@ func (s *Service) getDailyReport(
 			accounts = shared.accounts
 			accountIDs = shared.accountIDs
 		} else {
+			type windowAccountsProvider interface {
+				QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error)
+			}
 			var err error
-			accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+			if wp, ok := s.repo.(windowAccountsProvider); ok {
+				accounts, err = wp.QueryAccountsForWindow(ctx, dayStartUTC, dayEndUTC)
+			} else {
+				accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -752,16 +755,20 @@ func (s *Service) getDailyReport(
 		exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 
 		var (
-			opsEnabled   bool
-			hourlyUsage  map[int64][]HourlyUsageRow
-			hourlyErrors map[int64][]HourlyErrorRow
-			schedTests   map[int64]ScheduledTestAggRow
-			modelStats   []AccountModelStatsRow
-			manualFile   LatencySamplesFile
+			opsEnabled     bool
+			hourlyUsage    map[int64][]HourlyUsageRow
+			hourlyErrors   map[int64][]HourlyErrorRow
+			schedTests     map[int64]ScheduledTestAggRow
+			modelStats     []AccountModelStatsRow
+			exactQuantiles []ExactUsageQuantileRow
+			manualFile     LatencySamplesFile
 		)
 
 		type dailyModelStatsProvider interface {
 			QueryAccountModelStatsBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]AccountModelStatsRow, error)
+		}
+		type dailyExactQuantilesProvider interface {
+			QueryDailyExactQuantilesBatch(ctx context.Context, accountIDs []int64, dayStart, dayEnd time.Time) ([]ExactUsageQuantileRow, error)
 		}
 
 		g, gctx := errgroup.WithContext(ctx)
@@ -815,6 +822,20 @@ func (s *Service) getDailyReport(
 			modelStats = v
 			return nil
 		})
+		g.Go(func() error {
+			qp, ok := s.repo.(dailyExactQuantilesProvider)
+			if !ok {
+				return nil
+			}
+			v, qErr := qp.QueryDailyExactQuantilesBatch(gctx, accountIDs, dayStartUTC, dayEndUTC)
+			if qErr != nil {
+				// Fail-open: fall back to hourly rollup if exact quantile query fails.
+				s.logger.Warn("failed to load daily exact quantiles", "date", dateStr, "error", qErr)
+				return nil
+			}
+			exactQuantiles = v
+			return nil
+		})
 		if shared != nil && shared.hasManualFile {
 			manualFile = shared.manualFile
 		} else {
@@ -854,6 +875,7 @@ func (s *Service) getDailyReport(
 			ScheduledTests:       schedTests,
 			ManualSamples:        manualByID,
 			ModelStats:           modelStats,
+			ExactQuantiles:       exactQuantiles,
 		})
 		if report != nil {
 			report.CacheHit = false
@@ -930,9 +952,30 @@ func (s *Service) GetPeriodReport(
 		return nil, err
 	}
 
-	accounts, err := s.repo.QueryAllActiveAccounts(ctx)
+	var periodStartUTC, periodEndUTC time.Time
+	if len(rng.Dates) > 0 && rng.Location != nil {
+		ps, _ := time.Parse("2006-01-02", rng.Dates[0])
+		pe, _ := time.Parse("2006-01-02", rng.Dates[len(rng.Dates)-1])
+		periodStartUTC = time.Date(ps.Year(), ps.Month(), ps.Day(), 0, 0, 0, 0, rng.Location).UTC()
+		periodEndUTC = time.Date(pe.Year(), pe.Month(), pe.Day(), 0, 0, 0, 0, rng.Location).AddDate(0, 0, 1).UTC()
+	}
+
+	type windowAccountsProvider interface {
+		QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error)
+	}
+	var accounts []telemetry.AccountRuntimeRow
+	if wp, ok := s.repo.(windowAccountsProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
+		accounts, err = wp.QueryAccountsForWindow(ctx, periodStartUTC, periodEndUTC)
+	} else {
+		accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+	}
 	if err != nil {
 		return nil, err
+	}
+
+	accountIDs := make([]int64, 0, len(accounts))
+	for _, a := range accounts {
+		accountIDs = append(accountIDs, a.ID)
 	}
 
 	curPolicyHash := ComputeDailyPolicyHash(aqCfg)
@@ -961,16 +1004,17 @@ func (s *Service) GetPeriodReport(
 		pendingIdx = append(pendingIdx, i)
 	}
 
+	type periodExactQuantilesProvider interface {
+		QueryPeriodExactQuantilesBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]ExactUsageQuantileRow, error)
+	}
+	var periodExactQuantiles []ExactUsageQuantileRow
+
 	if len(pendingIdx) > 0 {
-		accountIDs := make([]int64, 0, len(accounts))
-		for _, a := range accounts {
-			accountIDs = append(accountIDs, a.ID)
-		}
 		shared := &sharedDailyContext{
 			accounts:   accounts,
 			accountIDs: accountIDs,
 		}
-		// Pre-fetch opsEnabled and manual latency samples ONCE for all pending days.
+		// Pre-fetch opsEnabled, manual latency samples, and exact period quantiles in parallel.
 		preG, preCtx := errgroup.WithContext(ctx)
 		preG.Go(func() error {
 			v, err := s.repo.IsOpsMonitoringEnabled(preCtx)
@@ -994,6 +1038,19 @@ func (s *Service) GetPeriodReport(
 			}
 			shared.manualFile = v
 			shared.hasManualFile = true
+			return nil
+		})
+		preG.Go(func() error {
+			qp, ok := s.repo.(periodExactQuantilesProvider)
+			if !ok || periodStartUTC.IsZero() || !periodEndUTC.After(periodStartUTC) {
+				return nil
+			}
+			v, qErr := qp.QueryPeriodExactQuantilesBatch(preCtx, accountIDs, periodStartUTC, periodEndUTC)
+			if qErr != nil {
+				s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+				return nil
+			}
+			periodExactQuantiles = v
 			return nil
 		})
 		if err := preG.Wait(); err != nil {
@@ -1020,18 +1077,25 @@ func (s *Service) GetPeriodReport(
 		if err := g.Wait(); err != nil {
 			return nil, err
 		}
+	} else if qp, ok := s.repo.(periodExactQuantilesProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
+		if v, qErr := qp.QueryPeriodExactQuantilesBatch(ctx, accountIDs, periodStartUTC, periodEndUTC); qErr != nil {
+			s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+		} else {
+			periodExactQuantiles = v
+		}
 	}
 
 	return BuildPeriodReport(PeriodBuildInput{
-		Preset:       rng.Preset,
-		StartDate:    rng.StartDate,
-		EndDate:      rng.EndDate,
-		Dates:        rng.Dates,
-		Timezone:     rng.Timezone,
-		Now:          now,
-		Config:       aqCfg,
-		Accounts:     accounts,
-		DailyReports: dailyReports,
+		Preset:         rng.Preset,
+		StartDate:      rng.StartDate,
+		EndDate:        rng.EndDate,
+		Dates:          rng.Dates,
+		Timezone:       rng.Timezone,
+		Now:            now,
+		Config:         aqCfg,
+		Accounts:       accounts,
+		DailyReports:   dailyReports,
+		ExactQuantiles: periodExactQuantiles,
 	}), nil
 }
 
@@ -1504,10 +1568,8 @@ func (s *Service) evaluatePoolWithConfigOpts(
 
 		longU := uRow.Long
 		longTotalInput := telemetry.ComputeCacheTotalInputTokens(longU.InputTokens, longU.CacheCreationTokens, longU.CacheReadTokens)
-		cacheHitRatePct := copyFloat64Ptr(evalOut.Breakdown.CacheHitRatePct)
-		if cacheHitRatePct == nil {
-			cacheHitRatePct = telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
-		}
+		cacheHitRatePct := telemetry.ComputeCacheHitRatePct(longU.CacheReadTokens, longTotalInput)
+		scoringCacheHitRatePct := copyFloat64Ptr(evalOut.Breakdown.CacheHitRatePct)
 		longTPSEff, longTPSAvg, longTPSP50, longTPSSamples, longTPSSrc := telemetry.ResolveEffectiveTPS(
 			longU.TPSSampleCount, longU.TPSOutputTokens, longU.TPSDecodeMs, longU.TPSP50,
 			longU.E2ETPSSampleCount, longU.E2ETPSOutputTokens, longU.E2ETPSDurationMs,
@@ -1532,6 +1594,12 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		if tpsSamp == 0 {
 			tpsSamp = longTPSSamples
 		}
+		tpsOutTok := longU.TPSOutputTokens
+		tpsEffMs := longU.TPSDecodeMs
+		if tpsSrc == telemetry.TPSSourceE2EFallback || (tpsOutTok == 0 && longU.E2ETPSOutputTokens > 0) {
+			tpsOutTok = longU.E2ETPSOutputTokens
+			tpsEffMs = longU.E2ETPSDurationMs
+		}
 
 		items = append(items, AccountScoringOverviewItem{
 			AccountID:                acc.ID,
@@ -1551,24 +1619,28 @@ func (s *Service) evaluatePoolWithConfigOpts(
 				MediumRequests: medWin.TotalRequests(),
 				LongRequests:   longWin.TotalRequests(),
 			},
-			LatencyMsLatest:          copyInt64Ptr(evalOut.LatencyMsLatest),
-			LatencyMsAvg:             copyInt64Ptr(latSig.AvgLatencyMs),
-			LatencyMsP50:             copyInt64Ptr(latSig.P50LatencyMs),
-			LatencyMsP95:             copyInt64Ptr(latSig.P95LatencyMs),
-			LatencyMsAgeSec:          copyInt64Ptr(evalOut.LatencyMsAgeSec),
-			LatencySource:            evalOut.LatencySource,
-			ScheduledTestPassRatePct: passRatePct,
-			CacheHitRatePct:          cacheHitRatePct,
-			InputTokens:              longU.InputTokens,
-			CacheReadTokens:          longU.CacheReadTokens,
-			CacheCreationTokens:      longU.CacheCreationTokens,
-			CacheTotalInputTokens:    longTotalInput,
-			OutputTokens:             longU.OutputTokens,
-			TPSSampleCount:           tpsSamp,
-			TPSAvg:                   avgTPS,
-			TPSP50:                   p50TPS,
-			TPSEffective:             effTPS,
-			TPSSource:                tpsSrc,
+			LatencyMsLatest:               copyInt64Ptr(evalOut.LatencyMsLatest),
+			LatencyMsAvg:                  copyInt64Ptr(latSig.AvgLatencyMs),
+			LatencyMsP50:                  copyInt64Ptr(latSig.P50LatencyMs),
+			LatencyMsP95:                  copyInt64Ptr(latSig.P95LatencyMs),
+			LatencyMsAgeSec:               copyInt64Ptr(evalOut.LatencyMsAgeSec),
+			LatencySource:                 evalOut.LatencySource,
+			ScheduledTestPassRatePct:      passRatePct,
+			ScheduledTestBalanceFailCount: latSig.WindowBalanceFailCount,
+			CacheHitRatePct:               cacheHitRatePct,
+			ScoringCacheHitRatePct:        scoringCacheHitRatePct,
+			InputTokens:                   longU.InputTokens,
+			CacheReadTokens:               longU.CacheReadTokens,
+			CacheCreationTokens:           longU.CacheCreationTokens,
+			CacheTotalInputTokens:         longTotalInput,
+			OutputTokens:                  longU.OutputTokens,
+			TPSSampleCount:                tpsSamp,
+			TPSAvg:                        avgTPS,
+			TPSP50:                        p50TPS,
+			TPSEffective:                  effTPS,
+			TPSSource:                     tpsSrc,
+			TPSOutputTokens:               tpsOutTok,
+			TPSDecodeMs:                   tpsEffMs,
 			TPSPenalty:               evalOut.Breakdown.TPSPenalty,
 			TTFTPenalty:              evalOut.Breakdown.TTFTPenalty,
 			ProbeRecommended:         probeRec,
@@ -1717,6 +1789,7 @@ func computeOverviewSummary(accounts []AccountScoringOverviewItem, scCfg telemet
 	staleCutoffSec := int64(scCfg.Latency.HalfLifeHours * 3600)
 	var scoreSum float64
 	var totalCacheRead, totalCacheInput int64
+	var totalTPSOut, totalTPSMs int64
 	var tpsWeightedSum float64
 	var tpsWeightTotal int64
 	tpsWarn := scCfg.TPS.WarnTPS
@@ -1728,6 +1801,10 @@ func computeOverviewSummary(accounts []AccountScoringOverviewItem, scCfg telemet
 		scoreSum += a.DynamicScore
 		totalCacheRead += a.CacheReadTokens
 		totalCacheInput += a.CacheTotalInputTokens
+		if a.TPSOutputTokens > 0 && a.TPSDecodeMs > 0 {
+			totalTPSOut += a.TPSOutputTokens
+			totalTPSMs += a.TPSDecodeMs
+		}
 		if a.TPSEffective != nil && a.TPSSampleCount > 0 {
 			tpsWeightedSum += (*a.TPSEffective) * float64(a.TPSSampleCount)
 			tpsWeightTotal += a.TPSSampleCount
@@ -1767,7 +1844,9 @@ func computeOverviewSummary(accounts []AccountScoringOverviewItem, scCfg telemet
 		sum.AvgDynamicScore = round2(scoreSum / float64(sum.ScoredAccounts))
 	}
 	sum.AvgCacheHitRatePct = telemetry.ComputeCacheHitRatePct(totalCacheRead, totalCacheInput)
-	if tpsWeightTotal > 0 {
+	if totalTPSOut > 0 && totalTPSMs > 0 {
+		sum.AvgTPS = telemetry.ComputeWeightedTPS(totalTPSOut, totalTPSMs)
+	} else if tpsWeightTotal > 0 {
 		v := round2(tpsWeightedSum / float64(tpsWeightTotal))
 		sum.AvgTPS = &v
 	}
@@ -1966,6 +2045,7 @@ func mergeLatencySignal(
 		WindowTotalCount:       pgRow.WindowTotalCount,
 		WindowSuccessCount:     pgRow.WindowSuccessCount,
 		WindowFailCount:        pgRow.WindowFailCount,
+		WindowBalanceFailCount: pgRow.WindowBalanceFailCount,
 		AvgLatencyMs:           copyInt64Ptr(pgRow.AvgLatencyMs),
 		P50LatencyMs:           copyInt64Ptr(pgRow.P50LatencyMs),
 		P95LatencyMs:           copyInt64Ptr(pgRow.P95LatencyMs),
@@ -1987,7 +2067,7 @@ func mergeLatencySignal(
 	recent = append(recent, pgRow.RecentSamples...)
 
 	var manualWinSuccessLatencies []int64
-	var manualWinTotal, manualWinSuccess, manualWinFail int64
+	var manualWinTotal, manualWinSuccess, manualWinFail, manualWinBalFail int64
 	var manualLatest *ManualLatencySample
 
 	for i := range manual {
@@ -1996,16 +2076,19 @@ func mergeLatencySignal(
 		if ts.Before(lookback) || ts.After(now.Add(time.Minute)) {
 			continue
 		}
-		recent = append(recent, ScheduledTestSample{
-			LatencyMs:    m.LatencyMs,
-			Status:       m.Status,
-			ErrorMessage: m.ErrorMessage,
-			CreatedAt:    ts,
-		})
-		if manualLatest == nil || ts.After(manualLatest.TestedAt.UTC()) {
-			cp := m
-			cp.TestedAt = ts
-			manualLatest = &cp
+		isBalFail := m.Status != "success" && telemetry.IsBalanceInsufficientMessage(m.ErrorMessage)
+		if !isBalFail {
+			recent = append(recent, ScheduledTestSample{
+				LatencyMs:    m.LatencyMs,
+				Status:       m.Status,
+				ErrorMessage: m.ErrorMessage,
+				CreatedAt:    ts,
+			})
+			if manualLatest == nil || ts.After(manualLatest.TestedAt.UTC()) {
+				cp := m
+				cp.TestedAt = ts
+				manualLatest = &cp
+			}
 		}
 		if !ts.Before(windowStart) {
 			manualWinTotal++
@@ -2016,6 +2099,9 @@ func mergeLatencySignal(
 				}
 			} else {
 				manualWinFail++
+				if isBalFail {
+					manualWinBalFail++
+				}
 			}
 		}
 	}
@@ -2039,6 +2125,7 @@ func mergeLatencySignal(
 		sig.WindowTotalCount += manualWinTotal
 		sig.WindowSuccessCount += manualWinSuccess
 		sig.WindowFailCount += manualWinFail
+		sig.WindowBalanceFailCount += manualWinBalFail
 
 		if len(manualWinSuccessLatencies) > 0 {
 			sort.Slice(manualWinSuccessLatencies, func(i, j int) bool {

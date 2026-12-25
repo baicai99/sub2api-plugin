@@ -752,7 +752,11 @@ func EvaluateAccount(
 			applyCap(25.0, false, "probe_balance_exhausted")
 		}
 	}
-	probeAllFailed := in.Latency.WindowTotalCount >= 3 && in.Latency.WindowSuccessCount == 0
+	nonBalTestTotal := in.Latency.WindowTotalCount - in.Latency.WindowBalanceFailCount
+	if nonBalTestTotal < 0 {
+		nonBalTestTotal = 0
+	}
+	probeAllFailed := nonBalTestTotal >= 3 && in.Latency.WindowSuccessCount == 0
 
 	// Absolute high TTFT Avg mandatory deduction (>10s default, penalize-only, dimension-scoped).
 	ttftPenAvgMs, _, ttftPen, ttftPenReasons := engEvaluateTTFTPenalty(windows, 0, nil, dims.TTFT, cfg.TTFTPenalty)

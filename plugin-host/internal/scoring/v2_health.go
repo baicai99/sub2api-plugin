@@ -194,8 +194,14 @@ func AssessV2Health(in V2HealthInput, now time.Time) V2HealthAssessment {
 		}
 	}
 
-	// 100% failed scheduled probes with zero online successes in long window.
-	out.ProbeAllFailed = in.Latency.WindowTotalCount >= 3 && in.Latency.WindowSuccessCount == 0
+	// 100% failed non-balance scheduled probes with zero online successes in long window.
+	// Balance-insufficient failures remain visible in WindowTotalCount / scheduled_test_pass_rate_pct
+	// while handled separately by probe_balance_exhausted above.
+	nonBalTestTotal := in.Latency.WindowTotalCount - in.Latency.WindowBalanceFailCount
+	if nonBalTestTotal < 0 {
+		nonBalTestTotal = 0
+	}
+	out.ProbeAllFailed = nonBalTestTotal >= 3 && in.Latency.WindowSuccessCount == 0
 	if out.ProbeAllFailed && in.Long.SuccessCount == 0 && (in.PureProbeMode || in.Long.TotalRequests() == 0) {
 		isDead = true
 		applyCap(20.0, false, "probe_all_failed")

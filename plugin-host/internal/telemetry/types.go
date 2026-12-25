@@ -24,11 +24,16 @@ const (
 	CacheEligibleMinTokens int64 = 1024
 
 	// Output throughput (TPS, Tokens/s) single-request eligibility & sanity bounds.
+	// Streaming requests whose post-TTFT decode_ms collapses (reasoning / buffered pseudo-streaming)
+	// fall back to end-to-end duration_ms rather than being silently dropped or clamped at 500 TPS.
 	TPSMinOutputTokens    int64   = 32
 	TPSMinDecodeMs        int64   = 200
+	TPSDecodeMinMs        int64   = 500
+	TPSDecodeMinRatioPct  int64   = 15
+	TPSDecodeAnomalyCap   float64 = 200.0
 	TPSE2EMinOutputTokens int64   = 64
 	TPSE2EMinDurationMs   int64   = 500
-	TPSMaxSanityCap       float64 = 500.0
+	TPSMaxSanityCap       float64 = 2000.0
 	TPSSourceDecode               = "decode"
 	TPSSourceE2EFallback          = "e2e_fallback"
 	TPSSourceNone                 = ""
@@ -1156,8 +1161,9 @@ type ScoreBreakdownLite struct {
 	TTFT               float64  `json:"ttft"`
 	Latency            float64  `json:"latency"`
 	Stability          float64  `json:"stability"`
-	CacheRate          float64  `json:"cache_rate"`
-	RawScore           float64  `json:"raw_score"`
+	CacheRate              float64  `json:"cache_rate"`
+	ScoringCacheHitRatePct *float64 `json:"scoring_cache_hit_rate_pct,omitempty"`
+	RawScore               float64  `json:"raw_score"`
 	EMAScore           float64  `json:"ema_score"`
 	Confidence         float64  `json:"confidence"`
 	Penalty            float64  `json:"penalty"`

@@ -277,7 +277,7 @@ func (s *Store) SaveState(st ScoringStateFile) error {
 	if st.Accounts == nil {
 		st.Accounts = make(map[string]AccountScoringState)
 	} else {
-		cutoff := now.Add(-time.Duration(statePruneInactiveDays) * 24 * time.Hour)
+		cutoff := st.UpdatedAt.UTC().Add(-time.Duration(statePruneInactiveDays) * 24 * time.Hour)
 		for k, acc := range st.Accounts {
 			if acc.LastSeenActiveAt != nil && acc.LastSeenActiveAt.Before(cutoff) {
 				delete(st.Accounts, k)

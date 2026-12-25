@@ -94,6 +94,90 @@ LIMIT 2000`
 	return out, rows.Err()
 }
 
+// QueryAccountsForWindow returns all non-deleted accounts PLUS any soft-deleted accounts
+// that recorded usage_logs or ops_error_logs (including multi-hop upstream_errors) within [start, end).
+// Uses existing indexes (idx_usage_logs_account_created_at, idx_ops_error_logs_created_at) so historical
+// daily/period reports reconcile 100% with Sub2API native totals while tagging deleted accounts via IsDeleted.
+func (r *PostgresFeatureRepo) QueryAccountsForWindow(
+	ctx context.Context,
+	start, end time.Time,
+) ([]telemetry.AccountRuntimeRow, error) {
+	if r.pool == nil {
+		return nil, nil
+	}
+	const q = `
+SELECT
+  a.id,
+  a.name,
+  a.platform,
+  a.type,
+  a.status,
+  COALESCE(a.priority, 50) AS priority,
+  a.schedulable,
+  a.error_message,
+  a.rate_limit_reset_at,
+  a.overload_until,
+  a.temp_unschedulable_until,
+  a.temp_unschedulable_reason,
+  a.last_used_at,
+  (a.deleted_at IS NOT NULL) AS is_deleted
+FROM accounts a
+WHERE a.deleted_at IS NULL
+   OR EXISTS (
+     SELECT 1 FROM usage_logs u
+     WHERE u.account_id = a.id
+       AND u.created_at >= $1 AND u.created_at < $2
+   )
+   OR EXISTS (
+     SELECT 1 FROM ops_error_logs o
+     WHERE o.account_id = a.id
+       AND o.created_at >= $1 AND o.created_at < $2
+   )
+   OR a.id IN (
+     SELECT DISTINCT (ev->>'account_id')::BIGINT
+     FROM ops_error_logs o
+     CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
+     WHERE o.created_at >= $1 AND o.created_at < $2
+       AND o.upstream_errors IS NOT NULL
+       AND jsonb_typeof(o.upstream_errors) = 'array'
+       AND jsonb_array_length(o.upstream_errors) > 0
+       AND (ev->>'account_id') ~ '^[0-9]+$'
+   )
+ORDER BY (a.deleted_at IS NOT NULL) ASC, COALESCE(a.priority, 50) ASC, a.id ASC
+LIMIT 2000`
+
+	rows, err := r.pool.Query(ctx, q, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]telemetry.AccountRuntimeRow, 0, 64)
+	for rows.Next() {
+		var row telemetry.AccountRuntimeRow
+		if err := rows.Scan(
+			&row.ID,
+			&row.Name,
+			&row.Platform,
+			&row.Type,
+			&row.Status,
+			&row.Priority,
+			&row.Schedulable,
+			&row.ErrorMessage,
+			&row.RateLimitResetAt,
+			&row.OverloadUntil,
+			&row.TempUnschedulableUntil,
+			&row.TempUnschedulableReason,
+			&row.LastUsedAt,
+			&row.IsDeleted,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 // QueryScheduledTestLatencyBatch joins scheduled_test_plans (idx_stp_account_id) and
 // scheduled_test_results (idx_str_plan_created) to fetch per-account latest latency,
 // recent samples (up to 3), and window aggregates. Accounts without plans/results are omitted.
@@ -176,13 +260,13 @@ window_stats AS (
     COUNT(*) AS window_total_count,
     COUNT(*) FILTER (WHERE r.status = 'success') AS window_success_count,
     COUNT(*) FILTER (WHERE r.status <> 'success') AS window_fail_count,
+    COUNT(*) FILTER (WHERE r.status <> 'success' AND lower(COALESCE(r.error_message, '')) ~ '` + telemetry.BalanceInsufficientSQLPattern + `') AS window_balance_fail_count,
     ROUND((AVG(r.latency_ms) FILTER (WHERE r.status = 'success' AND r.latency_ms IS NOT NULL AND r.latency_ms > 0))::numeric)::BIGINT AS avg_latency_ms,
     ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE r.status = 'success' AND r.latency_ms IS NOT NULL AND r.latency_ms > 0))::numeric)::BIGINT AS p50_latency_ms,
     ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE r.status = 'success' AND r.latency_ms IS NOT NULL AND r.latency_ms > 0))::numeric)::BIGINT AS p95_latency_ms
   FROM account_plans ap
   JOIN scheduled_test_results r ON r.plan_id = ap.plan_id
   WHERE r.created_at >= $2 AND r.created_at < $3
-    AND NOT (r.status <> 'success' AND lower(COALESCE(r.error_message, '')) ~ '` + telemetry.BalanceInsufficientSQLPattern + `')
   GROUP BY ap.account_id
 ),
 latest_success AS (
@@ -220,6 +304,7 @@ SELECT
   COALESCE(ws.window_total_count, 0),
   COALESCE(ws.window_success_count, 0),
   COALESCE(ws.window_fail_count, 0),
+  COALESCE(ws.window_balance_fail_count, 0),
   ws.avg_latency_ms,
   ws.p50_latency_ms,
   ws.p95_latency_ms,
@@ -254,6 +339,7 @@ LEFT JOIN balance_fails bf ON bf.account_id = ps.account_id`
 			&row.WindowTotalCount,
 			&row.WindowSuccessCount,
 			&row.WindowFailCount,
+			&row.WindowBalanceFailCount,
 			&row.AvgLatencyMs,
 			&row.P50LatencyMs,
 			&row.P95LatencyMs,
@@ -310,7 +396,7 @@ SELECT
   COUNT(*) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSDecodeValidSQL + `) AS s_tps_n,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS s_tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS s_tps_out,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS s_tps_ms,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS s_tps_ms,
   COUNT(*) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSE2EValidSQL + `) AS s_e2e_tps_n,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS s_e2e_tps_out,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE created_at >= $5 AND ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS s_e2e_tps_ms,
@@ -331,7 +417,7 @@ SELECT
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSDecodeValidSQL + `) AS m_tps_n,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS m_tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS m_tps_out,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS m_tps_ms,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS m_tps_ms,
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSE2EValidSQL + `) AS m_e2e_tps_n,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS m_e2e_tps_out,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE created_at >= $4 AND ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS m_e2e_tps_ms,
@@ -352,7 +438,7 @@ SELECT
   COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `) AS l_tps_n,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS l_tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS l_tps_out,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS l_tps_ms,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS l_tps_ms,
   COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `) AS l_e2e_tps_n,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS l_e2e_tps_out,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS l_e2e_tps_ms,
@@ -601,7 +687,7 @@ SELECT
   COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `) AS tps_sample_count,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
-  COALESCE(SUM((duration_ms - first_token_ms)::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
   COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `) AS e2e_tps_sample_count,
   COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
   COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
@@ -800,6 +886,156 @@ ORDER BY account_id ASC, req_count DESC`
 			&row.CacheReadTokens,
 			&row.CacheEligibleRequests,
 			&row.CacheEligibleInputTokens,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// QueryDailyExactQuantilesBatch computes exact full-day and 4-period quantiles & TPS totals
+// for both per-account and pool-wide rollups in ONE single index scan over usage_logs
+// using GROUP BY GROUPING SETS ((account_id), (period_idx), (account_id, period_idx), ()).
+// Eliminates the "weighted average of hourly/account quantiles" distortion.
+func (r *PostgresFeatureRepo) QueryDailyExactQuantilesBatch(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) ([]ExactUsageQuantileRow, error) {
+	if len(accountIDs) == 0 || r.pool == nil {
+		return nil, nil
+	}
+
+	const q = `
+WITH base AS (
+  SELECT
+    account_id,
+    LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 21600)::INT, 0), 3) AS period_idx,
+    first_token_ms,
+    duration_ms,
+    output_tokens,
+    image_count,
+    video_count
+  FROM usage_logs
+  WHERE account_id = ANY($1)
+    AND created_at >= $2 AND created_at < $3
+)
+SELECT
+  COALESCE(account_id, 0)::BIGINT AS account_id,
+  COALESCE(period_idx, -1)::INT AS period_idx,
+  COUNT(*) AS success_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `) AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms
+FROM base
+GROUP BY GROUPING SETS ((account_id), (period_idx), (account_id, period_idx), ())`
+
+	rows, err := r.pool.Query(ctx, q, accountIDs, dayStart, dayEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ExactUsageQuantileRow, 0, len(accountIDs)*2+8)
+	for rows.Next() {
+		var row ExactUsageQuantileRow
+		if err := rows.Scan(
+			&row.AccountID,
+			&row.PeriodIdx,
+			&row.SuccessCount,
+			&row.TTFTSampleCount,
+			&row.TTFTAvgMs,
+			&row.TTFTP50Ms,
+			&row.TTFTP95Ms,
+			&row.DurationP50Ms,
+			&row.DurationP95Ms,
+			&row.TPSSampleCount,
+			&row.TPSP50,
+			&row.TPSOutputTokens,
+			&row.TPSDecodeMs,
+			&row.E2ETPSSampleCount,
+			&row.E2ETPSOutputTokens,
+			&row.E2ETPSDurationMs,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// QueryPeriodExactQuantilesBatch computes exact per-account and pool-wide quantiles & TPS totals
+// directly over [start, end) in ONE single index scan via GROUP BY GROUPING SETS ((account_id), ()).
+// Eliminates cross-day weighted averaging of daily quantiles.
+func (r *PostgresFeatureRepo) QueryPeriodExactQuantilesBatch(
+	ctx context.Context,
+	accountIDs []int64,
+	start, end time.Time,
+) ([]ExactUsageQuantileRow, error) {
+	if len(accountIDs) == 0 || r.pool == nil {
+		return nil, nil
+	}
+
+	const q = `
+SELECT
+  COALESCE(account_id, 0)::BIGINT AS account_id,
+  -1::INT AS period_idx,
+  COUNT(*) AS success_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `) AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms
+FROM usage_logs
+WHERE account_id = ANY($1)
+  AND created_at >= $2 AND created_at < $3
+GROUP BY GROUPING SETS ((account_id), ())`
+
+	rows, err := r.pool.Query(ctx, q, accountIDs, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ExactUsageQuantileRow, 0, len(accountIDs)+2)
+	for rows.Next() {
+		var row ExactUsageQuantileRow
+		if err := rows.Scan(
+			&row.AccountID,
+			&row.PeriodIdx,
+			&row.SuccessCount,
+			&row.TTFTSampleCount,
+			&row.TTFTAvgMs,
+			&row.TTFTP50Ms,
+			&row.TTFTP95Ms,
+			&row.DurationP50Ms,
+			&row.DurationP95Ms,
+			&row.TPSSampleCount,
+			&row.TPSP50,
+			&row.TPSOutputTokens,
+			&row.TPSDecodeMs,
+			&row.E2ETPSSampleCount,
+			&row.E2ETPSOutputTokens,
+			&row.E2ETPSDurationMs,
 		); err != nil {
 			return nil, err
 		}
