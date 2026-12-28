@@ -541,6 +541,15 @@ func newBaseApplyChange(item PriorityChangePlan) PriorityApplyChange {
 }
 
 func defaultPriorityChangeReasonForPlan(item PriorityChangePlan) string {
+	if strings.TrimSpace(item.Action) == PriorityActionRollback {
+		if item.TargetSchedulable != nil {
+			if *item.TargetSchedulable {
+				return "rollback_restore_schedulable"
+			}
+			return "rollback_disable_schedulable"
+		}
+		return "rollback_restore_priority"
+	}
 	if item.TargetSchedulable != nil {
 		if !*item.TargetSchedulable {
 			return "ttft_circuit_break_disabled"
@@ -562,6 +571,8 @@ func defaultPriorityChangeReason(action string) string {
 		return "ttft_circuit_break"
 	case PriorityActionPinned:
 		return "pinned"
+	case PriorityActionRollback:
+		return "rollback_restore_priority"
 	case PriorityActionKeep:
 		return "keep"
 	case "":

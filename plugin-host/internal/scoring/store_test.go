@@ -797,3 +797,116 @@ func TestConfig_TPSBackwardCompatValidationProfileHashAndClone(t *testing.T) {
 		t.Fatalf("Clone() leaked TPS.Enabled mutation to original")
 	}
 }
+
+func TestStore_AuditGetByRunIDRollbackLinksAndFilteredPagination(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// Write a legacy JSONL audit line without rollback_of_run_id to prove 100% backward compat.
+	legacyLine := `{"run_id":"legacy-001","executed_at":"2026-11-20T10:00:00Z","trigger":"auto","dry_run":false,"actor_auth_type":"scheduler","reason":"legacy sync","summary":{"total_evaluated":2,"eligible":2,"applied":2},"changes":[{"account_id":101,"account_name":"a1","old_priority":50,"new_priority":1,"priority_delta":-49,"status":"applied","http_status":200},{"account_id":102,"account_name":"a2","old_priority":10,"new_priority":600,"priority_delta":590,"status":"applied","http_status":200}]}` + "\n"
+	if err := os.WriteFile(st.AuditPath(), []byte(legacyLine), 0o644); err != nil {
+		t.Fatalf("write legacy line: %v", err)
+	}
+
+	// Append a dry-run rollback (must NOT mark anything rolled back) and a 0-applied failed rollback.
+	if err := st.AppendAudit(PriorityAuditRecord{
+		RunID:           "rb-dry-1",
+		ExecutedAt:      "2026-11-20T10:05:00Z",
+		Trigger:         "rollback",
+		DryRun:          true,
+		RollbackOfRunID: "legacy-001",
+		Changes:         []PriorityApplyChange{{AccountID: 101, Status: "dry_run"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendAudit(PriorityAuditRecord{
+		RunID:           "rb-fail-1",
+		ExecutedAt:      "2026-11-20T10:06:00Z",
+		Trigger:         "rollback",
+		DryRun:          false,
+		RollbackOfRunID: "legacy-001",
+		Changes:         []PriorityApplyChange{{AccountID: 101, Status: "failed", HTTPStatus: 401}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, found, err := st.GetAuditByRunID("legacy-001")
+	if err != nil || !found || got == nil {
+		t.Fatalf("GetAuditByRunID legacy-001 failed: found=%v err=%v", found, err)
+	}
+	if got.RolledBackByRunID != "" || got.RollbackStatus != "" || len(got.RolledBackAccountIDs) != 0 {
+		t.Fatalf("dry-run / failed rollbacks must not mark target as rolled back, got %+v", got)
+	}
+
+	// Partial live rollback for account 101 -> rollback_status == "partial"
+	if err := st.AppendAudit(PriorityAuditRecord{
+		RunID:           "rb-live-1",
+		ExecutedAt:      "2026-11-20T10:10:00Z",
+		Trigger:         "rollback",
+		DryRun:          false,
+		RollbackOfRunID: "legacy-001",
+		Changes:         []PriorityApplyChange{{AccountID: 101, OldPriority: 1, NewPriority: 50, Status: "applied", HTTPStatus: 200}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPartial, found, err := st.GetAuditByRunID("legacy-001")
+	if err != nil || !found {
+		t.Fatalf("GetAuditByRunID after partial rollback: found=%v err=%v", found, err)
+	}
+	if gotPartial.RollbackStatus != "partial" || gotPartial.RolledBackByRunID != "rb-live-1" || len(gotPartial.RolledBackAccountIDs) != 1 || gotPartial.RolledBackAccountIDs[0] != 101 {
+		t.Fatalf("expected partial rollback metadata, got %+v", gotPartial)
+	}
+
+	// Second live rollback for remaining account 102 -> rollback_status == "full"
+	if err := st.AppendAudit(PriorityAuditRecord{
+		RunID:           "rb-live-2",
+		ExecutedAt:      "2026-11-20T10:12:00Z",
+		Trigger:         "rollback",
+		DryRun:          false,
+		RollbackOfRunID: "legacy-001",
+		Changes:         []PriorityApplyChange{{AccountID: 102, OldPriority: 600, NewPriority: 10, Status: "applied", HTTPStatus: 200}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rbState, err := st.GetRollbackState("legacy-001")
+	if err != nil || rbState == nil || rbState.Target == nil {
+		t.Fatalf("GetRollbackState failed: %+v err=%v", rbState, err)
+	}
+	if rbState.Target.RollbackStatus != "full" || rbState.Target.RolledBackByRunID != "rb-live-2" {
+		t.Fatalf("expected full rollback status linked to newest rb-live-2, got %+v", rbState.Target)
+	}
+	if rbState.RolledBackAccounts[101] != "rb-live-1" || rbState.RolledBackAccounts[102] != "rb-live-2" {
+		t.Fatalf("unexpected RolledBackAccounts map: %+v", rbState.RolledBackAccounts)
+	}
+
+	// Filtered audit list (trigger=auto) MUST STILL preserve bidirectional rollback metadata!
+	autoRes, err := st.ListAuditFiltered(AuditListOptions{Trigger: "auto", Limit: 10, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListAuditFiltered(auto): %v", err)
+	}
+	if autoRes.TotalAvailable != 1 || len(autoRes.Entries) != 1 || autoRes.HasMore {
+		t.Fatalf("unexpected auto filtered result: %+v", autoRes)
+	}
+	if autoRes.Entries[0].RolledBackByRunID != "rb-live-2" || autoRes.Entries[0].RollbackStatus != "full" {
+		t.Fatalf("filtered auto entry lost rollback metadata: %+v", autoRes.Entries[0])
+	}
+
+	// Pagination check across all entries (5 total: rb-live-2, rb-live-1, rb-fail-1, rb-dry-1, legacy-001)
+	page1, err := st.ListAuditFiltered(AuditListOptions{Limit: 2, Offset: 0})
+	if err != nil || len(page1.Entries) != 2 || !page1.HasMore || page1.TotalAvailable != 5 {
+		t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+	}
+	page2, err := st.ListAuditFiltered(AuditListOptions{Limit: 2, Offset: 4})
+	if err != nil || len(page2.Entries) != 1 || page2.HasMore || page2.Entries[0].RunID != "legacy-001" {
+		t.Fatalf("unexpected page2: %+v err=%v", page2, err)
+	}
+
+	// Missing run_id returns (nil, false, nil)
+	if rec, ok, err := st.GetAuditByRunID("does-not-exist"); err != nil || ok || rec != nil {
+		t.Fatalf("expected missing run_id -> (nil, false, nil), got (%v, %v, %v)", rec, ok, err)
+	}
+}

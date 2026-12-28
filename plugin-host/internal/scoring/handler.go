@@ -42,6 +42,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("GET /api/plugins/account-quality/scoring/overview", guard(h.handleOverview))
 	mux.Handle("POST /api/plugins/account-quality/scoring/preview-curve", guard(h.handlePreviewCurve))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/apply", guard(h.handleApplyScheduling))
+	mux.Handle("POST /api/plugins/account-quality/scheduling/rollback", guard(h.handleRollbackScheduling))
 	mux.Handle("GET /api/plugins/account-quality/daily", guard(h.handleDailyReport))
 	mux.Handle("GET /api/plugins/account-quality/daily/dates", guard(h.handleDailyDates))
 	mux.Handle("GET /api/plugins/account-quality/period", guard(h.handlePeriodReport))
@@ -131,6 +132,48 @@ func (h *Handler) handleApplyScheduling(w http.ResponseWriter, r *http.Request) 
 	httpx.WriteJSON(w, rec)
 }
 
+func (h *Handler) handleRollbackScheduling(w http.ResponseWriter, r *http.Request) {
+	var req PriorityRollbackRequest
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 512<<10))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", "failed to read request body")
+		return
+	}
+	if len(strings.TrimSpace(string(bodyBytes))) == 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "request body with run_id is required")
+		return
+	}
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+
+	forwarded := extractForwardedAuth(r)
+	resp, err := h.service.RollbackScheduling(r.Context(), req, forwarded)
+	if err != nil {
+		var conflictErr *RollbackConflictError
+		switch {
+		case errors.Is(err, telemetry.ErrInvalidArgument):
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		case errors.Is(err, ErrAuditRunNotFound):
+			httpx.WriteError(w, http.StatusNotFound, "AUDIT_RUN_NOT_FOUND", err.Error())
+		case errors.As(err, &conflictErr):
+			httpx.WriteErrorData(w, http.StatusConflict, "ALREADY_ROLLED_BACK", conflictErr.Error(), conflictErr)
+		case errors.Is(err, ErrRollbackConflict):
+			httpx.WriteError(w, http.StatusConflict, "ALREADY_ROLLED_BACK", err.Error())
+		case errors.Is(err, ErrAdminCredentialRequired):
+			httpx.WriteError(w, http.StatusPreconditionFailed, "ADMIN_CREDENTIAL_REQUIRED",
+				"live priority rollback requires Sub2API admin Bearer token, x-api-key, or SUB2API_ADMIN_API_KEY")
+		case isUpstreamAuthError(err):
+			httpx.WriteErrorData(w, http.StatusBadGateway, "UPSTREAM_AUTH_FAILED", err.Error(), resp)
+		default:
+			httpx.WriteError(w, http.StatusInternalServerError, "SCHEDULING_ROLLBACK_FAILED", err.Error())
+		}
+		return
+	}
+	httpx.WriteJSON(w, resp)
+}
+
 func (h *Handler) handleDailyReport(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	refresh, err := parseOptionalBool(q.Get("refresh"))
@@ -193,8 +236,9 @@ func (h *Handler) handlePeriodReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "limit must be an integer")
@@ -209,19 +253,37 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 		limit = 200
 	}
 
-	entries, err := h.service.ListAudit(limit)
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "offset must be a non-negative integer")
+			return
+		}
+		offset = parsed
+	}
+
+	trigger := strings.ToLower(strings.TrimSpace(q.Get("trigger")))
+	switch trigger {
+	case "", "all", "auto", "manual", "rollback":
+	default:
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "trigger must be one of all, auto, manual, rollback")
+		return
+	}
+
+	res, err := h.service.ListAuditFiltered(AuditListOptions{
+		Limit:   limit,
+		Offset:  offset,
+		Trigger: trigger,
+	})
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "AUDIT_READ_FAILED", err.Error())
 		return
 	}
-	if entries == nil {
-		entries = []PriorityAuditRecord{}
+	if res.Entries == nil {
+		res.Entries = []PriorityAuditRecord{}
 	}
-	httpx.WriteJSON(w, map[string]any{
-		"limit":          limit,
-		"total_returned": len(entries),
-		"entries":        entries,
-	})
+	httpx.WriteJSON(w, res)
 }
 
 func (h *Handler) handleGetAdminKey(w http.ResponseWriter, _ *http.Request) {

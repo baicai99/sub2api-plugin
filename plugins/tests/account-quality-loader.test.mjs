@@ -4232,3 +4232,443 @@ test('Scenario 21: describeReason isolates window health_reasons (high_ttft_avg,
     h.teardown();
   }
 });
+
+test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirectional rollback links, default-off filters, and trigger switch', async () => {
+  const auditRequests = [];
+  const sampleEntries = [
+    {
+      run_id: 'rollback-20261220T121000Z-e4f91a2c',
+      executed_at: '2026-12-20T12:10:00Z',
+      trigger: 'rollback',
+      dry_run: false,
+      actor_auth_type: 'bearer',
+      reason: 'operator recovery',
+      rollback_of_run_id: 'apply-20261220T120000Z-a1b2c3d4',
+      summary: { total_evaluated: 1, eligible: 1, applied: 1, failed: 0 },
+      changes: [
+        {
+          account_id: 101,
+          account_name: 'claude-prod-01',
+          old_priority: 600,
+          new_priority: 1,
+          priority_delta: -599,
+          old_schedulable: false,
+          new_schedulable: true,
+          schedulable_changed: true,
+          status: 'applied',
+          reason: 'rollback_restore_schedulable',
+          http_status: 200
+        }
+      ]
+    },
+    {
+      run_id: 'apply-20261220T120000Z-a1b2c3d4',
+      executed_at: '2026-12-20T12:00:00Z',
+      trigger: 'auto',
+      dry_run: false,
+      actor_auth_type: 'scheduler',
+      reason: 'scheduled auto-apply',
+      rolled_back_by_run_id: 'rollback-20261220T121000Z-e4f91a2c',
+      rollback_status: 'full',
+      summary: { total_evaluated: 2, eligible: 2, applied: 1, failed: 1 },
+      changes: [
+        {
+          account_id: 101,
+          account_name: 'claude-prod-01',
+          old_priority: 1,
+          new_priority: 600,
+          priority_delta: 599,
+          old_schedulable: true,
+          new_schedulable: false,
+          schedulable_changed: true,
+          status: 'applied',
+          reason: 'ttft_circuit_break_disabled',
+          http_status: 200
+        },
+        {
+          account_id: 102,
+          account_name: 'openai-edge-02',
+          old_priority: 50,
+          new_priority: 200,
+          priority_delta: 150,
+          status: 'failed',
+          reason: 'upstream_http_502',
+          http_status: 502
+        }
+      ]
+    },
+    {
+      run_id: 'apply-20261220T115000Z-dry00001',
+      executed_at: '2026-12-20T11:50:00Z',
+      trigger: 'manual',
+      dry_run: true,
+      actor_auth_type: 'bearer',
+      reason: 'dry-run preview',
+      summary: { total_evaluated: 1, eligible: 1, dry_run_planned: 1 },
+      changes: [
+        {
+          account_id: 101,
+          account_name: 'claude-prod-01',
+          old_priority: 50,
+          new_priority: 10,
+          priority_delta: -40,
+          status: 'dry_run',
+          reason: 'score_promoted',
+          http_status: 0
+        }
+      ]
+    }
+  ];
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: 'auto' } } } });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (u.includes('/scheduling/audit')) {
+        auditRequests.push(u);
+        const trigMatch = u.match(/trigger=([^&]+)/);
+        const trig = trigMatch ? decodeURIComponent(trigMatch[1]) : 'all';
+        const filtered = trig === 'all' ? sampleEntries : sampleEntries.filter((e) => e.trigger === trig);
+        return jsonResponse({
+          code: 0,
+          data: {
+            limit: 20,
+            offset: 0,
+            trigger: trig,
+            total_returned: filtered.length,
+            total_available: filtered.length,
+            has_more: false,
+            entries: filtered
+          }
+        });
+      }
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-20', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    h.setAccountRows([{ id: 101, name: 'claude-prod-01' }]);
+    h.boot();
+    await wait(140);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    const schedBtn = h.document.createElement('button');
+    schedBtn.setAttribute('data-s2p-action', 'sched-panel');
+    toolbar.dispatchEvent({ type: 'click', target: schedBtn });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(schedDrawer, 'scheduling drawer should open');
+    assert.match(schedDrawer.innerHTML, /data-s2p-sched-tab="audit"[^>]*>变更审计与回滚/);
+
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    // Switch to 3rd tab (audit)
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(120);
+
+    assert.ok(auditRequests.length >= 1 && auditRequests[0].includes('trigger=all'), 'switching to audit tab should fetch /scheduling/audit');
+
+    // Default-off filters: BOTH chips aria-pressed="false" so dry_run entry is visible on first screen!
+    assert.match(schedDrawer.innerHTML, /data-s2p-audit-toggle-real="1" aria-pressed="false"/, '仅真实写入 must default to false');
+    assert.match(schedDrawer.innerHTML, /data-s2p-audit-toggle-issues="1" aria-pressed="false"/, '仅失败/熔断 must default to false');
+    assert.match(schedDrawer.innerHTML, /#dry00001/, 'dry_run entry must be visible when default filters are off');
+    assert.match(schedDrawer.innerHTML, /仅预演/);
+
+    // Bidirectional links rendered: rollback_of_run_id & rolled_back_by_run_id
+    assert.match(schedDrawer.innerHTML, /回滚自 #a1b2c3d4/);
+    assert.match(schedDrawer.innerHTML, /已回滚 · #e4f91a2c/);
+    assert.match(schedDrawer.innerHTML, /复检回滚/);
+
+    // Newest 1 batch expanded by default -> shows P600→P1 ↑ (promote green) + 已恢复 badge
+    assert.match(schedDrawer.innerHTML, /s2p-aq-prio-promote[^>]*>P600→P1 ↑/);
+    assert.match(schedDrawer.innerHTML, /已恢复/);
+
+    // Toggle "仅真实写入" -> hides dry_run entry (#dry00001)
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-toggle-real': '1' }) });
+    await wait(40);
+    assert.equal(schedDrawer.innerHTML.includes('#dry00001'), false, '仅真实写入 should filter out dry_run entries');
+
+    // Toggle "仅失败/熔断" -> keeps ONLY auto batch with failed/circuit-break (#a1b2c3d4)
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-toggle-issues': '1' }) });
+    await wait(40);
+    assert.match(schedDrawer.innerHTML, /#a1b2c3d4/);
+    assert.equal(schedDrawer.innerHTML.includes('data-s2p-audit-card="rollback-20261220T121000Z-e4f91a2c"'), false, '仅失败/熔断 should hide clean rollback batch');
+
+    // Switch trigger segment to "rollback" while "仅失败/熔断" is active -> filtered empty state with "重置筛选"
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-trigger': 'rollback' }) });
+    await wait(100);
+    assert.match(schedDrawer.innerHTML, /当前筛选条件下无匹配批次/);
+    assert.match(schedDrawer.innerHTML, /data-s2p-audit-reset-filters="1"/, 'filtered empty state must render 重置筛选 button');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-reset-filters': '1' }) });
+    await wait(100);
+    assert.match(schedDrawer.innerHTML, /#dry00001/, 'reset filters restores all entries');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 23: Rollback Portal modal dry-run preview, default amber guardrail, live submit, and partial-failure retention', async () => {
+  const rollbackPayloads = [];
+  let liveMode = 'partial'; // first test partial failure, then full success
+  let serverSchedMode = 'auto';
+
+  const h = createHarness({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: serverSchedMode, pinned_account_ids: [] } } } });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (u.includes('/scheduling/audit')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            limit: 20, offset: 0, trigger: 'all', total_returned: 1, total_available: 1, has_more: false,
+            entries: [
+              {
+                run_id: 'apply-20261220T130000Z-cb998877',
+                executed_at: '2026-12-20T13:00:00Z',
+                trigger: 'auto',
+                dry_run: false,
+                reason: 'ttft circuit break batch',
+                summary: { total_evaluated: 2, eligible: 2, applied: 2 },
+                changes: [
+                  { account_id: 101, account_name: 'acc-cb-101', old_priority: 1, new_priority: 600, priority_delta: 599, old_schedulable: true, new_schedulable: false, schedulable_changed: true, status: 'applied', http_status: 200 },
+                  { account_id: 102, account_name: 'acc-del-102', old_priority: 50, new_priority: 200, priority_delta: 150, status: 'applied', http_status: 200 }
+                ]
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/scheduling/rollback')) {
+        const body = JSON.parse(init && init.body ? init.body : '{}');
+        rollbackPayloads.push(body);
+        if (body.dry_run) {
+          return jsonResponse({
+            code: 0,
+            data: {
+              target_run_id: body.run_id,
+              dry_run: true,
+              summary: { total_evaluated: 2, eligible: 2, dry_run_planned: 2 },
+              changes: [
+                { account_id: 101, account_name: 'acc-cb-101', old_priority: 600, new_priority: 1, priority_delta: -599, old_schedulable: false, new_schedulable: true, schedulable_changed: true, status: 'dry_run' },
+                { account_id: 102, account_name: 'acc-del-102', old_priority: 200, new_priority: 50, priority_delta: -150, status: 'dry_run' }
+              ]
+            }
+          });
+        }
+        if (liveMode === 'partial') {
+          if (body.pause_auto_mode) serverSchedMode = 'dry_run';
+          return jsonResponse({
+            code: 0,
+            data: {
+              run_id: 'rollback-20261220T130500Z-part0001',
+              target_run_id: body.run_id,
+              dry_run: false,
+              paused_auto_mode: !!body.pause_auto_mode,
+              scheduling_mode_after: body.pause_auto_mode ? 'dry_run' : 'auto',
+              summary: { total_evaluated: 2, eligible: 2, applied: 1, failed: 1 },
+              changes: [
+                { account_id: 101, account_name: 'acc-cb-101', old_priority: 600, new_priority: 1, status: 'applied', http_status: 200, reason: 'rollback_restore_schedulable' },
+                { account_id: 102, account_name: 'acc-del-102', old_priority: 200, new_priority: 50, status: 'failed', http_status: 404, reason: 'upstream_http_404' }
+              ]
+            }
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            run_id: 'rollback-20261220T130600Z-full0002',
+            target_run_id: body.run_id,
+            dry_run: false,
+            paused_auto_mode: !!body.pause_auto_mode,
+            scheduling_mode_after: 'dry_run',
+            newly_pinned_account_ids: body.pin_rolled_back ? [101] : [],
+            summary: { total_evaluated: 1, eligible: 1, applied: 1, failed: 0 },
+            changes: [
+              { account_id: 101, account_name: 'acc-cb-101', old_priority: 600, new_priority: 1, status: 'applied', http_status: 200 }
+            ]
+          }
+        });
+      }
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-20', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 101, name: 'acc-cb-101' }]);
+    h.boot();
+    await wait(140);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(100);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(120);
+
+    // Click "批次预览回滚" -> Portal modal opens while drawer stays open!
+    assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-batch="apply-20261220T130000Z-cb998877"/);
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-preview-batch': 'apply-20261220T130000Z-cb998877' }) });
+    await wait(120);
+
+    const rbModalBackdrop = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(rbModalBackdrop, 'rollback modal must render in independent Portal layer');
+    assert.ok(h.document.querySelector('.s2p-aq-drawer-backdrop'), '860px drawer must stay open behind modal');
+    assert.equal(rollbackPayloads[0].dry_run, true, 'first modal call must be dry_run=true preview');
+
+    // Guardrail checkbox defaults checked=true; unchecking reveals dynamic warning!
+    assert.match(rbModalBackdrop.innerHTML, /data-s2p-rb-pause-auto="1" checked/, 'pause_auto_mode guardrail checkbox must default to checked');
+    assert.equal(rbModalBackdrop.innerHTML.includes('s2p-aq-rb-guard-warn'), false, 'warning hidden while guardrail checked');
+
+    const pauseUncheck = makeEl('input', { 'data-s2p-rb-pause-auto': '1' });
+    pauseUncheck.checked = false;
+    rbModalBackdrop.dispatchEvent({ type: 'change', target: pauseUncheck });
+    await wait(20);
+    assert.match(rbModalBackdrop.innerHTML, /下一调度周期可能会覆写本次回滚结果/, 'unchecking guardrail must display immediate overwrite warning');
+
+    // Re-check guardrail, check Pin, type reason, and submit -> partial failure STAYS OPEN in modal!
+    const pauseRecheck = makeEl('input', { 'data-s2p-rb-pause-auto': '1' });
+    pauseRecheck.checked = true;
+    rbModalBackdrop.dispatchEvent({ type: 'change', target: pauseRecheck });
+    const pinCb = makeEl('input', { 'data-s2p-rb-pin': '1' });
+    pinCb.checked = true;
+    rbModalBackdrop.dispatchEvent({ type: 'change', target: pinCb });
+    const reasonInp = makeEl('input', { 'data-s2p-rb-reason': '1' });
+    reasonInp.value = 'false circuit break rollback';
+    rbModalBackdrop.dispatchEvent({ type: 'input', target: reasonInp });
+
+    rbModalBackdrop.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-confirm': '1' }) });
+    await wait(140);
+
+    assert.equal(rollbackPayloads[1].dry_run, false);
+    assert.equal(rollbackPayloads[1].pause_auto_mode, true);
+    assert.equal(rollbackPayloads[1].pin_rolled_back, true);
+    assert.equal(rollbackPayloads[1].reason, 'false circuit break rollback');
+
+    // Partial failure MUST keep modal open showing per-account HTTP 404 failure details!
+    const stillOpenModal = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(stillOpenModal, 'partial failure must NOT silently close rollback modal');
+    assert.match(stillOpenModal.innerHTML, /部分回滚完成：成功 1 个 · 失败 1 个/);
+    assert.match(stillOpenModal.innerHTML, /HTTP 404.*upstream_http_404/);
+    assert.match(stillOpenModal.innerHTML, /acc-del-102/);
+
+    // Close partial result modal, then trigger full-success single-row rollback -> closes modal & renders green banner!
+    stillOpenModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-close-refresh': '1' }) });
+    await wait(120);
+    assert.equal(h.document.querySelector('.s2p-aq-rb-modal-backdrop'), null, 'modal closed cleanly');
+
+    liveMode = 'full';
+    assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-row="apply-20261220T130000Z-cb998877"/);
+    schedDrawer.dispatchEvent({
+      type: 'click',
+      target: makeEl('button', {
+        'data-s2p-rb-preview-row': 'apply-20261220T130000Z-cb998877',
+        'data-s2p-rb-account-id': '101',
+        'data-s2p-rb-account-name': 'acc-cb-101'
+      })
+    });
+    await wait(120);
+
+    const rbModal2 = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(rbModal2, 'row rollback modal opened');
+    rbModal2.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-confirm': '1' }) });
+    await wait(140);
+
+    assert.equal(h.document.querySelector('.s2p-aq-rb-modal-backdrop'), null, 'full success closes rollback modal');
+    assert.match(schedDrawer.innerHTML, /已回滚 1 个账号（新批次 #full0002）/);
+    assert.match(schedDrawer.innerHTML, /后台自动同步已暂停（dry_run）/);
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 24: Audit/Rollback 404 never triggers teardownPermanent, and closeSchedPanel/unmount leave zero DOM or timer leaks', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true } } });
+      }
+      if (u.includes('/metrics/batch')) {
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (u.includes('/scheduling/audit') || u.includes('/scheduling/rollback')) {
+        return jsonResponse({ code: 404, message: 'not found', reason: 'NOT_FOUND' }, 404);
+      }
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-20', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 101, name: 'acc-101' }]);
+    h.boot();
+    await wait(140);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(100);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(120);
+
+    // 404 on /scheduling/audit MUST NOT tear down the plugin!
+    assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), 'toolbar MUST remain mounted after audit 404');
+    assert.ok(h.document.querySelector('.s2p-aq-drawer-backdrop'), 'drawer MUST remain mounted after audit 404');
+    assert.match(schedDrawer.innerHTML, /后端暂未启用审计接口/);
+
+    // Also verify copy-run timer & rollback modal 404 do not tear down plugin and closeSchedPanel cleans modal + drawer!
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-preview-batch': 'missing-run-404' }) });
+    await wait(100);
+    assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), 'toolbar MUST remain mounted after rollback 404');
+    const rbModal404 = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(rbModal404, 'rollback 404 error shown inside modal without tearing down plugin');
+    assert.match(rbModal404.innerHTML, /404/);
+
+    // Close scheduling panel -> removes BOTH drawer AND open rollback modal!
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-close': '1' }) });
+    await wait(40);
+    assert.equal(h.document.querySelector('.s2p-aq-drawer-backdrop'), null, 'drawer removed on closeSchedPanel');
+    assert.equal(h.document.querySelector('.s2p-aq-rb-modal-backdrop'), null, 'portal rollback modal removed on closeSchedPanel');
+
+    // Full unmount -> ZERO nodes with data-s2p-plugin="account-quality" remain
+    h.teardown();
+    const leftovers = h.document.querySelectorAll('[data-s2p-plugin="account-quality"]');
+    assert.equal(leftovers.length, 0, 'unmount must remove all plugin DOM nodes with zero residue');
+  } finally {
+    h.teardown();
+  }
+});

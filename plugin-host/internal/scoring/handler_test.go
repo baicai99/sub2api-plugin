@@ -32,6 +32,7 @@ func TestHandler_PluginDisabledGuardOnAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/plugins/account-quality/scoring/overview", ""},
 		{http.MethodPost, "/api/plugins/account-quality/scoring/preview-curve", `{}`},
 		{http.MethodPost, "/api/plugins/account-quality/scheduling/apply", `{}`},
+		{http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", `{"run_id":"r1"}`},
 		{http.MethodGet, "/api/plugins/account-quality/daily", ""},
 		{http.MethodGet, "/api/plugins/account-quality/daily/dates", ""},
 		{http.MethodGet, "/api/plugins/account-quality/period", ""},
@@ -315,4 +316,175 @@ func TestHandler_EngineV2OverviewAndPreviewCurve(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("POST /scoring/preview-curve invalid v2 expected 400, got %d: %s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestHandler_RollbackSchedulingAndAuditFiltering(t *testing.T) {
+	svc, _, syncClient, store, cfgStore := newTestServiceHarness(t)
+	h := NewHandler(svc, &stubEnabledChecker{enabled: true})
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	// Seed a live audit run (auto) and a dry-run audit run
+	origTrue := true
+	origFalse := false
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-live-1",
+		ExecutedAt: "2026-11-24T18:00:00Z",
+		Trigger:    "auto",
+		DryRun:     false,
+		Reason:     "scheduled auto-apply",
+		Summary:    PriorityAuditSummary{TotalEvaluated: 2, Eligible: 2, Applied: 2},
+		Changes: []PriorityApplyChange{
+			{
+				AccountID: 101, AccountName: "claude-01",
+				OldPriority: 1, NewPriority: 600, PriorityDelta: 599,
+				OldSchedulable: &origTrue, NewSchedulable: &origFalse, SchedulableChanged: true,
+				Status: "applied", Reason: "ttft_circuit_break_disabled", HTTPStatus: 200,
+			},
+			{
+				AccountID: 102, AccountName: "openai-02",
+				OldPriority: 50, NewPriority: 10, PriorityDelta: -40,
+				Status: "applied", Reason: "score_promoted", HTTPStatus: 200,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-dry-1",
+		ExecutedAt: "2026-11-24T18:01:00Z",
+		Trigger:    "manual",
+		DryRun:     true,
+		Summary:    PriorityAuditSummary{TotalEvaluated: 1, Eligible: 1, DryRunPlanned: 1},
+		Changes:    []PriorityApplyChange{{AccountID: 101, OldPriority: 1, NewPriority: 10, Status: "dry_run"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put scheduling into auto mode to verify rollback switches it back to dry_run.
+	cfg := cfgStore.Get()
+	cfg.Scoring.Scheduling.Mode = "auto"
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty body -> 400
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty body expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Missing run_id -> 404 AUDIT_RUN_NOT_FOUND
+	req := httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"nonexistent","dry_run":true}`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown run_id expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Dry-run target run -> 400 INVALID_ARGUMENT
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-dry-1","dry_run":true}`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("dry-run target expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Live rollback without credentials -> 412 ADMIN_CREDENTIAL_REQUIRED
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1","dry_run":false}`))
+	req.Header.Set("X-Plugin-Ctl-Token", "ctl-secret")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("live without creds expected 412, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Dry-run rollback preview succeeds without creds -> 200
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1","dry_run":true}`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dry-run preview expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Live rollback with Bearer auth -> 200, pauses auto mode, persists rollback audit
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1","dry_run":false,"reason":"false cb recovery"}`))
+	req.Header.Set("Authorization", "Bearer admin-jwt")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("live rollback expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var rbEnv struct {
+		Data PriorityRollbackResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rbEnv); err != nil {
+		t.Fatalf("decode rollback resp: %v", err)
+	}
+	if !rbEnv.Data.PausedAutoMode || rbEnv.Data.SchedulingModeAfter != "dry_run" || rbEnv.Data.RunID == "" {
+		t.Fatalf("unexpected live rollback resp: %+v", rbEnv.Data)
+	}
+
+	// 7. Repeat live rollback on same run_id -> 409 ALREADY_ROLLED_BACK with structured data
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1","dry_run":false}`))
+	req.Header.Set("Authorization", "Bearer admin-jwt")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate live rollback expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var conflictEnv struct {
+		Reason string                `json:"reason"`
+		Data   RollbackConflictError `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &conflictEnv); err != nil {
+		t.Fatalf("decode 409 conflict: %v", err)
+	}
+	if conflictEnv.Reason != "ALREADY_ROLLED_BACK" || len(conflictEnv.Data.ConflictingIDs) != 2 || conflictEnv.Data.RolledBackAccounts[101] != rbEnv.Data.RunID {
+		t.Fatalf("unexpected 409 conflict payload: %+v", conflictEnv)
+	}
+
+	// 8. GET /scheduling/audit?trigger=auto verifies bidirectional rolled_back_by_run_id & pagination fields
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/scheduling/audit?trigger=auto&limit=10&offset=0", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /scheduling/audit?trigger=auto expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var auditEnv struct {
+		Data AuditListResult `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &auditEnv); err != nil {
+		t.Fatalf("decode audit list: %v", err)
+	}
+	if auditEnv.Data.TotalAvailable != 1 || len(auditEnv.Data.Entries) != 1 || auditEnv.Data.Entries[0].RolledBackByRunID != rbEnv.Data.RunID || auditEnv.Data.Entries[0].RollbackStatus != "full" {
+		t.Fatalf("unexpected filtered audit list: %+v", auditEnv.Data)
+	}
+
+	// 9. Invalid trigger -> 400
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/scheduling/audit?trigger=invalid", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid trigger expected 400, got %d", rec.Code)
+	}
+
+	// 10. Upstream 401 on live rollback -> 502 UPSTREAM_AUTH_FAILED
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-live-2",
+		ExecutedAt: "2026-11-24T18:10:00Z",
+		Trigger:    "manual",
+		DryRun:     false,
+		Changes:    []PriorityApplyChange{{AccountID: 101, OldPriority: 10, NewPriority: 50, Status: "applied", HTTPStatus: 200}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	syncClient.execErr = &UpstreamAuthError{StatusCode: http.StatusUnauthorized}
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-2","dry_run":false}`))
+	req.Header.Set("x-api-key", "bad-key")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream 401 expected 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	syncClient.execErr = nil
 }

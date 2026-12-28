@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -785,5 +786,589 @@ func TestIsUpstreamAuthError_TypedOnlyAndRejectsFalsePositives(t *testing.T) {
 	_ = json.Unmarshal(rec2.Body.Bytes(), &env)
 	if env["reason"] != "UPSTREAM_AUTH_FAILED" {
 		t.Fatalf("expected reason UPSTREAM_AUTH_FAILED, got %v", env["reason"])
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 6. Item 38: Composite Rollback, Anti-Overwrite Guardrails, Idempotency & Fault Tolerance
+// -----------------------------------------------------------------------------
+
+func TestService_Rollback_CompositeCircuitBreakOrderStateCleanAndDryRunZeroWrite(t *testing.T) {
+	type recordedCall struct {
+		Method      string
+		Path        string
+		Priority    *int
+		Schedulable *bool
+	}
+	var callsMu sync.Mutex
+	var calls []recordedCall
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		entry := recordedCall{Method: r.Method, Path: r.URL.Path}
+		if v, ok := body["priority"].(float64); ok {
+			p := int(v)
+			entry.Priority = &p
+		}
+		if v, ok := body["schedulable"].(bool); ok {
+			entry.Schedulable = &v
+		}
+		callsMu.Lock()
+		calls = append(calls, entry)
+		callsMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc, _, _, store, cfgStore := newTestServiceHarness(t)
+	svc.syncClient = NewSub2APIAdminClient(upstream.URL, "admin-key-123")
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	// Seed state.json with dirty circuit-break, canary, explore, and dwell fields on account 101 & untouched 999.
+	cbAt := now.Add(-15 * time.Minute)
+	resumeAt := now.Add(45 * time.Minute)
+	canaryAt := now.Add(-5 * time.Minute)
+	exploreAt := now.Add(-3 * time.Minute)
+	p600 := 600
+	p10 := 10
+	if err := store.SaveState(ScoringStateFile{
+		UpdatedAt:          now.Add(-time.Minute),
+		ScoringProfileHash: cfgStore.Get().EffectiveScoring().ScoringProfileHash(),
+		Accounts: map[string]AccountScoringState{
+			"101": {
+				AccountID:                    101,
+				EMAScore:                     32.5,
+				HasEMA:                       true,
+				LastProjectedPriority:        600,
+				LastAppliedPriority:          &p600,
+				AssignedTier:                 TierQuarantine,
+				HealthState:                  HealthStateQuarantined,
+				PendingTargetTier:            TierDegraded,
+				PendingTargetPrio:            200,
+				PendingDwellTicks:            2,
+				PendingTTFTCircuitBreakTicks: 3,
+				CircuitBrokenByPlugin:        true,
+				CircuitBrokenAt:              &cbAt,
+				CircuitBreakResumeAt:         &resumeAt,
+				CircuitBreakReason:           "severe_ttft_avg_circuit_break",
+				CircuitBreakFailCount:        2,
+				CanaryStartedAt:              &canaryAt,
+				CanaryFromCircuitBreak:       true,
+				ExploreStartedAt:             &exploreAt,
+				DemotedSince:                 &cbAt,
+				LastSeenActiveAt:             &cbAt,
+			},
+			"102": {
+				AccountID:             102,
+				EMAScore:              88.0,
+				HasEMA:                true,
+				LastProjectedPriority: 10,
+				LastAppliedPriority:   &p10,
+				PendingTargetTier:     TierPrimary,
+				PendingTargetPrio:     1,
+				PendingDwellTicks:     1,
+				LastSeenActiveAt:      &cbAt,
+			},
+			"999": {
+				AccountID:         999,
+				EMAScore:          71.5,
+				HasEMA:            true,
+				PendingTargetTier: TierStandby,
+				PendingTargetPrio: 50,
+				PendingDwellTicks: 2,
+				LastSeenActiveAt:  &cbAt,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a composite target audit record: 101 (priority 1->600 + schedulable true->false), 102 (priority 50->10).
+	origTrue := true
+	origFalse := false
+	targetRunID := "apply-20261220T114500Z-cb01"
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      targetRunID,
+		ExecutedAt: cbAt.Format(time.RFC3339),
+		Trigger:    "auto",
+		DryRun:     false,
+		Reason:     "scheduled auto-apply",
+		Summary:    PriorityAuditSummary{TotalEvaluated: 2, Eligible: 2, Applied: 2},
+		Changes: []PriorityApplyChange{
+			{
+				AccountID: 101, AccountName: "claude-01",
+				OldPriority: 1, NewPriority: 600, PriorityDelta: 599,
+				OldSchedulable: &origTrue, NewSchedulable: &origFalse, SchedulableChanged: true,
+				DynamicScore: 22.0, Status: "applied", Reason: "ttft_circuit_break_disabled", HTTPStatus: 200,
+			},
+			{
+				AccountID: 102, AccountName: "openai-02",
+				OldPriority: 50, NewPriority: 10, PriorityDelta: -40,
+				DynamicScore: 91.0, Status: "applied", Reason: "score_promoted", HTTPStatus: 200,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. dry_run=true -> 0 upstream writes, exact reverse diff, state.json & audit untouched.
+	dryResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  targetRunID,
+		DryRun: true,
+	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+	if err != nil {
+		t.Fatalf("dry-run RollbackScheduling failed: %v", err)
+	}
+	callsMu.Lock()
+	dryHits := len(calls)
+	callsMu.Unlock()
+	if dryHits != 0 {
+		t.Fatalf("dry_run rollback must issue 0 upstream calls, got %d", dryHits)
+	}
+	if !dryResp.DryRun || dryResp.Summary.DryRunPlanned != 2 || len(dryResp.Changes) != 2 {
+		t.Fatalf("unexpected dry-run rollback response: %+v", dryResp)
+	}
+	ch101Dry := dryResp.Changes[0]
+	if ch101Dry.OldPriority != 600 || ch101Dry.NewPriority != 1 || ch101Dry.OldSchedulable == nil || *ch101Dry.OldSchedulable != false || ch101Dry.NewSchedulable == nil || *ch101Dry.NewSchedulable != true || !ch101Dry.SchedulableChanged {
+		t.Fatalf("unexpected reverse dry-run diff for 101: %+v", ch101Dry)
+	}
+	stAfterDry, _ := store.LoadState()
+	if !stAfterDry.Accounts["101"].CircuitBrokenByPlugin {
+		t.Fatalf("dry-run rollback must not modify state.json")
+	}
+
+	// 2. dry_run=false -> restores OldPriority FIRST, then OldSchedulable=true SECOND; cleans state.json; appends audit.
+	liveResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  targetRunID,
+		DryRun: false,
+		Reason: "operator verified healthy",
+	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+	if err != nil {
+		t.Fatalf("live RollbackScheduling failed: %v", err)
+	}
+	if liveResp.DryRun || liveResp.Summary.Applied != 2 || liveResp.RunID == "" {
+		t.Fatalf("unexpected live rollback response: %+v", liveResp)
+	}
+
+	// Verify exact HTTP call ordering:
+	// Call 0: PUT /api/v1/admin/accounts/101 {"priority":1}
+	// Call 1: POST /api/v1/admin/accounts/101/schedulable {"schedulable":true}
+	// Call 2: PUT /api/v1/admin/accounts/102 {"priority":50}
+	callsMu.Lock()
+	gotCalls := append([]recordedCall(nil), calls...)
+	callsMu.Unlock()
+	if len(gotCalls) != 3 {
+		t.Fatalf("expected exactly 3 upstream calls (PUT 101 -> POST 101/schedulable -> PUT 102), got %d: %+v", len(gotCalls), gotCalls)
+	}
+	if gotCalls[0].Method != http.MethodPut || gotCalls[0].Path != "/api/v1/admin/accounts/101" || gotCalls[0].Priority == nil || *gotCalls[0].Priority != 1 {
+		t.Fatalf("call[0] must restore priority=1 FIRST, got %+v", gotCalls[0])
+	}
+	if gotCalls[1].Method != http.MethodPost || gotCalls[1].Path != "/api/v1/admin/accounts/101/schedulable" || gotCalls[1].Schedulable == nil || *gotCalls[1].Schedulable != true {
+		t.Fatalf("call[1] must restore schedulable=true SECOND, got %+v", gotCalls[1])
+	}
+	if gotCalls[2].Method != http.MethodPut || gotCalls[2].Path != "/api/v1/admin/accounts/102" || gotCalls[2].Priority == nil || *gotCalls[2].Priority != 50 {
+		t.Fatalf("call[2] must restore 102 priority=50 only, got %+v", gotCalls[2])
+	}
+
+	// Verify state.json cleaned for 101 & 102 while 999 remains untouched.
+	stAfterLive, err := store.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState after live rollback: %v", err)
+	}
+	s101 := stAfterLive.Accounts["101"]
+	if s101.CircuitBrokenByPlugin || s101.CircuitBrokenAt != nil || s101.CircuitBreakResumeAt != nil || s101.CircuitBreakReason != "" {
+		t.Fatalf("expected circuit-break fields cleared on 101, got %+v", s101)
+	}
+	if s101.CanaryStartedAt != nil || s101.ExploreStartedAt != nil || s101.PendingDwellTicks != 0 || s101.PendingTargetTier != "" || s101.PendingTargetPrio != 0 || s101.PendingTTFTCircuitBreakTicks != 0 {
+		t.Fatalf("expected canary/explore/dwell fields cleared on 101, got %+v", s101)
+	}
+	if s101.LastAppliedPriority == nil || *s101.LastAppliedPriority != 1 || s101.LastPriorityChangeAt == nil || !s101.LastPriorityChangeAt.Equal(now) {
+		t.Fatalf("expected LastAppliedPriority=1 & LastPriorityChangeAt=%v on 101, got %+v", now, s101)
+	}
+	s999 := stAfterLive.Accounts["999"]
+	if s999.PendingDwellTicks != 2 || s999.PendingTargetTier != TierStandby || s999.EMAScore != 71.5 {
+		t.Fatalf("unrelated account 999 state must remain untouched, got %+v", s999)
+	}
+
+	// Verify new audit record & bidirectional link on target record.
+	audits, err := store.ListAudit(10)
+	if err != nil || len(audits) != 2 {
+		t.Fatalf("expected 2 audit records, got %d err=%v", len(audits), err)
+	}
+	if audits[0].Trigger != "rollback" || audits[0].RollbackOfRunID != targetRunID || audits[0].RunID != liveResp.RunID {
+		t.Fatalf("unexpected rollback audit record: %+v", audits[0])
+	}
+	if audits[1].RunID != targetRunID || audits[1].RolledBackByRunID != liveResp.RunID || audits[1].RollbackStatus != "full" {
+		t.Fatalf("expected target audit record linked to rollback %q (full), got %+v", liveResp.RunID, audits[1])
+	}
+}
+
+func TestService_Rollback_PauseAutoModePrevents60sOverwriteAndPinPersists(t *testing.T) {
+	var upstreamWrites atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamWrites.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc, _, _, store, cfgStore := newTestServiceHarness(t)
+	svc.syncClient = NewSub2APIAdminClient(upstream.URL, "admin-key-auto")
+	now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	// Start in auto mode so scheduler ticks WOULD write upstream if not paused.
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "auto"
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.AutoApplyReady() {
+		t.Fatal("expected AutoApplyReady=true in auto mode with admin key")
+	}
+
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-auto-overwrite-guard",
+		ExecutedAt: now.Add(-time.Minute).Format(time.RFC3339),
+		Trigger:    "auto",
+		DryRun:     false,
+		Changes: []PriorityApplyChange{
+			{AccountID: 101, AccountName: "claude-01", OldPriority: 50, NewPriority: 1, PriorityDelta: -49, Status: "applied", HTTPStatus: 200},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Omit PauseAutoMode (nil -> defaults to true!) and set PinRolledBack=true.
+	resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:         "apply-auto-overwrite-guard",
+		DryRun:        false,
+		PinRolledBack: true,
+	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+	if err != nil {
+		t.Fatalf("RollbackScheduling failed: %v", err)
+	}
+	if !resp.PausedAutoMode || resp.SchedulingModeBefore != "auto" || resp.SchedulingModeAfter != "dry_run" {
+		t.Fatalf("expected auto mode paused -> dry_run, got %+v", resp)
+	}
+	if len(resp.NewlyPinnedAccountIDs) != 1 || resp.NewlyPinnedAccountIDs[0] != 101 {
+		t.Fatalf("expected account 101 newly pinned, got %+v", resp.NewlyPinnedAccountIDs)
+	}
+	if svc.AutoApplyReady() {
+		t.Fatal("expected AutoApplyReady=false immediately after rollback paused auto mode")
+	}
+
+	// Reload config from disk to verify persistence of BOTH mode=dry_run and PinnedAccountIDs=[101].
+	if err := cfgStore.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	reloadedSc := cfgStore.Get().EffectiveScoring()
+	if reloadedSc.Scheduling.Mode != "dry_run" {
+		t.Fatalf("expected persisted mode=dry_run, got %q", reloadedSc.Scheduling.Mode)
+	}
+	if len(reloadedSc.Scheduling.PinnedAccountIDs) != 1 || reloadedSc.Scheduling.PinnedAccountIDs[0] != 101 {
+		t.Fatalf("expected persisted pinned_account_ids=[101], got %v", reloadedSc.Scheduling.PinnedAccountIDs)
+	}
+
+	// Simulate 3 subsequent scheduled ticks (60s, 120s, 180s later): MUST issue ZERO upstream writes!
+	writesAfterRollback := upstreamWrites.Load()
+	for tick := 1; tick <= 3; tick++ {
+		svc.nowFunc = func() time.Time { return now.Add(time.Duration(tick) * time.Minute) }
+		if err := svc.RunScheduledTick(context.Background()); err != nil {
+			t.Fatalf("RunScheduledTick #%d failed: %v", tick, err)
+		}
+	}
+	if upstreamWrites.Load() != writesAfterRollback {
+		t.Fatalf("expected 0 upstream writes across 3 subsequent ticks after rollback paused auto mode, got %d extra writes",
+			upstreamWrites.Load()-writesAfterRollback)
+	}
+}
+
+func TestService_Rollback_IdempotencyPartialSubsetAndFaultTolerance(t *testing.T) {
+	t.Run("partial subset A then remaining B then 409 conflict", func(t *testing.T) {
+		var hits atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		svc, _, _, store, _ := newTestServiceHarness(t)
+		svc.syncClient = NewSub2APIAdminClient(upstream.URL, "k")
+
+		runID := "apply-subset-1"
+		if err := store.AppendAudit(PriorityAuditRecord{
+			RunID:  runID,
+			DryRun: false,
+			Changes: []PriorityApplyChange{
+				{AccountID: 101, AccountName: "A", OldPriority: 50, NewPriority: 10, Status: "applied", HTTPStatus: 200},
+				{AccountID: 102, AccountName: "B", OldPriority: 20, NewPriority: 200, Status: "applied", HTTPStatus: 200},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Roll back subset [101] -> succeeds (1 HTTP call)
+		r1, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, AccountIDs: []int64{101}, DryRun: false,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		if err != nil || r1.Summary.Applied != 1 || hits.Load() != 1 {
+			t.Fatalf("subset [101] rollback failed: resp=%+v err=%v hits=%d", r1, err, hits.Load())
+		}
+
+		// 2. Mixing already-rolled-back [101, 102] -> 409 Conflict, 0 additional HTTP calls
+		_, err = svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, AccountIDs: []int64{101, 102}, DryRun: false,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		var conflictErr *RollbackConflictError
+		if !errors.As(err, &conflictErr) || len(conflictErr.ConflictingIDs) != 1 || conflictErr.ConflictingIDs[0] != 101 {
+			t.Fatalf("expected 409 RollbackConflictError for [101], got %v", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("409 conflict must issue 0 upstream calls, got %d total", hits.Load())
+		}
+
+		// 3. Full-batch rollback (empty account_ids) rolls back ONLY remaining [102] and skips [101]
+		r2, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, DryRun: false,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		if err != nil || r2.Summary.Applied != 1 || r2.Summary.Skipped != 1 || hits.Load() != 2 {
+			t.Fatalf("remaining rollback failed: resp=%+v err=%v hits=%d", r2, err, hits.Load())
+		}
+		if len(r2.SkippedAlreadyRolledBack) != 1 || r2.SkippedAlreadyRolledBack[0] != 101 {
+			t.Fatalf("expected skipped_already_rolled_back=[101], got %+v", r2.SkippedAlreadyRolledBack)
+		}
+
+		// 4. Repeat rollback after full -> 409 Conflict, 0 additional HTTP calls
+		_, err = svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, DryRun: false,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		if !errors.Is(err, ErrRollbackConflict) {
+			t.Fatalf("expected ErrRollbackConflict after full rollback, got %v", err)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("duplicate full rollback must issue 0 upstream calls, got %d total", hits.Load())
+		}
+	})
+
+	t.Run("single account 404 continues remaining accounts", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/101") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		svc, _, _, store, _ := newTestServiceHarness(t)
+		svc.syncClient = NewSub2APIAdminClient(upstream.URL, "k")
+
+		runID := "apply-404-tolerant"
+		if err := store.AppendAudit(PriorityAuditRecord{
+			RunID:  runID,
+			DryRun: false,
+			Changes: []PriorityApplyChange{
+				{AccountID: 101, AccountName: "deleted-acc", OldPriority: 50, NewPriority: 10, Status: "applied", HTTPStatus: 200},
+				{AccountID: 102, AccountName: "live-acc", OldPriority: 20, NewPriority: 200, Status: "applied", HTTPStatus: 200},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, DryRun: false,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		if err != nil {
+			t.Fatalf("404 on single account should not return fatal batch error, got %v", err)
+		}
+		if resp.Summary.Failed != 1 || resp.Summary.Applied != 1 {
+			t.Fatalf("expected 1 failed (404) + 1 applied, got %+v", resp.Summary)
+		}
+		if resp.Changes[0].Status != "failed" || resp.Changes[0].HTTPStatus != http.StatusNotFound {
+			t.Fatalf("expected account 101 failed/404, got %+v", resp.Changes[0])
+		}
+		if resp.Changes[1].Status != "applied" || resp.Changes[1].HTTPStatus != http.StatusOK {
+			t.Fatalf("expected account 102 applied/200 despite 101 404, got %+v", resp.Changes[1])
+		}
+	})
+
+	for _, fatalCode := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusLocked} {
+		t.Run(fmt.Sprintf("fast abort on upstream %d", fatalCode), func(t *testing.T) {
+			var hits atomic.Int64
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(fatalCode)
+			}))
+			defer upstream.Close()
+
+			svc, _, _, store, _ := newTestServiceHarness(t)
+			// Keep default concurrency=4 on Sub2APIAdminClient to prove sequential rollback
+			// strictly guarantees zero calls to subsequent accounts after 401/403/423!
+			svc.syncClient = NewSub2APIAdminClient(upstream.URL, "k")
+
+			runID := fmt.Sprintf("apply-abort-%d", fatalCode)
+			if err := store.AppendAudit(PriorityAuditRecord{
+				RunID:  runID,
+				DryRun: false,
+				Changes: []PriorityApplyChange{
+					{AccountID: 101, AccountName: "A", OldPriority: 50, NewPriority: 10, Status: "applied", HTTPStatus: 200},
+					{AccountID: 102, AccountName: "B", OldPriority: 60, NewPriority: 20, Status: "applied", HTTPStatus: 200},
+					{AccountID: 103, AccountName: "C", OldPriority: 70, NewPriority: 30, Status: "applied", HTTPStatus: 200},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+				RunID: runID, DryRun: false,
+			}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+			if !errors.Is(err, ErrUpstreamAuthFailed) {
+				t.Fatalf("status %d: expected ErrUpstreamAuthFailed, got %v", fatalCode, err)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("status %d: expected immediate abort after 1 HTTP call, got %d calls", fatalCode, hits.Load())
+			}
+			if resp == nil || !resp.Aborted || resp.Summary.Failed != 3 {
+				t.Fatalf("status %d: expected aborted response with 3 failed changes, got %+v", fatalCode, resp)
+			}
+			if resp.Changes[0].HTTPStatus != fatalCode {
+				t.Fatalf("changes[0] expected HTTPStatus=%d, got %+v", fatalCode, resp.Changes[0])
+			}
+			for i := 1; i < 3; i++ {
+				if resp.Changes[i].Status != "failed" || !strings.Contains(resp.Changes[i].Reason, "aborted_upstream_auth") {
+					t.Fatalf("changes[%d] expected aborted_upstream_auth, got %+v", i, resp.Changes[i])
+				}
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 7. Item 38 Hidden Bug Regression: Partial Manual Apply Must Not Clobber Unselected Dwell/EMA
+// -----------------------------------------------------------------------------
+
+func TestService_ManualPartialApply_PreservesUnselectedAccountDwellAndEMA(t *testing.T) {
+	svc, repo, _, store, cfgStore := newTestServiceHarness(t)
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	cfg := cfgStore.Get()
+	sc := cfg.EffectiveScoring()
+	sc.AlgorithmVersion = telemetry.AlgorithmVersionV2
+	cfg.Scoring = &sc
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	p50 := 400
+	p95 := 900
+	lat := int64(500)
+	testedAt := now.Add(-5 * time.Minute)
+	// Account 101 (A): selected for manual apply (priority 50 -> T1 Primary 1).
+	// Account 102 (B): unselected, mid-dwell confirmation (PendingDwellTicks=2, PendingTargetTier=TierStandby, EMAScore=77.77).
+	repo.accounts = []telemetry.AccountRuntimeRow{
+		{ID: 101, Name: "acc-A", Platform: "anthropic", Status: "active", Priority: 50, Schedulable: true},
+		{ID: 102, Name: "acc-B", Platform: "anthropic", Status: "active", Priority: 200, Schedulable: true},
+	}
+	repo.usageMulti = map[int64]MultiWindowUsageRow{
+		101: {
+			AccountID: 101,
+			Short:     WindowUsageStats{SuccessCount: 30, TTFTSampleCount: 30, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+			Medium:    WindowUsageStats{SuccessCount: 120, TTFTSampleCount: 120, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+			Long:      WindowUsageStats{SuccessCount: 400, TTFTSampleCount: 400, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+		},
+		102: {
+			AccountID: 102,
+			Short:     WindowUsageStats{SuccessCount: 25, TTFTSampleCount: 25, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+			Medium:    WindowUsageStats{SuccessCount: 100, TTFTSampleCount: 100, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+			Long:      WindowUsageStats{SuccessCount: 300, TTFTSampleCount: 300, TTFTP50Ms: &p50, TTFTP95Ms: &p95},
+		},
+	}
+	repo.errorsMulti = map[int64]MultiWindowErrorRow{}
+	repo.schedTests = map[int64]ScheduledTestAggRow{
+		101: {AccountID: 101, LatestLatencyMs: &lat, LatestStatus: "success", LatestCreatedAt: &testedAt, WindowTotalCount: 5, WindowSuccessCount: 5, AvgLatencyMs: &lat, P50LatencyMs: &lat, P95LatencyMs: &lat},
+		102: {AccountID: 102, LatestLatencyMs: &lat, LatestStatus: "success", LatestCreatedAt: &testedAt, WindowTotalCount: 5, WindowSuccessCount: 5, AvgLatencyMs: &lat, P50LatencyMs: &lat, P95LatencyMs: &lat},
+	}
+
+	prevEval := now.Add(-1 * time.Minute)
+	if err := store.SaveState(ScoringStateFile{
+		UpdatedAt:          prevEval,
+		ScoringProfileHash: sc.ScoringProfileHash(),
+		Accounts: map[string]AccountScoringState{
+			"101": {
+				AccountID:             101,
+				EMAScore:              90.0,
+				HasEMA:                true,
+				LastRawScore:          90.0,
+				LastEvaluatedAt:       &prevEval,
+				LastProjectedPriority: 50,
+				PendingTargetTier:     TierPrimary,
+				PendingTargetPrio:     1,
+				PendingDwellTicks:     1,
+				LastSeenActiveAt:      &prevEval,
+			},
+			"102": {
+				AccountID:             102,
+				EMAScore:              77.77,
+				HasEMA:                true,
+				LastRawScore:          77.77,
+				LastEvaluatedAt:       &prevEval,
+				LastProjectedPriority: 200,
+				AssignedTier:          TierDegraded,
+				PendingTargetTier:     TierStandby,
+				PendingTargetPrio:     50,
+				PendingDwellTicks:     2,
+				LastSeenActiveAt:      &prevEval,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Perform partial manual live apply ONLY for Account A (101).
+	live := false
+	rec, err := svc.ApplyScheduling(
+		context.Background(),
+		PriorityApplyRequest{
+			DryRun:              &live,
+			AccountIDs:          []int64{101},
+			ForceIgnoreCooldown: true,
+			Reason:              "partial manual apply A only",
+		},
+		ForwardedAuth{AuthType: "bearer", BearerToken: "admin-jwt"},
+		"manual",
+	)
+	if err != nil {
+		t.Fatalf("partial ApplyScheduling failed: %v", err)
+	}
+	if rec.Summary.Applied != 1 || len(rec.Changes) != 1 || rec.Changes[0].AccountID != 101 {
+		t.Fatalf("expected only account 101 applied, got %+v", rec)
+	}
+
+	// Reload state.json from disk and verify Account B (102) was NOT clobbered!
+	persisted, err := store.LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	stA := persisted.Accounts["101"]
+	if stA.LastAppliedPriority == nil || *stA.LastAppliedPriority == 50 {
+		t.Fatalf("expected selected account A (101) priority updated, got %+v", stA)
+	}
+	if stA.PendingDwellTicks != 0 {
+		t.Fatalf("expected selected applied account A (101) dwell cleared to 0, got %d", stA.PendingDwellTicks)
+	}
+
+	stB := persisted.Accounts["102"]
+	if stB.PendingDwellTicks != 2 {
+		t.Fatalf("regression: unselected account B (102) PendingDwellTicks clobbered! want 2, got %d", stB.PendingDwellTicks)
+	}
+	if stB.PendingTargetTier != TierStandby || stB.PendingTargetPrio != 50 {
+		t.Fatalf("regression: unselected account B (102) PendingTargetTier/Prio clobbered! got tier=%q prio=%d", stB.PendingTargetTier, stB.PendingTargetPrio)
+	}
+	if stB.EMAScore != 77.77 || stB.LastRawScore != 77.77 || !stB.HasEMA {
+		t.Fatalf("regression: unselected account B (102) EMA clobbered! want 77.77, got ema=%.2f raw=%.2f", stB.EMAScore, stB.LastRawScore)
 	}
 }

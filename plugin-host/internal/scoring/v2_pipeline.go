@@ -26,7 +26,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 	curProfileHash string,
 	profileChanged bool,
 	testWindowStart, testLookback, now time.Time,
-	forceIgnoreCooldown, bypassDwell, persistState bool,
+	forceIgnoreCooldown, bypassDwell bool,
+	targetFilter map[int64]bool,
+	persistState bool,
 ) (*poolEvalResult, error) {
 	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
@@ -304,12 +306,16 @@ func (s *Service) finalizeEvaluatePoolV2(
 	ttftEnabled := dimsEff.TTFT
 	pureProbeMode := dimsEff.Latency && !dimsEff.Reliability && !dimsEff.TTFT && !dimsEff.Stability && !dimsEff.CacheRate && !scCfg.EffectiveAllowDurationFallback()
 	allowColdStartExplore := !pureProbeMode && v2Cfg.EffectiveColdStartExploreEnabled()
+	hasPartialTarget := len(targetFilter) > 0
 	items := make([]AccountScoringOverviewItem, len(prepared))
 	hystStates := make(map[int64]AccountScoringState, len(prepared))
 
 	for _, i := range evalOrder {
 		p := &prepared[i]
 		acc := p.acc
+		inTarget := !hasPartialTarget || targetFilter[acc.ID]
+		accForceIgnoreCooldown := forceIgnoreCooldown && inTarget
+		accBypassDwell := bypassDwell && inTarget
 		assign := assignments[acc.ID]
 		p.evalOut.Eval.Breakdown.AssignedTier = assign.Tier
 
@@ -378,26 +384,28 @@ func (s *Service) finalizeEvaluatePoolV2(
 			AllowColdStartExplore:        allowColdStartExplore,
 			GroupHasOtherSchedulablePeer: groupHasOtherSched,
 			GroupCircuitBreakCapExceeded: groupCapExceeded,
-			ForceIgnoreCooldown:          forceIgnoreCooldown,
-			BypassDwell:                  bypassDwell,
+			ForceIgnoreCooldown:          accForceIgnoreCooldown,
+			BypassDwell:                  accBypassDwell,
 			GroupCanariesActive:          maxGrpCanaries,
 			ProbeBudgetRemaining:         probeBudgetRemaining,
 		}, p.afterEvalState, scCfg, now)
 
-		if ctrlOut.Hysteresis.ConsumedProbeBudget && probeBudgetRemaining > 0 {
-			probeBudgetRemaining--
-		}
-		if ctrlOut.ConsumedSlot && p.prevState.CanaryStartedAt == nil && p.prevState.ExploreStartedAt == nil {
-			for _, gk := range p.groupKeys {
-				activeCanariesByGroup[gk]++
+		if inTarget {
+			if ctrlOut.Hysteresis.ConsumedProbeBudget && probeBudgetRemaining > 0 {
+				probeBudgetRemaining--
 			}
-		}
-		if ctrlOut.DisabledSchedulable && acc.Schedulable {
-			for _, gk := range p.groupKeys {
-				if remainingSchedByGroup[gk] > 0 {
-					remainingSchedByGroup[gk]--
+			if ctrlOut.ConsumedSlot && p.prevState.CanaryStartedAt == nil && p.prevState.ExploreStartedAt == nil {
+				for _, gk := range p.groupKeys {
+					activeCanariesByGroup[gk]++
 				}
-				pluginDisabledByGroup[gk]++
+			}
+			if ctrlOut.DisabledSchedulable && acc.Schedulable {
+				for _, gk := range p.groupKeys {
+					if remainingSchedByGroup[gk] > 0 {
+						remainingSchedByGroup[gk]--
+					}
+					pluginDisabledByGroup[gk]++
+				}
 			}
 		}
 
@@ -419,69 +427,82 @@ func (s *Service) finalizeEvaluatePoolV2(
 		finalState.LastHeadTierIndex = v2HeadTierIndex(displayTier)
 		hystStates[acc.ID] = finalState
 
-		// For accounts not applying a priority/schedulable change in this tick, persist EMA, dwell
-		// confirmation progress, circuit-break confirmation progress, manual override clears, and
-		// demoted tracking WITHOUT prematurely committing simulated LastPriorityChangeAt / new CircuitBrokenByPlugin.
-		obsState := p.afterEvalState
-		obsState.AccountID = acc.ID
-		obsState.HealthState = displayHealthState
-		if obsState.LastProjectedPriority <= 0 {
-			obsState.LastProjectedPriority = acc.Priority
+		// For partial manual apply (len(targetFilter) > 0), never mutate stateFile.Accounts
+		// for unselected accounts — preserve their original PendingDwellTicks, PendingTargetTier,
+		// EMA, and circuit-break/canary state 100% verbatim.
+		if inTarget {
+			// For accounts not applying a priority/schedulable change in this tick, persist EMA, dwell
+			// confirmation progress, circuit-break confirmation progress, manual override clears, and
+			// demoted tracking WITHOUT prematurely committing simulated LastPriorityChangeAt / new CircuitBrokenByPlugin.
+			obsState := p.afterEvalState
+			obsState.AccountID = acc.ID
+			obsState.HealthState = displayHealthState
+			if obsState.LastProjectedPriority <= 0 {
+				obsState.LastProjectedPriority = acc.Priority
+			}
+			obsState.LastHeadTierIndex = v2HeadTierIndex(v2InferTierFromPriority(acc.Priority, v2Cfg.Tiers))
+			obsState.LastSeenActiveAt = &seenAt
+			// Propagate dwell & TTFT circuit-break confirmation progress so scheduled ticks accumulate cleanly.
+			// When bypassDwell simulated an immediate change that has not yet been applied (e.g. failed upstream),
+			// preserve prior dwell progress in obsState rather than clearing it prematurely.
+			if accBypassDwell && ctrlOut.Hysteresis.Changed {
+				obsState.PendingTargetTier = p.prevState.PendingTargetTier
+				obsState.PendingTargetPrio = p.prevState.PendingTargetPrio
+				obsState.PendingDwellTicks = p.prevState.PendingDwellTicks
+			} else {
+				obsState.PendingTargetTier = finalState.PendingTargetTier
+				obsState.PendingTargetPrio = finalState.PendingTargetPrio
+				obsState.PendingDwellTicks = finalState.PendingDwellTicks
+			}
+			// When a confirmed circuit-break action is pending apply, preserve prev confirmation count in
+			// obsState so dry-run previews stay stably confirmed and transient Admin API failures retry promptly.
+			if ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak {
+				obsState.PendingTTFTCircuitBreakTicks = p.prevState.PendingTTFTCircuitBreakTicks
+			} else {
+				obsState.PendingTTFTCircuitBreakTicks = finalState.PendingTTFTCircuitBreakTicks
+			}
+			// Propagate manual override clearance when operator re-enabled or disabled an account
+			// that was previously circuit-broken by the plugin.
+			stNorm := strings.ToLower(strings.TrimSpace(acc.Status))
+			if p.prevState.CircuitBrokenByPlugin && !finalState.CircuitBrokenByPlugin && (acc.Schedulable || stNorm == "error" || stNorm == "disabled") {
+				obsState.CircuitBrokenByPlugin = false
+				obsState.CircuitBrokenAt = nil
+				obsState.CircuitBreakResumeAt = nil
+				obsState.CircuitBreakReason = ""
+				obsState.CanaryFromCircuitBreak = false
+			}
+			// Propagate cold-start exploration completion when priority stayed identical (e.g. explored at P=1
+			// and graduated directly into T1 Primary P=1) or when pinned/disabled cleared an active slot.
+			if p.prevState.ExploreStartedAt != nil && finalState.ExploreStartedAt == nil && !ctrlOut.Hysteresis.Changed {
+				obsState.ExploreStartedAt = nil
+				obsState.ExploreCooldownUntil = finalState.ExploreCooldownUntil
+				obsState.LastExploredAt = finalState.LastExploredAt
+				obsState.ExploreFailCount = finalState.ExploreFailCount
+				obsState.ExploreBaselineSucc = 0
+				obsState.ExploreBaselineHardErrs = 0
+				obsState.AssignedTier = finalState.AssignedTier
+			}
+			// Propagate canary completion, abort, expiration, or pin clearance when priority stayed identical
+			// so a finished canary cannot permanently wedge the group's MaxCanariesPerGroup slot.
+			if p.prevState.CanaryStartedAt != nil && finalState.CanaryStartedAt == nil && !ctrlOut.Hysteresis.Changed {
+				obsState.CanaryStartedAt = nil
+				obsState.CanaryFromCircuitBreak = false
+				obsState.CanaryCooldownUntil = finalState.CanaryCooldownUntil
+				obsState.CanaryFailCount = finalState.CanaryFailCount
+				obsState.CircuitBreakFailCount = finalState.CircuitBreakFailCount
+				obsState.CanaryBaselineSucc = 0
+				obsState.CanaryBaselineHardErrs = 0
+				obsState.ProbeTriggeredAt = finalState.ProbeTriggeredAt
+				obsState.DemotedSince = finalState.DemotedSince
+				obsState.AssignedTier = finalState.AssignedTier
+			}
+			// Reset circuit-break failure backoff once real online healthy traffic succeeds cleanly.
+			if p.evalOut.Health.State == HealthStateHealthy && p.shortWin.SuccessCount >= 3 && shortHardErrs == 0 && !p.evalOut.Health.SevereTTFTCircuitBreak {
+				obsState.CircuitBreakFailCount = 0
+			}
+			syncV2DemotedSince(&obsState, p.prevState, acc.Priority, v2Cfg.Tiers.Quarantine, now)
+			stateFile.Accounts[p.idStr] = obsState
 		}
-		obsState.LastHeadTierIndex = v2HeadTierIndex(v2InferTierFromPriority(acc.Priority, v2Cfg.Tiers))
-		obsState.LastSeenActiveAt = &seenAt
-		// Propagate dwell & TTFT circuit-break confirmation progress so scheduled ticks accumulate cleanly.
-		// When a confirmed circuit-break action is pending apply, preserve prev confirmation count in
-		// obsState so dry-run previews stay stably confirmed and transient Admin API failures retry promptly.
-		obsState.PendingTargetTier = finalState.PendingTargetTier
-		obsState.PendingTargetPrio = finalState.PendingTargetPrio
-		obsState.PendingDwellTicks = finalState.PendingDwellTicks
-		if ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak {
-			obsState.PendingTTFTCircuitBreakTicks = p.prevState.PendingTTFTCircuitBreakTicks
-		} else {
-			obsState.PendingTTFTCircuitBreakTicks = finalState.PendingTTFTCircuitBreakTicks
-		}
-		// Propagate manual override clearance when operator re-enabled or disabled an account
-		// that was previously circuit-broken by the plugin.
-		stNorm := strings.ToLower(strings.TrimSpace(acc.Status))
-		if p.prevState.CircuitBrokenByPlugin && !finalState.CircuitBrokenByPlugin && (acc.Schedulable || stNorm == "error" || stNorm == "disabled") {
-			obsState.CircuitBrokenByPlugin = false
-			obsState.CircuitBrokenAt = nil
-			obsState.CircuitBreakResumeAt = nil
-			obsState.CircuitBreakReason = ""
-			obsState.CanaryFromCircuitBreak = false
-		}
-		// Propagate cold-start exploration completion when priority stayed identical (e.g. explored at P=1
-		// and graduated directly into T1 Primary P=1) or when pinned/disabled cleared an active slot.
-		if p.prevState.ExploreStartedAt != nil && finalState.ExploreStartedAt == nil && !ctrlOut.Hysteresis.Changed {
-			obsState.ExploreStartedAt = nil
-			obsState.ExploreCooldownUntil = finalState.ExploreCooldownUntil
-			obsState.LastExploredAt = finalState.LastExploredAt
-			obsState.ExploreFailCount = finalState.ExploreFailCount
-			obsState.ExploreBaselineSucc = 0
-			obsState.ExploreBaselineHardErrs = 0
-			obsState.AssignedTier = finalState.AssignedTier
-		}
-		// Propagate canary completion, abort, expiration, or pin clearance when priority stayed identical
-		// so a finished canary cannot permanently wedge the group's MaxCanariesPerGroup slot.
-		if p.prevState.CanaryStartedAt != nil && finalState.CanaryStartedAt == nil && !ctrlOut.Hysteresis.Changed {
-			obsState.CanaryStartedAt = nil
-			obsState.CanaryFromCircuitBreak = false
-			obsState.CanaryCooldownUntil = finalState.CanaryCooldownUntil
-			obsState.CanaryFailCount = finalState.CanaryFailCount
-			obsState.CircuitBreakFailCount = finalState.CircuitBreakFailCount
-			obsState.CanaryBaselineSucc = 0
-			obsState.CanaryBaselineHardErrs = 0
-			obsState.ProbeTriggeredAt = finalState.ProbeTriggeredAt
-			obsState.DemotedSince = finalState.DemotedSince
-			obsState.AssignedTier = finalState.AssignedTier
-		}
-		// Reset circuit-break failure backoff once real online healthy traffic succeeds cleanly.
-		if p.evalOut.Health.State == HealthStateHealthy && p.shortWin.SuccessCount >= 3 && shortHardErrs == 0 && !p.evalOut.Health.SevereTTFTCircuitBreak {
-			obsState.CircuitBreakFailCount = 0
-		}
-		syncV2DemotedSince(&obsState, p.prevState, acc.Priority, v2Cfg.Tiers.Quarantine, now)
-		stateFile.Accounts[p.idStr] = obsState
 
 		passRatePct := computeTestPassRatePct(p.latSig)
 		probeRec := p.evalOut.Eval.ProbeRecommended || ctrlOut.Hysteresis.ProbeRecommended
@@ -601,7 +622,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 	}
 
 	stateFile.UpdatedAt = now
-	stateFile.ScoringProfileHash = curProfileHash
+	if !hasPartialTarget || stateFile.ScoringProfileHash == "" {
+		stateFile.ScoringProfileHash = curProfileHash
+	}
 	if persistState && s.store != nil {
 		if saveErr := s.store.SaveState(stateFile); saveErr != nil {
 			s.logger.Warn("failed to persist scoring state", "error", saveErr)

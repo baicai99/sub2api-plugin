@@ -50,6 +50,7 @@ const (
 	PriorityActionProbeRecover = "probe_recover"
 	PriorityActionCircuitBreak = "circuit_break"
 	PriorityActionPinned       = "pinned"
+	PriorityActionRollback     = "rollback"
 )
 
 // Canonical daily recharge recommendation tiers (4 tiers + 1 independent neutral + disabled).
@@ -1307,18 +1308,102 @@ type PriorityAuditSummary struct {
 
 // PriorityAuditRecord is returned by POST /scheduling/apply and appended to priority-audit.jsonl.
 type PriorityAuditRecord struct {
-	RunID              string                `json:"run_id"`
-	ExecutedAt         string                `json:"executed_at"`
-	Trigger            string                `json:"trigger"` // "manual" | "auto"
-	DryRun             bool                  `json:"dry_run"`
-	ActorAuthType      string                `json:"actor_auth_type"`
-	Reason             string                `json:"reason"`
-	ActiveDimensions   []string              `json:"active_dimensions,omitempty"`
-	DimensionProfile   string                `json:"dimension_profile,omitempty"`
-	EffectiveWeights   map[string]float64    `json:"effective_weights,omitempty"`
-	ScoringProfileHash string                `json:"scoring_profile_hash,omitempty"`
-	Summary            PriorityAuditSummary  `json:"summary"`
-	Changes            []PriorityApplyChange `json:"changes"`
+	RunID                string                `json:"run_id"`
+	ExecutedAt           string                `json:"executed_at"`
+	Trigger              string                `json:"trigger"` // "manual" | "auto" | "rollback"
+	DryRun               bool                  `json:"dry_run"`
+	ActorAuthType        string                `json:"actor_auth_type"`
+	Reason               string                `json:"reason"`
+	RollbackOfRunID      string                `json:"rollback_of_run_id,omitempty"`
+	RolledBackByRunID    string                `json:"rolled_back_by_run_id,omitempty"`
+	RolledBackByRunIDs   []string              `json:"rolled_back_by_run_ids,omitempty"`
+	RolledBackAccountIDs []int64               `json:"rolled_back_account_ids,omitempty"`
+	RollbackStatus       string                `json:"rollback_status,omitempty"` // "" | "partial" | "full"
+	ActiveDimensions     []string              `json:"active_dimensions,omitempty"`
+	DimensionProfile     string                `json:"dimension_profile,omitempty"`
+	EffectiveWeights     map[string]float64    `json:"effective_weights,omitempty"`
+	ScoringProfileHash   string                `json:"scoring_profile_hash,omitempty"`
+	Summary              PriorityAuditSummary  `json:"summary"`
+	Changes              []PriorityApplyChange `json:"changes"`
+}
+
+// AuditRollbackState summarizes a target audit run and all prior successful live rollbacks against it.
+type AuditRollbackState struct {
+	Target             *PriorityAuditRecord
+	RollbackRunIDs     []string         // newest first; live rollbacks with >= 1 applied account
+	RolledBackAccounts map[int64]string // account_id -> latest live rollback run_id
+}
+
+// AuditListOptions filters and paginates GET /api/plugins/account-quality/scheduling/audit.
+type AuditListOptions struct {
+	Limit   int
+	Offset  int
+	Trigger string // "" | "all" | "auto" | "manual" | "rollback"
+}
+
+// AuditListResult holds paginated audit entries along with total match count and pagination metadata.
+type AuditListResult struct {
+	Limit          int                   `json:"limit"`
+	Offset         int                   `json:"offset"`
+	Trigger        string                `json:"trigger"`
+	TotalReturned  int                   `json:"total_returned"`
+	TotalAvailable int                   `json:"total_available"`
+	HasMore        bool                  `json:"has_more"`
+	Entries        []PriorityAuditRecord `json:"entries"`
+}
+
+// PriorityRollbackRequest is the POST body for /api/plugins/account-quality/scheduling/rollback.
+type PriorityRollbackRequest struct {
+	RunID         string  `json:"run_id"`
+	AccountIDs    []int64 `json:"account_ids,omitempty"`
+	DryRun        bool    `json:"dry_run"`
+	PauseAutoMode *bool   `json:"pause_auto_mode,omitempty"`
+	PinRolledBack bool    `json:"pin_rolled_back,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	// Optional UI aliases for cross-client compatibility when canonical fields are omitted.
+	PauseAutoSync *bool `json:"pause_auto_sync,omitempty"`
+	PinAffected   *bool `json:"pin_affected,omitempty"`
+}
+
+// EffectivePauseAutoMode returns true unless pause_auto_mode (or pause_auto_sync) is explicitly false.
+func (r PriorityRollbackRequest) EffectivePauseAutoMode() bool {
+	if r.PauseAutoMode != nil {
+		return *r.PauseAutoMode
+	}
+	if r.PauseAutoSync != nil {
+		return *r.PauseAutoSync
+	}
+	return true
+}
+
+// EffectivePinRolledBack returns true when pin_rolled_back (or pin_affected) is enabled.
+func (r PriorityRollbackRequest) EffectivePinRolledBack() bool {
+	if r.PinRolledBack {
+		return true
+	}
+	return r.PinAffected != nil && *r.PinAffected
+}
+
+// PriorityRollbackResponse is returned by POST /api/plugins/account-quality/scheduling/rollback.
+type PriorityRollbackResponse struct {
+	RunID                     string                `json:"run_id,omitempty"`
+	TargetRunID               string                `json:"target_run_id"`
+	ExecutedAt                string                `json:"executed_at"`
+	DryRun                    bool                  `json:"dry_run"`
+	ActorAuthType             string                `json:"actor_auth_type"`
+	Reason                    string                `json:"reason"`
+	SchedulingModeBefore      string                `json:"scheduling_mode_before,omitempty"`
+	SchedulingModeAfter       string                `json:"scheduling_mode_after,omitempty"`
+	PausedAutoMode            bool                  `json:"paused_auto_mode"`
+	AutoModePauseRequested    bool                  `json:"auto_mode_pause_requested"`
+	PinnedAccountIDs          []int64               `json:"pinned_account_ids"`
+	NewlyPinnedAccountIDs     []int64               `json:"newly_pinned_account_ids,omitempty"`
+	AlreadyRolledBackAccounts map[int64]string      `json:"already_rolled_back_accounts,omitempty"`
+	SkippedAlreadyRolledBack  []int64               `json:"skipped_already_rolled_back,omitempty"`
+	Aborted                   bool                  `json:"aborted,omitempty"`
+	AbortReason               string                `json:"abort_reason,omitempty"`
+	Summary                   PriorityAuditSummary  `json:"summary"`
+	Changes                   []PriorityApplyChange `json:"changes"`
 }
 
 // PrioritySyncClient abstracts Sub2API Admin API priority updates for testing & service wiring.

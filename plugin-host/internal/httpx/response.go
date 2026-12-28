@@ -32,12 +32,18 @@ func WriteJSONStatus(w http.ResponseWriter, status int, data any) {
 
 // WriteError writes a Sub2API-compatible error envelope.
 func WriteError(w http.ResponseWriter, status int, reason, message string) {
+	WriteErrorData(w, status, reason, message, nil)
+}
+
+// WriteErrorData writes a Sub2API-compatible error envelope with optional structured details in Data.
+func WriteErrorData(w http.ResponseWriter, status int, reason, message string, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(Envelope{
 		Code:    status,
 		Message: message,
+		Data:    data,
 		Reason:  reason,
 	})
 }

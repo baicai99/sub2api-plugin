@@ -824,3 +824,47 @@ func (s *ConfigStore) Save(cfg AccountQualityConfig) error {
 	s.cfg = cfg.Clone()
 	return nil
 }
+
+// Update atomically applies mutate to a deep copy of the current configuration under the
+// store write lock, validates, persists atomically to disk, and returns the updated config.
+func (s *ConfigStore) Update(mutate func(*AccountQualityConfig)) (AccountQualityConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cfg := s.cfg.Clone()
+	if cfg.Scoring == nil {
+		sc := DefaultScoringConfig()
+		cfg.Scoring = &sc
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	if cfg.Scoring == nil {
+		sc := DefaultScoringConfig()
+		cfg.Scoring = &sc
+	} else {
+		normalizeScoringConfig(cfg.Scoring)
+	}
+	if err := ValidateConfig(cfg); err != nil {
+		return AccountQualityConfig{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return AccountQualityConfig{}, fmt.Errorf("create config dir: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return AccountQualityConfig{}, err
+	}
+
+	tmp := fmt.Sprintf("%s.tmp.%d", s.path, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return AccountQualityConfig{}, fmt.Errorf("write temp config: %w", err)
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		_ = os.Remove(tmp)
+		return AccountQualityConfig{}, fmt.Errorf("commit config: %w", err)
+	}
+	s.cfg = cfg.Clone()
+	return s.cfg.Clone(), nil
+}

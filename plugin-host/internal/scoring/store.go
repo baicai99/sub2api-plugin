@@ -496,6 +496,13 @@ func (s *Store) ListDailyDates() ([]DailyDateIndexItem, error) {
 // AppendAudit appends one JSONL audit record and atomically compacts the file
 // when line count or byte size exceeds configured bounds.
 func (s *Store) AppendAudit(rec PriorityAuditRecord) error {
+	// Strip read-derived bidirectional rollback summary fields before persisting
+	// so priority-audit.jsonl remains minimal and append-only.
+	rec.RolledBackByRunID = ""
+	rec.RolledBackByRunIDs = nil
+	rec.RolledBackAccountIDs = nil
+	rec.RollbackStatus = ""
+
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("marshal audit record: %w", err)
@@ -620,13 +627,111 @@ func (s *Store) compactAuditIfNeededLocked(path string, appendedBytes int64) err
 	return nil
 }
 
-// ListAudit returns up to limit recent audit entries in reverse chronological order (newest first).
+type auditRollbackTracker struct {
+	runIDs     []string
+	runIDSet   map[string]struct{}
+	accountMap map[int64]string // account_id -> newest live rollback run_id
+}
+
+func recordRollbackTracker(byTarget map[string]*auditRollbackTracker, rec PriorityAuditRecord) {
+	if rec.Trigger != "rollback" || rec.DryRun || strings.TrimSpace(rec.RollbackOfRunID) == "" {
+		return
+	}
+	appliedIDs := make([]int64, 0, len(rec.Changes))
+	for _, ch := range rec.Changes {
+		if ch.Status == "applied" && ch.AccountID > 0 {
+			appliedIDs = append(appliedIDs, ch.AccountID)
+		}
+	}
+	if len(appliedIDs) == 0 {
+		return
+	}
+	targetID := strings.TrimSpace(rec.RollbackOfRunID)
+	tr, ok := byTarget[targetID]
+	if !ok {
+		tr = &auditRollbackTracker{
+			runIDSet:   make(map[string]struct{}),
+			accountMap: make(map[int64]string),
+		}
+		byTarget[targetID] = tr
+	}
+	if _, seen := tr.runIDSet[rec.RunID]; !seen && rec.RunID != "" {
+		tr.runIDSet[rec.RunID] = struct{}{}
+		tr.runIDs = append(tr.runIDs, rec.RunID)
+	}
+	for _, accID := range appliedIDs {
+		if _, exists := tr.accountMap[accID]; !exists {
+			tr.accountMap[accID] = rec.RunID
+		}
+	}
+}
+
+func applyRollbackLinkMetadata(rec *PriorityAuditRecord, tr *auditRollbackTracker) {
+	if rec == nil || tr == nil || len(tr.accountMap) == 0 {
+		return
+	}
+	if len(tr.runIDs) > 0 {
+		rec.RolledBackByRunID = tr.runIDs[0]
+		rec.RolledBackByRunIDs = append([]string(nil), tr.runIDs...)
+	}
+	ids := make([]int64, 0, len(tr.accountMap))
+	for id := range tr.accountMap {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	rec.RolledBackAccountIDs = ids
+
+	appliedSet := make(map[int64]struct{})
+	for _, ch := range rec.Changes {
+		if ch.Status == "applied" && ch.AccountID > 0 {
+			appliedSet[ch.AccountID] = struct{}{}
+		}
+	}
+	if len(appliedSet) == 0 {
+		return
+	}
+	allRolledBack := true
+	for accID := range appliedSet {
+		if _, ok := tr.accountMap[accID]; !ok {
+			allRolledBack = false
+			break
+		}
+	}
+	if allRolledBack {
+		rec.RollbackStatus = "full"
+	} else {
+		rec.RollbackStatus = "partial"
+	}
+}
+
+// ListAudit returns up to limit recent audit entries in reverse chronological order (newest first),
+// enriched with bidirectional rollback links from live rollback records.
 func (s *Store) ListAudit(limit int) ([]PriorityAuditRecord, error) {
+	res, err := s.ListAuditFiltered(AuditListOptions{Limit: limit})
+	if err != nil {
+		return nil, err
+	}
+	return res.Entries, nil
+}
+
+// ListAuditFiltered returns paginated audit entries in reverse chronological order (newest first),
+// optionally filtered by trigger ("all"|"auto"|"manual"|"rollback"), while always populating
+// bidirectional rollback metadata (rolled_back_by_run_id / rollback_status).
+func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error) {
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
+	}
+	offset := opts.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	trigger := strings.ToLower(strings.TrimSpace(opts.Trigger))
+	if trigger == "" {
+		trigger = "all"
 	}
 
 	s.auditMu.Lock()
@@ -635,20 +740,117 @@ func (s *Store) ListAudit(limit int) ([]PriorityAuditRecord, error) {
 	lines, err := readNonEmptyLines(s.AuditPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []PriorityAuditRecord{}, nil
+			return AuditListResult{
+				Limit:   limit,
+				Offset:  offset,
+				Trigger: trigger,
+				Entries: []PriorityAuditRecord{},
+			}, nil
 		}
-		return nil, fmt.Errorf("read audit log: %w", err)
+		return AuditListResult{}, fmt.Errorf("read audit log: %w", err)
 	}
 
+	rollbacksByTarget := make(map[string]*auditRollbackTracker)
 	out := make([]PriorityAuditRecord, 0, minInt(limit, len(lines)))
-	for i := len(lines) - 1; i >= 0 && len(out) < limit; i-- {
+	totalAvailable := 0
+
+	for i := len(lines) - 1; i >= 0; i-- {
 		var rec PriorityAuditRecord
 		if err := json.Unmarshal(lines[i], &rec); err != nil {
 			continue
 		}
-		out = append(out, rec)
+		// Always observe live rollback records before trigger filtering so target entries
+		// in filtered views (e.g. trigger=manual/auto) retain accurate rollback status links.
+		recordRollbackTracker(rollbacksByTarget, rec)
+
+		if trigger != "all" && !strings.EqualFold(strings.TrimSpace(rec.Trigger), trigger) {
+			continue
+		}
+		if totalAvailable >= offset && len(out) < limit {
+			applyRollbackLinkMetadata(&rec, rollbacksByTarget[rec.RunID])
+			out = append(out, rec)
+		}
+		totalAvailable++
 	}
-	return out, nil
+
+	return AuditListResult{
+		Limit:          limit,
+		Offset:         offset,
+		Trigger:        trigger,
+		TotalReturned:  len(out),
+		TotalAvailable: totalAvailable,
+		HasMore:        offset+len(out) < totalAvailable,
+		Entries:        out,
+	}, nil
+}
+
+// GetAuditByRunID reverse-scans priority-audit.jsonl to quickly locate the latest record
+// matching runID, enriched with any newer live rollback association metadata.
+func (s *Store) GetAuditByRunID(runID string) (*PriorityAuditRecord, bool, error) {
+	st, err := s.GetRollbackState(runID)
+	if err != nil {
+		return nil, false, err
+	}
+	if st == nil || st.Target == nil {
+		return nil, false, nil
+	}
+	return st.Target, true, nil
+}
+
+// GetRollbackState reverse-scans priority-audit.jsonl under auditMu to locate targetRunID
+// and collect all newer live rollback records that successfully restored accounts from it.
+// Returns (nil, nil) if targetRunID is not found.
+func (s *Store) GetRollbackState(targetRunID string) (*AuditRollbackState, error) {
+	targetRunID = strings.TrimSpace(targetRunID)
+	if targetRunID == "" {
+		return nil, nil
+	}
+
+	quotedNeedle, err := json.Marshal(targetRunID)
+	if err != nil {
+		return nil, fmt.Errorf("encode run_id needle: %w", err)
+	}
+
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+
+	lines, err := readNonEmptyLines(s.AuditPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read audit log: %w", err)
+	}
+
+	byTarget := make(map[string]*auditRollbackTracker)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if !bytes.Contains(lines[i], quotedNeedle) {
+			continue
+		}
+		var rec PriorityAuditRecord
+		if err := json.Unmarshal(lines[i], &rec); err != nil {
+			continue
+		}
+		if rec.RunID == targetRunID {
+			tr := byTarget[targetRunID]
+			applyRollbackLinkMetadata(&rec, tr)
+			state := &AuditRollbackState{
+				Target:             &rec,
+				RolledBackAccounts: make(map[int64]string),
+			}
+			if tr != nil {
+				state.RollbackRunIDs = append([]string(nil), tr.runIDs...)
+				for accID, rbRunID := range tr.accountMap {
+					state.RolledBackAccounts[accID] = rbRunID
+				}
+			}
+			return state, nil
+		}
+		if rec.RollbackOfRunID == targetRunID {
+			recordRollbackTracker(byTarget, rec)
+		}
+	}
+	return nil, nil
 }
 
 // -----------------------------------------------------------------------------

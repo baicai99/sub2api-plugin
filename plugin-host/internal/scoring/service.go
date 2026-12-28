@@ -39,6 +39,38 @@ var (
 	_ SchedulerRunner         = (*Service)(nil)
 )
 
+var (
+	// ErrAuditRunNotFound is returned when the requested run_id does not exist in priority-audit.jsonl.
+	ErrAuditRunNotFound = errors.New("audit run not found")
+
+	// ErrRollbackConflict is returned when live rollback is requested for a run or account subset
+	// that has already been live-rolled back.
+	ErrRollbackConflict = errors.New("target audit run or requested accounts already rolled back")
+)
+
+// RollbackConflictError carries structured idempotency conflict details for HTTP 409 responses.
+type RollbackConflictError struct {
+	TargetRunID        string           `json:"target_run_id"`
+	ConflictingIDs     []int64          `json:"conflicting_account_ids"`
+	RolledBackAccounts map[int64]string `json:"rolled_back_accounts"`
+	RollbackRunIDs     []string         `json:"rollback_run_ids,omitempty"`
+	Message            string           `json:"message"`
+}
+
+func (e *RollbackConflictError) Error() string {
+	if e == nil {
+		return ErrRollbackConflict.Error()
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return ErrRollbackConflict.Error()
+}
+
+func (e *RollbackConflictError) Unwrap() error {
+	return ErrRollbackConflict
+}
+
 // OverviewFilter filters GET /api/plugins/account-quality/scoring/overview results.
 type OverviewFilter struct {
 	Platform        string
@@ -544,7 +576,7 @@ func (s *Service) ApplyScheduling(
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	forceIgnoreCooldown := req.ForceIgnoreCooldown && trigger == "manual"
 	bypassDwell := trigger == "manual"
-	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, bypassDwell, false)
+	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
 	if err != nil {
 		return nil, err
 	}
@@ -648,6 +680,543 @@ func (s *Service) ApplyScheduling(
 		return &rec, execErr
 	}
 	return &rec, nil
+}
+
+// RollbackScheduling previews (dry_run=true) or executes (dry_run=false) an idempotent reverse
+// rollback of a previously applied priority/schedulable audit batch (or selected account subset).
+// Live rollbacks always restore OldPriority before OldSchedulable, clean transient plugin state
+// (circuit-break/canary/explore/dwell), and default to pausing auto scheduling mode (dry_run)
+// to prevent a 60-second background tick from overwriting the restored state.
+func (s *Service) RollbackScheduling(
+	ctx context.Context,
+	req PriorityRollbackRequest,
+	auth ForwardedAuth,
+) (*PriorityRollbackResponse, error) {
+	targetRunID := strings.TrimSpace(req.RunID)
+	if targetRunID == "" {
+		return nil, fmt.Errorf("%w: run_id must not be empty", telemetry.ErrInvalidArgument)
+	}
+
+	requestedIDs, err := normalizeRollbackAccountIDs(req.AccountIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	if !req.DryRun {
+		if auth.BearerToken == "" && auth.APIKey == "" && (s.syncClient == nil || !s.syncClient.HasDefaultAPIKey()) {
+			return nil, ErrAdminCredentialRequired
+		}
+	}
+
+	if s.store == nil {
+		return nil, errors.New("scoring store not initialized")
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	rbState, err := s.store.GetRollbackState(targetRunID)
+	if err != nil {
+		return nil, fmt.Errorf("load audit rollback state: %w", err)
+	}
+	if rbState == nil || rbState.Target == nil {
+		return nil, fmt.Errorf("%w: run_id %q not found", ErrAuditRunNotFound, targetRunID)
+	}
+
+	target := rbState.Target
+	if target.DryRun {
+		return nil, fmt.Errorf("%w: target run_id %q was a dry-run and cannot be rolled back", telemetry.ErrInvalidArgument, targetRunID)
+	}
+
+	appliedByID := make(map[int64]PriorityApplyChange)
+	appliedOrder := make([]int64, 0, len(target.Changes))
+	for _, ch := range target.Changes {
+		if ch.Status != "applied" || ch.AccountID <= 0 {
+			continue
+		}
+		if _, exists := appliedByID[ch.AccountID]; !exists {
+			appliedOrder = append(appliedOrder, ch.AccountID)
+		}
+		appliedByID[ch.AccountID] = ch
+	}
+	if len(appliedOrder) == 0 {
+		return nil, fmt.Errorf("%w: target run_id %q has no applied changes to roll back", telemetry.ErrInvalidArgument, targetRunID)
+	}
+
+	alreadyRolledBack := rbState.RolledBackAccounts
+	if alreadyRolledBack == nil {
+		alreadyRolledBack = map[int64]string{}
+	}
+
+	var candidateOrder []int64
+	var skippedAlreadyIDs []int64
+
+	if len(requestedIDs) > 0 {
+		var missingIDs []int64
+		var conflictingIDs []int64
+		for _, id := range requestedIDs {
+			if _, ok := appliedByID[id]; !ok {
+				missingIDs = append(missingIDs, id)
+				continue
+			}
+			if _, done := alreadyRolledBack[id]; done {
+				conflictingIDs = append(conflictingIDs, id)
+			}
+		}
+		if len(missingIDs) > 0 {
+			sort.Slice(missingIDs, func(i, j int) bool { return missingIDs[i] < missingIDs[j] })
+			return nil, fmt.Errorf("%w: requested account_ids %v were not applied in run_id %q", telemetry.ErrInvalidArgument, missingIDs, targetRunID)
+		}
+		if len(conflictingIDs) > 0 {
+			sort.Slice(conflictingIDs, func(i, j int) bool { return conflictingIDs[i] < conflictingIDs[j] })
+			if !req.DryRun {
+				return nil, buildRollbackConflictError(targetRunID, conflictingIDs, alreadyRolledBack, rbState.RollbackRunIDs)
+			}
+			skippedAlreadyIDs = append(skippedAlreadyIDs, conflictingIDs...)
+		}
+		candidateOrder = requestedIDs
+	} else {
+		candidateOrder = appliedOrder
+		eligibleCount := 0
+		for _, id := range appliedOrder {
+			if _, done := alreadyRolledBack[id]; done {
+				skippedAlreadyIDs = append(skippedAlreadyIDs, id)
+			} else {
+				eligibleCount++
+			}
+		}
+		if len(skippedAlreadyIDs) > 0 {
+			sort.Slice(skippedAlreadyIDs, func(i, j int) bool { return skippedAlreadyIDs[i] < skippedAlreadyIDs[j] })
+		}
+		if eligibleCount == 0 && !req.DryRun {
+			return nil, buildRollbackConflictError(targetRunID, skippedAlreadyIDs, alreadyRolledBack, rbState.RollbackRunIDs)
+		}
+	}
+
+	plans := make([]PriorityChangePlan, 0, len(candidateOrder))
+	for _, id := range candidateOrder {
+		orig := appliedByID[id]
+		plan := buildReverseRollbackPlan(orig)
+		if _, done := alreadyRolledBack[id]; done {
+			plan.SkipReason = "already_rolled_back"
+		}
+		plans = append(plans, plan)
+	}
+
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	aqCfg := s.cfgStore.Get()
+	scCfg := aqCfg.EffectiveScoring()
+	modeBefore := scCfg.Scheduling.Mode
+	modeAfter := modeBefore
+	pauseAuto := req.EffectivePauseAutoMode()
+	pinRolledBack := req.EffectivePinRolledBack()
+
+	actorType := auth.AuthType
+	if actorType == "" {
+		actorType = "unknown"
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		if req.DryRun {
+			reason = fmt.Sprintf("dry-run rollback preview of %s", targetRunID)
+		} else {
+			reason = fmt.Sprintf("rollback of %s", targetRunID)
+		}
+	}
+
+	var (
+		changes     []PriorityApplyChange
+		execErr     error
+		aborted     bool
+		abortReason string
+	)
+
+	if req.DryRun {
+		if s.syncClient != nil {
+			changes, execErr = s.syncClient.ExecutePriorityPlan(ctx, plans, auth, true)
+		} else {
+			changes = buildDryRunChangesFallback(plans, true)
+		}
+	} else {
+		changes, aborted, abortReason, execErr = s.executeRollbackSequential(ctx, plans, auth)
+	}
+	if changes == nil {
+		changes = []PriorityApplyChange{}
+	}
+
+	summary := summarizeApplyChanges(plans, changes)
+
+	var (
+		rollbackRunID  string
+		pausedAutoMode bool
+		newlyPinnedIDs []int64
+		pinnedAfter    = append([]int64{}, scCfg.Scheduling.PinnedAccountIDs...)
+	)
+
+	if !req.DryRun {
+		rollbackRunID = generateRollbackRunID(now)
+
+		// Collect accounts whose live rollback actually succeeded against Sub2API.
+		appliedChanges := make([]PriorityApplyChange, 0, summary.Applied)
+		appliedIDs := make([]int64, 0, summary.Applied)
+		for _, ch := range changes {
+			if ch.Status == "applied" && ch.AccountID > 0 {
+				appliedChanges = append(appliedChanges, ch)
+				appliedIDs = append(appliedIDs, ch.AccountID)
+			}
+		}
+
+		// 1. Clean & refresh state.json ONLY for successfully rolled-back accounts.
+		if len(appliedChanges) > 0 {
+			stateFile, recovered, primaryErr, loadErr := s.store.loadStateDetailed()
+			if loadErr != nil {
+				s.logger.Warn("failed to load scoring state for rollback refresh; initializing fresh state", "error", loadErr)
+				stateFile = ScoringStateFile{SchemaVersion: storeSchemaVersion, Accounts: make(map[string]AccountScoringState)}
+			} else if recovered {
+				s.logger.Warn("corrupt or missing scoring state.json during rollback; recovered from state.json.bak",
+					"state_path", s.store.StatePath(),
+					"backup_path", s.store.StateBackupPath(),
+					"primary_error", primaryErr,
+				)
+			}
+			if stateFile.Accounts == nil {
+				stateFile.Accounts = make(map[string]AccountScoringState)
+			}
+			for _, ch := range appliedChanges {
+				key := strconv.FormatInt(ch.AccountID, 10)
+				st := stateFile.Accounts[key]
+				resetStateForRollback(&st, ch, scCfg, now)
+				stateFile.Accounts[key] = st
+			}
+			stateFile.UpdatedAt = now
+			if saveErr := s.store.SaveState(stateFile); saveErr != nil {
+				s.logger.Warn("failed to persist scoring state after rollback", "error", saveErr)
+			}
+
+			// 2. Anti-60s overwrite guardrail & optional Pin protection (atomic ConfigStore.Update).
+			if s.cfgStore != nil && (pauseAuto || pinRolledBack) {
+				var newlyPinned []int64
+				var didPause bool
+				updatedCfg, cfgErr := s.cfgStore.Update(func(cfg *telemetry.AccountQualityConfig) {
+					sc := cfg.EffectiveScoring()
+					if pauseAuto && !strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "dry_run") {
+						sc.Scheduling.Mode = "dry_run"
+						didPause = true
+					}
+					if pinRolledBack {
+						existingPin := toPinnedSet(sc.Scheduling.PinnedAccountIDs)
+						for _, id := range appliedIDs {
+							if !existingPin[id] {
+								existingPin[id] = true
+								sc.Scheduling.PinnedAccountIDs = append(sc.Scheduling.PinnedAccountIDs, id)
+								newlyPinned = append(newlyPinned, id)
+							}
+						}
+					}
+					cfg.Scoring = &sc
+				})
+				if cfgErr != nil {
+					s.logger.Warn("failed to persist rollback config guardrails", "error", cfgErr)
+				} else {
+					scAfter := updatedCfg.EffectiveScoring()
+					modeAfter = scAfter.Scheduling.Mode
+					pausedAutoMode = didPause
+					pinnedAfter = append([]int64{}, scAfter.Scheduling.PinnedAccountIDs...)
+					if len(newlyPinned) > 0 {
+						sort.Slice(newlyPinned, func(i, j int) bool { return newlyPinned[i] < newlyPinned[j] })
+						newlyPinnedIDs = newlyPinned
+					}
+				}
+			}
+		}
+
+		// 3. Persist rollback audit record with trigger="rollback" and rollback_of_run_id.
+		auditRec := PriorityAuditRecord{
+			RunID:              rollbackRunID,
+			ExecutedAt:         now.Format(time.RFC3339),
+			Trigger:            "rollback",
+			DryRun:             false,
+			ActorAuthType:      actorType,
+			Reason:             reason,
+			RollbackOfRunID:    targetRunID,
+			ActiveDimensions:   scCfg.ActiveDimensionIDs(),
+			DimensionProfile:   scCfg.DimensionProfile(),
+			EffectiveWeights:   scCfg.EffectiveWeightsMap(),
+			ScoringProfileHash: scCfg.ScoringProfileHash(),
+			Summary:            summary,
+			Changes:            changes,
+		}
+		if auditErr := s.store.AppendAudit(auditRec); auditErr != nil {
+			s.logger.Warn("failed to append rollback audit record", "error", auditErr)
+		}
+
+		if summary.Applied > 0 || pausedAutoMode || len(newlyPinnedIDs) > 0 {
+			s.InvalidateCache()
+			s.notifyPriorityApplied()
+		}
+	}
+
+	if pinnedAfter == nil {
+		pinnedAfter = []int64{}
+	}
+	var alreadyCopy map[int64]string
+	if len(alreadyRolledBack) > 0 {
+		alreadyCopy = make(map[int64]string, len(alreadyRolledBack))
+		for k, v := range alreadyRolledBack {
+			alreadyCopy[k] = v
+		}
+	}
+
+	resp := &PriorityRollbackResponse{
+		RunID:                     rollbackRunID,
+		TargetRunID:               targetRunID,
+		ExecutedAt:                now.Format(time.RFC3339),
+		DryRun:                    req.DryRun,
+		ActorAuthType:             actorType,
+		Reason:                    reason,
+		SchedulingModeBefore:      modeBefore,
+		SchedulingModeAfter:       modeAfter,
+		PausedAutoMode:            pausedAutoMode,
+		AutoModePauseRequested:    pauseAuto,
+		PinnedAccountIDs:          pinnedAfter,
+		NewlyPinnedAccountIDs:     newlyPinnedIDs,
+		AlreadyRolledBackAccounts: alreadyCopy,
+		SkippedAlreadyRolledBack:  skippedAlreadyIDs,
+		Aborted:                   aborted,
+		AbortReason:               abortReason,
+		Summary:                   summary,
+		Changes:                   changes,
+	}
+
+	if execErr != nil {
+		return resp, execErr
+	}
+	return resp, nil
+}
+
+func (s *Service) executeRollbackSequential(
+	ctx context.Context,
+	plans []PriorityChangePlan,
+	auth ForwardedAuth,
+) (changes []PriorityApplyChange, aborted bool, abortReason string, execErr error) {
+	changes = make([]PriorityApplyChange, len(plans))
+	if s.syncClient == nil {
+		return buildDryRunChangesFallback(plans, false), false, "", ErrAdminCredentialRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	abortStatus := 0
+	for i, item := range plans {
+		if item.SkipReason != "" {
+			ch := newBaseApplyChange(item)
+			ch.Status = "skipped"
+			ch.Reason = item.SkipReason
+			changes[i] = ch
+			continue
+		}
+		if aborted {
+			ch := newBaseApplyChange(item)
+			ch.Status = "failed"
+			if abortStatus > 0 {
+				ch.Reason = fmt.Sprintf("aborted_upstream_auth_%d", abortStatus)
+			} else {
+				ch.Reason = "aborted_upstream_auth"
+			}
+			changes[i] = ch
+			continue
+		}
+		if ctx.Err() != nil {
+			ch := newBaseApplyChange(item)
+			ch.Status = "failed"
+			ch.Reason = "context_canceled"
+			changes[i] = ch
+			continue
+		}
+
+		subChanges, err := s.syncClient.ExecutePriorityPlan(ctx, []PriorityChangePlan{item}, auth, false)
+		if len(subChanges) > 0 {
+			changes[i] = subChanges[0]
+		} else {
+			ch := newBaseApplyChange(item)
+			ch.Status = "failed"
+			if err != nil {
+				ch.Reason = err.Error()
+			} else {
+				ch.Reason = "rollback_execution_failed"
+			}
+			changes[i] = ch
+		}
+
+		if err != nil {
+			if errors.Is(err, ErrAdminCredentialRequired) {
+				return changes, false, "", err
+			}
+			if isUpstreamAuthError(err) {
+				aborted = true
+				execErr = err
+				var statusErr interface{ HTTPStatusCode() int }
+				if errors.As(err, &statusErr) {
+					abortStatus = statusErr.HTTPStatusCode()
+				}
+				if abortStatus > 0 {
+					abortReason = fmt.Sprintf("upstream_auth_failed_%d", abortStatus)
+				} else {
+					abortReason = "upstream_auth_failed"
+				}
+				continue
+			}
+			if execErr == nil {
+				execErr = err
+			}
+		}
+	}
+	return changes, aborted, abortReason, execErr
+}
+
+func buildReverseRollbackPlan(orig PriorityApplyChange) PriorityChangePlan {
+	plan := PriorityChangePlan{
+		AccountID:     orig.AccountID,
+		AccountName:   orig.AccountName,
+		OldPriority:   orig.NewPriority,
+		NewPriority:   orig.OldPriority,
+		PriorityDelta: orig.OldPriority - orig.NewPriority,
+		DynamicScore:  orig.DynamicScore,
+		Action:        PriorityActionRollback,
+	}
+	schedChanged := orig.SchedulableChanged ||
+		(orig.OldSchedulable != nil && orig.NewSchedulable != nil && *orig.OldSchedulable != *orig.NewSchedulable)
+	if schedChanged && orig.OldSchedulable != nil {
+		if orig.NewSchedulable != nil {
+			plan.OldSchedulable = *orig.NewSchedulable
+		} else {
+			plan.OldSchedulable = !*orig.OldSchedulable
+		}
+		plan.TargetSchedulable = copyBoolPtr(orig.OldSchedulable)
+	}
+	return plan
+}
+
+func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, scCfg telemetry.ScoringConfig, now time.Time) {
+	if st == nil {
+		return
+	}
+	newPrio := ch.NewPriority
+	ts := now.UTC()
+
+	st.AccountID = ch.AccountID
+	st.LastAppliedPriority = &newPrio
+	st.LastAppliedScore = nil
+	st.LastAppliedAt = &ts
+	st.LastPriorityChangeAt = &ts
+	st.LastProjectedPriority = newPrio
+	st.LastSeenActiveAt = &ts
+
+	// Clear dwell, canary, cold-start explore, and circuit-break fields so no stale state lingers.
+	st.PendingTargetTier = ""
+	st.PendingTargetPrio = 0
+	st.PendingDwellTicks = 0
+	st.PendingTTFTCircuitBreakTicks = 0
+
+	clearCircuitBreakFields(st)
+	st.CircuitBreakFailCount = 0
+
+	st.CanaryStartedAt = nil
+	st.CanaryCooldownUntil = nil
+	st.CanaryFailCount = 0
+	st.CanaryBaselineSucc = 0
+	st.CanaryBaselineHardErrs = 0
+
+	st.ExploreStartedAt = nil
+	st.ExploreCooldownUntil = nil
+	st.ExploreFailCount = 0
+	st.ExploreBaselineSucc = 0
+	st.ExploreBaselineHardErrs = 0
+
+	st.ProbeTriggeredAt = nil
+	st.LastProbeRecommended = nil
+
+	if scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
+		v2Cfg := scCfg.EffectiveV2()
+		inferredTier := v2InferTierFromPriority(newPrio, v2Cfg.Tiers)
+		st.AssignedTier = inferredTier
+		st.LastHeadTierIndex = v2HeadTierIndex(inferredTier)
+		if st.HealthState == HealthStateQuarantined {
+			st.HealthState = ""
+		}
+		if newPrio < v2Cfg.Tiers.Quarantine {
+			st.DemotedSince = nil
+		}
+	} else {
+		st.LastHeadTierIndex = headTierIndex(newPrio, scCfg.Curve)
+		tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
+		if tailThresh <= 0 {
+			tailThresh = 500
+		}
+		if newPrio < tailThresh {
+			st.DemotedSince = nil
+		}
+	}
+}
+
+func normalizeRollbackAccountIDs(raw []int64) ([]int64, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int64]struct{}, len(raw))
+	out := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		if id <= 0 {
+			return nil, fmt.Errorf("%w: account_ids must contain positive integers (got %d)", telemetry.ErrInvalidArgument, id)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) > maxApplyAccountIDs {
+		return nil, fmt.Errorf("%w: account_ids exceeds maximum limit of %d", telemetry.ErrInvalidArgument, maxApplyAccountIDs)
+	}
+	return out, nil
+}
+
+func buildRollbackConflictError(
+	targetRunID string,
+	conflictingIDs []int64,
+	alreadyRolledBack map[int64]string,
+	rollbackRunIDs []string,
+) *RollbackConflictError {
+	filteredMap := make(map[int64]string, len(conflictingIDs))
+	rbSet := make(map[string]struct{})
+	var rbIDs []string
+	for _, id := range conflictingIDs {
+		if rbRunID, ok := alreadyRolledBack[id]; ok {
+			filteredMap[id] = rbRunID
+			if _, seen := rbSet[rbRunID]; !seen && rbRunID != "" {
+				rbSet[rbRunID] = struct{}{}
+				rbIDs = append(rbIDs, rbRunID)
+			}
+		}
+	}
+	if len(rbIDs) == 0 && len(rollbackRunIDs) > 0 {
+		rbIDs = append([]string(nil), rollbackRunIDs...)
+	}
+	msg := fmt.Sprintf("target run %s accounts %v already live-rolled back by %v", targetRunID, conflictingIDs, rbIDs)
+	return &RollbackConflictError{
+		TargetRunID:        targetRunID,
+		ConflictingIDs:     append([]int64(nil), conflictingIDs...),
+		RolledBackAccounts: filteredMap,
+		RollbackRunIDs:     rbIDs,
+		Message:            msg,
+	}
+}
+
+func generateRollbackRunID(now time.Time) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("rollback-%s-%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(b[:]))
 }
 
 type sharedDailyContext struct {
@@ -1133,6 +1702,35 @@ func (s *Service) ListAudit(limit int) ([]PriorityAuditRecord, error) {
 	return s.store.ListAudit(limit)
 }
 
+// ListAuditFiltered returns paginated audit records optionally filtered by trigger,
+// enriched with bidirectional rollback link metadata.
+func (s *Service) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error) {
+	if s.store == nil {
+		trigger := strings.ToLower(strings.TrimSpace(opts.Trigger))
+		if trigger == "" {
+			trigger = "all"
+		}
+		limit := opts.Limit
+		if limit <= 0 {
+			limit = 50
+		}
+		if limit > 200 {
+			limit = 200
+		}
+		offset := opts.Offset
+		if offset < 0 {
+			offset = 0
+		}
+		return AuditListResult{
+			Limit:   limit,
+			Offset:  offset,
+			Trigger: trigger,
+			Entries: []PriorityAuditRecord{},
+		}, nil
+	}
+	return s.store.ListAuditFiltered(opts)
+}
+
 // AddLatencySamples validates and persists operator/probe latency samples locally, then invalidates cache.
 func (s *Service) AddLatencySamples(samples []ManualLatencySample) (int, error) {
 	if len(samples) == 0 {
@@ -1227,6 +1825,10 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 		return err
 	}
 	// In dry-run mode, advance EMA & persist ScoringProfileHash cleanly on the fixed scheduler cadence.
+	// Serialize with applyMu so dry-run state persistence never races with ApplyScheduling / RollbackScheduling.
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	evalRes, err := s.evaluatePool(ctx, now, false, true)
 	if err != nil {
@@ -1256,7 +1858,7 @@ func (s *Service) evaluatePool(
 	forceIgnoreCooldown bool,
 	persistState bool,
 ) (*poolEvalResult, error) {
-	return s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, false, persistState)
+	return s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, false, nil, persistState)
 }
 
 func (s *Service) evaluatePoolWithConfig(
@@ -1266,7 +1868,7 @@ func (s *Service) evaluatePoolWithConfig(
 	forceIgnoreCooldown bool,
 	persistState bool,
 ) (*poolEvalResult, error) {
-	return s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, false, persistState)
+	return s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, false, nil, persistState)
 }
 
 func (s *Service) evaluatePoolWithConfigOpts(
@@ -1275,6 +1877,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	now time.Time,
 	forceIgnoreCooldown bool,
 	bypassDwell bool,
+	targetFilter map[int64]bool,
 	persistState bool,
 ) (*poolEvalResult, error) {
 	scCfg := aqCfg.EffectiveScoring()
@@ -1430,7 +2033,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			accounts, usageMap, errorMap, schedTestMap, groupMap, modelStatsRows,
 			manualFile, stateFile, opsEnabled, aqCfg, scCfg, curProfileHash,
 			profileChanged, testWindowStart, testLookback, now,
-			forceIgnoreCooldown, bypassDwell, persistState,
+			forceIgnoreCooldown, bypassDwell, targetFilter, persistState,
 		)
 	}
 
@@ -1441,10 +2044,12 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		probeP = 180
 	}
 	peerMinPrioByGroup, peerMinPrioByPlatform := computePeerMinPriorities(accounts, groupMap)
+	hasPartialTarget := len(targetFilter) > 0
 
 	items := make([]AccountScoringOverviewItem, 0, len(accounts))
 	hystStates := make(map[int64]AccountScoringState, len(accounts))
 	for _, acc := range accounts {
+		inTarget := !hasPartialTarget || targetFilter[acc.ID]
 		idStr := strconv.FormatInt(acc.ID, 10)
 		uRow := usageMap[acc.ID]
 		eRow := errorMap[acc.ID]
@@ -1533,11 +2138,11 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			MediumWindowRequests: medWin.TotalRequests(),
 			LongWindowRequests:   longWin.TotalRequests(),
 			PeerHasHeadTraffic:   peerHasHead,
-			ForceIgnoreCooldown:  forceIgnoreCooldown,
+			ForceIgnoreCooldown:  forceIgnoreCooldown && inTarget,
 			ProbeBudgetRemaining: probeBudgetRemaining,
 		}, afterEvalState, scCfg, now)
 
-		if hystOut.ConsumedProbeBudget && probeBudgetRemaining > 0 {
+		if inTarget && hystOut.ConsumedProbeBudget && probeBudgetRemaining > 0 {
 			probeBudgetRemaining--
 		}
 
@@ -1547,35 +2152,39 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		finalState.LastHeadTierIndex = headTierIndex(hystOut.ProjectedPriority, scCfg.Curve)
 		hystStates[acc.ID] = finalState
 
-		// For accounts not applying a priority change in this tick, persist EMA & observed state
-		// WITHOUT committing simulated LastPriorityChangeAt / ProbeTriggeredAt / unapplied LastProjectedPriority.
-		obsState := afterEvalState
-		obsState.AccountID = acc.ID
-		if obsState.LastProjectedPriority <= 0 {
-			obsState.LastProjectedPriority = acc.Priority
-		}
-		obsState.LastHeadTierIndex = headTierIndex(acc.Priority, scCfg.Curve)
-		obsState.LastSeenActiveAt = &seenAt
-		tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
-		if tailThresh <= 0 {
-			tailThresh = 500
-		}
-		effectiveTailThresh := tailThresh
-		if peerHasHead && medWin.TotalRequests() == 0 && probeP+100 < effectiveTailThresh {
-			effectiveTailThresh = probeP + 100
-		}
-		hystUpdateDemotedTracking(&obsState, acc.Priority, effectiveTailThresh, now)
-		if obsState.DemotedSince != nil && prevState.DemotedSince == nil &&
-			prevState.LastAppliedPriority != nil && *prevState.LastAppliedPriority == acc.Priority {
-			if prevState.LastAppliedAt != nil && prevState.LastAppliedAt.Before(now) {
-				t := prevState.LastAppliedAt.UTC()
-				obsState.DemotedSince = &t
-			} else if prevState.LastPriorityChangeAt != nil && prevState.LastPriorityChangeAt.Before(now) {
-				t := prevState.LastPriorityChangeAt.UTC()
-				obsState.DemotedSince = &t
+		// For partial manual apply (len(targetFilter) > 0), preserve unselected accounts'
+		// persisted state verbatim instead of advancing EMA or overwriting fields.
+		if inTarget {
+			// For accounts not applying a priority change in this tick, persist EMA & observed state
+			// WITHOUT committing simulated LastPriorityChangeAt / ProbeTriggeredAt / unapplied LastProjectedPriority.
+			obsState := afterEvalState
+			obsState.AccountID = acc.ID
+			if obsState.LastProjectedPriority <= 0 {
+				obsState.LastProjectedPriority = acc.Priority
 			}
+			obsState.LastHeadTierIndex = headTierIndex(acc.Priority, scCfg.Curve)
+			obsState.LastSeenActiveAt = &seenAt
+			tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
+			if tailThresh <= 0 {
+				tailThresh = 500
+			}
+			effectiveTailThresh := tailThresh
+			if peerHasHead && medWin.TotalRequests() == 0 && probeP+100 < effectiveTailThresh {
+				effectiveTailThresh = probeP + 100
+			}
+			hystUpdateDemotedTracking(&obsState, acc.Priority, effectiveTailThresh, now)
+			if obsState.DemotedSince != nil && prevState.DemotedSince == nil &&
+				prevState.LastAppliedPriority != nil && *prevState.LastAppliedPriority == acc.Priority {
+				if prevState.LastAppliedAt != nil && prevState.LastAppliedAt.Before(now) {
+					t := prevState.LastAppliedAt.UTC()
+					obsState.DemotedSince = &t
+				} else if prevState.LastPriorityChangeAt != nil && prevState.LastPriorityChangeAt.Before(now) {
+					t := prevState.LastPriorityChangeAt.UTC()
+					obsState.DemotedSince = &t
+				}
+			}
+			stateFile.Accounts[idStr] = obsState
 		}
-		stateFile.Accounts[idStr] = obsState
 
 		passRatePct := computeTestPassRatePct(latSig)
 		probeRec := evalOut.ProbeRecommended || hystOut.ProbeRecommended
@@ -1679,7 +2288,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	}
 
 	stateFile.UpdatedAt = now
-	stateFile.ScoringProfileHash = curProfileHash
+	if !hasPartialTarget || stateFile.ScoringProfileHash == "" {
+		stateFile.ScoringProfileHash = curProfileHash
+	}
 	if persistState && s.store != nil {
 		if saveErr := s.store.SaveState(stateFile); saveErr != nil {
 			s.logger.Warn("failed to persist scoring state", "error", saveErr)

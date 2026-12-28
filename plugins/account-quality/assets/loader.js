@@ -1948,6 +1948,10 @@
             var msg = (parsed && parsed.message) ? parsed.message : ('HTTP ' + res.status);
             var errHttp = new Error(msg);
             errHttp.code = res.status;
+            if (parsed && typeof parsed === 'object') {
+              if (parsed.reason) errHttp.reason = parsed.reason;
+              if ('data' in parsed) errHttp.data = parsed.data;
+            }
             throw errHttp;
           }
           if (parsed && typeof parsed === 'object' && 'data' in parsed) {
@@ -5226,7 +5230,7 @@
 
     var sched = {
       open: false,
-      tab: 'daily', // 'daily' | 'overview'
+      tab: 'daily', // 'daily' | 'overview' | 'audit'
       el: null,
       periodPreset: 'single', // 'single' | '7d' | 'this_week' | '30d' | 'this_month' | 'custom'
       periodStartDate: '',
@@ -5251,27 +5255,77 @@
       applyResult: null,
       applyError: null,
       abortController: null,
-      reqSeq: 0
+      reqSeq: 0,
+      // Audit timeline tab state
+      auditData: null,
+      auditLoading: false,
+      auditLoadingMore: false,
+      auditError: null,
+      auditTrigger: 'all', // 'all' | 'auto' | 'manual' | 'rollback'
+      auditOnlyReal: false,
+      auditOnlyIssues: false,
+      auditExpandedRuns: Object.create(null),
+      auditDefaultExpandedDone: false,
+      auditBanner: null,
+      auditPausedAutoInSession: false,
+      auditAbortController: null,
+      auditReqSeq: 0,
+      auditCopyTimer: null,
+      auditCopiedRunId: '',
+      auditHighlightTimer: null,
+      auditHighlightedRunId: '',
+      // Rollback preview -> confirmation Portal modal state
+      rbModalEl: null,
+      rbOpen: false,
+      rbStage: 'idle', // 'idle' | 'preview_loading' | 'preview_ready' | 'preview_error' | 'submitting' | 'done_partial'
+      rbTarget: null, // { runId, accountIds, label, isSingle }
+      rbPreviewData: null,
+      rbPreviewError: null,
+      rbPauseAuto: true,
+      rbPinAffected: false,
+      rbReason: '',
+      rbExecResult: null,
+      rbAbortController: null,
+      rbReqSeq: 0,
+      rbLastFocusEl: null
     };
 
     function clearSchedLoadingFlags() {
       sched.dailyLoading = false;
       sched.periodLoading = false;
       sched.overviewLoading = false;
+      sched.auditLoading = false;
+      sched.auditLoadingMore = false;
+    }
+
+    function clearAuditTimers() {
+      if (sched.auditCopyTimer) {
+        window.clearTimeout(sched.auditCopyTimer);
+        sched.auditCopyTimer = null;
+      }
+      if (sched.auditHighlightTimer) {
+        window.clearTimeout(sched.auditHighlightTimer);
+        sched.auditHighlightTimer = null;
+      }
     }
 
     function invalidateSchedCachesAndRefresh() {
       sched.dailyData = null;
       sched.periodData = null;
       sched.overviewData = null;
+      sched.auditData = null;
+      sched.auditDefaultExpandedDone = false;
       sched.dailyError = null;
       sched.periodError = null;
       sched.overviewError = null;
+      sched.auditError = null;
       if (sched.open) {
         if (sched.tab === 'daily') {
           loadActiveEvalReport(false);
-        } else {
+        } else if (sched.tab === 'overview') {
           loadScoringOverview(false);
+        } else if (sched.tab === 'audit') {
+          loadAuditList(false, false);
         }
       }
     }
@@ -5294,17 +5348,28 @@
       renderSchedPanel();
       if (sched.tab === 'daily') {
         loadActiveEvalReport(false);
-      } else {
+      } else if (sched.tab === 'overview') {
         loadScoringOverview(false);
+      } else if (sched.tab === 'audit') {
+        loadAuditList(false, false);
       }
     }
 
     function closeSchedPanel() {
+      closeRollbackModal(true);
       sched.reqSeq += 1;
+      sched.auditReqSeq += 1;
       if (sched.abortController) {
         try { sched.abortController.abort(); } catch (_) {}
         sched.abortController = null;
       }
+      if (sched.auditAbortController) {
+        try { sched.auditAbortController.abort(); } catch (_) {}
+        sched.auditAbortController = null;
+      }
+      clearAuditTimers();
+      sched.auditCopiedRunId = '';
+      sched.auditHighlightedRunId = '';
       clearSchedLoadingFlags();
       sched.open = false;
       sched.confirmApplyLive = false;
@@ -5481,6 +5546,8 @@
         sched.applying = false;
         sched.applyResult = record;
         if (!dryRun) {
+          sched.auditData = null;
+          sched.auditDefaultExpandedDone = false;
           state.metricsCache.clear();
           triggerBatchFetch(true);
           loadScoringOverview(true);
@@ -5494,6 +5561,969 @@
         sched.applyError = (err && err.message) ? err.message : '优先级同步请求失败';
         renderSchedPanel();
       });
+    }
+
+    /* -------------------- Audit Timeline & Rollback Modal Logic (Item 38) -------------------- */
+
+    var AUDIT_PAGE_LIMIT = 20;
+
+    function formatAuditShortRunId(runId) {
+      var raw = String(runId || '').trim();
+      if (!raw) return '--------';
+      var idx = raw.lastIndexOf('-');
+      if (idx > 0 && idx < raw.length - 1) {
+        var tail = raw.slice(idx + 1);
+        if (tail.length >= 6 && tail.length <= 12) return tail;
+      }
+      return raw.slice(0, 8);
+    }
+
+    function formatAuditTimestamp(isoStr) {
+      if (!isoStr) return { shortText: '—', fullTitle: '—' };
+      var d = new Date(isoStr);
+      if (isNaN(d.getTime())) return { shortText: String(isoStr), fullTitle: String(isoStr) };
+      var mm = pad2(d.getMonth() + 1);
+      var dd = pad2(d.getDate());
+      var hh = pad2(d.getHours());
+      var mi = pad2(d.getMinutes());
+      var ss = pad2(d.getSeconds());
+      var shortText = mm + '-' + dd + ' ' + hh + ':' + mi + ':' + ss;
+      var fullLocal = d.getFullYear() + '-' + shortText;
+      var diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+      var rel = '';
+      if (diffSec >= 0 && diffSec < 60) rel = diffSec + ' 秒前';
+      else if (diffSec >= 60 && diffSec < 3600) rel = Math.floor(diffSec / 60) + ' 分钟前';
+      else if (diffSec >= 3600 && diffSec < 86400) rel = Math.floor(diffSec / 3600) + ' 小时前';
+      else if (diffSec >= 86400) rel = Math.floor(diffSec / 86400) + ' 天前';
+      return {
+        shortText: shortText,
+        fullTitle: rel ? (fullLocal + ' (' + rel + ')') : fullLocal
+      };
+    }
+
+    function computeAuditEntryStats(entry) {
+      var changes = Array.isArray(entry && entry.changes) ? entry.changes : [];
+      var prioChanged = 0;
+      var circuitBreaks = 0;
+      var recoveries = 0;
+      var failed = 0;
+      var applied = 0;
+      for (var i = 0; i < changes.length; i++) {
+        var ch = changes[i] || {};
+        if (ch.status === 'applied') applied++;
+        if (ch.status === 'failed') failed++;
+        if (ch.old_priority !== ch.new_priority && ch.status !== 'skipped') prioChanged++;
+        var schedChanged = !!ch.schedulable_changed ||
+          (ch.old_schedulable != null && ch.new_schedulable != null && ch.old_schedulable !== ch.new_schedulable);
+        if (schedChanged) {
+          if (ch.new_schedulable === false) circuitBreaks++;
+          else if (ch.new_schedulable === true) recoveries++;
+        }
+      }
+      if (entry && entry.summary) {
+        if (typeof entry.summary.failed === 'number' && entry.summary.failed > failed) failed = entry.summary.failed;
+        if (typeof entry.summary.applied === 'number' && entry.summary.applied > applied) applied = entry.summary.applied;
+      }
+      return {
+        prioChanged: prioChanged,
+        circuitBreaks: circuitBreaks,
+        recoveries: recoveries,
+        failed: failed,
+        applied: applied
+      };
+    }
+
+    function getAuditLinkedRollbackId(entry) {
+      if (!entry) return '';
+      if (entry.rolled_back_by_run_id) return String(entry.rolled_back_by_run_id);
+      if (Array.isArray(entry.rolled_back_by_run_ids) && entry.rolled_back_by_run_ids.length > 0) {
+        return String(entry.rolled_back_by_run_ids[0]);
+      }
+      return '';
+    }
+
+    function loadAuditList(forceRefresh, appendMore) {
+      if (!state.mounted || !sched.open) return;
+      var seq = ++sched.auditReqSeq;
+      if (sched.auditAbortController) {
+        try { sched.auditAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.auditAbortController = controller;
+
+      var existingEntries = (appendMore && sched.auditData && Array.isArray(sched.auditData.entries))
+        ? sched.auditData.entries
+        : [];
+      var offset = appendMore ? existingEntries.length : 0;
+
+      if (appendMore) {
+        sched.auditLoadingMore = true;
+      } else {
+        sched.auditLoading = true;
+        sched.auditLoadingMore = false;
+      }
+      sched.auditError = null;
+      renderSchedPanel();
+
+      var qs = 'limit=' + AUDIT_PAGE_LIMIT + '&offset=' + offset + '&trigger=' + encodeURIComponent(sched.auditTrigger || 'all');
+      apiFetch('/scheduling/audit?' + qs, {
+        signal: controller ? controller.signal : undefined,
+        ignore404: true
+      }).then(function (data) {
+        if (!state.mounted || !sched.open || seq !== sched.auditReqSeq) return;
+        sched.auditLoading = false;
+        sched.auditLoadingMore = false;
+
+        var incoming = (data && Array.isArray(data.entries)) ? data.entries : [];
+        var merged;
+        if (appendMore) {
+          var seen = Object.create(null);
+          merged = [];
+          for (var i = 0; i < existingEntries.length; i++) {
+            var e0 = existingEntries[i];
+            if (e0 && e0.run_id) seen[e0.run_id] = true;
+            merged.push(e0);
+          }
+          for (var j = 0; j < incoming.length; j++) {
+            var e1 = incoming[j];
+            if (e1 && e1.run_id && seen[e1.run_id]) continue;
+            merged.push(e1);
+          }
+        } else {
+          merged = incoming;
+        }
+
+        var totalAvail = (data && typeof data.total_available === 'number') ? data.total_available : merged.length;
+        var hasMore = (data && typeof data.has_more === 'boolean') ? data.has_more : (merged.length < totalAvail);
+
+        sched.auditData = {
+          entries: merged,
+          total_available: totalAvail,
+          has_more: hasMore,
+          limit: (data && data.limit) || AUDIT_PAGE_LIMIT,
+          offset: offset,
+          trigger: (data && data.trigger) || sched.auditTrigger || 'all'
+        };
+
+        if (!appendMore && !sched.auditDefaultExpandedDone && merged.length > 0 && merged[0] && merged[0].run_id) {
+          sched.auditExpandedRuns = Object.create(null);
+          sched.auditExpandedRuns[merged[0].run_id] = true;
+          sched.auditDefaultExpandedDone = true;
+        }
+        renderSchedPanel();
+      }).catch(function (err) {
+        if (seq !== sched.auditReqSeq) return;
+        sched.auditLoading = false;
+        sched.auditLoadingMore = false;
+        if (!state.mounted || !sched.open) return;
+        if (err && err.name === 'AbortError') {
+          renderSchedPanel();
+          return;
+        }
+        if (err && err.code === 404) {
+          sched.auditError = {
+            code: 404,
+            message: '后端暂未启用审计接口，请确认 plugin-host 已更新至支持变更审计的版本'
+          };
+          renderSchedPanel();
+          return;
+        }
+        if (err && (err.code === 401 || err.code === 403)) {
+          sched.auditError = {
+            code: err.code,
+            message: '当前登录态已失效或无管理员权限，请重新登录后重试'
+          };
+          renderSchedPanel();
+          return;
+        }
+        sched.auditError = {
+          code: (err && err.code) || 500,
+          message: (err && err.message) ? err.message : '加载变更审计时间线失败'
+        };
+        renderSchedPanel();
+      });
+    }
+
+    function copyAuditRunId(runId) {
+      if (!runId) return;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(runId).catch(function () {});
+        }
+      } catch (_) {}
+      sched.auditCopiedRunId = runId;
+      if (sched.auditCopyTimer) {
+        window.clearTimeout(sched.auditCopyTimer);
+      }
+      sched.auditCopyTimer = window.setTimeout(function () {
+        sched.auditCopyTimer = null;
+        sched.auditCopiedRunId = '';
+        if (state.mounted && sched.open && sched.tab === 'audit') {
+          renderSchedPanel();
+        }
+      }, 1200);
+      renderSchedPanel();
+    }
+
+    function jumpToAuditRunCard(runId) {
+      if (!runId || !sched.el) return;
+      sched.auditExpandedRuns[runId] = true;
+      sched.auditHighlightedRunId = runId;
+      if (sched.auditHighlightTimer) {
+        window.clearTimeout(sched.auditHighlightTimer);
+      }
+      sched.auditHighlightTimer = window.setTimeout(function () {
+        sched.auditHighlightTimer = null;
+        sched.auditHighlightedRunId = '';
+        if (state.mounted && sched.open && sched.tab === 'audit') {
+          var prevFlash = sched.el && sched.el.querySelector('.s2p-aq-audit-card-flash');
+          if (prevFlash) prevFlash.classList.remove('s2p-aq-audit-card-flash');
+        }
+      }, 1200);
+      renderSchedPanel();
+      try {
+        var card = sched.el.querySelector('[data-s2p-audit-card="' + String(runId).replace(/"/g, '') + '"]');
+        if (card && typeof card.scrollIntoView === 'function') {
+          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      } catch (_) {}
+    }
+
+    function renderAuditSchedBadgeHtml(ch) {
+      var changed = !!ch.schedulable_changed ||
+        (ch.old_schedulable != null && ch.new_schedulable != null && ch.old_schedulable !== ch.new_schedulable);
+      if (!changed) {
+        return '<span class="s2p-aq-audit-sched-none">—</span>';
+      }
+      if (ch.new_schedulable === false) {
+        return '<span class="s2p-aq-audit-sched-off">熔断停用</span>';
+      }
+      return '<span class="s2p-aq-audit-sched-on">已恢复</span>';
+    }
+
+    function renderAuditRowStatusHtml(ch) {
+      var st = String(ch.status || '');
+      if (st === 'applied') {
+        var codeText = ch.http_status ? (String(ch.http_status) + ' 成功') : '200 成功';
+        return '<span class="s2p-aq-audit-st-ok">' + escapeHtml(codeText) + '</span>';
+      }
+      if (st === 'dry_run') {
+        return '<span class="s2p-aq-audit-st-muted">预演</span>';
+      }
+      if (st === 'skipped') {
+        var skipTitle = ch.reason ? ('跳过：' + ch.reason) : '跳过';
+        return '<span class="s2p-aq-audit-st-muted" title="' + escapeHtml(skipTitle) + '">跳过</span>';
+      }
+      var errCodeLabel = ch.http_status ? ('HTTP ' + ch.http_status) : '失败';
+      var errReason = ch.reason || '执行失败';
+      var fullTip = errCodeLabel + ': ' + errReason;
+      return '<span class="s2p-aq-audit-st-err-badge" title="' + escapeHtml(fullTip) + '">' + escapeHtml(errCodeLabel) + '</span>' +
+        '<span class="s2p-aq-audit-st-err-msg" title="' + escapeHtml(fullTip) + '">' + escapeHtml(errReason) + '</span>';
+    }
+
+    function renderSchedAuditTabHtml() {
+      var rawEntries = (sched.auditData && Array.isArray(sched.auditData.entries)) ? sched.auditData.entries : [];
+      var filteredEntries = rawEntries.filter(function (entry) {
+        if (!entry) return false;
+        if (sched.auditTrigger !== 'all' && String(entry.trigger || '').toLowerCase() !== sched.auditTrigger) {
+          return false;
+        }
+        var stats = computeAuditEntryStats(entry);
+        if (sched.auditOnlyReal && (entry.dry_run || stats.applied <= 0)) {
+          return false;
+        }
+        if (sched.auditOnlyIssues && stats.failed <= 0 && stats.circuitBreaks <= 0) {
+          return false;
+        }
+        return true;
+      });
+
+      var bannerHtml = '';
+      if (state.authPaused) {
+        bannerHtml += '<div class="s2p-aq-audit-auth-warn" role="alert">' +
+          '当前处于只读/鉴权暂停状态，所有回滚写操作已禁用，请重新登录后再执行写操作。' +
+        '</div>';
+      }
+      if (sched.auditBanner) {
+        var bCls = sched.auditBanner.type === 'warn' ? 's2p-aq-apply-result s2p-aq-apply-result-dry' : 's2p-aq-apply-result s2p-aq-apply-result-ok';
+        bannerHtml += '<div class="' + bCls + '" role="status" data-s2p-audit-banner="1">' +
+          '<div class="s2p-aq-audit-banner-row">' +
+            '<div class="s2p-aq-audit-banner-text">' +
+              '<strong>' + escapeHtml(sched.auditBanner.message || '') + '</strong>' +
+              (sched.auditBanner.detail ? '<span class="s2p-aq-audit-banner-sub">' + escapeHtml(sched.auditBanner.detail) + '</span>' : '') +
+            '</div>' +
+            '<button type="button" class="s2p-aq-audit-banner-close" data-s2p-audit-dismiss-banner="1" aria-label="关闭提示">×</button>' +
+          '</div>' +
+        '</div>';
+      }
+      var curMode = state.config && state.config.scoring && state.config.scoring.scheduling && state.config.scoring.scheduling.mode;
+      if (sched.auditPausedAutoInSession && (!curMode || curMode === 'dry_run')) {
+        bannerHtml += '<div class="s2p-aq-audit-paused-hint" data-s2p-audit-paused-hint="1">' +
+          '后台自动同步已暂停（dry_run），恢复自动调权请前往系统设置。' +
+        '</div>';
+      }
+
+      var triggers = [
+        { key: 'all', label: '全部' },
+        { key: 'auto', label: '自动' },
+        { key: 'manual', label: '手动' },
+        { key: 'rollback', label: '回滚' }
+      ];
+      var segHtml = '<div class="s2p-aq-seg" role="group" aria-label="按触发类型筛选">' +
+        triggers.map(function (t) {
+          var active = sched.auditTrigger === t.key;
+          return '<button type="button" class="s2p-aq-seg-btn' + (active ? ' s2p-aq-active' : '') + '" data-s2p-audit-trigger="' + t.key + '" aria-pressed="' + (active ? 'true' : 'false') + '">' + t.label + '</button>';
+        }).join('') +
+      '</div>';
+
+      var toolbarHtml = '<div class="s2p-aq-audit-toolbar">' +
+        segHtml +
+        '<div class="s2p-aq-audit-toolbar-right">' +
+          '<button type="button" class="s2p-aq-audit-filter-chip" data-s2p-audit-toggle-real="1" aria-pressed="' + (sched.auditOnlyReal ? 'true' : 'false') + '">仅真实写入</button>' +
+          '<button type="button" class="s2p-aq-audit-filter-chip" data-s2p-audit-toggle-issues="1" aria-pressed="' + (sched.auditOnlyIssues ? 'true' : 'false') + '">仅失败/熔断</button>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-audit-refresh="1"' + (sched.auditLoading ? ' disabled' : '') + '>' +
+            '<span class="' + (sched.auditLoading ? 's2p-aq-spin' : '') + '" aria-hidden="true">↻</span> 刷新' +
+          '</button>' +
+        '</div>' +
+      '</div>';
+
+      var bodyHtml = '';
+      if (sched.auditLoading && !sched.auditData) {
+        bodyHtml =
+          '<div class="s2p-aq-audit-timeline" data-s2p-audit-skeleton="1">' +
+            '<div class="s2p-aq-audit-skel-card"><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-md"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-sm"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-lg"></span></div>' +
+            '<div class="s2p-aq-audit-skel-card"><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-md"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-sm"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-lg"></span></div>' +
+            '<div class="s2p-aq-audit-skel-card"><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-md"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-sm"></span><span class="s2p-aq-skeleton s2p-aq-audit-skel-bar s2p-aq-audit-skel-w-lg"></span></div>' +
+          '</div>';
+      } else if (sched.auditError) {
+        var softErr = sched.auditError.code === 404;
+        bodyHtml = '<div class="s2p-aq-audit-err-box' + (softErr ? ' s2p-aq-audit-err-box-soft' : '') + '" data-s2p-audit-error="1">' +
+          '<span>' + escapeHtml(sched.auditError.message || '加载失败') + '</span>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-audit-refresh="1">重试</button>' +
+        '</div>';
+      } else if (filteredEntries.length === 0) {
+        var hasFilters = sched.auditTrigger !== 'all' || sched.auditOnlyReal || sched.auditOnlyIssues;
+        if (hasFilters) {
+          bodyHtml = '<div class="s2p-aq-empty-box" data-s2p-audit-empty="filtered">' +
+            '<div class="s2p-aq-empty-title">当前筛选条件下无匹配批次</div>' +
+            '<div class="s2p-aq-empty-desc">尝试放宽触发来源或关闭「仅真实写入 / 仅失败/熔断」开关查看完整审计历史。</div>' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-audit-reset-filters="1">重置筛选</button>' +
+          '</div>';
+        } else {
+          bodyHtml = '<div class="s2p-aq-empty-box" data-s2p-audit-empty="initial">' +
+            '<div class="s2p-aq-empty-title">暂无调度变更记录</div>' +
+            '<div class="s2p-aq-empty-desc">执行手动优先级同步或开启后台自动调权后，每批变更与回滚记录将实时沉淀在此。</div>' +
+            '<button type="button" class="s2p-aq-btn" data-s2p-sched-tab="overview">前往实时评分</button>' +
+          '</div>';
+        }
+      } else {
+        var cardsHtml = filteredEntries.map(function (entry) {
+          var runId = String(entry.run_id || '');
+          var shortId = formatAuditShortRunId(runId);
+          var ts = formatAuditTimestamp(entry.executed_at);
+          var trigger = String(entry.trigger || 'manual').toLowerCase();
+          var stats = computeAuditEntryStats(entry);
+          var isExpanded = !!sched.auditExpandedRuns[runId];
+          var isFlashed = sched.auditHighlightedRunId === runId;
+          var isCopied = sched.auditCopiedRunId === runId;
+          var linkedBy = getAuditLinkedRollbackId(entry);
+          var linkedOf = entry.rollback_of_run_id ? String(entry.rollback_of_run_id) : '';
+
+          var toneCls = 's2p-aq-audit-tone-ok';
+          if (entry.dry_run) toneCls = 's2p-aq-audit-tone-dry';
+          else if (stats.failed > 0 || stats.circuitBreaks > 0) toneCls = 's2p-aq-audit-tone-err';
+          else if (trigger === 'rollback') toneCls = 's2p-aq-audit-tone-rb';
+
+          var triggerLabel = trigger === 'auto' ? '自动调度' : (trigger === 'rollback' ? '回滚操作' : '手动应用');
+          var triggerCls = trigger === 'auto'
+            ? 's2p-aq-audit-trigger-auto'
+            : (trigger === 'rollback' ? 's2p-aq-audit-trigger-rollback' : 's2p-aq-audit-trigger-manual');
+
+          var linkHtml = '';
+          if (linkedBy) {
+            var rbBadgeLabel = entry.rollback_status === 'partial'
+              ? ('部分回滚 · #' + formatAuditShortRunId(linkedBy))
+              : ('✓ 已回滚 · #' + formatAuditShortRunId(linkedBy));
+            linkHtml += '<button type="button" class="s2p-aq-audit-link-pill" data-s2p-audit-jump-run="' + escapeHtml(linkedBy) + '" title="点击定位对应回滚批次 ' + escapeHtml(linkedBy) + '">' + escapeHtml(rbBadgeLabel) + '</button>';
+          }
+          if (linkedOf) {
+            linkHtml += '<button type="button" class="s2p-aq-audit-link-pill s2p-aq-audit-link-pill-of" data-s2p-audit-jump-run="' + escapeHtml(linkedOf) + '" title="点击定位源批次 ' + escapeHtml(linkedOf) + '">↩ 回滚自 #' + escapeHtml(formatAuditShortRunId(linkedOf)) + '</button>';
+          }
+
+          var summaryHtml = '<div class="s2p-aq-audit-summary">' +
+            '<span class="s2p-aq-audit-stat">调权 ' + escapeHtml(stats.prioChanged) + '</span>' +
+            (stats.circuitBreaks > 0 ? '<span class="s2p-aq-audit-stat s2p-aq-audit-stat-cb">熔断 ' + escapeHtml(stats.circuitBreaks) + '</span>' : '') +
+            (stats.recoveries > 0 ? '<span class="s2p-aq-audit-stat s2p-aq-audit-stat-rec">恢复 ' + escapeHtml(stats.recoveries) + '</span>' : '') +
+            (stats.failed > 0 ? '<span class="s2p-aq-audit-stat s2p-aq-audit-stat-fail">失败 ' + escapeHtml(stats.failed) + '</span>' : '') +
+          '</div>';
+
+          var batchDisabled = false;
+          var batchTitle = '预览并确认回滚本批次变更';
+          if (entry.dry_run || stats.applied <= 0) {
+            batchDisabled = true;
+            batchTitle = '预演或无真实成功变更，无需回滚';
+          } else if (state.authPaused) {
+            batchDisabled = true;
+            batchTitle = '当前无管理员写权限';
+          }
+          var batchBtnLabel = linkedBy ? '复检回滚' : '批次预览回滚';
+          var batchBtnCls = 's2p-aq-btn s2p-aq-audit-rb-btn' + (linkedBy ? ' s2p-aq-audit-rb-btn-secondary' : '');
+
+          var reasonHtml = entry.reason
+            ? '<div class="s2p-aq-audit-reason" title="' + escapeHtml(entry.reason) + '">原因：' + escapeHtml(entry.reason) + '</div>'
+            : '';
+
+          var rowsHtml = '';
+          if (isExpanded) {
+            var chList = Array.isArray(entry.changes) ? entry.changes : [];
+            if (chList.length === 0) {
+              rowsHtml = '<div class="s2p-aq-audit-rows"><div class="s2p-aq-audit-rows-empty">本批次无逐账号变更明细</div></div>';
+            } else {
+              rowsHtml = '<div class="s2p-aq-audit-rows">' +
+                '<div class="s2p-aq-audit-rows-head">' +
+                  '<span>账号</span>' +
+                  '<span>优先级变化</span>' +
+                  '<span>调度启停</span>' +
+                  '<span>执行状态与错误</span>' +
+                  '<span>操作</span>' +
+                '</div>' +
+                chList.map(function (ch) {
+                  var accId = ch.account_id != null ? String(ch.account_id) : '';
+                  var accName = ch.account_name || ('账号 #' + accId);
+                  var rowDisabled = entry.dry_run || ch.status !== 'applied' || state.authPaused;
+                  var rowTitle = state.authPaused
+                    ? '当前无管理员写权限'
+                    : (entry.dry_run || ch.status !== 'applied' ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号');
+                  return '<div class="s2p-aq-audit-row" data-s2p-audit-row-acc="' + escapeHtml(accId) + '">' +
+                    '<div class="s2p-aq-audit-col-acc">' +
+                      '<button type="button" class="s2p-aq-acc-link s2p-aq-audit-acc-name" data-s2p-sched-open-detail="' + escapeHtml(accId) + '" title="' + escapeHtml(accName) + '">' + escapeHtml(accName) + '</button>' +
+                      '<span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span>' +
+                    '</div>' +
+                    '<div class="s2p-aq-audit-col-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</div>' +
+                    '<div class="s2p-aq-audit-col-sched">' + renderAuditSchedBadgeHtml(ch) + '</div>' +
+                    '<div class="s2p-aq-audit-col-status">' + renderAuditRowStatusHtml(ch) + '</div>' +
+                    '<div class="s2p-aq-audit-col-act">' +
+                      '<button type="button" class="s2p-aq-btn s2p-aq-audit-row-rb-btn" data-s2p-rb-preview-row="' + escapeHtml(runId) + '" data-s2p-rb-account-id="' + escapeHtml(accId) + '" data-s2p-rb-account-name="' + escapeHtml(accName) + '"' + (rowDisabled ? ' disabled' : '') + ' title="' + escapeHtml(rowTitle) + '">单号回滚</button>' +
+                    '</div>' +
+                  '</div>';
+                }).join('') +
+              '</div>';
+            }
+          }
+
+          return '<div class="s2p-aq-audit-item ' + toneCls + '">' +
+            '<span class="s2p-aq-audit-dot" aria-hidden="true"></span>' +
+            '<article class="s2p-aq-audit-card' + (isExpanded ? ' s2p-aq-audit-card-expanded' : '') + (isFlashed ? ' s2p-aq-audit-card-flash' : '') + '" data-s2p-audit-card="' + escapeHtml(runId) + '">' +
+              '<div class="s2p-aq-audit-head">' +
+                '<div class="s2p-aq-audit-head-main">' +
+                  '<button type="button" class="s2p-aq-audit-toggle-area" data-s2p-audit-toggle-card="' + escapeHtml(runId) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '">' +
+                    '<span class="s2p-aq-audit-caret" aria-hidden="true">▸</span>' +
+                    '<span class="s2p-aq-audit-time" title="' + escapeHtml(ts.fullTitle) + '">' + escapeHtml(ts.shortText) + '</span>' +
+                  '</button>' +
+                  '<button type="button" class="s2p-aq-audit-runid' + (isCopied ? ' s2p-aq-audit-runid-copied' : '') + '" data-s2p-audit-copy-run="' + escapeHtml(runId) + '" title="' + escapeHtml(runId) + '">' + escapeHtml(isCopied ? '已复制' : ('#' + shortId)) + '</button>' +
+                  '<span class="s2p-aq-audit-trigger ' + triggerCls + '">' + triggerLabel + '</span>' +
+                  (entry.dry_run ? '<span class="s2p-aq-audit-pill-dry">仅预演</span>' : '') +
+                  linkHtml +
+                '</div>' +
+                '<div class="s2p-aq-audit-head-right">' +
+                  summaryHtml +
+                  '<button type="button" class="' + batchBtnCls + '" data-s2p-rb-preview-batch="' + escapeHtml(runId) + '"' + (batchDisabled ? ' disabled' : '') + ' title="' + escapeHtml(batchTitle) + '">' + batchBtnLabel + '</button>' +
+                '</div>' +
+              '</div>' +
+              reasonHtml +
+              rowsHtml +
+            '</article>' +
+          '</div>';
+        }).join('');
+
+        var totalAvail = (sched.auditData && typeof sched.auditData.total_available === 'number') ? sched.auditData.total_available : rawEntries.length;
+        var hasMore = !!(sched.auditData && sched.auditData.has_more);
+        var pagerHtml = '<div class="s2p-aq-audit-pager">' +
+          '<span>已显示 ' + escapeHtml(filteredEntries.length) + ' / ' + escapeHtml(totalAvail) + ' 条批次</span>' +
+          (hasMore
+            ? '<button type="button" class="s2p-aq-btn" data-s2p-audit-load-more="1"' + (sched.auditLoadingMore ? ' disabled' : '') + '>' + (sched.auditLoadingMore ? '加载中...' : '加载更多') + '</button>'
+            : '') +
+        '</div>';
+
+        bodyHtml =
+          '<div class="s2p-aq-audit-timeline' + (sched.auditLoading ? ' s2p-aq-audit-refreshing' : '') + '">' +
+            cardsHtml +
+          '</div>' +
+          pagerHtml;
+      }
+
+      return '<div class="s2p-aq-audit-panel" id="s2p-aq-panel-audit" role="tabpanel">' +
+        bannerHtml +
+        toolbarHtml +
+        bodyHtml +
+      '</div>';
+    }
+
+    function openRollbackModal(runId, accountIds, label, triggerEl) {
+      if (!state.mounted || !runId) return;
+      var normalizedIds = [];
+      if (Array.isArray(accountIds)) {
+        for (var i = 0; i < accountIds.length; i++) {
+          var n = parseInt(accountIds[i], 10);
+          if (n > 0) normalizedIds.push(n);
+        }
+      }
+      sched.rbLastFocusEl = triggerEl || document.activeElement || null;
+      sched.rbOpen = true;
+      sched.rbStage = 'preview_loading';
+      sched.rbTarget = {
+        runId: String(runId),
+        accountIds: normalizedIds,
+        label: label || (normalizedIds.length === 1 ? ('单号 #' + normalizedIds[0]) : ('整批 · #' + formatAuditShortRunId(runId))),
+        isSingle: normalizedIds.length === 1
+      };
+      sched.rbPreviewData = null;
+      sched.rbPreviewError = null;
+      sched.rbPauseAuto = true;
+      sched.rbPinAffected = false;
+      sched.rbReason = '';
+      sched.rbExecResult = null;
+      renderRollbackModal(true);
+      fetchRollbackPreview();
+    }
+
+    function closeRollbackModal(force) {
+      if (!force && sched.rbStage === 'submitting') return;
+      sched.rbReqSeq += 1;
+      if (sched.rbAbortController) {
+        try { sched.rbAbortController.abort(); } catch (_) {}
+        sched.rbAbortController = null;
+      }
+      if (sched.rbModalEl) {
+        sched.rbModalEl.remove();
+        sched.rbModalEl = null;
+      }
+      var restoreEl = !force ? sched.rbLastFocusEl : null;
+      sched.rbOpen = false;
+      sched.rbStage = 'idle';
+      sched.rbTarget = null;
+      sched.rbPreviewData = null;
+      sched.rbPreviewError = null;
+      sched.rbPauseAuto = true;
+      sched.rbPinAffected = false;
+      sched.rbReason = '';
+      sched.rbExecResult = null;
+      sched.rbLastFocusEl = null;
+      if (restoreEl && restoreEl.isConnected && typeof restoreEl.focus === 'function') {
+        try { restoreEl.focus(); } catch (_) {}
+      }
+    }
+
+    function fetchRollbackPreview() {
+      if (!state.mounted || !sched.rbOpen || !sched.rbTarget) return;
+      var seq = ++sched.rbReqSeq;
+      if (sched.rbAbortController) {
+        try { sched.rbAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.rbAbortController = controller;
+      sched.rbStage = 'preview_loading';
+      sched.rbPreviewError = null;
+      renderRollbackModal(false);
+
+      apiFetch('/scheduling/rollback', {
+        method: 'POST',
+        signal: controller ? controller.signal : undefined,
+        ignore404: true,
+        body: {
+          run_id: sched.rbTarget.runId,
+          account_ids: sched.rbTarget.accountIds,
+          dry_run: true
+        }
+      }).then(function (data) {
+        if (!state.mounted || !sched.rbOpen || seq !== sched.rbReqSeq) return;
+        sched.rbPreviewData = data;
+        sched.rbStage = 'preview_ready';
+        renderRollbackModal(false);
+      }).catch(function (err) {
+        if (seq !== sched.rbReqSeq || !state.mounted || !sched.rbOpen) return;
+        if (err && err.name === 'AbortError') return;
+        var msg = (err && err.message) ? err.message : '回滚预演请求失败';
+        if (err && err.code === 404) {
+          msg = '未找到目标批次或后端暂未启用回滚接口 (404)';
+        }
+        sched.rbPreviewError = { code: (err && err.code) || 500, message: msg };
+        sched.rbStage = 'preview_error';
+        renderRollbackModal(false);
+      });
+    }
+
+    function submitRollbackExecution() {
+      if (!state.mounted || !sched.rbOpen || !sched.rbTarget || sched.rbStage === 'submitting') return;
+      var seq = ++sched.rbReqSeq;
+      if (sched.rbAbortController) {
+        try { sched.rbAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.rbAbortController = controller;
+      sched.rbStage = 'submitting';
+      renderRollbackModal(false);
+
+      apiFetch('/scheduling/rollback', {
+        method: 'POST',
+        signal: controller ? controller.signal : undefined,
+        ignore404: true,
+        body: {
+          run_id: sched.rbTarget.runId,
+          account_ids: sched.rbTarget.accountIds,
+          dry_run: false,
+          pause_auto_mode: !!sched.rbPauseAuto,
+          pin_rolled_back: !!sched.rbPinAffected,
+          reason: String(sched.rbReason || '').trim()
+        }
+      }).then(function (res) {
+        if (!state.mounted || !sched.rbOpen || seq !== sched.rbReqSeq) return;
+        var sum = (res && res.summary) || {};
+        var failedCnt = Number(sum.failed) || 0;
+        var appliedCnt = Number(sum.applied) || 0;
+
+        // Cross-tab & main-table invalidation whenever any write or config change occurred
+        sched.overviewData = null;
+        if (res && res.paused_auto_mode) {
+          sched.auditPausedAutoInSession = true;
+          if (state.config && state.config.scoring && state.config.scoring.scheduling) {
+            state.config.scoring.scheduling.mode = res.scheduling_mode_after || 'dry_run';
+          }
+        }
+        if (res && Array.isArray(res.pinned_account_ids) && state.config && state.config.scoring && state.config.scoring.scheduling) {
+          state.config.scoring.scheduling.pinned_account_ids = res.pinned_account_ids.slice();
+        }
+        if (appliedCnt > 0 || (res && (res.paused_auto_mode || (Array.isArray(res.newly_pinned_account_ids) && res.newly_pinned_account_ids.length > 0)))) {
+          state.metricsCache.clear();
+          triggerBatchFetch(true);
+          apiFetch('/config', { ignore404: true }).then(function (cfgData) {
+            if (!state.mounted || !cfgData) return;
+            state.config = mergeConfig(cfgData);
+            renderToolbar();
+          }).catch(function () {});
+        }
+
+        if (failedCnt > 0 || (res && res.aborted)) {
+          // Stay inside modal to show per-account failure details!
+          sched.rbExecResult = res;
+          sched.rbStage = 'done_partial';
+          renderRollbackModal(false);
+          if (sched.open && sched.tab === 'audit') {
+            loadAuditList(true, false);
+          }
+          return;
+        }
+
+        // All succeeded: close modal cleanly, show green banner, refresh audit timeline!
+        var newRunShort = res && res.run_id ? ('#' + formatAuditShortRunId(res.run_id)) : '';
+        var detailParts = [];
+        if (res && res.paused_auto_mode) {
+          detailParts.push('后台自动同步已自动暂停（dry_run）');
+        } else if (res && res.scheduling_mode_after === 'dry_run') {
+          detailParts.push('当前后台同步处于只读预演模式（dry_run）');
+        }
+        if (res && Array.isArray(res.newly_pinned_account_ids) && res.newly_pinned_account_ids.length > 0) {
+          detailParts.push('已新增 Pin 保护 ' + res.newly_pinned_account_ids.length + ' 个账号');
+        }
+        sched.auditBanner = {
+          type: 'ok',
+          message: '已回滚 ' + appliedCnt + ' 个账号' + (newRunShort ? ('（新批次 ' + newRunShort + '）') : ''),
+          detail: detailParts.join(' · '),
+          pausedAuto: !!(res && res.paused_auto_mode),
+          runId: (res && res.run_id) || ''
+        };
+        sched.auditDefaultExpandedDone = false;
+        closeRollbackModal(true);
+        if (sched.open && sched.tab === 'audit') {
+          loadAuditList(true, false);
+        }
+      }).catch(function (err) {
+        if (seq !== sched.rbReqSeq || !state.mounted || !sched.rbOpen) return;
+        if (err && err.name === 'AbortError') return;
+
+        // If backend returned structured rollback response on 502 abort, show exact per-account failure details
+        if (err && err.data && Array.isArray(err.data.changes)) {
+          sched.rbExecResult = err.data;
+          sched.rbExecResult._errorMessage = err.message || '回滚执行中止';
+          sched.rbStage = 'done_partial';
+          renderRollbackModal(false);
+          if (sched.open && sched.tab === 'audit') {
+            loadAuditList(true, false);
+          }
+          return;
+        }
+
+        var errMsg = (err && err.message) ? err.message : '回滚执行失败';
+        if (err && err.code === 409) {
+          errMsg = '幂等拦截（409）：目标批次或所选账号已被回滚，无需重复执行。' + (err.message ? (' ' + err.message) : '');
+        } else if (err && err.code === 412) {
+          errMsg = '缺少管理员写凭据（412）：请确认管理员登录态或已配置 Admin API Key。';
+        }
+        sched.rbExecResult = {
+          aborted: true,
+          abort_reason: (err && err.reason) || 'ROLLBACK_FAILED',
+          _errorMessage: errMsg,
+          summary: { applied: 0, failed: (sched.rbTarget && sched.rbTarget.accountIds.length) || 1 },
+          changes: []
+        };
+        sched.rbStage = 'done_partial';
+        renderRollbackModal(false);
+      });
+    }
+
+    function renderRollbackModal(focusOnMount) {
+      if (!sched.rbOpen) return;
+      var portal = ensurePortal();
+      if (!sched.rbModalEl || !sched.rbModalEl.isConnected) {
+        sched.rbModalEl = document.createElement('div');
+        sched.rbModalEl.className = 's2p-aq-modal-backdrop s2p-aq-rb-modal-backdrop';
+        sched.rbModalEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        sched.rbModalEl.setAttribute('data-s2p-rb-backdrop', '1');
+        sched.rbModalEl.addEventListener('click', onRollbackModalClick);
+        sched.rbModalEl.addEventListener('change', onRollbackModalChange);
+        sched.rbModalEl.addEventListener('input', onRollbackModalInput);
+        portal.appendChild(sched.rbModalEl);
+      }
+
+      var tgt = sched.rbTarget || { runId: '', accountIds: [], label: '' };
+      var isSubmitting = sched.rbStage === 'submitting';
+      var titleText = sched.rbStage === 'done_partial' ? '回滚执行结果（含异常明细）' : '回滚预览与安全确认';
+      var bodyHtml = '';
+      var footHtml = '';
+
+      if (sched.rbStage === 'preview_loading') {
+        bodyHtml =
+          '<div class="s2p-aq-rb-skel-stack" data-s2p-rb-skeleton="1">' +
+            '<div class="s2p-aq-skeleton s2p-aq-rb-skel-summary"></div>' +
+            '<div class="s2p-aq-skeleton s2p-aq-rb-skel-row"></div>' +
+            '<div class="s2p-aq-skeleton s2p-aq-rb-skel-row"></div>' +
+            '<div class="s2p-aq-skeleton s2p-aq-rb-skel-row"></div>' +
+          '</div>';
+        footHtml =
+          '<button type="button" class="s2p-aq-btn" data-s2p-rb-close="1">取消</button>' +
+          '<button type="button" class="s2p-aq-btn-danger-solid" disabled>正在计算逆向预演...</button>';
+      } else if (sched.rbStage === 'preview_error') {
+        var peMsg = (sched.rbPreviewError && sched.rbPreviewError.message) || '预演加载失败';
+        bodyHtml =
+          '<div class="s2p-aq-rb-partial-banner" data-s2p-rb-preview-error="1">' +
+            '<strong>无法生成回滚预演</strong>' +
+            '<span>' + escapeHtml(peMsg) + '</span>' +
+          '</div>';
+        footHtml =
+          '<button type="button" class="s2p-aq-btn" data-s2p-rb-close="1">关闭</button>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-rb-retry-preview="1">重试预演</button>';
+      } else if (sched.rbStage === 'preview_ready' || sched.rbStage === 'submitting') {
+        var pv = sched.rbPreviewData || {};
+        var pvChanges = Array.isArray(pv.changes) ? pv.changes : [];
+        var eligibleCnt = 0;
+        var prioDiffCnt = 0;
+        var schedDiffCnt = 0;
+        var skipCnt = 0;
+        for (var i = 0; i < pvChanges.length; i++) {
+          var c = pvChanges[i] || {};
+          if (c.status === 'skipped') {
+            skipCnt++;
+            continue;
+          }
+          eligibleCnt++;
+          if (c.old_priority !== c.new_priority) prioDiffCnt++;
+          var sc = !!c.schedulable_changed || (c.old_schedulable != null && c.new_schedulable != null && c.old_schedulable !== c.new_schedulable);
+          if (sc) schedDiffCnt++;
+        }
+
+        var summaryHtml = '<div class="s2p-aq-rb-summary">' +
+          '<span class="s2p-aq-rb-scope-pill">' + escapeHtml(tgt.label) + '</span>' +
+          '<div class="s2p-aq-rb-summary-metrics">' +
+            '<span>预计恢复 <strong>' + escapeHtml(eligibleCnt) + '</strong> 个账号</span>' +
+            '<span>调权 ' + escapeHtml(prioDiffCnt) + '</span>' +
+            '<span>恢复启停 ' + escapeHtml(schedDiffCnt) + '</span>' +
+            '<span>跳过 ' + escapeHtml(skipCnt) + '</span>' +
+          '</div>' +
+        '</div>';
+
+        var tableHtml = '<div class="s2p-aq-rb-diff-wrap">' +
+          '<table class="s2p-aq-rb-diff-table">' +
+            '<thead><tr>' +
+              '<th>账号</th>' +
+              '<th>优先级变化</th>' +
+              '<th>调度启停</th>' +
+              '<th>预检状态</th>' +
+            '</tr></thead>' +
+            '<tbody>' +
+              pvChanges.map(function (ch) {
+                var isSkipped = ch.status === 'skipped';
+                var accId = ch.account_id != null ? String(ch.account_id) : '';
+                var accName = ch.account_name || ('账号 #' + accId);
+                var precheckHtml;
+                if (isSkipped) {
+                  var skipTxt = ch.reason === 'already_rolled_back' ? '已回滚（跳过）' : '已一致（跳过）';
+                  precheckHtml = '<span class="s2p-aq-audit-st-muted">' + escapeHtml(skipTxt) + '</span>';
+                } else {
+                  precheckHtml = '<span class="s2p-aq-audit-st-ok">待恢复</span>';
+                }
+                return '<tr class="' + (isSkipped ? 's2p-aq-rb-row-dimmed' : '') + '">' +
+                  '<td class="s2p-aq-rb-td-acc"><div class="s2p-aq-rb-acc-cell"><span class="s2p-aq-rb-acc-title" title="' + escapeHtml(accName) + '">' + escapeHtml(accName) + '</span><span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span></div></td>' +
+                  '<td class="s2p-aq-rb-td-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</td>' +
+                  '<td class="s2p-aq-rb-td-sched">' + renderAuditSchedBadgeHtml(ch) + '</td>' +
+                  '<td class="s2p-aq-rb-td-status">' + precheckHtml + '</td>' +
+                '</tr>';
+              }).join('') +
+            '</tbody>' +
+          '</table>' +
+        '</div>';
+
+        var emptyDiffHtml = eligibleCnt === 0
+          ? '<div class="s2p-aq-rb-empty-diff" data-s2p-rb-empty-diff="1">当前线上状态与回滚目标一致（或均已回滚），无需写入 Sub2API。</div>'
+          : '';
+
+        var guardrailHtml = '<div class="s2p-aq-rb-guardrail" data-s2p-rb-guardrail="1">' +
+          '<label class="s2p-aq-rb-check-row">' +
+            '<input type="checkbox" data-s2p-rb-pause-auto="1"' + (sched.rbPauseAuto ? ' checked' : '') + (isSubmitting ? ' disabled' : '') + ' />' +
+            '<span class="s2p-aq-rb-check-copy">' +
+              '<span class="s2p-aq-rb-check-title">回滚后自动暂停后台同步（切至只读预演 dry_run）</span>' +
+              '<span class="s2p-aq-rb-check-desc">防止后台定时调度在约 60 秒后重新计算并二次覆写刚恢复的配置。</span>' +
+              (!sched.rbPauseAuto ? '<span class="s2p-aq-rb-guard-warn" data-s2p-rb-uncheck-warn="1">⚠ 取消后，若后台仍处于自动模式，下一调度周期可能会覆写本次回滚结果。</span>' : '') +
+            '</span>' +
+          '</label>' +
+          '<label class="s2p-aq-rb-check-row">' +
+            '<input type="checkbox" data-s2p-rb-pin="1"' + (sched.rbPinAffected ? ' checked' : '') + (isSubmitting ? ' disabled' : '') + ' />' +
+            '<span class="s2p-aq-rb-check-copy">' +
+              '<span class="s2p-aq-rb-check-title-sub">将本次受影响的 ' + escapeHtml(eligibleCnt) + ' 个账号加入 Pin 保护</span>' +
+              '<span class="s2p-aq-rb-check-desc-muted">锁定所选账号不参与后续自动调权，可随时在「实时评分」取消 Pin。</span>' +
+            '</span>' +
+          '</label>' +
+        '</div>';
+
+        var reasonHtml = '<div class="s2p-aq-rb-reason-wrap">' +
+          '<label class="s2p-aq-rb-reason-label" for="s2p-aq-rb-reason-input">可选回滚备注</label>' +
+          '<input id="s2p-aq-rb-reason-input" type="text" class="s2p-aq-input s2p-aq-rb-reason-input" data-s2p-rb-reason="1" maxlength="200" placeholder="可选：填写回滚原因，将记录至新审计批次（如：误熔断恢复）" value="' + escapeHtml(sched.rbReason || '') + '"' + (isSubmitting ? ' disabled' : '') + ' />' +
+        '</div>';
+
+        bodyHtml = summaryHtml + tableHtml + emptyDiffHtml + guardrailHtml + reasonHtml;
+
+        var ctaHtml = isSubmitting
+          ? '<button type="button" class="s2p-aq-btn-danger-solid" disabled aria-busy="true"><span class="s2p-aq-spin" aria-hidden="true">↻</span> 回滚执行中...</button>'
+          : '<button type="button" class="s2p-aq-btn-danger-solid" data-s2p-rb-confirm="1"' + (eligibleCnt === 0 ? ' disabled' : '') + '>确认执行回滚</button>';
+
+        footHtml =
+          '<button type="button" class="s2p-aq-btn" data-s2p-rb-close="1"' + (isSubmitting ? ' disabled' : '') + '>取消</button>' +
+          ctaHtml;
+      } else if (sched.rbStage === 'done_partial') {
+        var res = sched.rbExecResult || {};
+        var rSum = res.summary || {};
+        var okCnt = Number(rSum.applied) || 0;
+        var failCnt = Number(rSum.failed) || 0;
+        var resChanges = Array.isArray(res.changes) ? res.changes : [];
+        var failedRows = resChanges.filter(function (c) { return c && c.status === 'failed'; });
+        var succeededRows = resChanges.filter(function (c) { return c && c.status === 'applied'; });
+
+        var headline = okCnt > 0
+          ? ('部分回滚完成：成功 ' + okCnt + ' 个 · 失败 ' + failCnt + ' 个')
+          : (res._errorMessage || ('回滚执行失败（失败 ' + failCnt + ' 个）'));
+        var pauseNote = res.paused_auto_mode
+          ? '后台自动同步已自动暂停（dry_run），已成功恢复的账号不会被二次覆写。'
+          : (res.abort_reason ? ('中止原因：' + res.abort_reason) : '');
+
+        bodyHtml =
+          '<div class="s2p-aq-rb-partial-banner' + (okCnt > 0 ? ' s2p-aq-rb-partial-banner-warn' : '') + '" data-s2p-rb-partial-result="1">' +
+            '<strong>' + escapeHtml(headline) + '</strong>' +
+            (pauseNote ? '<span>' + escapeHtml(pauseNote) + '</span>' : '') +
+            (res._errorMessage && okCnt > 0 ? '<span>' + escapeHtml(res._errorMessage) + '</span>' : '') +
+          '</div>';
+
+        if (failedRows.length > 0 || succeededRows.length > 0) {
+          var detailRows = failedRows.concat(succeededRows);
+          bodyHtml += '<div class="s2p-aq-rb-diff-wrap">' +
+            '<table class="s2p-aq-rb-diff-table s2p-aq-rb-fail-table">' +
+              '<thead><tr>' +
+                '<th>账号</th>' +
+                '<th>结果</th>' +
+                '<th>状态码 / 原因</th>' +
+              '</tr></thead>' +
+              '<tbody>' +
+                detailRows.map(function (ch) {
+                  var accId = ch.account_id != null ? String(ch.account_id) : '';
+                  var accName = ch.account_name || ('账号 #' + accId);
+                  var isFail = ch.status === 'failed';
+                  return '<tr>' +
+                    '<td class="s2p-aq-rb-td-acc"><div class="s2p-aq-rb-acc-cell"><span class="s2p-aq-rb-acc-title">' + escapeHtml(accName) + '</span><span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span></div></td>' +
+                    '<td class="s2p-aq-rb-td-status">' + (isFail ? '<span class="s2p-aq-audit-st-err-badge">失败</span>' : '<span class="s2p-aq-audit-st-ok">已恢复</span>') + '</td>' +
+                    '<td class="s2p-aq-rb-td-reason">' + escapeHtml((ch.http_status ? ('HTTP ' + ch.http_status + ' · ') : '') + (ch.reason || (isFail ? '执行失败' : '200 成功'))) + '</td>' +
+                  '</tr>';
+                }).join('') +
+              '</tbody>' +
+            '</table>' +
+          '</div>';
+        }
+
+        footHtml = '<button type="button" class="s2p-aq-btn" data-s2p-rb-close-refresh="1">关闭并刷新审计</button>';
+      }
+
+      sched.rbModalEl.innerHTML =
+        '<div class="s2p-aq-rb-modal" role="dialog" aria-modal="true" aria-label="' + escapeHtml(titleText) + '">' +
+          '<div class="s2p-aq-rb-modal-head">' +
+            '<div class="s2p-aq-rb-modal-title-wrap">' +
+              '<span class="s2p-aq-rb-modal-title">' + escapeHtml(titleText) + '</span>' +
+              '<span class="s2p-aq-rb-modal-subtitle">目标批次：' + escapeHtml(tgt.runId) + '</span>' +
+            '</div>' +
+            '<button type="button" class="s2p-aq-close-btn" data-s2p-rb-close="1" aria-label="关闭"' + (isSubmitting ? ' disabled' : '') + '>×</button>' +
+          '</div>' +
+          '<div class="s2p-aq-rb-modal-body">' + bodyHtml + '</div>' +
+          '<div class="s2p-aq-rb-modal-foot">' + footHtml + '</div>' +
+        '</div>';
+
+      if (focusOnMount) {
+        try {
+          var closeBtn = sched.rbModalEl.querySelector('[data-s2p-rb-close="1"]');
+          if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
+        } catch (_) {}
+      }
+    }
+
+    function onRollbackModalClick(e) {
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      if (sched.rbStage === 'submitting') return;
+      if (target === sched.rbModalEl || target.closest('[data-s2p-rb-close]')) {
+        closeRollbackModal(false);
+        return;
+      }
+      if (target.closest('[data-s2p-rb-close-refresh]')) {
+        closeRollbackModal(false);
+        if (sched.open && sched.tab === 'audit') {
+          loadAuditList(true, false);
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-rb-retry-preview]')) {
+        fetchRollbackPreview();
+        return;
+      }
+      if (target.closest('[data-s2p-rb-confirm]')) {
+        submitRollbackExecution();
+      }
+    }
+
+    function onRollbackModalChange(e) {
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function' || sched.rbStage === 'submitting') return;
+      if (target.getAttribute('data-s2p-rb-pause-auto') === '1') {
+        sched.rbPauseAuto = !!target.checked;
+        renderRollbackModal(false);
+        return;
+      }
+      if (target.getAttribute('data-s2p-rb-pin') === '1') {
+        sched.rbPinAffected = !!target.checked;
+        renderRollbackModal(false);
+      }
+    }
+
+    function onRollbackModalInput(e) {
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function' || sched.rbStage === 'submitting') return;
+      if (target.getAttribute('data-s2p-rb-reason') === '1') {
+        sched.rbReason = String(target.value || '').slice(0, 200);
+      }
     }
 
     function computeFilteredEvalStats(accounts, isPeriod, opsEnabled) {
@@ -5665,7 +6695,9 @@
         }
       } catch (_) {}
 
-      var tabBodyHtml = sched.tab === 'daily' ? renderSchedDailyTabHtml() : renderSchedOverviewTabHtml();
+      var tabBodyHtml = sched.tab === 'daily'
+        ? renderSchedDailyTabHtml()
+        : (sched.tab === 'audit' ? renderSchedAuditTabHtml() : renderSchedOverviewTabHtml());
 
       sched.el.innerHTML =
         '<div class="s2p-aq-sched-drawer" role="dialog" aria-label="智能调度与周期质量评估">' +
@@ -5676,14 +6708,15 @@
                   '<span class="s2p-aq-drawer-name">智能调度与周期质量评估</span>' +
                   '<span class="s2p-aq-sp-ver-badge">v' + escapeHtml(PLUGIN_VERSION) + '</span>' +
                 '</div>' +
-                '<span class="s2p-aq-section-hint">只读遥测聚合 · 非线性优先级投影 · 日 / 周 / 月周期稳定性与充值决策</span>' +
+                '<span class="s2p-aq-section-hint">只读遥测聚合 · 非线性优先级投影 · 日 / 周 / 月周期稳定性与变更审计回滚</span>' +
               '</div>' +
               '<button type="button" class="s2p-aq-close-btn" data-s2p-sched-close="1" aria-label="关闭">×</button>' +
             '</div>' +
           '</div>' +
           '<div class="s2p-aq-sched-tabs" role="tablist">' +
-            '<button type="button" role="tab" class="s2p-aq-sched-tab' + (sched.tab === 'daily' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="daily">周期评估（日 / 周 / 月）</button>' +
-            '<button type="button" role="tab" class="s2p-aq-sched-tab' + (sched.tab === 'overview' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="overview">实时动态评分与优先级调度</button>' +
+            '<button type="button" role="tab" aria-selected="' + (sched.tab === 'daily' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-daily" class="s2p-aq-sched-tab' + (sched.tab === 'daily' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="daily">周期评估（日 / 周 / 月）</button>' +
+            '<button type="button" role="tab" aria-selected="' + (sched.tab === 'overview' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-overview" class="s2p-aq-sched-tab' + (sched.tab === 'overview' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="overview">实时动态评分与优先级调度</button>' +
+            '<button type="button" role="tab" aria-selected="' + (sched.tab === 'audit' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-audit" class="s2p-aq-sched-tab' + (sched.tab === 'audit' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="audit">变更审计与回滚</button>' +
           '</div>' +
           '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
         '</div>';
@@ -6552,9 +7585,14 @@
         var nextTab = tabBtn.getAttribute('data-s2p-sched-tab');
         if (nextTab && nextTab !== sched.tab) {
           sched.reqSeq += 1;
+          sched.auditReqSeq += 1;
           if (sched.abortController) {
             try { sched.abortController.abort(); } catch (_) {}
             sched.abortController = null;
+          }
+          if (sched.auditAbortController) {
+            try { sched.auditAbortController.abort(); } catch (_) {}
+            sched.auditAbortController = null;
           }
           clearSchedLoadingFlags();
           sched.tab = nextTab;
@@ -6564,9 +7602,102 @@
             if (sched.periodPreset === 'single' ? !sched.dailyData : !sched.periodData) {
               loadActiveEvalReport(false);
             }
-          } else {
+          } else if (nextTab === 'overview') {
             if (!sched.overviewData) loadScoringOverview(false);
+          } else if (nextTab === 'audit') {
+            if (!sched.auditData) loadAuditList(false, false);
           }
+        }
+        return;
+      }
+      var auditTriggerBtn = target.closest('[data-s2p-audit-trigger]');
+      if (auditTriggerBtn) {
+        var nextTrig = auditTriggerBtn.getAttribute('data-s2p-audit-trigger') || 'all';
+        if (nextTrig !== sched.auditTrigger) {
+          sched.auditTrigger = nextTrig;
+          sched.auditDefaultExpandedDone = false;
+          loadAuditList(true, false);
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-audit-toggle-real]')) {
+        sched.auditOnlyReal = !sched.auditOnlyReal;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-audit-toggle-issues]')) {
+        sched.auditOnlyIssues = !sched.auditOnlyIssues;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-audit-refresh]')) {
+        loadAuditList(true, false);
+        return;
+      }
+      if (target.closest('[data-s2p-audit-reset-filters]')) {
+        var trigChanged = sched.auditTrigger !== 'all';
+        sched.auditTrigger = 'all';
+        sched.auditOnlyReal = false;
+        sched.auditOnlyIssues = false;
+        if (trigChanged) {
+          sched.auditDefaultExpandedDone = false;
+          loadAuditList(true, false);
+        } else {
+          renderSchedPanel();
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-audit-load-more]')) {
+        loadAuditList(false, true);
+        return;
+      }
+      if (target.closest('[data-s2p-audit-dismiss-banner]')) {
+        sched.auditBanner = null;
+        renderSchedPanel();
+        return;
+      }
+      var copyRunBtn = target.closest('[data-s2p-audit-copy-run]');
+      if (copyRunBtn) {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        copyAuditRunId(copyRunBtn.getAttribute('data-s2p-audit-copy-run'));
+        return;
+      }
+      var jumpRunBtn = target.closest('[data-s2p-audit-jump-run]');
+      if (jumpRunBtn) {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        jumpToAuditRunCard(jumpRunBtn.getAttribute('data-s2p-audit-jump-run'));
+        return;
+      }
+      var rbBatchBtn = target.closest('[data-s2p-rb-preview-batch]');
+      if (rbBatchBtn) {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (!rbBatchBtn.disabled) {
+          var bRunId = rbBatchBtn.getAttribute('data-s2p-rb-preview-batch');
+          openRollbackModal(bRunId, [], '整批回滚 · #' + formatAuditShortRunId(bRunId), rbBatchBtn);
+        }
+        return;
+      }
+      var rbRowBtn = target.closest('[data-s2p-rb-preview-row]');
+      if (rbRowBtn) {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (!rbRowBtn.disabled) {
+          var rRunId = rbRowBtn.getAttribute('data-s2p-rb-preview-row');
+          var rAccId = parseInt(rbRowBtn.getAttribute('data-s2p-rb-account-id'), 10);
+          var rAccName = rbRowBtn.getAttribute('data-s2p-rb-account-name') || ('账号 #' + rAccId);
+          openRollbackModal(rRunId, [rAccId], '单号回滚 · ' + rAccName + ' #' + rAccId, rbRowBtn);
+        }
+        return;
+      }
+      var toggleCardBtn = target.closest('[data-s2p-audit-toggle-card]');
+      if (toggleCardBtn) {
+        var tRunId = toggleCardBtn.getAttribute('data-s2p-audit-toggle-card');
+        if (tRunId) {
+          if (sched.auditExpandedRuns[tRunId]) {
+            delete sched.auditExpandedRuns[tRunId];
+          } else {
+            sched.auditExpandedRuns[tRunId] = true;
+          }
+          renderSchedPanel();
         }
         return;
       }
@@ -7015,7 +8146,11 @@
 
     function onDocumentKeyDown(e) {
       if (!state.mounted || e.key !== 'Escape') return;
-      if (state.modalOpen) {
+      if (sched.rbOpen) {
+        if (sched.rbStage !== 'submitting') {
+          closeRollbackModal(false);
+        }
+      } else if (state.modalOpen) {
         closeConfigModal();
       } else if (state.drawerAccountId) {
         closeDiagnosticDrawer();
@@ -9580,11 +10715,18 @@
           try { state.detailController.abort(); } catch (_) {}
           state.detailController = null;
         }
+        closeRollbackModal(true);
         sched.reqSeq += 1;
+        sched.auditReqSeq += 1;
         if (sched.abortController) {
           try { sched.abortController.abort(); } catch (_) {}
           sched.abortController = null;
         }
+        if (sched.auditAbortController) {
+          try { sched.auditAbortController.abort(); } catch (_) {}
+          sched.auditAbortController = null;
+        }
+        clearAuditTimers();
         clearSchedLoadingFlags();
         sched.open = false;
         sched.el = null;
@@ -9595,6 +10737,17 @@
         sched.dailyData = null;
         sched.periodData = null;
         sched.overviewData = null;
+        sched.auditData = null;
+        sched.auditError = null;
+        sched.auditTrigger = 'all';
+        sched.auditOnlyReal = false;
+        sched.auditOnlyIssues = false;
+        sched.auditExpandedRuns = Object.create(null);
+        sched.auditDefaultExpandedDone = false;
+        sched.auditBanner = null;
+        sched.auditPausedAutoInSession = false;
+        sched.auditCopiedRunId = '';
+        sched.auditHighlightedRunId = '';
         sched.periodExpandedIds = Object.create(null);
         sched.dailySearch = '';
         sched.overviewSearch = '';
