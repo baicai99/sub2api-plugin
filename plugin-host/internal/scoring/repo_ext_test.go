@@ -168,8 +168,10 @@ func TestQueryAccountGroupsMeta_ZeroGhostAndLegacySchemaFailOpen(t *testing.T) {
 			if strings.Contains(sql, "rate_multiplier") {
 				return nil, &pgconn.PgError{Code: "42703", Message: "column g.rate_multiplier does not exist"}
 			}
-			if !strings.Contains(sql, "INNER JOIN groups g ON g.id = ag.group_id") || !strings.Contains(sql, "g.deleted_at IS NULL") {
-				t.Fatalf("expected Level 1 minimal_groups SQL, got:\n%s", sql)
+			if !strings.Contains(sql, "INNER JOIN groups g ON g.id = ag.group_id") ||
+				!strings.Contains(sql, "g.deleted_at IS NULL") ||
+				!strings.Contains(sql, "COALESCE(g.status, 'active') = 'active'") {
+				t.Fatalf("expected Level 1 minimal_groups SQL with deleted_at & status active filter, got:\n%s", sql)
 			}
 			return &fakePGRows{
 				data: [][]any{

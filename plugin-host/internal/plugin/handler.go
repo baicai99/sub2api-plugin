@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -260,7 +259,8 @@ func (h *Handler) handleEnable(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_NOT_FOUND", fmt.Sprintf("plugin %q is not installed", id))
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "ENABLE_FAILED", err.Error())
+		slog.Error("failed to enable plugin", "plugin_id", id, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "ENABLE_FAILED", "failed to enable plugin")
 		return
 	}
 	httpx.WriteJSON(w, serializeRecord(rec))
@@ -274,7 +274,8 @@ func (h *Handler) handleDisable(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_NOT_FOUND", fmt.Sprintf("plugin %q is not installed", id))
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "DISABLE_FAILED", err.Error())
+		slog.Error("failed to disable plugin", "plugin_id", id, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "DISABLE_FAILED", "failed to disable plugin")
 		return
 	}
 	httpx.WriteJSON(w, serializeRecord(rec))
@@ -288,7 +289,8 @@ func (h *Handler) handleUninstall(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_NOT_FOUND", fmt.Sprintf("plugin %q is not installed", id))
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "UNINSTALL_FAILED", err.Error())
+		slog.Error("failed to uninstall plugin", "plugin_id", id, "purge", purge, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "UNINSTALL_FAILED", "failed to uninstall plugin")
 		return
 	}
 	httpx.WriteJSON(w, map[string]any{
@@ -363,19 +365,13 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.Open(fullPath)
+	f, fi, err := openRegularNoFollow(fullPath)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		w.Header().Set("Cache-Control", "no-store")
-		http.NotFound(w, r)
-		return
-	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if strings.TrimSpace(r.URL.Query().Get("v")) != "" {

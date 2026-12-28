@@ -8307,7 +8307,7 @@ html.dark .s2p-aq-grp-tb-healthy:hover {
   min-width: 0;
 }
 
-.s2p-aq-grp-band[data-collapsed="1"] .s2p-aq-grp-band-head {
+.s2p-aq-grp-band[data-s2p-grp-collapsed="1"] .s2p-aq-grp-band-head {
   border-bottom: none;
 }
 
@@ -8345,7 +8345,7 @@ html.dark .s2p-aq-grp-tb-healthy:hover {
   transition: transform 0.16s ease;
 }
 
-.s2p-aq-grp-band[data-collapsed="0"] .s2p-aq-grp-chevron {
+.s2p-aq-grp-band[data-s2p-grp-collapsed="0"] .s2p-aq-grp-chevron {
   transform: rotate(90deg);
 }
 
@@ -8806,7 +8806,7 @@ html.dark .s2p-aq-grp-selected-tag {
 }
 
 html.dark .s2p-aq-grp-cap-row {
-  border-top-color: rgba(51, 65, 85, 0.55);
+  border-top-color: rgba(148, 163, 184, 0.18);
 }
 
 .s2p-aq-grp-cap-row-single {
@@ -9155,7 +9155,7 @@ html.dark .s2p-aq-grp-filter-chip {
 /* Entry 3: Overview 7-Column Table Inline Group Tags & Inline Pin Button */
 .s2p-aq-grp-th-op,
 .s2p-aq-grp-td-op {
-  width: 86px;
+  width: 96px;
   text-align: right;
   white-space: nowrap;
 }
@@ -9205,17 +9205,6 @@ html.dark .s2p-aq-grp-filter-chip {
   outline-offset: 1px;
 }
 
-.s2p-aq-grp-row-tag-active {
-  background-color: var(--s2p-accent-bg);
-  border-color: var(--s2p-accent-border);
-  color: var(--s2p-accent-strong);
-  font-weight: 600;
-}
-
-html.dark .s2p-aq-grp-row-tag-active {
-  color: var(--s2p-accent);
-}
-
 .s2p-aq-grp-row-tag-more {
   flex-shrink: 0;
   padding: 1px 5px;
@@ -9252,14 +9241,34 @@ button.s2p-aq-grp-row-tag-fallback:hover {
   color: var(--s2p-text-secondary);
 }
 
-/* Inline Pin / Unpin Button (5 states, fixed min-width 72px zero jitter) */
+button.s2p-aq-grp-row-tag-fallback:focus-visible {
+  outline: 2px solid var(--s2p-accent);
+  outline-offset: 1px;
+}
+
+.s2p-aq-grp-row-tag-active,
+.s2p-aq-grp-row-tag-fallback.s2p-aq-grp-row-tag-active {
+  background-color: var(--s2p-accent-bg);
+  border-color: var(--s2p-accent-border);
+  color: var(--s2p-accent-strong);
+  font-weight: 600;
+}
+
+html.dark .s2p-aq-grp-row-tag-active,
+html.dark .s2p-aq-grp-row-tag-fallback.s2p-aq-grp-row-tag-active {
+  background-color: var(--s2p-accent-bg);
+  border-color: var(--s2p-accent-border);
+  color: var(--s2p-accent);
+}
+
+/* Inline Pin / Unpin Button (5 states, fixed min-width 80px zero jitter) */
 .s2p-aq-grp-pin-btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 72px;
+  min-width: 80px;
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
@@ -9280,13 +9289,13 @@ button.s2p-aq-grp-row-tag-fallback:hover {
   outline-offset: 2px;
 }
 
-.s2p-aq-grp-pin-btn:hover:not(:disabled) {
+.s2p-aq-grp-pin-btn:not(.s2p-aq-grp-pin-btn-active):hover:not(:disabled) {
   border-color: var(--s2p-accent-border);
   background-color: var(--s2p-accent-bg);
   color: var(--s2p-accent-strong);
 }
 
-html.dark .s2p-aq-grp-pin-btn:hover:not(:disabled) {
+html.dark .s2p-aq-grp-pin-btn:not(.s2p-aq-grp-pin-btn-active):hover:not(:disabled) {
   color: var(--s2p-accent);
 }
 
@@ -9309,7 +9318,8 @@ html.dark .s2p-aq-grp-pin-btn:hover:not(:disabled) {
 }
 
 @media (hover: hover) {
-  .s2p-aq-grp-pin-btn-active:hover:not(:disabled) {
+  .s2p-aq-grp-pin-btn-active:hover:not(:disabled),
+  html.dark .s2p-aq-grp-pin-btn-active:hover:not(:disabled) {
     color: var(--s2p-grp-unpin-hover-fg);
     background-color: var(--s2p-grp-unpin-hover-bg);
     border-color: var(--s2p-grp-unpin-hover-border);
@@ -9336,6 +9346,12 @@ html.dark .s2p-aq-grp-pin-btn:hover:not(:disabled) {
   cursor: not-allowed;
 }
 
+@keyframes s2p-aq-grp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .s2p-aq-grp-spin {
   width: 11px;
   height: 11px;
@@ -9344,7 +9360,7 @@ html.dark .s2p-aq-grp-pin-btn:hover:not(:disabled) {
   border-right-color: transparent;
   display: inline-block;
   flex-shrink: 0;
-  animation: s2p-aq-spin 0.65s linear infinite;
+  animation: s2p-aq-grp-spin 0.65s linear infinite;
 }
 
 /* Drawer-Anchored Toast for Pin Success & Rollback Error */

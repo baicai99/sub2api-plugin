@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -125,7 +126,8 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrInvalidArgument):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_CONFIG", err.Error())
 		default:
-			httpx.WriteError(w, http.StatusInternalServerError, "CONFIG_SAVE_FAILED", err.Error())
+			slog.Error("failed to save account-quality configuration", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "CONFIG_SAVE_FAILED", "failed to save configuration")
 		}
 		return
 	}

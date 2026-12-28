@@ -401,10 +401,13 @@ func (s *Service) finalizeEvaluatePoolV2(
 
 		// Sync displayed health/tier cleanly when holding inside a plugin-managed circuit break
 		// or when confirmed circuit break escalates to T5 Quarantine (with or without schedulable=false).
+		// Hard DEAD parity: an account that transitioned to HealthStateDead is NEVER treated as live CB.
+		livePrevCB := p.prevState.CircuitBrokenByPlugin && !acc.Schedulable && p.evalOut.Health.State != HealthStateDead
 		displayHealthState := p.evalOut.Health.State
 		displayTier := assign.Tier
-		if finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable) ||
-			ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak {
+		if p.evalOut.Health.State != HealthStateDead &&
+			(finalState.CircuitBrokenByPlugin || livePrevCB ||
+				ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak) {
 			displayHealthState = HealthStateQuarantined
 			displayTier = TierQuarantine
 			p.evalOut.Eval.Breakdown.HealthState = displayHealthState
@@ -615,7 +618,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ModelTTFTRatio:           copyFloat64Ptr(p.evalOut.Eval.Breakdown.ModelTTFTRatio),
 			DwellProgress:            ctrlOut.DwellProgress,
 			CanaryState:              ctrlOut.CanaryState,
-			CircuitBrokenByPlugin:    finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable),
+			CircuitBrokenByPlugin:    p.evalOut.Health.State != HealthStateDead && (finalState.CircuitBrokenByPlugin || livePrevCB),
 			CircuitBreakResumeAt:     formatTimeOpt(finalState.CircuitBreakResumeAt),
 			CircuitBreakReason:       finalState.CircuitBreakReason,
 			TargetSchedulable:        copyBoolPtr(ctrlOut.Hysteresis.TargetSchedulable),
@@ -648,7 +651,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ConfirmedAuthDead:            p.evalOut.Health.ConfirmedAuthDead,
 			IsBalanceExhausted:           p.evalOut.Health.IsBalanceExhausted,
 			SevereTTFTCircuitBreak:       p.evalOut.Health.SevereTTFTCircuitBreak,
-			CircuitBrokenByPlugin:        finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable),
+			CircuitBrokenByPlugin:        p.evalOut.Health.State != HealthStateDead && (finalState.CircuitBrokenByPlugin || livePrevCB),
 			CircuitBreakReason:           finalState.CircuitBreakReason,
 			CircuitBreakResumeAt:         cbResumeCopy,
 			PriorityAction:               ctrlOut.Hysteresis.PriorityAction,
@@ -671,7 +674,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 		}
 
 		var liveCBResumeAt *time.Time
-		if !acc.Schedulable && p.prevState.CircuitBrokenByPlugin {
+		if livePrevCB {
 			if finalState.CircuitBreakResumeAt != nil {
 				t := finalState.CircuitBreakResumeAt.UTC()
 				liveCBResumeAt = &t
@@ -680,8 +683,8 @@ func (s *Service) finalizeEvaluatePoolV2(
 				liveCBResumeAt = &t
 			}
 		}
-		isCBPlanned := acc.Schedulable && ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak
-		isCBConfirming := !(!acc.Schedulable && p.prevState.CircuitBrokenByPlugin) && !isCBPlanned && finalState.PendingTTFTCircuitBreakTicks > 0
+		isCBPlanned := p.evalOut.Health.State != HealthStateDead && acc.Schedulable && ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak
+		isCBConfirming := p.evalOut.Health.State != HealthStateDead && !livePrevCB && !isCBPlanned && finalState.PendingTTFTCircuitBreakTicks > 0
 		topoInputs[i] = GroupTopologyAccountInput{
 			Item:             items[i],
 			RuntimeStatus:    acc.Status,

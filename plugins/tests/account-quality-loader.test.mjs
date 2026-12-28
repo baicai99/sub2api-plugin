@@ -255,7 +255,10 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         bandEl.id = 's2p-grp-topology-band';
         bandEl.setAttribute('id', 's2p-grp-topology-band');
         bandEl.className = 's2p-aq-grp-band';
-        bandEl.scrollIntoView = () => { bandEl._scrolled = true; };
+        bandEl.scrollIntoView = () => {
+          bandEl._scrolled = true;
+          document._lastScrolledBandId = bandEl.id;
+        };
         bandEl.focus = () => { bandEl._focused = true; };
         bandEl.parentElement = this;
         this.children.push(bandEl);
@@ -5586,17 +5589,19 @@ test('Scenario 29: 4th Tab crisp SVG chevron, XSS sanitization in history/Top 5 
   }
 });
 
-test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/warning/healthy/degraded/hidden) & 1-click jump to topology band', async () => {
+test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/warning/healthy/degraded/hidden), Bearer auth on silent prefetch, & 1-click jump to topology band', async () => {
   let overviewPayload = null;
   let overviewShouldFail = false;
+  const overviewAuthHeaders = [];
 
   const h = createHarness({
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init = {}) => {
       const u = String(url);
       if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
       if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
       if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
       if (u.includes('/scoring/overview')) {
+        overviewAuthHeaders.push((init && init.headers && init.headers.Authorization) || '');
         if (overviewShouldFail) return jsonResponse({ code: 500, message: 'boom' }, 500);
         return jsonResponse({ code: 0, data: overviewPayload });
       }
@@ -5687,15 +5692,27 @@ test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/w
     assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-degraded/, 'degraded toolbar pill class rendered');
     assert.match(toolbar.innerHTML, /分组拓扑降级/, 'degraded label shown');
 
-    // 1-click jump from toolbar pill -> opens drawer on overview tab, expands topology, triggers flash
+    // 1-click jump from toolbar pill -> opens drawer on overview tab, expands topology, triggers imperative scroll+flash once
+    h.document._lastScrolledBandId = null;
     toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
     await wait(120);
     const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     assert.ok(schedDrawer, 'drawer opened on 1-click toolbar jump');
+    assert.equal(h.document._lastScrolledBandId, 's2p-grp-topology-band', 'topology band scrolled imperatively on jump');
     assert.match(schedDrawer.innerHTML, /aria-selected="true"[^>]*data-s2p-sched-tab="overview"/, 'overview tab active after 1-click jump');
-    assert.match(schedDrawer.innerHTML, /id="s2p-grp-topology-band"[^>]*data-collapsed="0"/, 'topology band expanded on jump');
-    const bandEl = schedDrawer.querySelector('#s2p-grp-topology-band');
-    assert.ok(bandEl && (bandEl._scrolled || schedDrawer.innerHTML.includes('s2p-aq-grp-band-flash')), 'topology band scrolled/flashed on jump');
+    assert.match(schedDrawer.innerHTML, /id="s2p-grp-topology-band"[^>]*data-s2p-grp-collapsed="0"/, 'topology band expanded with isolated data-s2p-grp-collapsed attribute');
+    assert.ok(!schedDrawer.innerHTML.includes('data-collapsed='), 'zero bare data-collapsed attribute');
+    // Collapsing band must NOT bake or replay s2p-aq-grp-band-flash
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-toggle-band': '1' }) });
+    await wait(30);
+    assert.match(schedDrawer.innerHTML, /id="s2p-grp-topology-band"[^>]*data-s2p-grp-collapsed="1"/, 'topology band collapsed cleanly');
+    assert.ok(!schedDrawer.innerHTML.includes('s2p-aq-grp-band-flash'), 'collapsed/re-rendered band never replays flash class');
+
+    // QA P1-1 / UIUX F1: EVERY /scoring/overview call (including silent toolbar prefetch) carries Bearer auth
+    assert.ok(overviewAuthHeaders.length >= 5, 'multiple /scoring/overview calls captured');
+    for (const authHdr of overviewAuthHeaders) {
+      assert.equal(authHdr, 'Bearer test-admin-jwt', 'Authorization Bearer header MUST be present on every /scoring/overview request');
+    }
   } finally {
     h.teardown();
   }
@@ -5823,9 +5840,9 @@ test('Scenario 31 (R3): Topology >6 smart collapse, deterministic sorting, only-
   }
 });
 
-test('Scenario 32 (R3): Engine v1 hides T1-T6/CB, concurrency_known=false hides concurrency, degraded banner non-blocking, & XSS escapeHtml defense', async () => {
-  const xssName = '<img src=x onerror=alert(1)>VIP-Group';
-  const xssReason = '<script>alert(2)</script>异常说明';
+test('Scenario 32 (R3): Engine v1 hides T1-T6/CB, concurrency_known=false hides concurrency, degraded banner non-blocking, & XSS escapeHtml defense (incl. single/double quote attrs)', async () => {
+  const xssName = '<img src=x onerror=alert(1)>"\' onmouseover="alert(1)';
+  const xssReason = '<script>alert(2)</script>"\' onclick="alert(2)" 异常说明';
   const xssWarn = '<svg onload=alert(3)>降级原因';
 
   const h = createHarness({
@@ -5915,12 +5932,14 @@ test('Scenario 32 (R3): Engine v1 hides T1-T6/CB, concurrency_known=false hides 
     assert.ok(html.includes('v1-acc-01'), 'account table remains completely usable under degraded topology');
     assert.ok(html.includes('data-s2p-grp-pin-id="301"'), 'Pin button remains usable under degraded topology');
 
-    // 4. 100% XSS sanitization across group name, risk_reasons, degraded warning, and row tags
+    // 4. 100% XSS sanitization across group name, risk_reasons, degraded warning, and row tags (including single/double quote attribute breakout)
     assert.ok(!html.includes('<img src=x'), 'no raw <img XSS payload');
     assert.ok(!html.includes('<script>alert(2)</script>'), 'no raw <script> XSS payload');
     assert.ok(!html.includes('<svg onload=alert(3)>'), 'no raw <svg onload> XSS payload');
-    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;VIP-Group'), 'escaped group name present');
-    assert.ok(html.includes('&lt;script&gt;alert(2)&lt;/script&gt;异常说明'), 'escaped risk reason present');
+    assert.ok(!html.includes('onmouseover="alert(1)'), 'no unescaped double-quote attribute injection in title/aria-label');
+    assert.ok(!html.includes('onclick="alert(2)'), 'no unescaped onclick attribute injection in risk reason title');
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;&quot;&#39; onmouseover=&quot;alert(1)'), 'escaped single & double quotes present in HTML/attrs');
+    assert.ok(html.includes('&lt;script&gt;alert(2)&lt;/script&gt;&quot;&#39; onclick=&quot;alert(2)&quot; 异常说明'), 'escaped risk reason with quotes present');
     assert.ok(html.includes('&lt;svg onload=alert(3)&gt;降级原因'), 'escaped degraded reason present');
   } finally {
     h.teardown();
@@ -5990,10 +6009,11 @@ test('Scenario 33 (R3): Inline row group tags (<=2, >2 +N overflow, ungrouped da
   }
 });
 
-test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin (never PUT /config), loading dedupe lock, success sync + toast, failure rollback + error toast, & soft-deleted boundary', async () => {
+test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with Bearer auth (never PUT /config), loading dedupe lock, success sync + toast, 500/404/401/400 rollback + error toast, & soft-deleted boundary', async () => {
   const pinCalls = [];
+  const pinAuthHeaders = [];
   const putConfigCalls = [];
-  let pinMode = 'slow_ok'; // 'slow_ok' | 'fail'
+  let pinMode = 'slow_ok'; // 'slow_ok' | 'fail500' | 'fail404' | 'fail401' | 'fail400'
   let resolveSlowPin = null;
   let currentPinnedIds = [503];
 
@@ -6036,6 +6056,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin (neve
       if (u.includes('/scheduling/pin') && method === 'POST') {
         const body = JSON.parse(init.body || '{}');
         pinCalls.push(body);
+        pinAuthHeaders.push((init && init.headers && init.headers.Authorization) || '');
         if (pinMode === 'slow_ok') {
           return new Promise((resolve) => {
             resolveSlowPin = () => {
@@ -6058,6 +6079,15 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin (neve
               }));
             };
           });
+        }
+        if (pinMode === 'fail404') {
+          return jsonResponse({ code: 404, reason: 'PLUGIN_DISABLED', message: 'plugin disabled <svg onload=alert(4)>' }, 404);
+        }
+        if (pinMode === 'fail401') {
+          return jsonResponse({ code: 401, reason: 'AUTH_REQUIRED', message: 'unauthorized' }, 401);
+        }
+        if (pinMode === 'fail400') {
+          return jsonResponse({ code: 400, reason: 'INVALID_ARGUMENT', message: 'pinned_account_ids 超出 500 上限' }, 400);
         }
         return jsonResponse({ code: 500, message: '磁盘写入失败 <img src=x onerror=alert(9)>' }, 500);
       }
@@ -6104,17 +6134,139 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin (neve
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-ok[\s\S]*已固定「Claude-Pro-01」/, 'success toast shown inside drawer');
     assert.equal(putConfigCalls.length, 0, 'still zero PUT /config calls after Pin');
 
-    // 3. Failure rollback on Unpin #501 -> reverts button to pinned=1 + shows escaped error toast
-    pinMode = 'fail';
+    // 3. Failure rollback on Unpin #501 (500, 404, 400, 401) -> reverts button to pinned=1 + shows escaped error toast
+    pinMode = 'fail500';
     const unpin501Btn = makeEl('button', { 'data-s2p-grp-pin-id': '501', 'data-s2p-grp-pinned': '1', 'data-s2p-grp-pin-name': 'Claude-Pro-01' });
     schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
     await wait(80);
     assert.equal(pinCalls.length, 2, 'second atomic POST /scheduling/pin issued');
     assert.deepEqual(pinCalls[1], { account_id: 501, pinned: false }, 'unpin sends pinned:false');
-    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, 'failed unpin strictly rolled back to pinned=1');
-    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*Pin 操作失败：磁盘写入失败 &lt;img src=x onerror=alert\(9\)&gt;/, 'error toast shown with XSS-escaped message');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, 'failed 500 unpin strictly rolled back to pinned=1');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*Pin 操作失败：磁盘写入失败 &lt;img src=x onerror=alert\(9\)&gt;/, '500 error toast shown with XSS-escaped message');
     assert.ok(!schedDrawer.innerHTML.includes('<img src=x onerror=alert(9)>'), 'error toast message XSS escaped');
-    assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config even on error');
+
+    // 404 error -> does NOT permanently unmount plugin; shows escaped toast & rolls back
+    pinMode = 'fail404';
+    schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
+    await wait(80);
+    assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), '404 on Pin never triggers teardownPermanent');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, '404 unpin strictly rolled back to pinned=1');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*plugin disabled &lt;svg onload=alert\(4\)&gt;/, '404 error toast escaped');
+
+    // 400 validation error -> rolls back & shows error toast
+    pinMode = 'fail400';
+    schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
+    await wait(80);
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, '400 unpin strictly rolled back to pinned=1');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*pinned_account_ids 超出 500 上限/, '400 error toast shown');
+
+    // 401 auth error -> friendly Chinese session expired message & rolls back
+    pinMode = 'fail401';
+    schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
+    await wait(80);
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, '401 unpin strictly rolled back to pinned=1');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*管理员会话已过期，请刷新页面重新登录/, '401 error toast shows friendly Chinese message');
+
+    // Every POST /scheduling/pin call carried Bearer auth & zero PUT /config calls
+    assert.equal(pinAuthHeaders.length, 5, '5 Pin requests recorded');
+    for (const authHdr of pinAuthHeaders) {
+      assert.equal(authHdr, 'Bearer test-admin-jwt', 'Authorization Bearer header MUST be present on every POST /scheduling/pin request');
+    }
+    assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config even across errors');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 35 (R3): Legacy backend with groups:undefined degrades gracefully, blackout floor copy prioritized, & group-only empty state omits redundant reset-all button', async () => {
+  let stage = 'legacy'; // 'legacy' | 'blackout_empty'
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) {
+        if (stage === 'legacy') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              algorithm_version: 'v2',
+              mode: 'dry_run',
+              // groups intentionally omitted (undefined)
+              summary: { total_accounts: 1, pending_changes_count: 0, promote_count: 0, demote_count: 0, pinned_count: 0, avg_dynamic_score: 80 },
+              accounts: [
+                { account_id: 601, name: 'legacy-acc-01', platform: 'anthropic', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 80, hysteresis_status: 'steady', pinned: false }
+              ]
+            }
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v2',
+            mode: 'dry_run',
+            groups: [
+              {
+                group_key: 'group:88',
+                display_name: 'Floor-Protected-Group',
+                platform: 'anthropic',
+                risk_level: 'spof',
+                total_accounts: 1,
+                available_accounts: 1,
+                cb_max_allowed: 1,
+                cb_active_count: 0,
+                cb_remaining_slots: 0,
+                cb_cap_reached: false,
+                blackout_protected: true,
+                risk_reasons: ['single_point_of_failure', 'blackout_floor_reached'],
+                account_ids: [999] // no matching account in accounts[] to trigger group-only empty table
+              }
+            ],
+            accounts: [
+              { account_id: 601, name: 'other-acc', platform: 'openai', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 80, hysteresis_status: 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Other'], pinned: false }
+            ]
+          }
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 601, name: 'legacy-acc-01' }]);
+    h.boot();
+    await wait(120);
+
+    // 1. Legacy groups:undefined -> toolbar pill hidden, drawer renders calm empty state without throwing
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(!toolbar.innerHTML.includes('data-s2p-grp-open-topology="1"'), 'toolbar pill hidden when groups is undefined');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(100);
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(120);
+    assert.match(schedDrawer.innerHTML, /data-s2p-grp-empty="1"/, 'calm empty topology state shown for legacy groups:undefined');
+    assert.ok(schedDrawer.innerHTML.includes('legacy-acc-01'), 'account table unaffected when groups:undefined');
+
+    // 2. Refresh into blackout_protected + group-only empty table state
+    stage = 'blackout_empty';
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-ov-refresh': '1' }) });
+    await wait(120);
+    assert.match(schedDrawer.innerHTML, /保底保护 · 不可自动停用/, 'blackoutProtected && !cbCapReached && cbUsed===0 prioritizes blackout floor copy');
+
+    // Select group:88 with NO search query -> empty table shows ONLY 清除分组筛选 (no redundant 重置全部筛选)
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-select': 'group:88' }) });
+    await wait(40);
+    const resultsEl = schedDrawer.querySelector('[data-s2p-sched-results="overview"]');
+    assert.match(resultsEl.innerHTML, /data-s2p-grp-clear-filter="1"/, 'clear group filter button shown');
+    assert.ok(!resultsEl.innerHTML.includes('data-s2p-grp-reset-all-filters="1"'), 'no redundant reset-all button when search query is empty');
   } finally {
     h.teardown();
   }

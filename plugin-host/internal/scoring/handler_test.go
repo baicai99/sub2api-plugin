@@ -522,6 +522,11 @@ func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected fail-closed 404 when plugins checker is nil, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	var nilEnv map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &nilEnv)
+	if nilEnv["reason"] != "PLUGIN_DISABLED" {
+		t.Fatalf("expected reason PLUGIN_DISABLED for nil plugins, got %v", nilEnv["reason"])
+	}
 
 	// 2. Unauthenticated request blocked by adminWrap -> 401
 	authMux := http.NewServeMux()
@@ -558,6 +563,12 @@ func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) 
 	oversize := `{"account_id":101,"pinned":true,"reason":"` + strings.Repeat("a", 17<<10) + `"}`
 	if w := postPin(oversize); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for >16KiB pin body, got %d (%s)", w.Code, w.Body.String())
+	} else {
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env["reason"] != "REQUEST_BODY_TOO_LARGE" {
+			t.Fatalf("expected reason REQUEST_BODY_TOO_LARGE, got %v", env["reason"])
+		}
 	}
 
 	// Strict JSON validation rejections -> 400 INVALID_JSON
@@ -572,6 +583,11 @@ func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) 
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("body %q: expected 400, got %d (%s)", b, w.Code, w.Body.String())
 		}
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env["reason"] != "INVALID_JSON" {
+			t.Fatalf("body %q: expected reason INVALID_JSON, got %v", b, env["reason"])
+		}
 	}
 
 	// Semantic validation rejections -> 400 INVALID_ARGUMENT
@@ -585,6 +601,11 @@ func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) 
 		w := postPin(b)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("args %q: expected 400, got %d (%s)", b, w.Code, w.Body.String())
+		}
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env["reason"] != "INVALID_ARGUMENT" {
+			t.Fatalf("args %q: expected reason INVALID_ARGUMENT, got %v", b, env["reason"])
 		}
 	}
 
@@ -671,6 +692,12 @@ func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) 
 	}
 	if w := postPin(`{"account_id":501,"pinned":true}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when exceeding 500 pinned cap, got %d (%s)", w.Code, w.Body.String())
+	} else {
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		if env["reason"] != "INVALID_ARGUMENT" {
+			t.Fatalf("expected reason INVALID_ARGUMENT for 501st pin, got %v", env["reason"])
+		}
 	}
 	w = postPin(`{"account_id":500,"pinned":true}`)
 	if w.Code != http.StatusOK {

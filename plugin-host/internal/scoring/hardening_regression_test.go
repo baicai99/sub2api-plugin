@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1676,5 +1678,120 @@ func TestConcurrent_RollbackAndPin_ZeroOverwriteDryRun(t *testing.T) {
 	diskCfg := cfgStore.Get().EffectiveScoring().Scheduling
 	if diskCfg.Mode != "dry_run" || len(diskCfg.PinnedAccountIDs) != len(wantPinned) {
 		t.Fatalf("disk config mismatch after stress test: mode=%q pinned=%v", diskCfg.Mode, diskCfg.PinnedAccountIDs)
+	}
+}
+
+type blockingOverviewRepo struct {
+	*mockFeatureRepo
+	blockOnce atomic.Bool
+	entered   chan struct{}
+	release   chan struct{}
+}
+
+func (r *blockingOverviewRepo) QueryAllActiveAccounts(ctx context.Context) ([]telemetry.AccountRuntimeRow, error) {
+	if r.blockOnce.CompareAndSwap(true, false) {
+		close(r.entered)
+		<-r.release
+	}
+	return r.mockFeatureRepo.QueryAllActiveAccounts(ctx)
+}
+
+func TestOverviewCache_SetIfGenRejectsStaleWriteAfterPinInvalidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRepo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts: []telemetry.AccountRuntimeRow{
+			{ID: 101, Name: "claude-01", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 10},
+		},
+	}
+	blockRepo := &blockingOverviewRepo{
+		mockFeatureRepo: baseRepo,
+		entered:         make(chan struct{}),
+		release:         make(chan struct{}),
+	}
+	blockRepo.blockOnce.Store(true)
+
+	var teleInvalidations atomic.Int64
+	svc := NewService(blockRepo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.SetOnPriorityApplied(func() { teleInvalidations.Add(1) })
+
+	// 1. Start in-flight GetOverview that blocks inside QueryAllActiveAccounts (before Pin).
+	ovDone := make(chan *ScoringOverviewResponse, 1)
+	ovErr := make(chan error, 1)
+	go func() {
+		resp, err := svc.GetOverview(context.Background(), OverviewFilter{})
+		ovDone <- resp
+		ovErr <- err
+	}()
+	<-blockRepo.entered
+
+	// 2. While GetOverview is in-flight, pin account 101 -> clears overviewCache and bumps gen!
+	pinTrue := true
+	pinResp, err := svc.SetAccountPinned(context.Background(), SchedulingPinRequest{
+		AccountID: 101,
+		Pinned:    &pinTrue,
+		Reason:    "invalidate in-flight",
+	}, ForwardedAuth{AuthType: "bearer"})
+	if err != nil || !pinResp.Changed {
+		t.Fatalf("SetAccountPinned failed: resp=%+v err=%v", pinResp, err)
+	}
+	if teleInvalidations.Load() != 1 {
+		t.Fatalf("expected 1 telemetry cache invalidation on changed pin, got %d", teleInvalidations.Load())
+	}
+
+	// 3. Unblock stale in-flight GetOverview -> SetIfGen MUST reject writing stale result to cache!
+	close(blockRepo.release)
+	if err := <-ovErr; err != nil {
+		t.Fatalf("in-flight GetOverview failed: %v", err)
+	}
+	<-ovDone
+
+	if _, cached := svc.overviewCache.Get(overviewCacheKeyFull); cached {
+		t.Fatal("regression: stale in-flight GetOverview overwrote invalidated overviewCache!")
+	}
+
+	// Next GetOverview computes fresh snapshot reflecting Pinned=true and caches it.
+	freshOv, err := svc.GetOverview(context.Background(), OverviewFilter{})
+	if err != nil {
+		t.Fatalf("fresh GetOverview failed: %v", err)
+	}
+	if len(freshOv.Accounts) != 1 || !freshOv.Accounts[0].Pinned {
+		t.Fatalf("expected fresh overview to show account 101 pinned=true, got %+v", freshOv.Accounts)
+	}
+
+	// 4. P2-7: Idempotent no-op pin (already pinned) MUST NOT invalidate caches or write disk!
+	cfgPath := filepath.Join(tmpDir, "account-quality.json")
+	infoBefore, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genBefore := svc.overviewCache.Gen()
+	noopResp, err := svc.SetAccountPinned(context.Background(), SchedulingPinRequest{
+		AccountID: 101,
+		Pinned:    &pinTrue,
+	}, ForwardedAuth{AuthType: "bearer"})
+	if err != nil || noopResp.Changed || !noopResp.Pinned || noopResp.PinnedCount != 1 {
+		t.Fatalf("expected idempotent no-op pin response, got resp=%+v err=%v", noopResp, err)
+	}
+	if svc.overviewCache.Gen() != genBefore {
+		t.Fatalf("idempotent no-op pin must NOT invalidate overviewCache (gen %d -> %d)", genBefore, svc.overviewCache.Gen())
+	}
+	if teleInvalidations.Load() != 1 {
+		t.Fatalf("idempotent no-op pin must NOT trigger telemetry cache invalidation, got %d", teleInvalidations.Load())
+	}
+	infoAfter, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("idempotent no-op pin must skip disk write/fsync (mtime changed %v -> %v)", infoBefore.ModTime(), infoAfter.ModTime())
 	}
 }

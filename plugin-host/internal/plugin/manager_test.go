@@ -685,3 +685,196 @@ func TestManager_UninstallSaveFailureRollbackRename(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractTarGz_RejectsUnknownTypeflagAndDecompressionBomb(t *testing.T) {
+	// 1. Unknown / non-regular tar entry types (FIFO, Char device) must be rejected
+	for _, tc := range []struct {
+		name     string
+		typeflag byte
+	}{
+		{"fifo", tar.TypeFifo},
+		{"char_dev", tar.TypeChar},
+		{"block_dev", tar.TypeBlock},
+	} {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "assets/evil",
+			Mode:     0o644,
+			Typeflag: tc.typeflag,
+		}); err != nil {
+			t.Fatalf("%s write header: %v", tc.name, err)
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+
+		err := extractTarGz(buf.Bytes(), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "unsupported tar entry type") {
+			t.Fatalf("%s: expected unsupported tar entry type error, got %v", tc.name, err)
+		}
+	}
+
+	// 2. Small-budget tar stream bomb (multiple compressible files exceeding maxStreamBytes)
+	var smallBomb bytes.Buffer
+	gzSmall := gzip.NewWriter(&smallBomb)
+	twSmall := tar.NewWriter(gzSmall)
+	for i := 0; i < 6; i++ {
+		payload := bytes.Repeat([]byte("0"), 2048)
+		_ = twSmall.WriteHeader(&tar.Header{
+			Name:     "file" + string(rune('a'+i)) + ".txt",
+			Mode:     0o644,
+			Size:     int64(len(payload)),
+			Typeflag: tar.TypeReg,
+		})
+		_, _ = twSmall.Write(payload)
+	}
+	_ = twSmall.Close()
+	_ = gzSmall.Close()
+
+	if err := extractTarGzWithLimits(smallBomb.Bytes(), t.TempDir(), 64<<10, 4096, 50, 16<<10); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("expected ErrArchiveTooLarge when decompressed tar stream exceeds maxStreamBytes, got %v", err)
+	}
+
+	// 3. Real gzip bomb (>36 MiB decompressed stream compressed into <100 KiB) rejected by InstallFromArchiveBytes
+	var realBomb bytes.Buffer
+	gzBig := gzip.NewWriter(&realBomb)
+	twBig := tar.NewWriter(gzBig)
+	chunk := bytes.Repeat([]byte("A"), 10<<20) // 10 MiB x 4 = 40 MiB > 36 MiB stream limit
+	for i := 0; i < 4; i++ {
+		_ = twBig.WriteHeader(&tar.Header{
+			Name:     "part" + string(rune('0'+i)) + ".bin",
+			Mode:     0o644,
+			Size:     int64(len(chunk)),
+			Typeflag: tar.TypeReg,
+		})
+		_, _ = twBig.Write(chunk)
+	}
+	_ = twBig.Close()
+	_ = gzBig.Close()
+
+	mgr, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.InstallFromArchiveBytes(realBomb.Bytes(), false); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("expected ErrArchiveTooLarge for 40MiB gzip bomb, got %v", err)
+	}
+}
+
+func TestOpenRegularNoFollow_RejectsSymlinkAndFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.txt")
+	if err := os.WriteFile(realFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(dir, "leaf-link.txt")
+	if err := os.Symlink(realFile, symPath); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leaf symlink rejected immediately by O_NOFOLLOW
+	if f, _, err := openRegularNoFollow(symPath); err == nil {
+		_ = f.Close()
+		t.Fatal("expected openRegularNoFollow to reject leaf symlink")
+	}
+	if _, err := readLimitedFile(symPath, 1024); err == nil {
+		t.Fatal("expected readLimitedFile to reject leaf symlink")
+	}
+
+	// FIFO rejected immediately via O_NONBLOCK + !IsRegular (never blocks)
+	if f, _, err := openRegularNoFollow(fifoPath); err == nil {
+		_ = f.Close()
+		t.Fatal("expected openRegularNoFollow to reject FIFO")
+	}
+	if _, err := readLimitedFile(fifoPath, 1024); err == nil {
+		t.Fatal("expected readLimitedFile to reject FIFO")
+	}
+
+	// Regular file succeeds cleanly
+	raw, err := readLimitedFile(realFile, 1024)
+	if err != nil || string(raw) != "ok" {
+		t.Fatalf("expected regular file read ok, got raw=%q err=%v", string(raw), err)
+	}
+}
+
+func TestCopyDirSafe_CountsDirectoriesAgainstMaxFilesAndBackupCleanup(t *testing.T) {
+	// P2-2: Directories count toward maxFiles limit
+	src := t.TempDir()
+	for i := 0; i < 6; i++ {
+		if err := os.MkdirAll(filepath.Join(src, "dir-"+string(rune('a'+i))), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyDirSafeWithLimits(src, t.TempDir(), 1<<20, 4, 1<<20); err == nil || !strings.Contains(err.Error(), "max file count") {
+		t.Fatalf("expected directory entries to be counted against maxFiles, got %v", err)
+	}
+
+	// P2-4: Startup cleans orphan .backup-* directories
+	dataDir := t.TempDir()
+	orphanBackup := filepath.Join(dataDir, "plugins", ".backup-account-quality-deadbeef")
+	if err := os.MkdirAll(orphanBackup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewManager(dataDir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphanBackup); !os.IsNotExist(err) {
+		t.Fatalf("expected NewManager startup to remove orphan .backup-* dir, stat err=%v", err)
+	}
+}
+
+func TestManager_UninstallPurgeConcurrentReinstallSkipsPurgeHook(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Zip := buildSampleZipArchive(t, "console.log('v1');")
+	v2Zip := buildSampleZipArchive(t, "console.log('v2');")
+	if _, err := mgr.InstallFromArchiveBytes(v1Zip, true); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := mgr.ConfigPath("account-quality")
+	if err := os.WriteFile(cfgPath, []byte(`{"v":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	purgeHookCalled := false
+	mgr.SetOnPurgeConfig(func(string) {
+		purgeHookCalled = true
+	})
+
+	// Deterministically reinstall v2 + write new v2 config AFTER Uninstall releases m.mu
+	// and BEFORE Uninstall evaluates the post-unlock purge hook.
+	mgr.beforePurgeHook = func() {
+		if _, err := mgr.InstallFromArchiveBytes(v2Zip, true); err != nil {
+			t.Errorf("concurrent reinstall failed: %v", err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(`{"v":2}`), 0o644); err != nil {
+			t.Errorf("write v2 config failed: %v", err)
+		}
+	}
+
+	if err := mgr.Uninstall("account-quality", true); err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	if purgeHookCalled {
+		t.Fatal("regression: stale Uninstall(purge=true) invoked onPurgeConfig hook after concurrent reinstall!")
+	}
+	if !mgr.IsEnabled("account-quality") {
+		t.Fatal("reinstalled v2 plugin must remain enabled")
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil || string(rawCfg) != `{"v":2}` {
+		t.Fatalf("reinstalled v2 config must be preserved, got raw=%q err=%v", string(rawCfg), err)
+	}
+	rawJS, err := os.ReadFile(filepath.Join(dataDir, "plugins", "account-quality", "assets", "loader.js"))
+	if err != nil || string(rawJS) != "console.log('v2');" {
+		t.Fatalf("reinstalled v2 assets must be intact, got raw=%q err=%v", string(rawJS), err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -30,10 +31,12 @@ type Manager struct {
 	dataDir   string
 	sourceDir string
 
-	mu            sync.RWMutex
-	plugins       map[string]Record
-	stateExisted  bool
-	onPurgeConfig func(pluginID string)
+	mu              sync.RWMutex
+	plugins         map[string]Record
+	installGen      map[string]uint64
+	stateExisted    bool
+	onPurgeConfig   func(pluginID string)
+	beforePurgeHook func() // optional test hook invoked after Uninstall unlock and before purge hook check
 }
 
 // NewManager initializes the plugin manager rooted at dataDir (isolated from Sub2API).
@@ -53,9 +56,10 @@ func NewManager(dataDir, sourceDir string) (*Manager, error) {
 	}
 
 	m := &Manager{
-		dataDir:   absData,
-		sourceDir: strings.TrimSpace(sourceDir),
-		plugins:   make(map[string]Record),
+		dataDir:    absData,
+		sourceDir:  strings.TrimSpace(sourceDir),
+		plugins:    make(map[string]Record),
+		installGen: make(map[string]uint64),
 	}
 	m.cleanupOrphanWorkDirs()
 	if err := m.loadState(); err != nil {
@@ -72,7 +76,9 @@ func (m *Manager) cleanupOrphanWorkDirs() {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".uninstalling-") {
+		if strings.HasPrefix(name, ".staging-") ||
+			strings.HasPrefix(name, ".uninstalling-") ||
+			strings.HasPrefix(name, ".backup-") {
 			_ = os.RemoveAll(filepath.Join(pluginsDir, name))
 		}
 	}
@@ -108,7 +114,15 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 		return nil, nil
 	}
 
-	entries, err := os.ReadDir(m.sourceDir)
+	_, realRoot, err := m.resolveSourceRoot()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("resolve PLUGIN_SOURCE_DIR: %w", err)
+	}
+
+	entries, err := os.ReadDir(realRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -131,7 +145,7 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		dirPath := filepath.Join(m.sourceDir, e.Name())
+		dirPath := filepath.Join(realRoot, e.Name())
 		dirInfo, statErr := os.Lstat(dirPath)
 		if statErr != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 			continue
@@ -141,7 +155,7 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 		if mfErr != nil || mfInfo.Mode()&os.ModeSymlink != 0 || !mfInfo.Mode().IsRegular() {
 			continue
 		}
-		raw, err := os.ReadFile(manifestPath)
+		raw, err := readLimitedFile(manifestPath, 1<<20)
 		if err != nil {
 			continue
 		}
@@ -187,6 +201,31 @@ func (m *Manager) InstallFromPath(srcPath string, enable bool) (Record, error) {
 	return m.finalizeInstall(stagingDir, enable)
 }
 
+func (m *Manager) resolveSourceRoot() (absRoot, realRoot string, err error) {
+	if strings.TrimSpace(m.sourceDir) == "" {
+		return "", "", ErrSourceDirDisabled
+	}
+	absRoot, err = filepath.Abs(m.sourceDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve source root: %w", err)
+	}
+	realRoot, err = filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", "", err
+	}
+	if realRoot == "" || realRoot == string(os.PathSeparator) {
+		return "", "", fmt.Errorf("invalid source root")
+	}
+	rootFi, err := os.Stat(realRoot)
+	if err != nil {
+		return "", "", err
+	}
+	if !rootFi.IsDir() {
+		return "", "", fmt.Errorf("source root is not a directory")
+	}
+	return absRoot, realRoot, nil
+}
+
 func (m *Manager) resolveSafeSourcePath(srcPath string) (string, error) {
 	if strings.TrimSpace(m.sourceDir) == "" {
 		return "", ErrSourceDirDisabled
@@ -202,17 +241,9 @@ func (m *Manager) resolveSafeSourcePath(srcPath string) (string, error) {
 		}
 	}
 
-	absRoot, err := filepath.Abs(m.sourceDir)
+	absRoot, realRoot, err := m.resolveSourceRoot()
 	if err != nil {
-		return "", fmt.Errorf("%w: resolve source root: %v", ErrSourcePathInvalid, err)
-	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil || realRoot == "" || realRoot == string(os.PathSeparator) {
-		return "", fmt.Errorf("%w: invalid source root", ErrSourcePathInvalid)
-	}
-	rootFi, err := os.Stat(realRoot)
-	if err != nil || !rootFi.IsDir() {
-		return "", fmt.Errorf("%w: source root is not a directory", ErrSourcePathInvalid)
+		return "", fmt.Errorf("%w: %v", ErrSourcePathInvalid, err)
 	}
 
 	var candidate, rel string
@@ -398,11 +429,14 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 		}
 		_ = os.RemoveAll(targetDir)
 		if backupDir != "" {
-			_ = os.Rename(backupDir, targetDir)
+			if rbErr := os.Rename(backupDir, targetDir); rbErr != nil {
+				slog.Error("failed to restore plugin backup dir after state save failure", "plugin_id", mf.ID, "error", rbErr)
+			}
 		}
 		m.mu.Unlock()
 		return Record{}, err
 	}
+	m.installGen[mf.ID]++
 	m.mu.Unlock()
 
 	if backupDir != "" {
@@ -500,22 +534,35 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 	if err := m.saveStateLocked(); err != nil {
 		m.plugins[id] = prev
 		if trashDir != "" {
-			_ = os.Rename(trashDir, targetDir)
+			if rbErr := os.Rename(trashDir, targetDir); rbErr != nil {
+				slog.Error("failed to rollback staged plugin uninstall rename", "plugin_id", id, "trash_dir", trashDir, "target_dir", targetDir, "error", rbErr)
+			}
 		}
 		m.mu.Unlock()
 		return err
 	}
+	m.installGen[id]++
+	uninstallGen := m.installGen[id]
 	if purge {
 		_ = os.Remove(m.ConfigPath(id))
 	}
 	hook := m.onPurgeConfig
+	beforeHook := m.beforePurgeHook
 	m.mu.Unlock()
 
 	if trashDir != "" {
 		_ = os.RemoveAll(trashDir)
 	}
+	if beforeHook != nil {
+		beforeHook()
+	}
 	if purge && hook != nil {
-		hook(id)
+		m.mu.RLock()
+		stillUninstalled := m.installGen[id] == uninstallGen
+		m.mu.RUnlock()
+		if stillUninstalled {
+			hook(id)
+		}
 	}
 	return nil
 }

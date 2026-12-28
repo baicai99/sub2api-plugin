@@ -465,3 +465,237 @@ func TestGroupSLATopology_MultiGroupUngroupedAndV1Hiding(t *testing.T) {
 		t.Fatalf("expected degraded flag on account_groups_only fallback, got degraded=%v warning=%q", ovLegacy.GroupTopologyDegraded, ovLegacy.GroupTopologyWarning)
 	}
 }
+
+func TestGroupSLATopology_CircuitBrokenTransitionToDeadSSOTParity(t *testing.T) {
+	now := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	resumeFuture := now.Add(30 * time.Minute)
+	scCfg := telemetry.DefaultScoringConfig()
+	scCfg.AlgorithmVersion = telemetry.AlgorithmVersionV2
+
+	// 1. Direct topology engine unit test: prevCB=true & !schedulable, now HealthStateDead
+	meta := map[int64]GroupMeta{
+		55: {ID: 55, Name: "CB-to-Dead", Platform: "anthropic", RateMultiplier: 1.0, RateKnown: true},
+	}
+	items, sum := BuildGroupSLATopology([]GroupTopologyAccountInput{
+		{
+			Item: AccountScoringOverviewItem{
+				AccountID:       5501,
+				Platform:        "anthropic",
+				Status:          "active",
+				Schedulable:     false,
+				CurrentPriority: 950,
+				DynamicScore:    0,
+				HealthState:     HealthStateDead,
+				AssignedTier:    TierDead,
+			},
+			RuntimeStatus:  "active",
+			Schedulable:    false,
+			RawHealthState: HealthStateDead,
+			PrevCBByPlugin: true,
+			LiveCBResumeAt: &resumeFuture,
+			GroupIDs:       []int64{55},
+			GroupKeys:      []string{CanonicalGroupKey(55)},
+		},
+	}, meta, scCfg, now)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 group, got %d", len(items))
+	}
+	g := items[0]
+	if g.DeadAccounts != 1 || *g.CBActiveCount != 0 || *g.UsableNonDead != 0 || g.NextCBResumeAt != nil || sum.TotalCBActive != 0 {
+		t.Fatalf("CB->DEAD topology parity violation: group=%+v summary=%+v", g, sum)
+	}
+
+	// 2. End-to-end v2_pipeline test: circuit-broken account now hits confirmed auth dead
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveState(ScoringStateFile{
+		SchemaVersion: 1,
+		Accounts: map[string]AccountScoringState{
+			"5501": {
+				AccountID:             5501,
+				CircuitBrokenByPlugin: true,
+				CircuitBreakResumeAt:  &resumeFuture,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	baseRepo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts: []telemetry.AccountRuntimeRow{
+			{ID: 5501, Name: "cb-now-dead", Platform: "anthropic", Status: "active", Schedulable: false, Priority: 600},
+		},
+		errorsMulti: map[int64]MultiWindowErrorRow{
+			5501: {
+				Short:  WindowErrorStats{ErrorCount: 4, ErrorAuthCount: 4, ErrorHardAuthCount: 4},
+				Medium: WindowErrorStats{ErrorCount: 4, ErrorAuthCount: 4, ErrorHardAuthCount: 4},
+				Long:   WindowErrorStats{ErrorCount: 4, ErrorAuthCount: 4, ErrorHardAuthCount: 4},
+			},
+		},
+	}
+	metaRepo := &staticMetaRepo{
+		mockFeatureRepo: baseRepo,
+		meta: &AccountGroupsMetaResult{
+			AccountGroupIDs: map[int64][]int64{5501: {55}},
+			GroupsByID:      meta,
+		},
+	}
+	svc := NewService(metaRepo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return now }
+	ov, err := svc.GetOverview(context.Background(), OverviewFilter{})
+	if err != nil {
+		t.Fatalf("GetOverview CB->DEAD failed: %v", err)
+	}
+	if len(ov.Accounts) != 1 || ov.Accounts[0].HealthState != HealthStateDead || ov.Accounts[0].CircuitBrokenByPlugin {
+		t.Fatalf("expected DEAD account not marked CircuitBrokenByPlugin, got %+v", ov.Accounts)
+	}
+	if len(ov.Groups) != 1 || ov.Groups[0].DeadAccounts != 1 || *ov.Groups[0].CBActiveCount != 0 || *ov.Groups[0].UsableNonDead != 0 {
+		t.Fatalf("expected group dead=1 cb_active=0 usable=0, got %+v", ov.Groups)
+	}
+}
+
+func TestFilterOverviewResponse_DeepCopyIsolationAndGroupSummaryRecompute(t *testing.T) {
+	lat := int64(250)
+	tps := 45.5
+	demoted := "2026-12-28T00:00:00Z"
+	remSlots := 1
+	cbAct0 := 0
+	cbAct1 := 1
+	usable2 := 2
+	cbCapFalse := false
+	bpFalse := false
+
+	full := &ScoringOverviewResponse{
+		AlgorithmVersion: telemetry.AlgorithmVersionV2,
+		ConfigSnapshot:   telemetry.DefaultScoringConfig(),
+		CurvePreview: []CurvePoint{
+			{Score: 90, Priority: 1, ContinuousPriority: 1},
+		},
+		Accounts: []AccountScoringOverviewItem{
+			{
+				AccountID:       1,
+				Name:            "anth-ok",
+				Platform:        "anthropic",
+				Status:          "active",
+				Schedulable:     true,
+				GroupIDs:        []int64{10},
+				GroupKeys:       []string{"group:10"},
+				GroupNames:      []string{"AnthGroup"},
+				LatencyMsLatest: &lat,
+				DemotedSince:    &demoted,
+				Reasons:         []string{"r1"},
+				ScoreBreakdown: ScoreBreakdown{
+					TPSValue:         &tps,
+					ActiveDimensions: []string{"reliability", "ttft"},
+				},
+			},
+			{
+				AccountID:             2,
+				Name:                  "openai-cb",
+				Platform:              "openai",
+				Status:                "active",
+				Schedulable:           false,
+				CircuitBrokenByPlugin: true,
+				GroupIDs:              []int64{20},
+				GroupKeys:             []string{"group:20"},
+				GroupNames:            []string{"OpenAIGroup"},
+			},
+			{
+				AccountID:  3,
+				Name:       "openai-err",
+				Platform:   "openai",
+				Status:     "error",
+				GroupIDs:   []int64{20},
+				GroupKeys:  []string{"group:20"},
+				GroupNames: []string{"OpenAIGroup"},
+			},
+		},
+		Groups: []GroupSLATopologyItem{
+			{
+				GroupKey:          "group:10",
+				DisplayName:       "AnthGroup",
+				Platform:          "anthropic",
+				RiskLevel:         GroupRiskHealthy,
+				RiskReasons:       []string{},
+				TotalAccounts:     1,
+				AvailableAccounts: 1,
+				TierDistribution:  map[string]int{TierPrimary: 1},
+				UsableNonDead:     &usable2,
+				CBActiveCount:     &cbAct0,
+				CBRemainingSlots:  &remSlots,
+				BlackoutProtected: &bpFalse,
+				CBCapReached:      &cbCapFalse,
+				AccountIDs:        []int64{1},
+			},
+			{
+				GroupKey:          "group:20",
+				DisplayName:       "OpenAIGroup",
+				Platform:          "openai",
+				RiskLevel:         GroupRiskCritical,
+				RiskReasons:       []string{"zero_available_accounts"},
+				TotalAccounts:     2,
+				AvailableAccounts: 0,
+				TierDistribution:  map[string]int{TierQuarantine: 1, TierDead: 1},
+				UsableNonDead:     &usable2,
+				CBActiveCount:     &cbAct1,
+				CBRemainingSlots:  &cbAct0,
+				BlackoutProtected: &bpFalse,
+				CBCapReached:      &cbCapFalse,
+				AccountIDs:        []int64{2, 3},
+			},
+		},
+	}
+
+	// 1. Deep-copy mutation isolation check
+	cp := filterOverviewResponse(full, OverviewFilter{})
+	cp.CurvePreview[0].Priority = 999
+	cp.Accounts[0].GroupIDs[0] = 888
+	cp.Accounts[0].ScoreBreakdown.ActiveDimensions[0] = "MUTATED"
+	*cp.Accounts[0].ScoreBreakdown.TPSValue = 0.1
+	*cp.Accounts[0].LatencyMsLatest = 99999
+	*cp.Accounts[0].DemotedSince = "MUTATED"
+	cp.Accounts[0].Reasons[0] = "MUTATED"
+	cp.Groups[0].TierDistribution[TierPrimary] = 99
+	*cp.Groups[0].CBRemainingSlots = 77
+
+	if full.CurvePreview[0].Priority != 1 ||
+		full.Accounts[0].GroupIDs[0] != 10 ||
+		full.Accounts[0].ScoreBreakdown.ActiveDimensions[0] != "reliability" ||
+		*full.Accounts[0].ScoreBreakdown.TPSValue != 45.5 ||
+		*full.Accounts[0].LatencyMsLatest != 250 ||
+		*full.Accounts[0].DemotedSince != "2026-12-28T00:00:00Z" ||
+		full.Accounts[0].Reasons[0] != "r1" ||
+		full.Groups[0].TierDistribution[TierPrimary] != 1 ||
+		*full.Groups[0].CBRemainingSlots != 1 {
+		t.Fatal("deep-copy violation: mutating filtered response polluted cached full overview")
+	}
+
+	// 2. Platform filter recomputes Groups & GroupSummary (including TotalCBActive)
+	anthOnly := filterOverviewResponse(full, OverviewFilter{Platform: "anthropic"})
+	if len(anthOnly.Groups) != 1 || anthOnly.Groups[0].GroupKey != "group:10" ||
+		anthOnly.GroupSummary.TotalGroups != 1 || anthOnly.GroupSummary.HealthyGroups != 1 ||
+		anthOnly.GroupSummary.CriticalGroups != 0 || anthOnly.GroupSummary.TotalCBActive != 0 {
+		t.Fatalf("platform=anthropic GroupSummary mismatch: groups=%+v sum=%+v", anthOnly.Groups, anthOnly.GroupSummary)
+	}
+
+	openaiOnly := filterOverviewResponse(full, OverviewFilter{Platform: "openai"})
+	if len(openaiOnly.Groups) != 1 || openaiOnly.Groups[0].GroupKey != "group:20" ||
+		openaiOnly.GroupSummary.TotalGroups != 1 || openaiOnly.GroupSummary.CriticalGroups != 1 ||
+		openaiOnly.GroupSummary.TotalCBActive != 1 {
+		t.Fatalf("platform=openai GroupSummary mismatch: groups=%+v sum=%+v", openaiOnly.Groups, openaiOnly.GroupSummary)
+	}
+
+	// 3. Status filter recomputes Groups & GroupSummary
+	errOnly := filterOverviewResponse(full, OverviewFilter{Status: "error"})
+	if len(errOnly.Accounts) != 1 || len(errOnly.Groups) != 1 || errOnly.Groups[0].GroupKey != "group:20" ||
+		errOnly.GroupSummary.TotalGroups != 1 || errOnly.GroupSummary.CriticalGroups != 1 {
+		t.Fatalf("status=error GroupSummary mismatch: accs=%d groups=%+v sum=%+v", len(errOnly.Accounts), errOnly.Groups, errOnly.GroupSummary)
+	}
+}

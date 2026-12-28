@@ -961,9 +961,21 @@ ORDER BY account_id ASC, hour_idx ASC`
 	return out, rows.Err()
 }
 
+func (r *PostgresFeatureRepo) advanceGroupsMetaSchemaLevel(target int32) {
+	for {
+		cur := r.groupsMetaSchemaLevel.Load()
+		if cur >= target {
+			return
+		}
+		if r.groupsMetaSchemaLevel.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
 // QueryAccountGroupsMeta fetches read-only active account->group memberships together with
 // groups table metadata (zero ghost groups via INNER JOIN groups filtering deleted/inactive rows).
-// Implements 3-level PG schema fail-open (42703 / 42P01) cached via atomic.Int32.
+// Implements 3-level PG schema fail-open (42703 / 42P01) cached via monotonic CAS atomic.Int32.
 func (r *PostgresFeatureRepo) QueryAccountGroupsMeta(ctx context.Context, accountIDs []int64) (*AccountGroupsMetaResult, error) {
 	res := &AccountGroupsMetaResult{
 		AccountGroupIDs: make(map[int64][]int64, len(accountIDs)),
@@ -983,11 +995,11 @@ func (r *PostgresFeatureRepo) QueryAccountGroupsMeta(ctx context.Context, accoun
 		}
 		switch pgErrorCode(err) {
 		case "42703":
-			r.groupsMetaSchemaLevel.Store(1)
+			r.advanceGroupsMetaSchemaLevel(1)
 			slog.Info("legacy schema fallback: groups missing rate_multiplier/status; using minimal_groups", "pg_code", "42703")
 			level = 1
 		case "42P01":
-			r.groupsMetaSchemaLevel.Store(2)
+			r.advanceGroupsMetaSchemaLevel(2)
 			slog.Info("legacy schema fallback: groups table missing; using account_groups_only", "pg_code", "42P01")
 			level = 2
 		default:
@@ -1002,7 +1014,7 @@ func (r *PostgresFeatureRepo) QueryAccountGroupsMeta(ctx context.Context, accoun
 		}
 		switch pgErrorCode(err) {
 		case "42703", "42P01":
-			r.groupsMetaSchemaLevel.Store(2)
+			r.advanceGroupsMetaSchemaLevel(2)
 			slog.Info("legacy schema fallback: minimal_groups query unsupported; using account_groups_only", "pg_code", pgErrorCode(err))
 			level = 2
 		default:
@@ -1079,6 +1091,7 @@ FROM account_groups ag
 INNER JOIN groups g ON g.id = ag.group_id
 WHERE ag.account_id = ANY($1)
   AND g.deleted_at IS NULL
+  AND COALESCE(g.status, 'active') = 'active'
 ORDER BY ag.account_id ASC, g.id ASC`
 
 	rows, err := q.Query(ctx, sqlText, accountIDs)

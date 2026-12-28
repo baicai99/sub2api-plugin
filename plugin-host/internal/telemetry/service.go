@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -41,7 +40,6 @@ type Service struct {
 	detailCache     *TTLCache[*AccountDetailResponse]
 	sfGroup         singleflight.Group
 	detailSFGroup   singleflight.Group
-	cacheGen        atomic.Uint64
 	nowFunc         func() time.Time
 	batchSFTimeout  time.Duration
 	detailSFTimeout time.Duration
@@ -88,7 +86,6 @@ func (s *Service) effectiveDetailCacheTTL() time.Duration {
 }
 
 func (s *Service) clearCaches() {
-	s.cacheGen.Add(1)
 	s.batchCache.Clear()
 	s.detailCache.Clear()
 }
@@ -184,6 +181,7 @@ func (s *Service) GetBatchMetrics(ctx context.Context, req BatchMetricsRequest) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	gen := s.batchCache.Gen()
 	cfg := s.configStore.Get()
 
 	windowName := strings.TrimSpace(req.Window)
@@ -234,10 +232,9 @@ func (s *Service) GetBatchMetrics(ctx context.Context, req BatchMetricsRequest) 
 		return nil, err
 	}
 
-	gen := s.cacheGen.Load()
 	sfKey := fmt.Sprintf("%d:%s", gen, cacheKey)
 	ch := s.sfGroup.DoChan(sfKey, func() (any, error) {
-		if s.cacheGen.Load() == gen {
+		if s.batchCache.Gen() == gen {
 			if cached, ok := s.batchCache.Get(cacheKey); ok {
 				copied := *cached
 				copied.CacheHit = true
@@ -252,9 +249,7 @@ func (s *Service) GetBatchMetrics(ctx context.Context, req BatchMetricsRequest) 
 		if err != nil {
 			return nil, err
 		}
-		if s.cacheGen.Load() == gen {
-			s.batchCache.Set(cacheKey, res, spec.CacheTTL)
-		}
+		s.batchCache.SetIfGen(cacheKey, res, spec.CacheTTL, gen)
 		return res, nil
 	})
 	select {
@@ -359,6 +354,7 @@ func (s *Service) GetAccountDetail(ctx context.Context, accountID int64, windowN
 	if accountID <= 0 {
 		return nil, fmt.Errorf("%w: account id must be positive", ErrInvalidArgument)
 	}
+	gen := s.detailCache.Gen()
 	cfg := s.configStore.Get()
 
 	windowName = strings.TrimSpace(windowName)
@@ -385,10 +381,9 @@ func (s *Service) GetAccountDetail(ctx context.Context, accountID int64, windowN
 		return nil, err
 	}
 
-	gen := s.cacheGen.Load()
 	sfKey := fmt.Sprintf("%d:%s", gen, cacheKey)
 	ch := s.detailSFGroup.DoChan(sfKey, func() (any, error) {
-		if s.cacheGen.Load() == gen {
+		if s.detailCache.Gen() == gen {
 			if cached, ok := s.detailCache.Get(cacheKey); ok {
 				return cached, nil
 			}
@@ -401,9 +396,7 @@ func (s *Service) GetAccountDetail(ctx context.Context, accountID int64, windowN
 		if err != nil {
 			return nil, err
 		}
-		if s.cacheGen.Load() == gen {
-			s.detailCache.Set(cacheKey, res, s.effectiveDetailCacheTTL())
-		}
+		s.detailCache.SetIfGen(cacheKey, res, s.effectiveDetailCacheTTL(), gen)
 		return res, nil
 	})
 	select {

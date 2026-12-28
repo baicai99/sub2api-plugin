@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,12 +15,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
-	maxArchiveBytes = 32 << 20 // 32 MiB
-	maxArchiveFiles = 500
-	maxSingleFile   = 16 << 20 // 16 MiB
+	maxArchiveBytes   = 32 << 20                 // 32 MiB
+	maxTarStreamBytes = maxArchiveBytes + 4<<20  // 36 MiB decompressed tar stream ceiling (data + headers)
+	maxArchiveFiles   = 500
+	maxSingleFile     = 16 << 20                 // 16 MiB
 )
 
 // extractPackageFromPath extracts a directory, .tar.gz/.tgz, or .zip into dstDir.
@@ -108,14 +111,48 @@ func locatePluginRoot(dir string) (string, error) {
 	return "", fmt.Errorf("plugin.json not found in package root")
 }
 
+type limitedStreamReader struct {
+	r        io.Reader
+	maxBytes int64
+	read     int64
+	exceeded bool
+}
+
+func (l *limitedStreamReader) Read(p []byte) (int, error) {
+	rem := l.maxBytes - l.read
+	if rem <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, fmt.Errorf("%w: decompressed tar stream exceeds max size (%d bytes)", ErrArchiveTooLarge, l.maxBytes)
+		}
+		if err == nil {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	return n, err
+}
+
 func extractTarGz(data []byte, dstDir string) error {
+	return extractTarGzWithLimits(data, dstDir, maxArchiveBytes, maxTarStreamBytes, maxArchiveFiles, maxSingleFile)
+}
+
+func extractTarGzWithLimits(data []byte, dstDir string, maxBytes, maxStreamBytes int64, maxFiles int, maxSingle int64) error {
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("open gzip stream: %w", err)
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	limited := &limitedStreamReader{r: gz, maxBytes: maxStreamBytes}
+	tr := tar.NewReader(limited)
 	fileCount := 0
 	var totalBytes int64
 	for {
@@ -124,11 +161,14 @@ func extractTarGz(data []byte, dstDir string) error {
 			break
 		}
 		if err != nil {
+			if limited.exceeded || errors.Is(err, ErrArchiveTooLarge) {
+				return fmt.Errorf("%w: decompressed tar stream exceeds max size", ErrArchiveTooLarge)
+			}
 			return fmt.Errorf("read tar entry: %w", err)
 		}
 		fileCount++
-		if fileCount > maxArchiveFiles {
-			return fmt.Errorf("archive exceeds max file count (%d)", maxArchiveFiles)
+		if fileCount > maxFiles {
+			return fmt.Errorf("archive exceeds max file count (%d)", maxFiles)
 		}
 
 		target, err := safeJoin(dstDir, hdr.Name)
@@ -141,7 +181,7 @@ func extractTarGz(data []byte, dstDir string) error {
 				return err
 			}
 		case tar.TypeReg:
-			if hdr.Size < 0 || hdr.Size > maxSingleFile {
+			if hdr.Size < 0 || hdr.Size > maxSingle {
 				return fmt.Errorf("file %q exceeds max single file size", hdr.Name)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
@@ -151,28 +191,35 @@ func extractTarGz(data []byte, dstDir string) error {
 			if err != nil {
 				return err
 			}
-			remaining := maxArchiveBytes - totalBytes
-			readLimit := int64(maxSingleFile)
+			remaining := maxBytes - totalBytes
+			readLimit := maxSingle
 			if remaining < readLimit {
 				readLimit = remaining
 			}
 			n, copyErr := io.Copy(f, io.LimitReader(tr, readLimit+1))
 			closeErr := f.Close()
 			if copyErr != nil {
+				if limited.exceeded || errors.Is(copyErr, ErrArchiveTooLarge) {
+					return fmt.Errorf("%w: decompressed tar stream exceeds max size", ErrArchiveTooLarge)
+				}
 				return copyErr
 			}
-			if n > maxSingleFile {
+			if n > maxSingle {
 				return fmt.Errorf("file %q exceeds max single file size", hdr.Name)
 			}
 			totalBytes += n
-			if totalBytes > maxArchiveBytes {
+			if totalBytes > maxBytes {
 				return fmt.Errorf("%w: extracted archive exceeds max total size", ErrArchiveTooLarge)
 			}
 			if closeErr != nil {
 				return closeErr
 			}
+		case tar.TypeXHeader, tar.TypeXGlobalHeader:
+			// PAX metadata headers carry no extractable filesystem entry.
 		case tar.TypeSymlink, tar.TypeLink:
 			return fmt.Errorf("symlinks are not permitted in plugin packages (%q)", hdr.Name)
+		default:
+			return fmt.Errorf("unsupported tar entry type %q in plugin package (%q)", hdr.Typeflag, hdr.Name)
 		}
 	}
 	return nil
@@ -284,15 +331,15 @@ func copyDirSafeWithLimits(srcDir, dstDir string, maxTotalBytes int64, maxFiles 
 		if err != nil {
 			return err
 		}
+		fileCount++
+		if fileCount > maxFiles {
+			return fmt.Errorf("plugin exceeds max file count (%d)", maxFiles)
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("non-regular file is not permitted in plugin packages (%q)", rel)
-		}
-		fileCount++
-		if fileCount > maxFiles {
-			return fmt.Errorf("plugin exceeds max file count (%d)", maxFiles)
 		}
 		remaining := maxTotalBytes - totalBytes
 		if remaining <= 0 {
@@ -305,18 +352,9 @@ func copyDirSafeWithLimits(srcDir, dstDir string, maxTotalBytes int64, maxFiles 
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		in, err := os.Open(p)
+		in, _, err := openRegularNoFollow(p)
 		if err != nil {
 			return err
-		}
-		fi, statErr := in.Stat()
-		if statErr != nil {
-			_ = in.Close()
-			return statErr
-		}
-		if !fi.Mode().IsRegular() {
-			_ = in.Close()
-			return fmt.Errorf("non-regular file is not permitted in plugin packages (%q)", rel)
 		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
@@ -396,19 +434,30 @@ func safeJoin(baseDir, relPath string) (string, error) {
 	return full, nil
 }
 
+// openRegularNoFollow opens a regular file without following leaf symlinks or blocking on FIFOs.
+func openRegularNoFollow(p string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("non-regular file is not permitted")
+	}
+	return f, fi, nil
+}
+
 func readLimitedFile(p string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(p)
+	f, _, err := openRegularNoFollow(p)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("non-regular file is not permitted")
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

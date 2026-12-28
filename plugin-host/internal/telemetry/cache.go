@@ -18,6 +18,7 @@ type TTLCache[T any] struct {
 	beforeEvictLock func()
 
 	mu    sync.RWMutex
+	gen   uint64
 	items map[string]ttlItem[T]
 }
 
@@ -69,6 +70,13 @@ func (c *TTLCache[T]) Get(key string) (T, bool) {
 	return item.val, true
 }
 
+// Gen returns the current cache invalidation generation counter.
+func (c *TTLCache[T]) Gen() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.gen
+}
+
 // Set stores a value with the specified TTL.
 func (c *TTLCache[T]) Set(key string, val T, ttl time.Duration) {
 	if ttl <= 0 {
@@ -77,6 +85,26 @@ func (c *TTLCache[T]) Set(key string, val T, ttl time.Duration) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.setLocked(key, val, ttl, now)
+}
+
+// SetIfGen stores a value with the specified TTL ONLY if the cache generation still equals
+// expectedGen while holding c.mu.Lock(), eliminating check-then-set TOCTOU against Clear().
+func (c *TTLCache[T]) SetIfGen(key string, val T, ttl time.Duration, expectedGen uint64) bool {
+	if ttl <= 0 {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != expectedGen {
+		return false
+	}
+	c.setLocked(key, val, ttl, now)
+	return true
+}
+
+func (c *TTLCache[T]) setLocked(key string, val T, ttl time.Duration, now time.Time) {
 	if len(c.items) >= c.maxEntries {
 		for k, it := range c.items {
 			if now.After(it.expiresAt) {
@@ -93,9 +121,10 @@ func (c *TTLCache[T]) Set(key string, val T, ttl time.Duration) {
 	}
 }
 
-// Clear removes all cached entries (used when plugin config changes).
+// Clear removes all cached entries and atomically advances the generation counter under lock.
 func (c *TTLCache[T]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.gen++
 	clear(c.items)
 }

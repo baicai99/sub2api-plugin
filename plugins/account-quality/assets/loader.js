@@ -1983,7 +1983,7 @@
           err404.code = 404;
           throw err404;
         }
-        if ((res.status === 401 || res.status === 403) && !opts.noAuth) {
+        if ((res.status === 401 || res.status === 403) && !opts.noAuth && !opts.ignoreAuthError) {
           state.authPaused = true;
           stopCountdownTimer();
           var errAuth = new Error('AUTH_REQUIRED');
@@ -7621,7 +7621,7 @@
       apiFetch(path, {
         signal: controller ? controller.signal : undefined,
         ignore404: true,
-        noAuth: true
+        ignoreAuthError: true
       }).then(function (data) {
         if (!state.mounted || seq !== sched.toolbarOverviewSeq) return;
         if (!data || typeof data !== 'object') return;
@@ -7633,6 +7633,18 @@
           renderSchedPanel();
         }
       }).catch(function () {});
+    }
+
+    function clearGroupBandFlash() {
+      if (sched.groupBandFlashTimer) {
+        window.clearTimeout(sched.groupBandFlashTimer);
+        sched.groupBandFlashTimer = null;
+      }
+      sched.groupBandFlashing = false;
+      if (sched.el) {
+        var band = sched.el.querySelector('#s2p-grp-topology-band');
+        if (band && band.classList) band.classList.remove('s2p-aq-grp-band-flash');
+      }
     }
 
     function scrollAndFlashGroupTopologyBand() {
@@ -9866,7 +9878,7 @@
         var cbTrackCls = 's2p-aq-grp-cb-track';
         var cbFillHtml = '';
 
-        if (cbMax === 0 && cbUsed === 0) {
+        if ((cbMax === 0 && cbUsed === 0) || (g.blackoutProtected && !g.cbCapReached && cbUsed === 0)) {
           cbTagCls = 's2p-aq-grp-cb-tag-floor';
           cbTagText = '保底保护 · 不可自动停用';
           cbTagTitle = '组内可用基数不足以允许自动停用调度，受保底防黑洞保护';
@@ -10087,8 +10099,7 @@
         }
       }
 
-      var flashCls = sched.groupBandFlashing ? ' s2p-aq-grp-band-flash' : '';
-      return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band' + flashCls + '" data-collapsed="' + (collapsed ? '1' : '0') + '" tabindex="-1" aria-label="分组 SLA 容量拓扑">' +
+      return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band" data-s2p-grp-collapsed="' + (collapsed ? '1' : '0') + '" tabindex="-1" aria-label="分组 SLA 容量拓扑">' +
         headHtml +
         bodyHtml +
       '</section>';
@@ -10248,7 +10259,6 @@
             '<div>当前筛选分组下暂无匹配账号</div>' +
             '<div class="s2p-aq-grp-empty-actions">' +
               '<button type="button" class="s2p-aq-btn" data-s2p-grp-clear-filter="1">清除分组筛选</button>' +
-              '<button type="button" class="s2p-aq-btn" data-s2p-grp-reset-all-filters="1">重置全部筛选</button>' +
             '</div>' +
           '</td></tr>';
         } else {
@@ -10427,7 +10437,7 @@
     function renderSchedOverviewTabHtml() {
       var ov = sched.overviewData;
       if (sched.overviewLoading && !ov) {
-        return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band" data-collapsed="0" aria-label="分组 SLA 容量拓扑加载中">' +
+        return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band" data-s2p-grp-collapsed="0" aria-label="分组 SLA 容量拓扑加载中">' +
           '<div class="s2p-aq-grp-band-head">' +
             '<span class="s2p-aq-grp-band-title">分组 SLA 容量拓扑</span>' +
           '</div>' +
@@ -10566,6 +10576,7 @@
         return;
       }
       if (target.closest('[data-s2p-grp-toggle-band]')) {
+        clearGroupBandFlash();
         sched.groupTopologyCollapsed = !sched.groupTopologyCollapsed;
         renderSchedPanel();
         return;
@@ -10573,22 +10584,26 @@
       var grpOnlyAbnBtn = target.closest('[data-s2p-grp-only-abnormal]');
       if (grpOnlyAbnBtn) {
         if (!grpOnlyAbnBtn.disabled) {
+          clearGroupBandFlash();
           sched.groupTopologyOnlyAbnormal = !sched.groupTopologyOnlyAbnormal;
           renderSchedPanel();
         }
         return;
       }
       if (target.closest('[data-s2p-grp-toggle-more]')) {
+        clearGroupBandFlash();
         sched.groupTopologyShowAllHealthy = !sched.groupTopologyShowAllHealthy;
         renderSchedPanel();
         return;
       }
       if (target.closest('[data-s2p-grp-clear-filter]')) {
+        clearGroupBandFlash();
         sched.overviewGroupFilter = null;
         renderSchedPanel();
         return;
       }
       if (target.closest('[data-s2p-grp-reset-all-filters]')) {
+        clearGroupBandFlash();
         sched.overviewGroupFilter = null;
         sched.overviewSearch = '';
         renderSchedPanel();
@@ -10598,6 +10613,7 @@
       if (grpSelectBtn) {
         var gKey = grpSelectBtn.getAttribute('data-s2p-grp-select');
         if (gKey) {
+          clearGroupBandFlash();
           var curCan = sched.overviewGroupFilter ? canonicalizeGroupKeyForMatch(sched.overviewGroupFilter) : '';
           var nextCan = canonicalizeGroupKeyForMatch(gKey);
           sched.overviewGroupFilter = (curCan && curCan === nextCan) ? null : gKey;
@@ -10608,6 +10624,7 @@
       var grpPinBtn = target.closest('[data-s2p-grp-pin-id]');
       if (grpPinBtn) {
         if (!grpPinBtn.disabled) {
+          clearGroupBandFlash();
           var pinId = grpPinBtn.getAttribute('data-s2p-grp-pin-id');
           var curPinned = grpPinBtn.getAttribute('data-s2p-grp-pinned') === '1';
           var pinName = grpPinBtn.getAttribute('data-s2p-grp-pin-name') || '';

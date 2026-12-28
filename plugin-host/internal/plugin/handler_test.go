@@ -340,3 +340,122 @@ func TestResolveEnabledAsset_SymlinkEscapeAndNonRegularReturn404(t *testing.T) {
 		t.Fatalf("expected immutable Cache-Control for versioned asset, got %q", rec.Header().Get("Cache-Control"))
 	}
 }
+
+func TestHandleInstall_SizeCapsAndSanitizedLifecycle500s(t *testing.T) {
+	dataDir := t.TempDir()
+	sourceRoot := t.TempDir()
+	mgr, err := NewManager(dataDir, sourceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	NewHandler(mgr, nil).RegisterAdminRoutes(mux, func(h http.Handler) http.Handler { return h })
+
+	// 1. Raw binary upload > 32 MiB -> 413 ARCHIVE_TOO_LARGE
+	prRaw, pwRaw := io.Pipe()
+	go func() {
+		chunk := bytes.Repeat([]byte("R"), 1<<20)
+		for i := 0; i < 33; i++ {
+			if _, err := pwRaw.Write(chunk); err != nil {
+				_ = pwRaw.CloseWithError(err)
+				return
+			}
+		}
+		_ = pwRaw.Close()
+	}()
+	req := httptest.NewRequest(http.MethodPost, "/api/plugins/install", prRaw)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("raw >32MiB expected 413, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var env map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env["reason"] != "ARCHIVE_TOO_LARGE" {
+		t.Fatalf("raw >32MiB expected ARCHIVE_TOO_LARGE, got %v", env["reason"])
+	}
+
+	// 2. JSON install body > 64 KiB -> 413 REQUEST_BODY_TOO_LARGE
+	bigJSON := `{"source_path":"` + strings.Repeat("a", 66<<10) + `"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/install", strings.NewReader(bigJSON))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("JSON >64KiB expected 413, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	env = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env["reason"] != "REQUEST_BODY_TOO_LARGE" {
+		t.Fatalf("JSON >64KiB expected REQUEST_BODY_TOO_LARGE, got %v", env["reason"])
+	}
+
+	// 3. Multipart total <= 34 MiB with file part > 32 MiB (32.5 MiB) -> 413 ARCHIVE_TOO_LARGE
+	prMP, pwMP := io.Pipe()
+	mw := multipart.NewWriter(pwMP)
+	mpCT := mw.FormDataContentType()
+	go func() {
+		part, err := mw.CreateFormFile("file", "oversize-part.zip")
+		if err != nil {
+			_ = pwMP.CloseWithError(err)
+			return
+		}
+		chunk := bytes.Repeat([]byte("M"), 512<<10) // 512 KiB x 65 = 32.5 MiB
+		for i := 0; i < 65; i++ {
+			if _, err := part.Write(chunk); err != nil {
+				_ = pwMP.CloseWithError(err)
+				return
+			}
+		}
+		_ = mw.Close()
+		_ = pwMP.Close()
+	}()
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/install", prMP)
+	req.Header.Set("Content-Type", mpCT)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("multipart file >32MiB (total <=34MiB) expected 413, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	env = map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env["reason"] != "ARCHIVE_TOO_LARGE" {
+		t.Fatalf("multipart file >32MiB expected ARCHIVE_TOO_LARGE, got %v", env["reason"])
+	}
+
+	// 4. P2-3: Enable / Disable / Uninstall HTTP 500 responses must be sanitized (zero host paths)
+	if _, err := mgr.InstallFromArchiveBytes(buildSampleZipArchive(t, "console.log('x');"), false); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dataDir, "plugin-state.json")
+	_ = os.Remove(statePath)
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(statePath)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		reason string
+		msg    string
+	}{
+		{http.MethodPost, "/api/plugins/account-quality/enable", "ENABLE_FAILED", "failed to enable plugin"},
+		{http.MethodDelete, "/api/plugins/account-quality", "UNINSTALL_FAILED", "failed to uninstall plugin"},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s: expected 500, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), dataDir) {
+			t.Fatalf("%s %s: leaked host path in 500 response: %s", tc.method, tc.path, w.Body.String())
+		}
+		var e map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &e)
+		if e["reason"] != tc.reason || e["message"] != tc.msg {
+			t.Fatalf("%s %s: expected sanitized %s/%q, got %v", tc.method, tc.path, tc.reason, tc.msg, e)
+		}
+	}
+}

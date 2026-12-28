@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -101,7 +100,6 @@ type Service struct {
 	overviewCache *telemetry.TTLCache[*ScoringOverviewResponse]
 	sfGroup       singleflight.Group
 	dailySFGroup  singleflight.Group
-	cacheGen      atomic.Uint64
 	nowFunc       func() time.Time
 
 	applyMu           sync.Mutex
@@ -176,10 +174,9 @@ func (s *Service) notifyPriorityApplied() {
 	}
 }
 
-// InvalidateCache clears all cached scoring snapshots and bumps cacheGen so in-flight
-// evaluations cannot overwrite fresher state (e.g. after Pin, Rollback, or config updates).
+// InvalidateCache clears all cached scoring snapshots and atomically bumps TTLCache generation
+// under lock so in-flight evaluations cannot write stale snapshots back via SetIfGen.
 func (s *Service) InvalidateCache() {
-	s.cacheGen.Add(1)
 	s.overviewCache.Clear()
 }
 
@@ -345,7 +342,7 @@ func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*Scor
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		gen := s.cacheGen.Load()
+		gen := s.overviewCache.Gen()
 		sfKey := fmt.Sprintf("%d:%s", gen, overviewCacheKeyFull)
 		if filter.Refresh {
 			sfKey = fmt.Sprintf("%d:refresh-%d", gen, time.Now().UnixNano())
@@ -354,7 +351,7 @@ func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*Scor
 		// coalesced peers, while still enforcing a bounded evaluation timeout and letting
 		// cancelling callers return promptly via select.
 		ch := s.sfGroup.DoChan(sfKey, func() (any, error) {
-			if !filter.Refresh && s.cacheGen.Load() == gen {
+			if !filter.Refresh && s.overviewCache.Gen() == gen {
 				if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok {
 					return cached, nil
 				}
@@ -368,9 +365,7 @@ func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*Scor
 				return nil, evalErr
 			}
 			resp := s.buildOverviewResponse(evalRes, now)
-			if s.cacheGen.Load() == gen {
-				s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
-			}
+			s.overviewCache.SetIfGen(overviewCacheKeyFull, resp, overviewCacheTTL, gen)
 			return resp, nil
 		})
 		select {
@@ -1047,11 +1042,14 @@ func (s *Service) RollbackScheduling(
 	return resp, nil
 }
 
+var errPinNoOp = errors.New("pin state unchanged")
+
 // SetAccountPinned atomically adds or removes a single account ID from scoring.scheduling.pinned_account_ids.
 // Hard invariants:
 //   - NEVER acquires s.applyMu (never blocks behind upstream Sub2API HTTP apply/rollback calls).
 //   - NEVER mutates scoring.scheduling.mode (serializes cleanly with RollbackScheduling on ConfigStore.mu).
-//   - Immediately invalidates both scoring and telemetry caches on commit.
+//   - Skips disk fsync and dual cache invalidation on idempotent no-op (changed == false).
+//   - Immediately invalidates both scoring and telemetry caches when changed == true.
 func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, auth ForwardedAuth) (*SchedulingPinResponse, error) {
 	if req.AccountID <= 0 {
 		return nil, fmt.Errorf("%w: account_id must be a positive integer", telemetry.ErrInvalidArgument)
@@ -1069,7 +1067,8 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 
 	wantPinned := *req.Pinned
 	var changed bool
-	updatedCfg, err := s.cfgStore.Update(func(cfg *telemetry.AccountQualityConfig) {
+	var noopCfg telemetry.AccountQualityConfig
+	updatedCfg, err := s.cfgStore.UpdateE(func(cfg *telemetry.AccountQualityConfig) error {
 		sc := cfg.EffectiveScoring()
 		// HARD INVARIANT: mutate ONLY sc.Scheduling.PinnedAccountIDs; NEVER touch sc.Scheduling.Mode!
 		cur := append([]int64(nil), sc.Scheduling.PinnedAccountIDs...)
@@ -1091,15 +1090,26 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 				changed = true
 			}
 		}
+		if !changed {
+			noopCfg = cfg.Clone()
+			return errPinNoOp
+		}
 		sc.Scheduling.PinnedAccountIDs = cur
 		cfg.Scoring = &sc
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		if errors.Is(err, errPinNoOp) {
+			updatedCfg = noopCfg
+		} else {
+			return nil, err
+		}
 	}
 
-	s.InvalidateCache()
-	s.notifyPriorityApplied()
+	if changed {
+		s.InvalidateCache()
+		s.notifyPriorityApplied()
+	}
 
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	scAfter := updatedCfg.EffectiveScoring()
@@ -1965,12 +1975,13 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 	defer s.applyMu.Unlock()
 
 	now := s.nowFunc().UTC().Truncate(time.Second)
+	gen := s.overviewCache.Gen()
 	evalRes, err := s.evaluatePool(ctx, now, false, true)
 	if err != nil {
 		return err
 	}
 	resp := s.buildOverviewResponse(evalRes, now)
-	s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+	s.overviewCache.SetIfGen(overviewCacheKeyFull, resp, overviewCacheTTL, gen)
 	return nil
 }
 
@@ -1980,14 +1991,14 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 // and does not acquire applyMu.
 func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 	now := s.nowFunc().UTC().Truncate(time.Second)
-	gen := s.cacheGen.Load()
+	gen := s.overviewCache.Gen()
 	evalRes, err := s.evaluatePool(ctx, now, false, false)
 	if err != nil {
 		return err
 	}
-	if evalRes.scCfg.Enabled && s.cacheGen.Load() == gen {
+	if evalRes.scCfg.Enabled {
 		resp := s.buildOverviewResponse(evalRes, now)
-		s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+		s.overviewCache.SetIfGen(overviewCacheKeyFull, resp, overviewCacheTTL, gen)
 	}
 	snap := TickSnapshot{
 		ObservedAt: now,
@@ -2855,6 +2866,10 @@ func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter
 	if len(full.DisabledDimensions) > 0 {
 		disabledDims = append([]string(nil), full.DisabledDimensions...)
 	}
+	var curvePreview []CurvePoint
+	if full.CurvePreview != nil {
+		curvePreview = append([]CurvePoint(nil), full.CurvePreview...)
+	}
 	return &ScoringOverviewResponse{
 		GeneratedAt:              full.GeneratedAt,
 		AlgorithmVersion:         full.AlgorithmVersion,
@@ -2872,7 +2887,7 @@ func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter
 		GroupSummary:             groupSummary,
 		GroupTopologyDegraded:    full.GroupTopologyDegraded,
 		GroupTopologyWarning:     full.GroupTopologyWarning,
-		CurvePreview:             full.CurvePreview,
+		CurvePreview:             curvePreview,
 		ConfigSnapshot:           full.ConfigSnapshot.Clone(),
 		Accounts:                 filteredAccounts,
 	}

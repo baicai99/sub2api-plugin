@@ -292,7 +292,7 @@ func BuildGroupSLATopology(
 		if rawHealth == "" {
 			rawHealth = acc.Item.HealthState
 		}
-		liveCB := isV2 && isActiveStatus && !acc.Schedulable && acc.PrevCBByPlugin
+		liveCB := isV2 && isActiveStatus && rawHealth != HealthStateDead && !acc.Schedulable && acc.PrevCBByPlugin
 		if liveCB {
 			uniqueLiveCB[acc.Item.AccountID] = struct{}{}
 		}
@@ -691,6 +691,34 @@ func cloneGroupSLATopologyItem(g GroupSLATopologyItem) GroupSLATopologyItem {
 	return cp
 }
 
+func copyStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	s := *p
+	return &s
+}
+
+func cloneScoreBreakdown(b ScoreBreakdown) ScoreBreakdown {
+	cp := b
+	cp.CacheHitRatePct = copyFloat64Ptr(b.CacheHitRatePct)
+	cp.TPSValue = copyFloat64Ptr(b.TPSValue)
+	cp.TPSP50 = copyFloat64Ptr(b.TPSP50)
+	cp.TPSAvg = copyFloat64Ptr(b.TPSAvg)
+	cp.TTFTPenaltyAvgMs = copyIntPtr(b.TTFTPenaltyAvgMs)
+	if b.ActiveDimensions != nil {
+		cp.ActiveDimensions = append([]string(nil), b.ActiveDimensions...)
+	}
+	if b.DisabledDimensions != nil {
+		cp.DisabledDimensions = append([]string(nil), b.DisabledDimensions...)
+	}
+	cp.HardCap = copyFloat64Ptr(b.HardCap)
+	cp.JitterRatio = copyFloat64Ptr(b.JitterRatio)
+	cp.ModelTTFTRatio = copyFloat64Ptr(b.ModelTTFTRatio)
+	cp.GroupProbeRatio = copyFloat64Ptr(b.GroupProbeRatio)
+	return cp
+}
+
 func cloneAccountOverviewItem(a AccountScoringOverviewItem) AccountScoringOverviewItem {
 	cp := a
 	if a.GroupIDs != nil {
@@ -709,6 +737,26 @@ func cloneAccountOverviewItem(a AccountScoringOverviewItem) AccountScoringOvervi
 		cp.GroupNames = []string{}
 	}
 	cp.Concurrency = copyIntPtr(a.Concurrency)
+	cp.ScoreBreakdown = cloneScoreBreakdown(a.ScoreBreakdown)
+	cp.LatencyMsLatest = copyInt64Ptr(a.LatencyMsLatest)
+	cp.LatencyMsAvg = copyInt64Ptr(a.LatencyMsAvg)
+	cp.LatencyMsP50 = copyInt64Ptr(a.LatencyMsP50)
+	cp.LatencyMsP95 = copyInt64Ptr(a.LatencyMsP95)
+	cp.LatencyMsAgeSec = copyInt64Ptr(a.LatencyMsAgeSec)
+	cp.ScheduledTestPassRatePct = copyFloat64Ptr(a.ScheduledTestPassRatePct)
+	cp.CacheHitRatePct = copyFloat64Ptr(a.CacheHitRatePct)
+	cp.ScoringCacheHitRatePct = copyFloat64Ptr(a.ScoringCacheHitRatePct)
+	cp.TPSAvg = copyFloat64Ptr(a.TPSAvg)
+	cp.TPSP50 = copyFloat64Ptr(a.TPSP50)
+	cp.TPSEffective = copyFloat64Ptr(a.TPSEffective)
+	cp.DemotedSince = copyStringPtr(a.DemotedSince)
+	cp.LastAppliedAt = copyStringPtr(a.LastAppliedAt)
+	cp.LastAppliedPriority = copyIntPtr(a.LastAppliedPriority)
+	cp.GroupLeaderScore = copyFloat64Ptr(a.GroupLeaderScore)
+	cp.ModelTTFTRatio = copyFloat64Ptr(a.ModelTTFTRatio)
+	cp.CircuitBreakResumeAt = copyStringPtr(a.CircuitBreakResumeAt)
+	cp.TargetSchedulable = copyBoolPtr(a.TargetSchedulable)
+	cp.ShortTTFTAvgMs = copyIntPtr(a.ShortTTFTAvgMs)
 	if a.Reasons != nil {
 		cp.Reasons = append([]string(nil), a.Reasons...)
 	}
