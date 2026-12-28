@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.2.0';
+  var PLUGIN_VERSION = '1.3.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
 
@@ -2064,6 +2064,7 @@
         resetAutoRefreshSchedule();
         renderToolbar();
         triggerBatchFetch(true);
+        loadToolbarOverviewSilent(false);
       }).catch(function (err) {
         if (!state.mounted) return;
         if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) return;
@@ -3436,6 +3437,11 @@
           syncDOM();
           return;
         }
+        var grpOpenBtn = target.closest('[data-s2p-grp-open-topology="1"]');
+        if (grpOpenBtn) {
+          openSchedPanel('overview', { expandTopology: true, scrollToTopology: true });
+          return;
+        }
         var actionBtn = target.closest('[data-s2p-action]');
         if (actionBtn) {
           var act = actionBtn.getAttribute('data-s2p-action');
@@ -3447,6 +3453,7 @@
             renderToolbar();
             syncDOM();
             triggerBatchFetch(true);
+            loadToolbarOverviewSilent(true);
           } else if (act === 'ranking') {
             toggleRankingPopover(actionBtn);
           } else if (act === 'ranking-cache') {
@@ -3667,6 +3674,7 @@
             '<span class="s2p-aq-divider"></span>' +
             '<button type="button" class="s2p-aq-btn' + (state.popoverOpen ? ' s2p-aq-btn-active' : '') + '" data-s2p-action="ranking" title="查看本页账号质量排行">本页排行</button>' +
             dimModePillHtml +
+            renderToolbarGroupCapacityPillHtml() +
             '<button type="button" class="s2p-aq-btn' + (sched.open ? ' s2p-aq-btn-active' : '') + '" data-s2p-action="sched-panel" title="打开智能动态评分调度与周期质量评估面板">智能调度 / 周期评估</button>' +
             '<button type="button" class="s2p-aq-btn s2p-aq-btn-icon" data-s2p-action="config" title="质量阈值与刷新设置">⚙</button>' +
             '<button type="button" class="s2p-aq-btn" data-s2p-action="refresh" data-s2p-refresh-btn="1" title="立即刷新本页账号质量">' +
@@ -5342,8 +5350,34 @@
       rbExecResult: null,
       rbAbortController: null,
       rbReqSeq: 0,
-      rbLastFocusEl: null
+      rbLastFocusEl: null,
+      // R3 Group SLA Topology & Inline Pin state (Item 49)
+      groupTopologyCollapsed: false,
+      groupTopologyOnlyAbnormal: false,
+      groupTopologyShowAllHealthy: false,
+      overviewGroupFilter: null,
+      pinPendingIds: Object.create(null),
+      pinToast: null,
+      pinToastTimer: null,
+      groupBandFlashTimer: null,
+      groupBandFlashing: false,
+      toolbarOverviewAbortController: null,
+      toolbarOverviewSeq: 0,
+      pendingScrollToTopology: false
     };
+
+    function clearGroupTopologyTimers() {
+      if (sched.pinToastTimer) {
+        window.clearTimeout(sched.pinToastTimer);
+        sched.pinToastTimer = null;
+      }
+      if (sched.groupBandFlashTimer) {
+        window.clearTimeout(sched.groupBandFlashTimer);
+        sched.groupBandFlashTimer = null;
+      }
+      sched.pinToast = null;
+      sched.groupBandFlashing = false;
+    }
 
     function clearSchedLoadingFlags() {
       sched.dailyLoading = false;
@@ -5382,6 +5416,8 @@
         } else if (sched.tab === 'audit') {
           loadAuditList(false, false);
         }
+      } else if (state.mounted) {
+        loadToolbarOverviewSilent(true);
       }
     }
 
@@ -7156,14 +7192,591 @@
       }, 1200);
     }
 
-    function openSchedPanel(initialTab) {
+    /* -------------------- R3 Group SLA Topology & Inline Pin Helpers (Item 49) -------------------- */
+
+    var GRP_DEFAULT_VISIBLE_COUNT = 6;
+    var GRP_RISK_RANK = { critical: 0, spof: 1, warning: 2, healthy: 3 };
+    var GRP_RISK_LABELS = {
+      critical: '黑洞 / 无可用',
+      spof: '单点风险',
+      warning: '容量预警',
+      healthy: '健康'
+    };
+    var GRP_TIER_META = [
+      { key: 'T1', label: 'T1 主力', cls: 's2p-aq-grp-tier-seg-t1', varName: 'var(--s2p-grp-seg-t1)' },
+      { key: 'T2', label: 'T2 次选', cls: 's2p-aq-grp-tier-seg-t2', varName: 'var(--s2p-grp-seg-t2)' },
+      { key: 'T3', label: 'T3 备选', cls: 's2p-aq-grp-tier-seg-t3', varName: 'var(--s2p-grp-seg-t3)' },
+      { key: 'T4', label: 'T4 降级', cls: 's2p-aq-grp-tier-seg-t4', varName: 'var(--s2p-grp-seg-t4)' },
+      { key: 'T5', label: 'T5 隔离', cls: 's2p-aq-grp-tier-seg-t5', varName: 'var(--s2p-grp-seg-t5)' },
+      { key: 'T6', label: 'T6 死号', cls: 's2p-aq-grp-tier-seg-t6', varName: 'var(--s2p-grp-seg-t6)' }
+    ];
+    var GRP_RISK_REASON_LABELS = {
+      no_active_accounts: '组内无活跃账号',
+      zero_available_accounts: '组内无可用账号（黑洞）',
+      available_ratio_below_50pct: '可用账号占比低于 50%',
+      single_point_of_failure: '仅剩 1 个可用账号（单点风险）',
+      single_account_group: '单账号分组无冗余',
+      blackout_floor_reached: '已触发组内最后 1 个保底防黑洞保护',
+      cb_headroom_exhausted: '熔断安全余量已耗尽',
+      circuit_break_active_or_confirming: '存在熔断生效或确认中账号',
+      unavailable_accounts_present: '组内存在不可用/隔离/限流账号',
+      degraded_accounts_present: '组内存在降级账号',
+      available_ratio_below_75pct: '可用账号占比低于 75%'
+    };
+
+    function formatGroupRiskReason(raw) {
+      var s = String(raw == null ? '' : raw).trim();
+      if (!s) return '';
+      if (Object.prototype.hasOwnProperty.call(GRP_RISK_REASON_LABELS, s)) {
+        return GRP_RISK_REASON_LABELS[s];
+      }
+      return s;
+    }
+
+    function canonicalizeGroupKeyForMatch(key) {
+      var s = String(key == null ? '' : key).trim();
+      if (!s) return '';
+      if (s.indexOf('g:') === 0) return 'group:' + s.slice(2);
+      if (s.indexOf('p:') === 0) return 'platform:' + s.slice(2).toLowerCase();
+      if (s.indexOf('platform:') === 0) return 'platform:' + s.slice(9).toLowerCase();
+      return s;
+    }
+
+    function getOverviewEngineVersion(ov) {
+      if (!ov || typeof ov !== 'object') return 'v2';
+      var raw = ov.algorithm_version ||
+        (ov.config_snapshot && ov.config_snapshot.algorithm_version) ||
+        ov.engine_version ||
+        'v2';
+      return String(raw).toLowerCase();
+    }
+
+    function formatGroupRateMultiplier(val) {
+      var num = Number(val);
+      if (!isFinite(num) || num <= 0) return '';
+      var rounded = Math.round(num * 100) / 100;
+      return (rounded % 1 === 0 ? rounded.toFixed(1) : String(rounded)) + '×';
+    }
+
+    function formatShortResumeSec(sec) {
+      var n = Math.max(1, Math.round(Number(sec) || 0));
+      if (n < 60) return n + 's';
+      var mins = Math.ceil(n / 60);
+      if (mins < 60) return mins + 'm';
+      var hrs = Math.floor(mins / 60);
+      var remM = mins % 60;
+      return remM > 0 ? (hrs + 'h' + remM + 'm') : (hrs + 'h');
+    }
+
+    function normalizeGroupTopologyItem(raw, engineVersion, defaultCapPct) {
+      var item = (raw && typeof raw === 'object') ? raw : {};
+      var groupKey = String(
+        item.group_key ||
+        (item.group_id != null ? ('group:' + item.group_id) : ('platform:' + String(item.platform || 'unknown').toLowerCase()))
+      );
+      var canonicalKey = canonicalizeGroupKeyForMatch(groupKey);
+      var displayName = String(item.display_name || item.group_name || groupKey);
+      var platform = String(item.platform || '');
+      var rateMultiplier = (item.rate_multiplier != null && isFinite(Number(item.rate_multiplier)) && Number(item.rate_multiplier) > 0)
+        ? Number(item.rate_multiplier)
+        : null;
+      var isPlatformFallback = Boolean(item.is_platform_fallback);
+      var rawRisk = String(item.risk_level || '').toLowerCase();
+      var riskLevel = Object.prototype.hasOwnProperty.call(GRP_RISK_RANK, rawRisk) ? rawRisk : 'healthy';
+
+      var rawReasons = Array.isArray(item.risk_reasons) ? item.risk_reasons : [];
+      var riskReasons = [];
+      for (var i = 0; i < rawReasons.length; i++) {
+        var rTxt = formatGroupRiskReason(rawReasons[i]);
+        if (rTxt) riskReasons.push(rTxt);
+      }
+
+      var totalAccounts = Number(item.total_accounts) || 0;
+      var availableAccounts = Number(item.available_accounts) || 0;
+
+      var rawTier = item.tier_distribution || item.tier_counts || null;
+      var tierCounts = (engineVersion !== 'v1' && rawTier && typeof rawTier === 'object') ? rawTier : null;
+
+      var concurrencyKnown = false;
+      if (item.concurrency_known === false) {
+        concurrencyKnown = false;
+      } else if (
+        item.concurrency_known === true ||
+        (typeof item.concurrency_known_count === 'number' &&
+          item.concurrency_known_count > 0 &&
+          item.total_concurrency != null &&
+          item.available_concurrency != null)
+      ) {
+        concurrencyKnown = (
+          item.total_concurrency != null &&
+          item.available_concurrency != null &&
+          isFinite(Number(item.total_concurrency)) &&
+          isFinite(Number(item.available_concurrency))
+        );
+      }
+      var totalConcurrency = concurrencyKnown ? Number(item.total_concurrency) : null;
+      var availableConcurrency = concurrencyKnown ? Number(item.available_concurrency) : null;
+
+      var hasCBData = (engineVersion !== 'v1') && (item.cb_max_allowed != null && isFinite(Number(item.cb_max_allowed)));
+      var cbUsed = item.cb_active_count != null
+        ? (Number(item.cb_active_count) || 0)
+        : (item.cb_disabled_count != null ? (Number(item.cb_disabled_count) || 0) : 0);
+      var cbMaxAllowed = hasCBData ? Number(item.cb_max_allowed) : null;
+      var cbRemainingSlots = (item.cb_remaining_slots != null && isFinite(Number(item.cb_remaining_slots)))
+        ? Number(item.cb_remaining_slots)
+        : (hasCBData ? Math.max(0, cbMaxAllowed - cbUsed) : null);
+      var cbCapPct = (item.cb_max_disable_pct != null && isFinite(Number(item.cb_max_disable_pct)) && Number(item.cb_max_disable_pct) > 0)
+        ? Number(item.cb_max_disable_pct)
+        : ((item.cb_cap_pct != null && isFinite(Number(item.cb_cap_pct)) && Number(item.cb_cap_pct) > 0)
+          ? Number(item.cb_cap_pct)
+          : (defaultCapPct || 50));
+      var cbCapReached = Boolean(item.cb_cap_reached);
+      var blackoutProtected = Boolean(item.blackout_protected);
+      var cbConfirmingCount = Number(item.cb_confirming_count) || 0;
+      var cbPlannedCount = Number(item.cb_planned_count) || 0;
+      var nextCBResumeSec = (item.next_cb_resume_sec != null && isFinite(Number(item.next_cb_resume_sec)) && Number(item.next_cb_resume_sec) > 0)
+        ? Number(item.next_cb_resume_sec)
+        : null;
+      var top1TrafficSharePct = (item.top1_traffic_share_pct != null && isFinite(Number(item.top1_traffic_share_pct)) && Number(item.top1_traffic_share_pct) > 0)
+        ? Number(item.top1_traffic_share_pct)
+        : null;
+      var accountIds = Array.isArray(item.account_ids)
+        ? item.account_ids.map(function (id) { return Number(id); }).filter(function (n) { return isFinite(n) && n > 0; })
+        : [];
+
+      return {
+        groupKey: groupKey,
+        canonicalKey: canonicalKey,
+        groupId: item.group_id != null ? item.group_id : null,
+        displayName: displayName,
+        platform: platform,
+        rateMultiplier: rateMultiplier,
+        isPlatformFallback: isPlatformFallback,
+        riskLevel: riskLevel,
+        riskReasons: riskReasons,
+        totalAccounts: totalAccounts,
+        availableAccounts: availableAccounts,
+        tierCounts: tierCounts,
+        concurrencyKnown: concurrencyKnown,
+        totalConcurrency: totalConcurrency,
+        availableConcurrency: availableConcurrency,
+        hasCBData: hasCBData,
+        cbUsed: cbUsed,
+        cbMaxAllowed: cbMaxAllowed,
+        cbRemainingSlots: cbRemainingSlots,
+        cbCapPct: cbCapPct,
+        cbCapReached: cbCapReached,
+        blackoutProtected: blackoutProtected,
+        cbConfirmingCount: cbConfirmingCount,
+        cbPlannedCount: cbPlannedCount,
+        nextCBResumeSec: nextCBResumeSec,
+        top1TrafficSharePct: top1TrafficSharePct,
+        accountIds: accountIds
+      };
+    }
+
+    function extractOverviewTopology(ov) {
+      var engineVersion = getOverviewEngineVersion(ov);
+      var defaultCapPct = (ov && ov.config_snapshot && ov.config_snapshot.v2 && Number(ov.config_snapshot.v2.ttft_circuit_break_max_group_disable_pct) > 0)
+        ? Number(ov.config_snapshot.v2.ttft_circuit_break_max_group_disable_pct)
+        : 50;
+      var rawList = [];
+      if (ov && Array.isArray(ov.groups)) rawList = ov.groups;
+      else if (ov && Array.isArray(ov.group_topology)) rawList = ov.group_topology;
+
+      var groups = rawList.map(function (g) {
+        return normalizeGroupTopologyItem(g, engineVersion, defaultCapPct);
+      });
+
+      groups.sort(function (a, b) {
+        var rA = Object.prototype.hasOwnProperty.call(GRP_RISK_RANK, a.riskLevel) ? GRP_RISK_RANK[a.riskLevel] : 3;
+        var rB = Object.prototype.hasOwnProperty.call(GRP_RISK_RANK, b.riskLevel) ? GRP_RISK_RANK[b.riskLevel] : 3;
+        var rDiff = rA - rB;
+        if (rDiff !== 0) return rDiff;
+        if (a.isPlatformFallback !== b.isPlatformFallback) return a.isPlatformFallback ? 1 : -1;
+        if (a.availableAccounts !== b.availableAccounts) return a.availableAccounts - b.availableAccounts;
+        if (a.cbConfirmingCount !== b.cbConfirmingCount) return b.cbConfirmingCount - a.cbConfirmingCount;
+        var pCmp = a.platform.localeCompare(b.platform);
+        if (pCmp !== 0) return pCmp;
+        return a.displayName.localeCompare(b.displayName);
+      });
+
+      var byCanonicalKey = Object.create(null);
+      var derived = {
+        total_groups: groups.length,
+        critical_groups: 0,
+        spof_groups: 0,
+        warning_groups: 0,
+        healthy_groups: 0,
+        abnormal_groups: 0,
+        cb_confirming_accounts: 0
+      };
+      for (var i = 0; i < groups.length; i++) {
+        var g = groups[i];
+        byCanonicalKey[g.canonicalKey] = g;
+        if (g.riskLevel === 'critical') derived.critical_groups++;
+        else if (g.riskLevel === 'spof') derived.spof_groups++;
+        else if (g.riskLevel === 'warning') derived.warning_groups++;
+        else derived.healthy_groups++;
+        derived.cb_confirming_accounts += g.cbConfirmingCount;
+      }
+      derived.abnormal_groups = derived.critical_groups + derived.spof_groups + derived.warning_groups;
+
+      var rawSum = (ov && (ov.group_summary || ov.group_topology_summary)) || null;
+      var summary = {
+        total_groups: (rawSum && rawSum.total_groups != null) ? Number(rawSum.total_groups) : derived.total_groups,
+        critical_groups: (rawSum && rawSum.critical_groups != null) ? Number(rawSum.critical_groups) : derived.critical_groups,
+        spof_groups: (rawSum && rawSum.spof_groups != null) ? Number(rawSum.spof_groups) : derived.spof_groups,
+        warning_groups: (rawSum && rawSum.warning_groups != null) ? Number(rawSum.warning_groups) : derived.warning_groups,
+        healthy_groups: (rawSum && rawSum.healthy_groups != null) ? Number(rawSum.healthy_groups) : derived.healthy_groups,
+        abnormal_groups: 0,
+        cb_confirming_accounts: (rawSum && rawSum.cb_confirming_accounts != null) ? Number(rawSum.cb_confirming_accounts) : derived.cb_confirming_accounts
+      };
+      summary.abnormal_groups = (rawSum && rawSum.abnormal_groups != null)
+        ? Number(rawSum.abnormal_groups)
+        : (summary.critical_groups + summary.spof_groups + summary.warning_groups);
+
+      var degraded = Boolean(ov && ov.group_topology_degraded);
+      var degradedReason = String((ov && (ov.group_topology_warning || ov.group_topology_degraded_reason)) || '').trim();
+
+      return {
+        engineVersion: engineVersion,
+        isV1: engineVersion === 'v1',
+        groups: groups,
+        byCanonicalKey: byCanonicalKey,
+        summary: summary,
+        degraded: degraded,
+        degradedReason: degradedReason
+      };
+    }
+
+    function extractAccountGroups(acc, topo) {
+      var explicit = [];
+      var fallbackKey = '';
+      var byKey = (topo && topo.byCanonicalKey) || Object.create(null);
+      if (acc && Array.isArray(acc.groups) && acc.groups.length > 0) {
+        for (var i = 0; i < acc.groups.length; i++) {
+          var g = acc.groups[i];
+          if (!g || typeof g !== 'object') continue;
+          var gk = String(g.group_key || (g.group_id != null ? ('group:' + g.group_id) : ''));
+          if (!gk) continue;
+          var ck = canonicalizeGroupKeyForMatch(gk);
+          var isFb = Boolean(g.is_platform_fallback) || ck.indexOf('platform:') === 0;
+          if (isFb) {
+            if (!fallbackKey) fallbackKey = gk;
+          } else {
+            var meta = byKey[ck];
+            explicit.push({
+              groupKey: meta ? meta.groupKey : gk,
+              canonicalKey: ck,
+              groupName: String(g.group_name || g.display_name || (meta && meta.displayName) || gk)
+            });
+          }
+        }
+      } else if (acc && Array.isArray(acc.group_ids) && acc.group_ids.length > 0) {
+        for (var j = 0; j < acc.group_ids.length; j++) {
+          var gid = acc.group_ids[j];
+          var gKey = (Array.isArray(acc.group_keys) && acc.group_keys[j]) ? String(acc.group_keys[j]) : ('group:' + gid);
+          var cKey = canonicalizeGroupKeyForMatch(gKey);
+          var gMeta = byKey[cKey];
+          var gName = (Array.isArray(acc.group_names) && acc.group_names[j])
+            ? String(acc.group_names[j])
+            : ((gMeta && gMeta.displayName) || ('Group #' + gid));
+          explicit.push({
+            groupKey: gMeta ? gMeta.groupKey : gKey,
+            canonicalKey: cKey,
+            groupName: gName
+          });
+        }
+      } else if (acc && Array.isArray(acc.group_keys) && acc.group_keys.length > 0) {
+        for (var k = 0; k < acc.group_keys.length; k++) {
+          var rawK = String(acc.group_keys[k] || '');
+          if (!rawK) continue;
+          var canK = canonicalizeGroupKeyForMatch(rawK);
+          var mK = byKey[canK];
+          if (canK.indexOf('platform:') === 0) {
+            if (!fallbackKey) fallbackKey = mK ? mK.groupKey : rawK;
+          } else {
+            explicit.push({
+              groupKey: mK ? mK.groupKey : rawK,
+              canonicalKey: canK,
+              groupName: (mK && mK.displayName) || rawK
+            });
+          }
+        }
+      }
+
+      if (!fallbackKey && acc && acc.platform) {
+        var platCan = 'platform:' + String(acc.platform).toLowerCase();
+        if (byKey[platCan]) {
+          fallbackKey = byKey[platCan].groupKey;
+        }
+      }
+
+      return {
+        explicit: explicit,
+        fallbackKey: fallbackKey
+      };
+    }
+
+    function accountMatchesGroupFilter(acc, selectedKey, selectedGroupObj, topo) {
+      if (!selectedKey) return true;
+      var targetCan = canonicalizeGroupKeyForMatch(selectedKey);
+      if (selectedGroupObj && Array.isArray(selectedGroupObj.accountIds) && selectedGroupObj.accountIds.length > 0) {
+        if (selectedGroupObj.accountIds.indexOf(Number(acc.account_id)) !== -1) return true;
+      }
+      var ag = extractAccountGroups(acc, topo);
+      for (var i = 0; i < ag.explicit.length; i++) {
+        if (ag.explicit[i].canonicalKey === targetCan) return true;
+      }
+      if (ag.explicit.length === 0) {
+        if (ag.fallbackKey && canonicalizeGroupKeyForMatch(ag.fallbackKey) === targetCan) return true;
+        if (acc && acc.platform && ('platform:' + String(acc.platform).toLowerCase()) === targetCan) return true;
+      }
+      if (acc && Array.isArray(acc.group_keys)) {
+        for (var j = 0; j < acc.group_keys.length; j++) {
+          if (canonicalizeGroupKeyForMatch(acc.group_keys[j]) === targetCan) return true;
+        }
+      }
+      return false;
+    }
+
+    function filterOverviewAccounts(ov) {
+      var topo = extractOverviewTopology(ov);
+      var allAccs = (ov && Array.isArray(ov.accounts)) ? ov.accounts : [];
+      var selectedKey = sched.overviewGroupFilter || null;
+      var selectedCan = selectedKey ? canonicalizeGroupKeyForMatch(selectedKey) : '';
+      var selectedGroup = selectedCan ? (topo.byCanonicalKey[selectedCan] || null) : null;
+
+      var groupAccs = selectedKey
+        ? allAccs.filter(function (a) { return accountMatchesGroupFilter(a, selectedKey, selectedGroup, topo); })
+        : allAccs;
+      var filteredAccs = groupAccs.filter(function (a) { return matchesAccountSearch(a, sched.overviewSearch); });
+
+      return {
+        topo: topo,
+        allAccs: allAccs,
+        groupAccs: groupAccs,
+        filteredAccs: filteredAccs,
+        selectedKey: selectedKey,
+        selectedCan: selectedCan,
+        selectedGroup: selectedGroup,
+        hasGroupFilter: !!selectedKey,
+        hasNameFilter: String(sched.overviewSearch || '').trim().length > 0
+      };
+    }
+
+    function renderToolbarGroupCapacityPillHtml() {
+      var ov = sched.overviewData;
+      if (!ov || typeof ov !== 'object') return '';
+      var topo = extractOverviewTopology(ov);
+      var sum = topo.summary;
+      var highRiskCount = sum.critical_groups + sum.spof_groups;
+      if (sum.total_groups === 0 && !topo.degraded) return '';
+
+      var tipParts = [];
+      if (sum.critical_groups > 0) tipParts.push(sum.critical_groups + ' 组黑洞');
+      if (sum.spof_groups > 0) tipParts.push(sum.spof_groups + ' 组单点风险');
+      if (sum.warning_groups > 0) tipParts.push(sum.warning_groups + ' 组预警');
+      if (sum.healthy_groups > 0) tipParts.push(sum.healthy_groups + ' 组健康');
+      if (topo.degraded) tipParts.push('拓扑数据已降级');
+      var tip = '分组 SLA 容量：' + (tipParts.length > 0 ? tipParts.join(' · ') : '暂无分组') + '（点击查看拓扑）';
+
+      var modCls = '';
+      var iconHtml = '';
+      var label = '';
+      if (highRiskCount > 0) {
+        modCls = 's2p-aq-grp-tb-critical';
+        iconHtml = '<svg class="s2p-aq-grp-tb-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><line x1="8" y1="6.2" x2="8" y2="9.3"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/></svg>';
+        label = highRiskCount + ' 组容量高危';
+      } else if (sum.warning_groups > 0) {
+        modCls = 's2p-aq-grp-tb-warning';
+        iconHtml = '<span class="s2p-aq-grp-tb-dot" aria-hidden="true"></span>';
+        label = sum.warning_groups + ' 组容量预警';
+      } else if (topo.degraded) {
+        modCls = 's2p-aq-grp-tb-degraded';
+        iconHtml = '<span class="s2p-aq-grp-tb-dot-hollow" aria-hidden="true"></span>';
+        label = '分组拓扑降级';
+      } else {
+        modCls = 's2p-aq-grp-tb-healthy';
+        iconHtml = '<span class="s2p-aq-grp-tb-dot" aria-hidden="true"></span>';
+        label = sum.total_groups + ' 组健康';
+      }
+
+      return '<button type="button" class="s2p-aq-grp-tb-pill ' + modCls + '" data-s2p-grp-open-topology="1" title="' + escapeHtml(tip) + '" aria-label="' + escapeHtml(tip) + '">' +
+        iconHtml +
+        '<span>' + escapeHtml(label) + '</span>' +
+      '</button>';
+    }
+
+    function loadToolbarOverviewSilent(forceRefresh) {
+      if (!state.mounted || state.authPaused) return;
+      var seq = ++sched.toolbarOverviewSeq;
+      if (sched.toolbarOverviewAbortController) {
+        try { sched.toolbarOverviewAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.toolbarOverviewAbortController = controller;
+      var path = '/scoring/overview' + (forceRefresh ? '?refresh=true' : '');
+      apiFetch(path, {
+        signal: controller ? controller.signal : undefined,
+        ignore404: true,
+        noAuth: true
+      }).then(function (data) {
+        if (!state.mounted || seq !== sched.toolbarOverviewSeq) return;
+        if (!data || typeof data !== 'object') return;
+        var hasPayload = Array.isArray(data.groups) || Array.isArray(data.group_topology) || Array.isArray(data.accounts) || data.group_topology_degraded === true;
+        if (!hasPayload) return;
+        sched.overviewData = data;
+        renderToolbar();
+        if (sched.open && sched.tab === 'overview') {
+          renderSchedPanel();
+        }
+      }).catch(function () {});
+    }
+
+    function scrollAndFlashGroupTopologyBand() {
+      if (!sched.el) return;
+      var band = sched.el.querySelector('#s2p-grp-topology-band');
+      if (!band) return;
+      sched.pendingScrollToTopology = false;
+      try {
+        if (typeof band.scrollIntoView === 'function') {
+          band.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        if (typeof band.focus === 'function') {
+          band.focus({ preventScroll: true });
+        }
+      } catch (_) {}
+      sched.groupBandFlashing = true;
+      band.classList.add('s2p-aq-grp-band-flash');
+      if (sched.groupBandFlashTimer) window.clearTimeout(sched.groupBandFlashTimer);
+      sched.groupBandFlashTimer = window.setTimeout(function () {
+        sched.groupBandFlashTimer = null;
+        sched.groupBandFlashing = false;
+        if (band && band.isConnected) band.classList.remove('s2p-aq-grp-band-flash');
+      }, 1200);
+    }
+
+    function showGroupPinToast(type, text) {
+      if (sched.pinToastTimer) {
+        window.clearTimeout(sched.pinToastTimer);
+        sched.pinToastTimer = null;
+      }
+      sched.pinToast = { type: type === 'err' ? 'err' : 'ok', text: String(text || '') };
+      var duration = type === 'err' ? 5000 : 3500;
+      sched.pinToastTimer = window.setTimeout(function () {
+        sched.pinToastTimer = null;
+        sched.pinToast = null;
+        if (sched.open) renderSchedPanel();
+      }, duration);
+    }
+
+    function dismissGroupPinToast() {
+      if (sched.pinToastTimer) {
+        window.clearTimeout(sched.pinToastTimer);
+        sched.pinToastTimer = null;
+      }
+      sched.pinToast = null;
+    }
+
+    function renderGroupPinToastHtml() {
+      if (!sched.pinToast || !sched.pinToast.text) return '';
+      var isErr = sched.pinToast.type === 'err';
+      var cls = isErr ? 's2p-aq-grp-toast-err' : 's2p-aq-grp-toast-ok';
+      var roleAttr = isErr ? 'role="alert" aria-live="assertive"' : 'role="status" aria-live="polite"';
+      return '<div class="s2p-aq-grp-toast ' + cls + '" data-s2p-grp-toast="1" ' + roleAttr + '>' +
+        '<span class="s2p-aq-grp-toast-msg">' + escapeHtml(sched.pinToast.text) + '</span>' +
+        '<button type="button" class="s2p-aq-grp-toast-close" data-s2p-grp-toast-close="1" aria-label="关闭提示" title="关闭">×</button>' +
+      '</div>';
+    }
+
+    function toggleAccountPin(accountId, nextPinned, accountName) {
+      var idNum = Number(accountId);
+      if (!state.mounted || !isFinite(idNum) || idNum <= 0) return;
+      var idKey = String(idNum);
+      if (sched.pinPendingIds[idKey]) return;
+
+      sched.pinPendingIds[idKey] = true;
+      renderSchedPanel();
+
+      var accLabel = String(accountName || ('账号 #' + idNum));
+
+      apiFetch('/scheduling/pin', {
+        method: 'POST',
+        ignore404: true,
+        body: {
+          account_id: idNum,
+          pinned: Boolean(nextPinned)
+        }
+      }).then(function (res) {
+        delete sched.pinPendingIds[idKey];
+        if (!state.mounted) return;
+        var finalPinned = (res && typeof res.pinned === 'boolean') ? res.pinned : Boolean(nextPinned);
+
+        if (state.config && state.config.scoring) {
+          if (!state.config.scoring.scheduling) state.config.scoring.scheduling = {};
+          if (res && Array.isArray(res.pinned_account_ids)) {
+            state.config.scoring.scheduling.pinned_account_ids = res.pinned_account_ids.slice();
+          }
+          if (res && typeof res.scheduling_mode === 'string' && res.scheduling_mode) {
+            state.config.scoring.scheduling.mode = res.scheduling_mode;
+          }
+        }
+
+        if (sched.overviewData && Array.isArray(sched.overviewData.accounts)) {
+          var pinnedCnt = 0;
+          for (var i = 0; i < sched.overviewData.accounts.length; i++) {
+            var a = sched.overviewData.accounts[i];
+            if (Number(a.account_id) === idNum) {
+              a.pinned = finalPinned;
+              if (finalPinned) {
+                a.hysteresis_status = 'pinned';
+              } else if (a.hysteresis_status === 'pinned') {
+                a.hysteresis_status = 'steady';
+              }
+            }
+            if (a.pinned) pinnedCnt++;
+          }
+          if (sched.overviewData.summary && typeof sched.overviewData.summary === 'object') {
+            sched.overviewData.summary.pinned_count = (res && res.pinned_count != null) ? Number(res.pinned_count) : pinnedCnt;
+          }
+        }
+
+        showGroupPinToast(
+          'ok',
+          finalPinned
+            ? ('已固定「' + accLabel + '」，暂停自动调权')
+            : ('已取消「' + accLabel + '」的 Pin 保护')
+        );
+        renderSchedPanel();
+        loadScoringOverview(true, { silentRefresh: true });
+      }).catch(function (err) {
+        delete sched.pinPendingIds[idKey];
+        if (!state.mounted) return;
+        var errMsg = (err && (err.code === 401 || err.code === 403))
+          ? '管理员会话已过期，请刷新页面重新登录'
+          : ((err && err.message) ? err.message : '请求失败');
+        showGroupPinToast('err', 'Pin 操作失败：' + errMsg);
+        renderSchedPanel();
+      });
+    }
+
+    function openSchedPanel(initialTab, opts) {
       hideTooltip();
       closePopover();
       sched.open = true;
       if (initialTab) sched.tab = initialTab;
+      if (opts && opts.expandTopology) {
+        sched.groupTopologyCollapsed = false;
+      }
+      sched.pendingScrollToTopology = !!(opts && opts.scrollToTopology);
       sched.confirmApplyLive = false;
       renderToolbar();
       renderSchedPanel();
+      if (sched.pendingScrollToTopology && sched.tab === 'overview' && sched.overviewData) {
+        scrollAndFlashGroupTopologyBand();
+      }
       loadAlertConfig(true);
       if (sched.tab === 'daily') {
         loadActiveEvalReport(false);
@@ -7202,6 +7815,8 @@
       sched.open = false;
       if (!settings.mounted) stopAlertTimers();
       clearAuditTimers();
+      clearGroupTopologyTimers();
+      sched.pendingScrollToTopology = false;
       sched.auditCopiedRunId = '';
       sched.auditHighlightedRunId = '';
       clearSchedLoadingFlags();
@@ -7326,28 +7941,41 @@
       });
     }
 
-    function loadScoringOverview(forceRefresh) {
-      if (!state.mounted || !sched.open) return;
+    function loadScoringOverview(forceRefresh, opts) {
+      var silentRefresh = !!(opts && opts.silentRefresh);
+      if (!state.mounted || (!sched.open && !silentRefresh)) return;
       var seq = ++sched.reqSeq;
       if (sched.abortController) {
         try { sched.abortController.abort(); } catch (_) {}
       }
       var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       sched.abortController = controller;
-      clearSchedLoadingFlags();
-      sched.overviewLoading = true;
-      sched.overviewError = null;
-      renderSchedPanel();
+      if (!silentRefresh) {
+        clearSchedLoadingFlags();
+        sched.overviewLoading = true;
+        sched.overviewError = null;
+        renderSchedPanel();
+      }
 
       var path = '/scoring/overview' + (forceRefresh ? '?refresh=true' : '');
-      apiFetch(path, { signal: controller ? controller.signal : undefined }).then(function (data) {
-        if (!state.mounted || !sched.open || seq !== sched.reqSeq) return;
+      apiFetch(path, {
+        signal: controller ? controller.signal : undefined,
+        ignore404: silentRefresh
+      }).then(function (data) {
+        if (!state.mounted || seq !== sched.reqSeq) return;
         sched.overviewLoading = false;
         sched.overviewData = data;
-        renderSchedPanel();
+        renderToolbar();
+        if (sched.open) {
+          renderSchedPanel();
+          if (sched.pendingScrollToTopology && sched.tab === 'overview') {
+            scrollAndFlashGroupTopologyBand();
+          }
+        }
       }).catch(function (err) {
         if (seq !== sched.reqSeq) return;
         sched.overviewLoading = false;
+        if (silentRefresh) return;
         if (!state.mounted || !sched.open) return;
         if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) {
           renderSchedPanel();
@@ -8533,11 +9161,21 @@
         portal.appendChild(sched.el);
       }
 
-      // Preserve search focus & selection if a full panel re-render occurs while typing
+      // Preserve search focus, selection, and scroll positions across full panel re-renders
       var activeSearchTab = null;
       var selStart = null;
       var selEnd = null;
+      var prevBodyScrollTop = 0;
+      var prevTableScrollLeft = 0;
       try {
+        var prevBodyEl = sched.el.querySelector('.s2p-aq-sched-body');
+        if (prevBodyEl && typeof prevBodyEl.scrollTop === 'number') {
+          prevBodyScrollTop = prevBodyEl.scrollTop;
+        }
+        var prevTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap');
+        if (prevTableWrap && typeof prevTableWrap.scrollLeft === 'number') {
+          prevTableScrollLeft = prevTableWrap.scrollLeft;
+        }
         var ae = document.activeElement;
         if (ae && sched.el.contains(ae) && typeof ae.getAttribute === 'function') {
           var st = ae.getAttribute('data-s2p-sched-search');
@@ -8581,7 +9219,19 @@
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'alerts' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-alerts" class="s2p-aq-sched-tab' + (sched.tab === 'alerts' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="alerts"><span>告警投递记录</span>' + failed24hBadge + '</button>' +
           '</div>' +
           '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
+          renderGroupPinToastHtml() +
         '</div>';
+
+      try {
+        if (prevBodyScrollTop > 0) {
+          var nextBodyEl = sched.el.querySelector('.s2p-aq-sched-body');
+          if (nextBodyEl) nextBodyEl.scrollTop = prevBodyScrollTop;
+        }
+        if (prevTableScrollLeft > 0) {
+          var nextTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap');
+          if (nextTableWrap) nextTableWrap.scrollLeft = prevTableScrollLeft;
+        }
+      } catch (_) {}
 
       if (sched.tab === 'alerts') {
         try {
@@ -8626,12 +9276,15 @@
       } else if (tabKey === 'overview') {
         var ov = sched.overviewData;
         if (!ov) return;
-        var allAccs = Array.isArray(ov.accounts) ? ov.accounts : [];
-        var filteredAccs = allAccs.filter(function (a) { return matchesAccountSearch(a, sched.overviewSearch); });
+        var fCtx = filterOverviewAccounts(ov);
         if (metaEl) {
-          metaEl.innerHTML = renderSchedSearchMetaHtml('overview', sched.overviewSearch, filteredAccs.length, allAccs.length);
+          metaEl.innerHTML = renderSchedSearchMetaHtml('overview', sched.overviewSearch, fCtx.filteredAccs.length, fCtx.groupAccs.length);
         }
-        resultsEl.innerHTML = renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs);
+        var filterSlotEl = sched.el.querySelector('[data-s2p-grp-active-filter-slot="1"]');
+        if (filterSlotEl) {
+          filterSlotEl.innerHTML = renderActiveGroupFilterBarHtml(fCtx);
+        }
+        resultsEl.innerHTML = renderSchedOverviewResultsHtml(ov, fCtx.allAccs, fCtx.filteredAccs, fCtx);
       }
     }
 
@@ -9119,16 +9772,433 @@
         '</div>';
     }
 
-    function renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs) {
+    function renderGroupTopologyCardHtml(g, isV1, selectedCan) {
+      var isSelected = !!(selectedCan && g.canonicalKey === selectedCan);
+      var riskLabel = GRP_RISK_LABELS[g.riskLevel] || '健康';
+      var rateLabel = g.rateMultiplier != null ? formatGroupRateMultiplier(g.rateMultiplier) : '';
+
+      var metaBadgesHtml = '';
+      if (g.platform) {
+        metaBadgesHtml += '<span class="s2p-aq-grp-plat-badge">' + escapeHtml(g.platform) + '</span>';
+      }
+      if (rateLabel) {
+        metaBadgesHtml += '<span class="s2p-aq-grp-rate-badge" title="' + escapeHtml('分组费率倍率 ' + rateLabel) + '">' + escapeHtml(rateLabel) + '</span>';
+      }
+      if (g.isPlatformFallback) {
+        metaBadgesHtml += '<span class="s2p-aq-grp-fallback-badge" title="未配置显式路由分组，按平台兜底聚合">未分组兜底</span>';
+      }
+
+      // Section B1: T1-T6 stacked bar (strictly hidden on v1 or missing tier_counts)
+      var tierZoneHtml = '';
+      if (!isV1 && g.tierCounts) {
+        var segsHtml = '';
+        var legHtml = '';
+        var tipParts = [];
+        var tierSum = 0;
+        for (var ti = 0; ti < GRP_TIER_META.length; ti++) {
+          var tm = GRP_TIER_META[ti];
+          var cnt = Number(g.tierCounts[tm.key] || g.tierCounts[tm.key.toLowerCase()] || 0) || 0;
+          if (cnt > 0) {
+            tierSum += cnt;
+            segsHtml += '<span class="s2p-aq-grp-tier-seg ' + tm.cls + '" style="flex:' + cnt + ' 0 auto"></span>';
+            legHtml += '<span class="s2p-aq-grp-tier-leg-item"><span class="s2p-aq-grp-tier-leg-dot" style="background-color:' + tm.varName + '"></span>' + escapeHtml(tm.key + ' ' + cnt) + '</span>';
+            tipParts.push(tm.label + ' ' + cnt);
+          }
+        }
+        var barTitle = tipParts.length > 0 ? tipParts.join(' · ') : '暂无已分档账号';
+        tierZoneHtml =
+          '<div class="s2p-aq-grp-tier-zone" data-s2p-grp-tier-zone="1">' +
+            '<div class="s2p-aq-grp-zone-row">' +
+              '<span>分档分布 (T1–T6)</span>' +
+              '<span class="s2p-aq-grp-zone-val">可用 ' + escapeHtml(g.availableAccounts) + ' / 共 ' + escapeHtml(g.totalAccounts) + '</span>' +
+            '</div>' +
+            '<div class="s2p-aq-grp-tier-bar" title="' + escapeHtml(barTitle) + '">' + segsHtml + '</div>' +
+            '<div class="s2p-aq-grp-tier-legend">' + (tierSum > 0 ? legHtml : '<span>暂无已分档账号</span>') + '</div>' +
+          '</div>';
+      }
+
+      // Section B2: Available accounts + Concurrency (strictly hide concurrency when concurrencyKnown === false)
+      var availCls = '';
+      if (g.availableAccounts === 0) availCls = ' s2p-aq-grp-num-critical';
+      else if (g.availableAccounts === 1 && g.totalAccounts >= 2) availCls = ' s2p-aq-grp-num-spof';
+
+      var capRowHtml = '';
+      if (g.concurrencyKnown) {
+        var concTotal = Math.max(0, Number(g.totalConcurrency) || 0);
+        var concAvail = Math.max(0, Number(g.availableConcurrency) || 0);
+        var concPct = concTotal > 0 ? Math.max(0, Math.min(100, Math.round((concAvail / concTotal) * 100))) : 0;
+        var concTone = concPct >= 50 ? 's2p-aq-grp-mini-good' : (concPct >= 20 ? 's2p-aq-grp-mini-warn' : 's2p-aq-grp-mini-crit');
+        capRowHtml =
+          '<div class="s2p-aq-grp-cap-row" data-s2p-grp-cap-row="1">' +
+            '<div class="s2p-aq-grp-cap-cell">' +
+              '<span class="s2p-aq-grp-cap-lbl">可用账号</span>' +
+              '<span class="s2p-aq-grp-cap-num' + availCls + '">' + escapeHtml(g.availableAccounts) + ' / ' + escapeHtml(g.totalAccounts) + '</span>' +
+            '</div>' +
+            '<div class="s2p-aq-grp-cap-cell" data-s2p-grp-concurrency="1">' +
+              '<div class="s2p-aq-grp-conc-head">' +
+                '<span class="s2p-aq-grp-cap-lbl">并发余量</span>' +
+                '<span class="s2p-aq-grp-cap-num">' + escapeHtml(concAvail) + ' / ' + escapeHtml(concTotal) + '</span>' +
+              '</div>' +
+              '<div class="s2p-aq-grp-mini-bar" title="' + escapeHtml('可用并发 ' + concAvail + ' / 总并发 ' + concTotal + ' (' + concPct + '%)') + '">' +
+                '<span class="s2p-aq-grp-mini-bar-fill ' + concTone + '" style="width:' + concPct + '%"></span>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+      } else {
+        capRowHtml =
+          '<div class="s2p-aq-grp-cap-row s2p-aq-grp-cap-row-single" data-s2p-grp-cap-row="1">' +
+            '<div class="s2p-aq-grp-cap-cell">' +
+              '<span class="s2p-aq-grp-cap-lbl">可用账号</span>' +
+              '<span class="s2p-aq-grp-cap-num' + availCls + '">' + escapeHtml(g.availableAccounts) + ' / ' + escapeHtml(g.totalAccounts) + '</span>' +
+            '</div>' +
+          '</div>';
+      }
+
+      // Section B3: Circuit Breaker Headroom (v2 only; strictly hidden when v1 or cb_max_allowed missing)
+      var cbZoneHtml = '';
+      if (!isV1 && g.hasCBData) {
+        var cbMax = Math.max(0, g.cbMaxAllowed || 0);
+        var cbUsed = Math.max(0, g.cbUsed || 0);
+        var cbRem = Math.max(0, g.cbRemainingSlots || 0);
+        var cbTagCls = 's2p-aq-grp-cb-tag-safe';
+        var cbTagText = '';
+        var cbTagTitle = '';
+        var cbTrackCls = 's2p-aq-grp-cb-track';
+        var cbFillHtml = '';
+
+        if (cbMax === 0 && cbUsed === 0) {
+          cbTagCls = 's2p-aq-grp-cb-tag-floor';
+          cbTagText = '保底保护 · 不可自动停用';
+          cbTagTitle = '组内可用基数不足以允许自动停用调度，受保底防黑洞保护';
+          cbTrackCls = 's2p-aq-grp-cb-track s2p-aq-grp-cb-track-floor';
+        } else if (g.cbCapReached || cbRem <= 0) {
+          cbTagCls = 's2p-aq-grp-cb-tag-capped';
+          cbTagText = '🛡 已达 ' + g.cbCapPct + '% 封顶保护';
+          cbTagTitle = '已触达组级熔断上限或保底保护，后续异常账号仅降档不自动停用调度';
+          cbFillHtml = '<span class="s2p-aq-grp-cb-fill s2p-aq-grp-cb-fill-capped" style="width:100%"></span>';
+        } else if (cbRem === 1) {
+          var tightPct = cbMax > 0 ? Math.max(cbUsed > 0 ? Math.round((cbUsed / cbMax) * 100) : 18, 18) : 50;
+          if (tightPct > 100) tightPct = 100;
+          cbTagCls = 's2p-aq-grp-cb-tag-tight';
+          cbTagText = '余 1 槽（已熔断 ' + cbUsed + '/' + cbMax + '）';
+          cbTagTitle = '仅剩 1 个熔断安全槽位（上限 ' + g.cbCapPct + '%）';
+          cbFillHtml = '<span class="s2p-aq-grp-cb-fill s2p-aq-grp-cb-fill-tight" style="width:' + tightPct + '%"></span>';
+        } else {
+          var safePct = cbMax > 0 ? Math.min(100, Math.round((cbUsed / cbMax) * 100)) : 0;
+          cbTagCls = 's2p-aq-grp-cb-tag-safe';
+          cbTagText = '余 ' + cbRem + ' 槽（已熔断 ' + cbUsed + '/' + cbMax + '）';
+          cbTagTitle = '当前熔断安全余量充裕（上限 ' + g.cbCapPct + '%）';
+          cbFillHtml = safePct > 0 ? ('<span class="s2p-aq-grp-cb-fill s2p-aq-grp-cb-fill-safe" style="width:' + safePct + '%"></span>') : '';
+        }
+
+        var resumeSuffix = g.nextCBResumeSec != null ? (' · 最早 ' + formatShortResumeSec(g.nextCBResumeSec) + ' 后恢复') : '';
+
+        cbZoneHtml =
+          '<div class="s2p-aq-grp-cb-zone" data-s2p-grp-cb-zone="1">' +
+            '<div class="s2p-aq-grp-cb-head">' +
+              '<span>熔断安全余量（上限 ' + escapeHtml(g.cbCapPct) + '%）' + escapeHtml(resumeSuffix) + '</span>' +
+              '<span class="s2p-aq-grp-cb-tag ' + cbTagCls + '" title="' + escapeHtml(cbTagTitle) + '">' + escapeHtml(cbTagText) + '</span>' +
+            '</div>' +
+            '<div class="' + cbTrackCls + '">' + cbFillHtml + '</div>' +
+          '</div>';
+      }
+
+      // Section C: Risk Strip (only when there are risk signals)
+      var riskStripHtml = '';
+      var hasRiskSignals = g.cbConfirmingCount > 0 || g.cbPlannedCount > 0 || g.top1TrafficSharePct != null || g.riskReasons.length > 0;
+      if (hasRiskSignals) {
+        var chipsHtml = '';
+        if (g.cbConfirmingCount > 0) {
+          chipsHtml += '<span class="s2p-aq-grp-mini-chip s2p-aq-grp-mini-chip-cb">CB 确认中 ' + escapeHtml(g.cbConfirmingCount) + '</span>';
+        }
+        if (g.cbPlannedCount > 0) {
+          chipsHtml += '<span class="s2p-aq-grp-mini-chip s2p-aq-grp-mini-chip-cb">待熔断 ' + escapeHtml(g.cbPlannedCount) + '</span>';
+        }
+        if (g.top1TrafficSharePct != null) {
+          var sharePct = Math.round(g.top1TrafficSharePct);
+          var shareCls = sharePct >= 70 ? 's2p-aq-grp-mini-chip-share-high' : 's2p-aq-grp-mini-chip-share';
+          chipsHtml += '<span class="s2p-aq-grp-mini-chip ' + shareCls + '">Top1 流量占比 ' + escapeHtml(sharePct) + '%</span>';
+        }
+
+        var reasonsHtml = '';
+        if (g.riskReasons.length > 0) {
+          var shownReasons = g.riskReasons.slice(0, 2);
+          var extraCnt = g.riskReasons.length - shownReasons.length;
+          var fullReasonTip = g.riskReasons.join('；');
+          reasonsHtml = '<div class="s2p-aq-grp-risk-text" title="' + escapeHtml(fullReasonTip) + '">' +
+            escapeHtml(shownReasons.join('；')) +
+            (extraCnt > 0 ? '<span class="s2p-aq-grp-risk-more">+' + escapeHtml(extraCnt) + ' 项</span>' : '') +
+          '</div>';
+        }
+
+        var stripTone = g.riskLevel === 'critical'
+          ? ' s2p-aq-grp-risk-strip-critical'
+          : (g.riskLevel === 'spof'
+            ? ' s2p-aq-grp-risk-strip-spof'
+            : (g.riskLevel === 'warning' ? ' s2p-aq-grp-risk-strip-warning' : ''));
+        riskStripHtml =
+          '<div class="s2p-aq-grp-risk-strip' + stripTone + '">' +
+            (chipsHtml ? '<div class="s2p-aq-grp-risk-chips">' + chipsHtml + '</div>' : '') +
+            reasonsHtml +
+          '</div>';
+      }
+
+      return '<button type="button" class="s2p-aq-grp-card s2p-aq-grp-risk-' + escapeHtml(g.riskLevel) + (isSelected ? ' s2p-aq-grp-card-selected' : '') + '" data-s2p-grp-select="' + escapeHtml(g.groupKey) + '" aria-pressed="' + (isSelected ? 'true' : 'false') + '" aria-label="' + escapeHtml('分组 ' + g.displayName + '，状态 ' + riskLabel + (isSelected ? '，已筛选' : '，点击筛选')) + '">' +
+        '<div class="s2p-aq-grp-card-head">' +
+          '<div class="s2p-aq-grp-card-title-wrap">' +
+            '<span class="s2p-aq-grp-card-name" title="' + escapeHtml(g.displayName) + '">' + escapeHtml(g.displayName) + '</span>' +
+            (metaBadgesHtml ? '<div class="s2p-aq-grp-card-meta">' + metaBadgesHtml + '</div>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-grp-card-badges">' +
+            '<span class="s2p-aq-grp-risk-badge s2p-aq-grp-risk-badge-' + escapeHtml(g.riskLevel) + '">' + escapeHtml(riskLabel) + '</span>' +
+            (isSelected ? '<span class="s2p-aq-grp-selected-tag">✓ 已筛选</span>' : '') +
+          '</div>' +
+        '</div>' +
+        tierZoneHtml +
+        capRowHtml +
+        cbZoneHtml +
+        riskStripHtml +
+      '</button>';
+    }
+
+    function renderGroupTopologyBandHtml(ov, filterCtx) {
+      var topo = filterCtx ? filterCtx.topo : extractOverviewTopology(ov);
+      var sum = topo.summary;
+      var collapsed = !!sched.groupTopologyCollapsed;
+      var onlyAbnormal = !!sched.groupTopologyOnlyAbnormal && sum.abnormal_groups > 0;
+      var selectedCan = filterCtx ? filterCtx.selectedCan : (sched.overviewGroupFilter ? canonicalizeGroupKeyForMatch(sched.overviewGroupFilter) : '');
+
+      var statsHtml = '';
+      if (sum.abnormal_groups > 0) {
+        statsHtml += '<span class="s2p-aq-grp-stat-pill s2p-aq-grp-stat-alert">异常 ' + escapeHtml(sum.abnormal_groups) + ' / 共 ' + escapeHtml(sum.total_groups) + ' 组</span>';
+      } else if (sum.total_groups > 0) {
+        statsHtml += '<span class="s2p-aq-grp-stat-pill s2p-aq-grp-stat-healthy">全部 ' + escapeHtml(sum.total_groups) + ' 组健康</span>';
+      }
+      if (sum.cb_confirming_accounts > 0) {
+        statsHtml += '<span class="s2p-aq-grp-stat-pill s2p-aq-grp-stat-cb">CB 确认中 ' + escapeHtml(sum.cb_confirming_accounts) + '</span>';
+      }
+      if (topo.isV1) {
+        statsHtml += '<span class="s2p-aq-grp-stat-pill s2p-aq-grp-stat-v1">v1 兼容模式</span>';
+      }
+
+      var abnBtnDisabled = sum.abnormal_groups === 0;
+      var abnBtnTitle = abnBtnDisabled ? '当前所有分组均健康' : '仅显示黑洞、单点风险与预警分组';
+
+      var chevronSvg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+
+      var headHtml =
+        '<div class="s2p-aq-grp-band-head">' +
+          '<button type="button" class="s2p-aq-grp-band-toggle" data-s2p-grp-toggle-band="1" aria-expanded="' + (collapsed ? 'false' : 'true') + '" aria-controls="s2p-grp-topology-body">' +
+            '<span class="s2p-aq-grp-chevron" aria-hidden="true">' + chevronSvg + '</span>' +
+            '<span class="s2p-aq-grp-band-title">分组 SLA 容量拓扑</span>' +
+            '<span class="s2p-aq-grp-band-stats">' + statsHtml + '</span>' +
+          '</button>' +
+          '<div class="s2p-aq-grp-band-actions">' +
+            '<button type="button" class="s2p-aq-grp-only-abn-btn" data-s2p-grp-only-abnormal="1" aria-pressed="' + (onlyAbnormal ? 'true' : 'false') + '" title="' + escapeHtml(abnBtnTitle) + '"' + (abnBtnDisabled ? ' disabled' : '') + '>' +
+              '仅看异常组 <span class="s2p-aq-grp-only-abn-cnt">' + escapeHtml(sum.abnormal_groups) + '</span>' +
+            '</button>' +
+            '<button type="button" class="s2p-aq-grp-collapse-btn" data-s2p-grp-toggle-band="1" aria-expanded="' + (collapsed ? 'false' : 'true') + '" aria-controls="s2p-grp-topology-body">' +
+              (collapsed ? '展开拓扑' : '收起拓扑') +
+            '</button>' +
+          '</div>' +
+        '</div>';
+
+      var bodyHtml = '';
+      if (!collapsed) {
+        var degradedHtml = topo.degraded
+          ? '<div class="s2p-aq-grp-degraded-banner" data-s2p-grp-degraded-banner="1" role="status">' +
+              '<span class="s2p-aq-grp-degraded-ico" aria-hidden="true">⚠</span>' +
+              '<span>分组拓扑数据已降级（' + escapeHtml(topo.degradedReason || '已自动回退按平台聚合') + '），下方实时评分、调权与 Pin 操作不受影响。</span>' +
+            '</div>'
+          : '';
+
+        if (topo.groups.length === 0) {
+          bodyHtml =
+            '<div id="s2p-grp-topology-body" class="s2p-aq-grp-band-body">' +
+              degradedHtml +
+              '<div class="s2p-aq-grp-empty" data-s2p-grp-empty="1">暂无活跃分组容量拓扑数据，刷新或产生调度数据后自动呈现</div>' +
+            '</div>';
+        } else {
+          var abnormalList = [];
+          var healthyList = [];
+          for (var i = 0; i < topo.groups.length; i++) {
+            if (topo.groups[i].riskLevel === 'healthy') healthyList.push(topo.groups[i]);
+            else abnormalList.push(topo.groups[i]);
+          }
+
+          var visibleGroups = [];
+          var hiddenHealthyCount = 0;
+          var collapsibleHealthyCount = 0;
+
+          if (onlyAbnormal) {
+            visibleGroups = abnormalList;
+          } else {
+            var healthyQuota = Math.max(0, GRP_DEFAULT_VISIBLE_COUNT - abnormalList.length);
+            collapsibleHealthyCount = Math.max(0, healthyList.length - healthyQuota);
+            if (topo.groups.length > GRP_DEFAULT_VISIBLE_COUNT && !sched.groupTopologyShowAllHealthy && collapsibleHealthyCount > 0) {
+              var keptHealthy = healthyList.slice(0, healthyQuota);
+              var tailHealthy = healthyList.slice(healthyQuota);
+              var extraSelected = null;
+              if (selectedCan) {
+                for (var hi = 0; hi < tailHealthy.length; hi++) {
+                  if (tailHealthy[hi].canonicalKey === selectedCan) {
+                    extraSelected = tailHealthy[hi];
+                    break;
+                  }
+                }
+              }
+              visibleGroups = abnormalList.concat(keptHealthy);
+              if (extraSelected) {
+                visibleGroups.push(extraSelected);
+                hiddenHealthyCount = Math.max(0, tailHealthy.length - 1);
+              } else {
+                hiddenHealthyCount = tailHealthy.length;
+              }
+            } else {
+              visibleGroups = topo.groups;
+            }
+          }
+
+          var cardsHtml = visibleGroups.map(function (g) {
+            return renderGroupTopologyCardHtml(g, topo.isV1, selectedCan);
+          }).join('');
+
+          var moreBarHtml = '';
+          if (!onlyAbnormal && collapsibleHealthyCount > 0) {
+            if (!sched.groupTopologyShowAllHealthy && hiddenHealthyCount > 0) {
+              moreBarHtml =
+                '<div class="s2p-aq-grp-more-bar">' +
+                  '<button type="button" class="s2p-aq-grp-more-btn" data-s2p-grp-toggle-more="1" aria-expanded="false">展开其余 ' + escapeHtml(hiddenHealthyCount) + ' 个健康组 ▾</button>' +
+                '</div>';
+            } else if (sched.groupTopologyShowAllHealthy) {
+              moreBarHtml =
+                '<div class="s2p-aq-grp-more-bar">' +
+                  '<button type="button" class="s2p-aq-grp-more-btn" data-s2p-grp-toggle-more="1" aria-expanded="true">收起其余 ' + escapeHtml(collapsibleHealthyCount) + ' 个健康组 ▴</button>' +
+                '</div>';
+            }
+          }
+
+          bodyHtml =
+            '<div id="s2p-grp-topology-body" class="s2p-aq-grp-band-body">' +
+              degradedHtml +
+              '<div class="s2p-aq-grp-grid" data-s2p-grp-grid="1">' + cardsHtml + '</div>' +
+              moreBarHtml +
+            '</div>';
+        }
+      }
+
+      var flashCls = sched.groupBandFlashing ? ' s2p-aq-grp-band-flash' : '';
+      return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band' + flashCls + '" data-collapsed="' + (collapsed ? '1' : '0') + '" tabindex="-1" aria-label="分组 SLA 容量拓扑">' +
+        headHtml +
+        bodyHtml +
+      '</section>';
+    }
+
+    function renderActiveGroupFilterBarHtml(filterCtx) {
+      if (!filterCtx || !filterCtx.hasGroupFilter) return '';
+      var g = filterCtx.selectedGroup;
+      var groupName = g ? g.displayName : String(filterCtx.selectedKey || '');
+      var matchedCount = filterCtx.filteredAccs.length;
+      var groupTotal = filterCtx.groupAccs.length;
+      var hiddenByOnlyAbn = !!(sched.groupTopologyOnlyAbnormal && g && g.riskLevel === 'healthy');
+      var hintText = hiddenByOnlyAbn
+        ? '当前选中为健康组（已在拓扑中折叠），可点 × 清除'
+        : '可与上方搜索框叠加筛选';
+
+      return '<div class="s2p-aq-grp-active-filter-bar" data-s2p-grp-active-filter="1">' +
+        '<span class="s2p-aq-grp-filter-chip">' +
+          '<span class="s2p-aq-grp-filter-chip-lbl">已筛选分组：</span>' +
+          '<strong class="s2p-aq-grp-filter-chip-name" title="' + escapeHtml(groupName) + '">' + escapeHtml(groupName) + '</strong>' +
+          '<span class="s2p-aq-grp-filter-chip-cnt">(' + escapeHtml(matchedCount) + ' / ' + escapeHtml(groupTotal) + ')</span>' +
+          '<button type="button" class="s2p-aq-grp-filter-chip-x" data-s2p-grp-clear-filter="1" aria-label="清除分组筛选" title="清除分组筛选">×</button>' +
+        '</span>' +
+        '<span class="s2p-aq-grp-filter-hint">' + escapeHtml(hintText) + '</span>' +
+      '</div>';
+    }
+
+    function renderAccountInlineGroupTagsHtml(acc, topo, selectedCan) {
+      var ag = extractAccountGroups(acc, topo);
+      if (ag.explicit.length > 0) {
+        var shown = ag.explicit.slice(0, 2);
+        var overflow = ag.explicit.length - shown.length;
+        var tagsHtml = shown.map(function (g) {
+          var activeCls = (selectedCan && g.canonicalKey === selectedCan) ? ' s2p-aq-grp-row-tag-active' : '';
+          return '<button type="button" class="s2p-aq-grp-row-tag' + activeCls + '" data-s2p-grp-select="' + escapeHtml(g.groupKey) + '" title="' + escapeHtml('点击筛选分组：' + g.groupName) + '">' + escapeHtml(g.groupName) + '</button>';
+        }).join('');
+        var moreHtml = '';
+        if (overflow > 0) {
+          var allTip = '全部所属分组：\n' + ag.explicit.map(function (x) { return '• ' + x.groupName; }).join('\n');
+          moreHtml = '<span class="s2p-aq-grp-row-tag-more" title="' + escapeHtml(allTip) + '">+' + escapeHtml(overflow) + '</span>';
+        }
+        return '<div class="s2p-aq-grp-row-tags" data-s2p-grp-row-tags="1">' + tagsHtml + moreHtml + '</div>';
+      }
+
+      if (ag.fallbackKey) {
+        var fbActive = (selectedCan && canonicalizeGroupKeyForMatch(ag.fallbackKey) === selectedCan) ? ' s2p-aq-grp-row-tag-active' : '';
+        return '<div class="s2p-aq-grp-row-tags" data-s2p-grp-row-tags="1">' +
+          '<button type="button" class="s2p-aq-grp-row-tag-fallback' + fbActive + '" data-s2p-grp-select="' + escapeHtml(ag.fallbackKey) + '" title="点击筛选未分组平台兜底桶">未分组</button>' +
+        '</div>';
+      }
+      return '<div class="s2p-aq-grp-row-tags" data-s2p-grp-row-tags="1">' +
+        '<span class="s2p-aq-grp-row-tag-fallback" title="该账号尚未加入显式路由分组">未分组</span>' +
+      '</div>';
+    }
+
+    function renderAccountPinButtonHtml(acc, ovIsDeleted) {
+      var aid = Number(acc && acc.account_id);
+      var idKey = String(aid);
+      var isPinned = Boolean(acc && acc.pinned);
+      var isLoading = Boolean(sched.pinPendingIds[idKey]);
+      var accName = String((acc && acc.name) || ('账号 #' + aid));
+
+      if (isLoading) {
+        return '<button type="button" class="s2p-aq-grp-pin-btn s2p-aq-grp-pin-btn-loading' + (isPinned ? ' s2p-aq-grp-pin-btn-active' : '') + '" data-s2p-grp-pin-id="' + escapeHtml(idKey) + '" data-s2p-grp-pinned="' + (isPinned ? '1' : '0') + '" data-s2p-grp-pin-name="' + escapeHtml(accName) + '" aria-busy="true" disabled>' +
+          '<span class="s2p-aq-grp-spin" aria-hidden="true"></span>' +
+          '<span>处理中</span>' +
+        '</button>';
+      }
+
+      var pinOutlineSvg = '<svg class="s2p-aq-grp-pin-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 7 8.8 9.6 9.3 11.4 8.2 12.5 5.8 10.1 2.4 13.6 5.9 10.2 3.5 7.8 4.6 6.7 6.4 7.2 9 4.6 8.6 3.4 9.8 2.2Z"/></svg>';
+      var pinFilledSvg = '<svg class="s2p-aq-grp-pin-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.8 1.9a.7.7 0 0 1 1 0l3.3 3.3a.7.7 0 0 1 0 1l-1.1 1.1a.7.7 0 0 1-.7.17l-.84-.28-2.2 2.2.4 1.44a.7.7 0 0 1-.18.68l-.9.9a.7.7 0 0 1-1 0L5.6 10.42l-2.76 2.77a.65.65 0 0 1-.92-.92L4.68 9.5 2.7 7.52a.7.7 0 0 1 0-1l.9-.9a.7.7 0 0 1 .68-.18l1.44.4 2.2-2.2-.28-.84a.7.7 0 0 1 .17-.7L8.8 1.9Z"/></svg>';
+
+      if (ovIsDeleted && !isPinned) {
+        return '<button type="button" class="s2p-aq-grp-pin-btn s2p-aq-grp-pin-btn-disabled" data-s2p-grp-pin-id="' + escapeHtml(idKey) + '" data-s2p-grp-pinned="0" data-s2p-grp-pin-name="' + escapeHtml(accName) + '" aria-pressed="false" title="已删除账号不支持新增 Pin" disabled>' +
+          pinOutlineSvg +
+          '<span>Pin</span>' +
+        '</button>';
+      }
+
+      if (isPinned) {
+        var pinnedTip = ovIsDeleted
+          ? '该已删除账号仍保留历史 Pin 保护，点击取消 Pin 清理配置'
+          : '当前已固定优先级（不参与自动调权），点击取消 Pin';
+        return '<button type="button" class="s2p-aq-grp-pin-btn s2p-aq-grp-pin-btn-active" data-s2p-grp-pin-id="' + escapeHtml(idKey) + '" data-s2p-grp-pinned="1" data-s2p-grp-pin-name="' + escapeHtml(accName) + '" aria-pressed="true" title="' + escapeHtml(pinnedTip) + '" aria-label="' + escapeHtml('取消固定账号 ' + accName) + '">' +
+          pinFilledSvg +
+          '<span class="s2p-aq-grp-pin-lbl-default">已 Pin</span>' +
+          '<span class="s2p-aq-grp-pin-lbl-hover">取消 Pin</span>' +
+        '</button>';
+      }
+
+      return '<button type="button" class="s2p-aq-grp-pin-btn" data-s2p-grp-pin-id="' + escapeHtml(idKey) + '" data-s2p-grp-pinned="0" data-s2p-grp-pin-name="' + escapeHtml(accName) + '" aria-pressed="false" title="锁定当前优先级，暂停该账号参与自动调权" aria-label="' + escapeHtml('固定保护账号 ' + accName) + '">' +
+        pinOutlineSvg +
+        '<span>Pin</span>' +
+      '</button>';
+    }
+
+    function renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs, filterCtx) {
       var ovCfg = (ov.config_snapshot && typeof ov.config_snapshot === 'object')
         ? ov.config_snapshot
         : (state.config && state.config.scoring ? state.config.scoring : DEFAULT_SCORING_CONFIG);
+      var topo = filterCtx ? filterCtx.topo : extractOverviewTopology(ov);
+      var selectedCan = filterCtx ? filterCtx.selectedCan : (sched.overviewGroupFilter ? canonicalizeGroupKeyForMatch(sched.overviewGroupFilter) : '');
+      var hasGroupFilter = !!(filterCtx ? filterCtx.hasGroupFilter : sched.overviewGroupFilter);
       var hasNameFilter = String(sched.overviewSearch || '').trim().length > 0;
-      var computed = hasNameFilter ? computeFilteredOverviewSummary(filteredAccs, ovCfg) : null;
-      var sum = hasNameFilter ? computed : (ov.summary || {});
+      var hasAnyFilter = hasNameFilter || hasGroupFilter;
+      var computed = hasAnyFilter ? computeFilteredOverviewSummary(filteredAccs, ovCfg) : null;
+      var sum = hasAnyFilter ? computed : (ov.summary || {});
 
       var missingSignalCount = 0;
-      if (hasNameFilter) {
+      if (hasAnyFilter) {
         missingSignalCount = computed.missing_active_signal_count;
       } else if (ov.missing_active_signal_count != null) {
         missingSignalCount = Number(ov.missing_active_signal_count) || 0;
@@ -9141,30 +10211,53 @@
           }
         }
       }
-      var totalPoolCount = hasNameFilter
+      var totalPoolCount = hasAnyFilter
         ? filteredAccs.length
         : ((sum.total_accounts != null && sum.total_accounts > 0) ? sum.total_accounts : allAccs.length);
       var missingWarnHtml = missingSignalCount > 0
         ? '<div class="s2p-aq-missing-warn-banner">' +
             '<span class="s2p-aq-missing-warn-ico">⚠</span>' +
-            '<span>' + (hasNameFilter ? '当前筛选命中 ' : '池内 ') + '<strong>' + escapeHtml(missingSignalCount) + ' / ' + escapeHtml(totalPoolCount) + '</strong> 个账号缺少激活维度有效数据，已自动跳过调权并保持原优先级。</span>' +
+            '<span>' + (hasAnyFilter ? '当前筛选命中 ' : '池内 ') + '<strong>' + escapeHtml(missingSignalCount) + ' / ' + escapeHtml(totalPoolCount) + '</strong> 个账号缺少激活维度有效数据，已自动跳过调权并保持原优先级。</span>' +
           '</div>'
         : '';
 
-      var avgScoreVal = (hasNameFilter && computed.scored_accounts === 0)
+      var avgScoreVal = (hasAnyFilter && computed.scored_accounts === 0)
         ? '—'
         : Number(sum.avg_dynamic_score || 0).toFixed(1);
 
       var kpiHtml =
         '<div class="s2p-aq-kpi-strip" data-s2p-ov-kpis="1">' +
-          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">待调优账号</span><span class="s2p-aq-kpi-mini-v">' + (sum.pending_changes_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">' + (hasNameFilter ? '筛选均分 ' : '池均分 ') + escapeHtml(avgScoreVal) + '</span></div>' +
+          '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">待调优账号</span><span class="s2p-aq-kpi-mini-v">' + (sum.pending_changes_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">' + (hasAnyFilter ? '筛选均分 ' : '池均分 ') + escapeHtml(avgScoreVal) + '</span></div>' +
           '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">建议提权 (↑)</span><span class="s2p-aq-kpi-mini-v s2p-aq-val-healthy">' + (sum.promote_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">固定保护 ' + (sum.pinned_count || 0) + '</span></div>' +
           '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">建议降权 (↓)</span><span class="s2p-aq-kpi-mini-v s2p-aq-val-degraded">' + (sum.demote_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">反饥饿探测 ' + (sum.starvation_probe_count || 0) + '</span></div>' +
           '<div class="s2p-aq-kpi-mini"><span class="s2p-aq-kpi-mini-k">待复检账号</span><span class="s2p-aq-kpi-mini-v">' + (sum.probe_recommended_count || 0) + '</span><span class="s2p-aq-kpi-mini-sub">陈旧测速 ' + (sum.stale_latency_count || 0) + '</span></div>' +
         '</div>';
 
+      var emptyRowHtml = '';
+      if (filteredAccs.length === 0) {
+        if (hasGroupFilter && hasNameFilter) {
+          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:22px;color:var(--s2p-text-muted)">' +
+            '<div>当前分组与搜索条件下无匹配账号</div>' +
+            '<div class="s2p-aq-grp-empty-actions">' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-grp-clear-filter="1">清除分组筛选</button>' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-grp-reset-all-filters="1">重置全部筛选</button>' +
+            '</div>' +
+          '</td></tr>';
+        } else if (hasGroupFilter) {
+          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:22px;color:var(--s2p-text-muted)">' +
+            '<div>当前筛选分组下暂无匹配账号</div>' +
+            '<div class="s2p-aq-grp-empty-actions">' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-grp-clear-filter="1">清除分组筛选</button>' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-grp-reset-all-filters="1">重置全部筛选</button>' +
+            '</div>' +
+          '</td></tr>';
+        } else {
+          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">' + (hasNameFilter ? '当前筛选条件下无匹配账号' : '暂无活跃账号数据') + '</td></tr>';
+        }
+      }
+
       var rowsHtml = filteredAccs.length === 0
-        ? '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">' + (hasNameFilter ? '当前筛选条件下无匹配账号' : '暂无活跃账号数据') + '</td></tr>'
+        ? emptyRowHtml
         : filteredAccs.map(function (a) {
             var bd = a.score_breakdown || {};
             var hyst = formatHysteresisStatus(a.hysteresis_status, a.cooldown_remaining_sec, a.dwell_progress);
@@ -9295,6 +10388,7 @@
               '<td>' +
                 ovAccNameHtml +
                 '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + (ovIsDeleted ? ' <span class="s2p-aq-chip s2p-aq-chip-other">已删除</span>' : '') + '</div>' +
+                renderAccountInlineGroupTagsHtml(a, topo, selectedCan) +
               '</td>' +
               '<td>' + prioColHtml + '</td>' +
               '<td>' + scoreColHtml + '</td>' +
@@ -9315,13 +10409,16 @@
                   (a.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>待复检</span>' : '') +
                 '</div>' +
               '</td>' +
+              '<td class="s2p-aq-grp-td-op">' +
+                renderAccountPinButtonHtml(a, ovIsDeleted) +
+              '</td>' +
             '</tr>';
           }).join('');
 
       return missingWarnHtml + kpiHtml +
         '<div class="s2p-aq-eval-table-wrap">' +
           '<table class="s2p-aq-eval-table">' +
-            '<thead><tr><th>账号 / 平台</th><th>当前 P → 建议 P</th><th>动态分</th><th>5 维子分</th><th>LatencyMS 来源</th><th>滞回 / 状态</th></tr></thead>' +
+            '<thead><tr><th class="s2p-aq-grp-th-acc">账号 / 平台 / 分组</th><th>当前 P → 建议 P</th><th>动态分</th><th>5 维子分</th><th>LatencyMS 来源</th><th>滞回 / 状态</th><th class="s2p-aq-grp-th-op">操作</th></tr></thead>' +
             '<tbody>' + rowsHtml + '</tbody>' +
           '</table>' +
         '</div>';
@@ -9330,7 +10427,16 @@
     function renderSchedOverviewTabHtml() {
       var ov = sched.overviewData;
       if (sched.overviewLoading && !ov) {
-        return '<div class="s2p-aq-empty-box">正在加载全池动态评分与优先级投影...</div>';
+        return '<section id="s2p-grp-topology-band" class="s2p-aq-grp-band" data-collapsed="0" aria-label="分组 SLA 容量拓扑加载中">' +
+          '<div class="s2p-aq-grp-band-head">' +
+            '<span class="s2p-aq-grp-band-title">分组 SLA 容量拓扑</span>' +
+          '</div>' +
+          '<div class="s2p-aq-grp-grid">' +
+            '<div class="s2p-aq-grp-skeleton-card"></div>' +
+            '<div class="s2p-aq-grp-skeleton-card"></div>' +
+          '</div>' +
+        '</section>' +
+        '<div class="s2p-aq-empty-box">正在加载全池动态评分与优先级投影...</div>';
       }
       if (sched.overviewError && !ov) {
         return '<div class="s2p-aq-empty-box">' +
@@ -9360,7 +10466,7 @@
               '</div>'
             : '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-apply-live-start="1">立即应用优先级到 Sub2API</button>');
 
-      var algVerOv = (ov.algorithm_version || (ov.config_snapshot && ov.config_snapshot.algorithm_version) || 'v2').toLowerCase();
+      var algVerOv = getOverviewEngineVersion(ov);
       var algVerBadge = algVerOv === 'v1'
         ? '<span class="s2p-aq-alg-badge s2p-aq-alg-badge-v1" title="兼容回滚模式：v1 连续非线性曲线">引擎 v1 · 兼容曲线</span>'
         : '<span class="s2p-aq-alg-badge s2p-aq-alg-badge-v2" title="绿地重构引擎：组内平顶聚簇 + 6 档离散槽位 + 非对称驻留防抖 + 有界金丝雀">引擎 v2 · 分组离散调度</span>';
@@ -9419,13 +10525,16 @@
         resultBannerHtml = '<div class="s2p-aq-apply-result ' + cls + '"><strong>' + escapeHtml(title) + '</strong>' + changesHtml + '</div>';
       }
 
-      var allAccs = Array.isArray(ov.accounts) ? ov.accounts : [];
-      var filteredAccs = allAccs.filter(function (a) { return matchesAccountSearch(a, sched.overviewSearch); });
+      var filterCtx = filterOverviewAccounts(ov);
+      var topologyBandHtml = renderGroupTopologyBandHtml(ov, filterCtx);
+      var activeFilterBarHtml = '<div class="s2p-aq-grp-filter-slot" data-s2p-grp-active-filter-slot="1">' + renderActiveGroupFilterBarHtml(filterCtx) + '</div>';
 
       return applyBarHtml + dimsBarHtml + resultBannerHtml +
-        renderSchedSearchBarHtml('overview', sched.overviewSearch, filteredAccs.length, allAccs.length) +
+        topologyBandHtml +
+        renderSchedSearchBarHtml('overview', sched.overviewSearch, filterCtx.filteredAccs.length, filterCtx.groupAccs.length) +
+        activeFilterBarHtml +
         '<div class="s2p-aq-sched-results" data-s2p-sched-results="overview">' +
-          renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs) +
+          renderSchedOverviewResultsHtml(ov, filterCtx.allAccs, filterCtx.filteredAccs, filterCtx) +
         '</div>';
     }
 
@@ -9449,6 +10558,61 @@
       if (!target || typeof target.closest !== 'function') return;
       if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
         closeSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-grp-toast-close]')) {
+        dismissGroupPinToast();
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-grp-toggle-band]')) {
+        sched.groupTopologyCollapsed = !sched.groupTopologyCollapsed;
+        renderSchedPanel();
+        return;
+      }
+      var grpOnlyAbnBtn = target.closest('[data-s2p-grp-only-abnormal]');
+      if (grpOnlyAbnBtn) {
+        if (!grpOnlyAbnBtn.disabled) {
+          sched.groupTopologyOnlyAbnormal = !sched.groupTopologyOnlyAbnormal;
+          renderSchedPanel();
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-grp-toggle-more]')) {
+        sched.groupTopologyShowAllHealthy = !sched.groupTopologyShowAllHealthy;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-grp-clear-filter]')) {
+        sched.overviewGroupFilter = null;
+        renderSchedPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-grp-reset-all-filters]')) {
+        sched.overviewGroupFilter = null;
+        sched.overviewSearch = '';
+        renderSchedPanel();
+        return;
+      }
+      var grpSelectBtn = target.closest('[data-s2p-grp-select]');
+      if (grpSelectBtn) {
+        var gKey = grpSelectBtn.getAttribute('data-s2p-grp-select');
+        if (gKey) {
+          var curCan = sched.overviewGroupFilter ? canonicalizeGroupKeyForMatch(sched.overviewGroupFilter) : '';
+          var nextCan = canonicalizeGroupKeyForMatch(gKey);
+          sched.overviewGroupFilter = (curCan && curCan === nextCan) ? null : gKey;
+          renderSchedPanel();
+        }
+        return;
+      }
+      var grpPinBtn = target.closest('[data-s2p-grp-pin-id]');
+      if (grpPinBtn) {
+        if (!grpPinBtn.disabled) {
+          var pinId = grpPinBtn.getAttribute('data-s2p-grp-pin-id');
+          var curPinned = grpPinBtn.getAttribute('data-s2p-grp-pinned') === '1';
+          var pinName = grpPinBtn.getAttribute('data-s2p-grp-pin-name') || '';
+          toggleAccountPin(pinId, !curPinned, pinName);
+        }
         return;
       }
       if (target.closest('[data-s2p-alert-jump-tab]')) {
@@ -12848,7 +14012,13 @@
           try { sched.auditAbortController.abort(); } catch (_) {}
           sched.auditAbortController = null;
         }
+        if (sched.toolbarOverviewAbortController) {
+          try { sched.toolbarOverviewAbortController.abort(); } catch (_) {}
+          sched.toolbarOverviewAbortController = null;
+        }
+        sched.toolbarOverviewSeq += 1;
         clearAuditTimers();
+        clearGroupTopologyTimers();
         clearSchedLoadingFlags();
         sched.open = false;
         sched.el = null;
@@ -12873,6 +14043,12 @@
         sched.periodExpandedIds = Object.create(null);
         sched.dailySearch = '';
         sched.overviewSearch = '';
+        sched.groupTopologyCollapsed = false;
+        sched.groupTopologyOnlyAbnormal = false;
+        sched.groupTopologyShowAllHealthy = false;
+        sched.overviewGroupFilter = null;
+        sched.pinPendingIds = Object.create(null);
+        sched.pendingScrollToTopology = false;
 
         document.removeEventListener('click', onDocumentClick, true);
         document.removeEventListener('mouseover', onDocumentMouseOver, true);

@@ -1292,7 +1292,7 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 			statusNorm := strings.ToLower(strings.TrimSpace(acc.Status))
 			isDisabled := statusNorm == "disabled"
 			isActiveStatus := statusNorm == "" || statusNorm == "active"
-			groupLabel := formatAccountGroupLabel(acc.GroupIDs, acc.Platform)
+			groupLabel := formatAccountGroupLabel(acc.GroupNames, acc.GroupIDs, acc.Platform)
 
 			// 1) account_auth_dead
 			authActive := !isDisabled && acc.ConfirmedAuthDead
@@ -1689,7 +1689,12 @@ func countRecentHours(timestamps []time.Time, now time.Time) int {
 	return n
 }
 
-func formatAccountGroupLabel(groupIDs []int64, platform string) string {
+func formatAccountGroupLabel(groupNames []string, groupIDs []int64, platform string) string {
+	for _, name := range groupNames {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			return trimmed
+		}
+	}
 	if len(groupIDs) > 0 {
 		return fmt.Sprintf("分组 #%d", groupIDs[0])
 	}

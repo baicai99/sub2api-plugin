@@ -1,18 +1,28 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"sub2api-plugin-host/internal/config"
 	"sub2api-plugin-host/internal/httpx"
+)
+
+const (
+	maxMultipartBodyBytes = maxArchiveBytes + (2 << 20) // 34 MiB (32 MiB archive + 2 MiB multipart framing)
+	multipartMemoryLimit  = 8 << 20                     // 8 MiB RAM buffer; overflow bounded by MaxBytesReader
+	maxJSONInstallBytes   = 64 << 10                    // 64 KiB JSON body cap
 )
 
 // DBHealthChecker reports PostgreSQL read-only telemetry connectivity.
@@ -90,14 +100,30 @@ func (h *Handler) handleInstall(w http.ResponseWriter, r *http.Request) {
 	enableQuery := parseBoolQuery(r.URL.Query().Get("enable"))
 
 	var (
-		rec Record
-		err error
+		rec  Record
+		err  error
+		mode string
+		src  string
 	)
 
 	switch {
 	case strings.HasPrefix(ct, "multipart/form-data"):
-		if err := r.ParseMultipartForm(maxArchiveBytes); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "INVALID_MULTIPART", "failed to parse multipart upload: "+err.Error())
+		mode = "multipart"
+		r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBodyBytes)
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+		if parseErr := r.ParseMultipartForm(multipartMemoryLimit); parseErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(parseErr, &maxErr) {
+				slog.Warn("plugin multipart upload exceeds size limit", "limit", maxMultipartBodyBytes, "error", parseErr)
+				httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin upload exceeds 34MB limit")
+				return
+			}
+			slog.Warn("failed to parse multipart plugin upload", "error", parseErr)
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_MULTIPART", "failed to parse multipart upload")
 			return
 		}
 		file, _, fileErr := r.FormFile("file")
@@ -108,27 +134,46 @@ func (h *Handler) handleInstall(w http.ResponseWriter, r *http.Request) {
 		defer file.Close()
 		data, readErr := io.ReadAll(io.LimitReader(file, maxArchiveBytes+1))
 		if readErr != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", readErr.Error())
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				slog.Warn("plugin multipart upload exceeds size limit during read", "error", readErr)
+				httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin package exceeds size limit")
+				return
+			}
+			slog.Warn("failed to read uploaded plugin file", "error", readErr)
+			httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", "failed to read uploaded plugin archive")
 			return
 		}
 		if len(data) > maxArchiveBytes {
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin archive exceeds 32MB limit")
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin package exceeds size limit")
 			return
 		}
 		enable := enableQuery || parseBoolQuery(r.FormValue("enable"))
 		rec, err = h.manager.InstallFromArchiveBytes(data, enable)
 
 	case strings.HasPrefix(ct, "application/json") || ct == "":
+		mode = "path"
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONInstallBytes)
+		bodyBytes, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				httpx.WriteError(w, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "request body exceeds 64KiB limit")
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+			return
+		}
 		var payload struct {
 			SourcePath string `json:"source_path"`
 			SourceDir  string `json:"source_dir"`
 			Enable     bool   `json:"enable"`
 		}
-		if decErr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); decErr != nil {
+		if decErr := decodeInstallJSON(bodyBytes, &payload); decErr != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 			return
 		}
-		src := strings.TrimSpace(payload.SourcePath)
+		src = strings.TrimSpace(payload.SourcePath)
 		if src == "" {
 			src = strings.TrimSpace(payload.SourceDir)
 		}
@@ -139,29 +184,72 @@ func (h *Handler) handleInstall(w http.ResponseWriter, r *http.Request) {
 		rec, err = h.manager.InstallFromPath(src, payload.Enable || enableQuery)
 
 	default:
+		mode = "raw"
 		// Raw .tar.gz / .zip binary upload
-		data, readErr := io.ReadAll(io.LimitReader(r.Body, maxArchiveBytes+1))
+		r.Body = http.MaxBytesReader(w, r.Body, maxArchiveBytes+1)
+		data, readErr := io.ReadAll(r.Body)
 		if readErr != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", readErr.Error())
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				slog.Warn("raw plugin archive upload exceeds size limit", "error", readErr)
+				httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin package exceeds size limit")
+				return
+			}
+			slog.Warn("failed to read raw plugin upload", "error", readErr)
+			httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", "failed to read plugin archive")
 			return
 		}
 		if len(data) > maxArchiveBytes {
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin archive exceeds 32MB limit")
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin package exceeds size limit")
 			return
 		}
 		rec, err = h.manager.InstallFromArchiveBytes(data, enableQuery)
 	}
 
 	if err != nil {
-		if errors.Is(err, ErrPluginInvalid) {
-			httpx.WriteError(w, http.StatusBadRequest, "INVALID_PLUGIN", err.Error())
-			return
+		switch {
+		case errors.Is(err, ErrSourceDirDisabled):
+			slog.Warn("install from path rejected: source dir disabled", "src_path", src)
+			httpx.WriteError(w, http.StatusBadRequest, "SOURCE_DIR_DISABLED", "path-based plugin installation is disabled")
+		case errors.Is(err, ErrSourcePathInvalid):
+			slog.Warn("install from path rejected", "src_path", src, "error", err)
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_SOURCE_PATH", "invalid or disallowed plugin source path")
+		case errors.Is(err, ErrArchiveTooLarge):
+			slog.Warn("plugin package exceeds size limit", "mode", mode, "error", err)
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "ARCHIVE_TOO_LARGE", "plugin package exceeds size limit")
+		case errors.Is(err, ErrPluginInvalid):
+			slog.Warn("invalid plugin package", "mode", mode, "error", err)
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_PLUGIN", "invalid plugin package")
+		default:
+			slog.Error("plugin installation failed", "mode", mode, "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "INSTALL_FAILED", "failed to install plugin")
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "INSTALL_FAILED", err.Error())
 		return
 	}
 
 	httpx.WriteJSONStatus(w, http.StatusCreated, serializeRecord(rec))
+}
+
+func decodeInstallJSON(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON body")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("JSON body must not be null")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected trailing JSON data")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
 }
 
 func (h *Handler) handleEnable(w http.ResponseWriter, r *http.Request) {
@@ -275,6 +363,19 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if strings.TrimSpace(r.URL.Query().Get("v")) != "" {
@@ -282,7 +383,7 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeFile(w, r, fullPath)
+	http.ServeContent(w, r, filepath.Base(fullPath), fi.ModTime(), f)
 }
 
 func serializeRecord(rec Record) map[string]any {

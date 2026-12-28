@@ -93,6 +93,8 @@ type AccountRuntimeRow struct {
 	TempUnschedulableReason *string
 	LastUsedAt              *time.Time
 	IsDeleted               bool
+	Concurrency             int
+	ConcurrencyKnown        bool
 }
 
 // TimeseriesUsageBucket holds per-bucket usage_logs stats.

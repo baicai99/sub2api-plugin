@@ -1,6 +1,8 @@
 package plugin
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,13 +11,19 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
-	ErrPluginNotFound = errors.New("plugin not found")
-	ErrPluginInvalid  = errors.New("invalid plugin package")
+	ErrPluginNotFound    = errors.New("plugin not found")
+	ErrPluginInvalid     = errors.New("invalid plugin package")
+	ErrSourceDirDisabled = errors.New("plugin source directory is disabled")
+	ErrSourcePathInvalid = errors.New("invalid plugin source path")
+	ErrArchiveTooLarge   = errors.New("plugin archive exceeds size limit")
 )
+
+var nonceFallbackSeq atomic.Uint64
 
 // Manager owns plugin installation, lifecycle state transitions, and asset serving lookups.
 type Manager struct {
@@ -49,10 +57,25 @@ func NewManager(dataDir, sourceDir string) (*Manager, error) {
 		sourceDir: strings.TrimSpace(sourceDir),
 		plugins:   make(map[string]Record),
 	}
+	m.cleanupOrphanWorkDirs()
 	if err := m.loadState(); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+func (m *Manager) cleanupOrphanWorkDirs() {
+	pluginsDir := filepath.Join(m.dataDir, "plugins")
+	entries, err := os.ReadDir(pluginsDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".staging-") || strings.HasPrefix(name, ".uninstalling-") {
+			_ = os.RemoveAll(filepath.Join(pluginsDir, name))
+		}
+	}
 }
 
 // SetOnPurgeConfig registers a hook called when a plugin is uninstalled with purge=true.
@@ -105,11 +128,19 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 
 	var enabled []string
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		dirPath := filepath.Join(m.sourceDir, e.Name())
+		dirInfo, statErr := os.Lstat(dirPath)
+		if statErr != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+			continue
+		}
 		manifestPath := filepath.Join(dirPath, "plugin.json")
+		mfInfo, mfErr := os.Lstat(manifestPath)
+		if mfErr != nil || mfInfo.Mode()&os.ModeSymlink != 0 || !mfInfo.Mode().IsRegular() {
+			continue
+		}
 		raw, err := os.ReadFile(manifestPath)
 		if err != nil {
 			continue
@@ -121,7 +152,7 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 		if !wantAll && !wantSet[mf.ID] && !wantSet[e.Name()] {
 			continue
 		}
-		rec, err := m.InstallFromPath(dirPath, true)
+		rec, err := m.InstallFromPath(e.Name(), true)
 		if err != nil {
 			return enabled, fmt.Errorf("auto-enable plugin %q: %w", e.Name(), err)
 		}
@@ -130,20 +161,12 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 	return enabled, nil
 }
 
-// InstallFromPath installs or upgrades a plugin from a directory, .tar.gz, or .zip path.
+// InstallFromPath installs or upgrades a plugin from a directory, .tar.gz, or .zip path
+// strictly confined within m.sourceDir (PLUGIN_SOURCE_DIR).
 func (m *Manager) InstallFromPath(srcPath string, enable bool) (Record, error) {
-	srcPath = strings.TrimSpace(srcPath)
-	if srcPath == "" {
-		return Record{}, fmt.Errorf("%w: empty source_path", ErrPluginInvalid)
-	}
-
-	resolved := srcPath
-	if _, err := os.Stat(resolved); err != nil && m.sourceDir != "" {
-		if candidate, joinErr := safeJoin(m.sourceDir, srcPath); joinErr == nil {
-			if _, statErr := os.Stat(candidate); statErr == nil {
-				resolved = candidate
-			}
-		}
+	resolved, err := m.resolveSafeSourcePath(srcPath)
+	if err != nil {
+		return Record{}, err
 	}
 
 	stagingDir, err := os.MkdirTemp(filepath.Join(m.dataDir, "plugins"), ".staging-*")
@@ -153,9 +176,130 @@ func (m *Manager) InstallFromPath(srcPath string, enable bool) (Record, error) {
 	defer os.RemoveAll(stagingDir)
 
 	if err := extractPackageFromPath(resolved, stagingDir); err != nil {
-		return Record{}, fmt.Errorf("%w: %v", ErrPluginInvalid, err)
+		if errors.Is(err, ErrArchiveTooLarge) {
+			return Record{}, err
+		}
+		return Record{}, fmt.Errorf("%w: %v", ErrSourcePathInvalid, err)
+	}
+	if fi, statErr := os.Lstat(filepath.Join(stagingDir, "plugin.json")); statErr != nil || !fi.Mode().IsRegular() {
+		return Record{}, fmt.Errorf("%w: missing plugin.json", ErrSourcePathInvalid)
 	}
 	return m.finalizeInstall(stagingDir, enable)
+}
+
+func (m *Manager) resolveSafeSourcePath(srcPath string) (string, error) {
+	if strings.TrimSpace(m.sourceDir) == "" {
+		return "", ErrSourceDirDisabled
+	}
+	raw := strings.TrimSpace(srcPath)
+	if raw == "" || strings.ContainsRune(raw, '\x00') {
+		return "", fmt.Errorf("%w: empty or nul byte", ErrSourcePathInvalid)
+	}
+	slash := strings.ReplaceAll(raw, "\\", "/")
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: parent traversal rejected", ErrSourcePathInvalid)
+		}
+	}
+
+	absRoot, err := filepath.Abs(m.sourceDir)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve source root: %v", ErrSourcePathInvalid, err)
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil || realRoot == "" || realRoot == string(os.PathSeparator) {
+		return "", fmt.Errorf("%w: invalid source root", ErrSourcePathInvalid)
+	}
+	rootFi, err := os.Stat(realRoot)
+	if err != nil || !rootFi.IsDir() {
+		return "", fmt.Errorf("%w: source root is not a directory", ErrSourcePathInvalid)
+	}
+
+	var candidate, rel string
+	if !filepath.IsAbs(raw) {
+		if filepath.VolumeName(raw) != "" || strings.HasPrefix(raw, "\\") {
+			return "", fmt.Errorf("%w: disallowed path prefix", ErrSourcePathInvalid)
+		}
+		candidate, err = safeJoin(realRoot, raw)
+		if err != nil || candidate == realRoot {
+			return "", fmt.Errorf("%w: path outside source root", ErrSourcePathInvalid)
+		}
+		rel, err = filepath.Rel(realRoot, candidate)
+		if err != nil || rel == "." || rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("%w: invalid relative source path", ErrSourcePathInvalid)
+		}
+	} else {
+		cleaned := filepath.Clean(raw)
+		var ok bool
+		if rel, ok = strictRelChild(absRoot, cleaned); !ok {
+			rel, ok = strictRelChild(realRoot, cleaned)
+		}
+		if !ok {
+			return "", fmt.Errorf("%w: absolute path outside source root", ErrSourcePathInvalid)
+		}
+		candidate, err = safeJoin(realRoot, rel)
+		if err != nil || candidate == realRoot {
+			return "", fmt.Errorf("%w: candidate outside source root", ErrSourcePathInvalid)
+		}
+	}
+
+	// Component-by-component Lstat to reject intermediate and leaf symlinks.
+	cur := realRoot
+	var lastInfo os.FileInfo
+	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, lstatErr := os.Lstat(cur)
+		if lstatErr != nil {
+			return "", fmt.Errorf("%w: lstat failed: %v", ErrSourcePathInvalid, lstatErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink rejected", ErrSourcePathInvalid)
+		}
+		lastInfo = fi
+	}
+	if lastInfo == nil || (!lastInfo.IsDir() && !lastInfo.Mode().IsRegular()) {
+		return "", fmt.Errorf("%w: source must be directory or regular file", ErrSourcePathInvalid)
+	}
+
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: eval symlinks failed: %v", ErrSourcePathInvalid, err)
+	}
+	if !isStrictSubpath(realRoot, realTarget) {
+		return "", fmt.Errorf("%w: resolved path escapes source root", ErrSourcePathInvalid)
+	}
+	return realTarget, nil
+}
+
+func strictRelChild(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func isStrictSubpath(realRoot, realTarget string) bool {
+	if realRoot == "" || realTarget == "" || realTarget == realRoot {
+		return false
+	}
+	prefix := realRoot
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(realTarget, prefix)
+}
+
+func randomHex8() string {
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("%08x", nonceFallbackSeq.Add(1))
 }
 
 // InstallFromArchiveBytes installs or upgrades a plugin from raw .tar.gz or .zip bytes.
@@ -167,6 +311,9 @@ func (m *Manager) InstallFromArchiveBytes(data []byte, enable bool) (Record, err
 	defer os.RemoveAll(stagingDir)
 
 	if err := extractArchiveBytes(data, stagingDir); err != nil {
+		if errors.Is(err, ErrArchiveTooLarge) {
+			return Record{}, err
+		}
 		return Record{}, fmt.Errorf("%w: %v", ErrPluginInvalid, err)
 	}
 	return m.finalizeInstall(stagingDir, enable)
@@ -203,13 +350,13 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	targetDir := filepath.Join(m.dataDir, "plugins", mf.ID)
 	backupDir := ""
-	if _, err := os.Stat(targetDir); err == nil {
-		backupDir = filepath.Join(m.dataDir, "plugins", fmt.Sprintf(".backup-%s-%d", mf.ID, time.Now().UnixNano()))
+	if _, err := os.Lstat(targetDir); err == nil {
+		backupDir = filepath.Join(m.dataDir, "plugins", fmt.Sprintf(".backup-%s-%s", mf.ID, randomHex8()))
 		if err := os.Rename(targetDir, backupDir); err != nil {
+			m.mu.Unlock()
 			return Record{}, fmt.Errorf("backup existing plugin: %w", err)
 		}
 	}
@@ -218,6 +365,7 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 		if backupDir != "" {
 			_ = os.Rename(backupDir, targetDir)
 		}
+		m.mu.Unlock()
 		return Record{}, fmt.Errorf("activate plugin directory: %w", err)
 	}
 
@@ -252,8 +400,11 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 		if backupDir != "" {
 			_ = os.Rename(backupDir, targetDir)
 		}
+		m.mu.Unlock()
 		return Record{}, err
 	}
+	m.mu.Unlock()
+
 	if backupDir != "" {
 		_ = os.RemoveAll(backupDir)
 	}
@@ -322,7 +473,8 @@ func (m *Manager) Disable(id string) (Record, error) {
 	return prev, nil
 }
 
-// Uninstall disables (if enabled), removes plugin files and registry entry, and optionally purges config.
+// Uninstall disables (if enabled), atomically stages plugin files out of the active directory
+// under lock, removes registry entry, optionally unlinks config under lock, and cleans trash outside lock.
 func (m *Manager) Uninstall(id string, purge bool) error {
 	m.mu.Lock()
 	prev, ok := m.plugins[id]
@@ -331,21 +483,39 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 		return ErrPluginNotFound
 	}
 
+	targetDir := filepath.Join(m.dataDir, "plugins", id)
+	var trashDir string
+	if _, statErr := os.Lstat(targetDir); statErr == nil {
+		trashDir = filepath.Join(m.dataDir, "plugins", fmt.Sprintf(".uninstalling-%s-%s", id, randomHex8()))
+		if err := os.Rename(targetDir, trashDir); err != nil {
+			m.mu.Unlock()
+			return fmt.Errorf("stage plugin uninstall: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		m.mu.Unlock()
+		return fmt.Errorf("stat plugin directory: %w", statErr)
+	}
+
 	delete(m.plugins, id)
 	if err := m.saveStateLocked(); err != nil {
 		m.plugins[id] = prev
+		if trashDir != "" {
+			_ = os.Rename(trashDir, targetDir)
+		}
 		m.mu.Unlock()
 		return err
+	}
+	if purge {
+		_ = os.Remove(m.ConfigPath(id))
 	}
 	hook := m.onPurgeConfig
 	m.mu.Unlock()
 
-	_ = os.RemoveAll(filepath.Join(m.dataDir, "plugins", id))
-	if purge {
-		_ = os.Remove(m.ConfigPath(id))
-		if hook != nil {
-			hook(id)
-		}
+	if trashDir != "" {
+		_ = os.RemoveAll(trashDir)
+	}
+	if purge && hook != nil {
+		hook(id)
 	}
 	return nil
 }
@@ -450,12 +620,16 @@ func (m *Manager) HasEnabledFrontendPlugins() bool {
 	return false
 }
 
-// ResolveEnabledAsset resolves an asset file path ONLY if the plugin is installed and enabled.
+// ResolveEnabledAsset resolves an asset file path ONLY if the plugin is installed and enabled,
+// enforcing dual EvalSymlinks strict subtree confinement and regular-file validation.
 func (m *Manager) ResolveEnabledAsset(pluginID, relPath string) (string, error) {
 	if !validPluginIDRe.MatchString(pluginID) {
 		return "", ErrPluginNotFound
 	}
 	if !m.IsEnabled(pluginID) {
+		return "", ErrPluginNotFound
+	}
+	if strings.ContainsRune(relPath, '\x00') {
 		return "", ErrPluginNotFound
 	}
 
@@ -468,11 +642,26 @@ func (m *Manager) ResolveEnabledAsset(pluginID, relPath string) (string, error) 
 	if err != nil {
 		return "", ErrPluginNotFound
 	}
-	info, err := os.Stat(fullPath)
-	if err != nil || info.IsDir() {
+	realAssetsRoot, err := filepath.EvalSymlinks(assetsRoot)
+	if err != nil {
 		return "", ErrPluginNotFound
 	}
-	return fullPath, nil
+	rootInfo, err := os.Stat(realAssetsRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return "", ErrPluginNotFound
+	}
+	realFullPath, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return "", ErrPluginNotFound
+	}
+	if !isStrictSubpath(realAssetsRoot, realFullPath) {
+		return "", ErrPluginNotFound
+	}
+	info, err := os.Stat(realFullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", ErrPluginNotFound
+	}
+	return realFullPath, nil
 }
 
 func (m *Manager) stateFilePath() string {
@@ -510,14 +699,57 @@ func (m *Manager) saveStateLocked() error {
 		return err
 	}
 	target := m.stateFilePath()
-	tmp := fmt.Sprintf("%s.tmp.%d", target, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write temp plugin state: %w", err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFileMode(target, append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("commit plugin state: %w", err)
 	}
 	m.stateExisted = true
 	return nil
+}
+
+func atomicWriteFileMode(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dir: %w", err)
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(target)+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	committed = true
+	syncDirBestEffort(dir)
+	return nil
+}
+
+func syncDirBestEffort(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

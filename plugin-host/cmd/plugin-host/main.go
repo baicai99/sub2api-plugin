@@ -242,6 +242,7 @@ func (b *alertTickBridge) ObserveTick(snap scoring.TickSnapshot) {
 				Priority:                     a.Priority,
 				GroupIDs:                     a.GroupIDs,
 				GroupKeys:                    a.GroupKeys,
+				GroupNames:                   a.GroupNames,
 				HealthState:                  a.HealthState,
 				AssignedTier:                 a.AssignedTier,
 				DynamicScore:                 a.DynamicScore,

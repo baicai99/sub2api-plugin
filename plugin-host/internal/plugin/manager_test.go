@@ -6,11 +6,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -26,9 +29,9 @@ const sampleManifestJSON = `{
   }
 }`
 
-func createSamplePluginDir(t *testing.T) string {
+func createSamplePluginDirIn(t *testing.T, parent, folderName string) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "account-quality")
+	dir := filepath.Join(parent, folderName)
 	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +47,39 @@ func createSamplePluginDir(t *testing.T) string {
 	return dir
 }
 
+func createSamplePluginDir(t *testing.T) string {
+	t.Helper()
+	return createSamplePluginDirIn(t, t.TempDir(), "account-quality")
+}
+
+func buildSampleZipArchive(t *testing.T, jsContent string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeFile := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("plugin.json", sampleManifestJSON)
+	writeFile("assets/loader.js", jsContent)
+	writeFile("assets/loader.css", ".s2p-aq{color:teal;}")
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestManager_FullLifecycleAndAssetAccess(t *testing.T) {
 	dataDir := t.TempDir()
-	srcDir := createSamplePluginDir(t)
+	sourceRoot := t.TempDir()
+	srcDir := createSamplePluginDirIn(t, sourceRoot, "account-quality")
 
-	mgr, err := NewManager(dataDir, "")
+	mgr, err := NewManager(dataDir, sourceRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,12 +336,13 @@ func TestExtractZip_EnforcesActualCopiedBytesAgainstSpoofedHeader(t *testing.T) 
 
 func TestManager_TransactionalRollbackOnStateSaveFailure(t *testing.T) {
 	dataDir := t.TempDir()
-	v1Dir := createSamplePluginDir(t)
+	sourceRoot := t.TempDir()
+	v1Dir := createSamplePluginDirIn(t, sourceRoot, "account-quality")
 	if err := os.WriteFile(filepath.Join(v1Dir, "assets", "loader.js"), []byte("console.log('v1');"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	mgr, err := NewManager(dataDir, "")
+	mgr, err := NewManager(dataDir, sourceRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +436,7 @@ func TestManager_TransactionalRollbackOnStateSaveFailure(t *testing.T) {
 	}
 
 	// 4. Upgrade finalizeInstall rollback: preserves previous v1 files from backupDir and restores v1 record.
-	v2Dir := filepath.Join(t.TempDir(), "account-quality-v2")
+	v2Dir := filepath.Join(sourceRoot, "account-quality-v2")
 	if err := os.MkdirAll(filepath.Join(v2Dir, "assets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -420,6 +452,8 @@ func TestManager_TransactionalRollbackOnStateSaveFailure(t *testing.T) {
 	}
 	if _, err := mgr.InstallFromPath(v2Dir, true); err == nil {
 		t.Fatal("expected upgrade InstallFromPath to fail when plugin-state.json commit fails")
+	} else if errors.Is(err, ErrSourcePathInvalid) || errors.Is(err, ErrSourceDirDisabled) {
+		t.Fatalf("anti-fake-green: expected state-save rollback failure, not path rejection: %v", err)
 	}
 	gotRec, ok = mgr.Get("account-quality")
 	if !ok || gotRec.Manifest.Version != "1.0.0" || gotRec.Checksum != recEnabled.Checksum {
@@ -439,7 +473,7 @@ func TestManager_TransactionalRollbackOnStateSaveFailure(t *testing.T) {
 	}
 
 	// 5. Fresh install finalizeInstall rollback: removes uncommitted directory and map entry.
-	otherDir := filepath.Join(t.TempDir(), "other-plugin")
+	otherDir := filepath.Join(sourceRoot, "other-plugin")
 	if err := os.MkdirAll(filepath.Join(otherDir, "assets"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -455,11 +489,199 @@ func TestManager_TransactionalRollbackOnStateSaveFailure(t *testing.T) {
 	}
 	if _, err := mgr.InstallFromPath(otherDir, true); err == nil {
 		t.Fatal("expected fresh InstallFromPath to fail when plugin-state.json commit fails")
+	} else if errors.Is(err, ErrSourcePathInvalid) || errors.Is(err, ErrSourceDirDisabled) {
+		t.Fatalf("anti-fake-green: expected state-save rollback failure, not path rejection: %v", err)
 	}
 	if _, exists := mgr.Get("other-plugin"); exists {
 		t.Fatal("fresh install rollback must remove uncommitted plugin from in-memory map")
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "plugins", "other-plugin")); !os.IsNotExist(err) {
 		t.Fatalf("fresh install rollback must remove uncommitted plugin directory, stat err=%v", err)
+	}
+}
+
+func TestInstallFromPath_EmptySourceDirDisabled(t *testing.T) {
+	dataDir := t.TempDir()
+	validPluginDir := createSamplePluginDir(t)
+
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.InstallFromPath(validPluginDir, false)
+	if !errors.Is(err, ErrSourceDirDisabled) {
+		t.Fatalf("expected ErrSourceDirDisabled when sourceDir is empty, got: %v", err)
+	}
+}
+
+func TestCopyDirSafe_32MiBCapSymlinkSpecialAndStagingCleanup(t *testing.T) {
+	// 1. Small-budget fast cumulative cap check
+	srcSmall := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcSmall, "a.bin"), bytes.Repeat([]byte("A"), 600), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcSmall, "b.bin"), bytes.Repeat([]byte("B"), 600), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyDirSafeWithLimits(srcSmall, t.TempDir(), 1000, 10, 800); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("expected ErrArchiveTooLarge for cumulative >1000 bytes, got: %v", err)
+	}
+
+	// 2. Real >32 MiB directory (3 x 12 MiB files, each < 16 MiB single-file cap) via InstallFromPath
+	dataDir := t.TempDir()
+	sourceRoot := t.TempDir()
+	bigPlugin := createSamplePluginDirIn(t, sourceRoot, "big-plugin")
+	chunk12MiB := bytes.Repeat([]byte("X"), 12<<20)
+	for _, name := range []string{"part1.bin", "part2.bin", "part3.bin"} {
+		if err := os.WriteFile(filepath.Join(bigPlugin, "assets", name), chunk12MiB, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr, err := NewManager(dataDir, sourceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.InstallFromPath("big-plugin", false); !errors.Is(err, ErrArchiveTooLarge) {
+		t.Fatalf("expected ErrArchiveTooLarge for 36MiB plugin dir, got: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".staging-") {
+			t.Fatalf("expected 0 leftover .staging-* dirs after oversize failure, found %q", e.Name())
+		}
+	}
+
+	// 3. Symlink inside source dir rejected
+	symDir := createSamplePluginDirIn(t, sourceRoot, "sym-plugin")
+	if err := os.Symlink("/etc/hosts", filepath.Join(symDir, "assets", "leak.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyDirSafe(symDir, t.TempDir()); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink inside plugin dir to be rejected, got: %v", err)
+	}
+
+	// 4. FIFO named pipe rejected immediately without blocking
+	fifoDir := createSamplePluginDirIn(t, sourceRoot, "fifo-plugin")
+	fifoPath := filepath.Join(fifoDir, "assets", "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	if err := copyDirSafe(fifoDir, t.TempDir()); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected FIFO inside plugin dir to be rejected immediately, got: %v", err)
+	}
+
+	// 5. Startup cleanup removes orphan .staging-* and .uninstalling-* directories
+	orphanDataDir := t.TempDir()
+	pluginsDir := filepath.Join(orphanDataDir, "plugins")
+	for _, orphan := range []string{".staging-orphan-1", ".uninstalling-orphan-2"} {
+		if err := os.MkdirAll(filepath.Join(pluginsDir, orphan), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewManager(orphanDataDir, sourceRoot); err != nil {
+		t.Fatal(err)
+	}
+	rem, err := os.ReadDir(pluginsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rem {
+		if strings.HasPrefix(e.Name(), ".staging-") || strings.HasPrefix(e.Name(), ".uninstalling-") {
+			t.Fatalf("expected NewManager startup to clean orphan dir %q", e.Name())
+		}
+	}
+}
+
+func TestManager_UninstallInstallConcurrencyRace50Iterations(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	archiveBytes := buildSampleZipArchive(t, "console.log('race-safe');")
+	if _, err := mgr.InstallFromArchiveBytes(archiveBytes, true); err != nil {
+		t.Fatal(err)
+	}
+
+	for iter := 0; iter < 50; iter++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = mgr.Uninstall("account-quality", false)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.InstallFromArchiveBytes(archiveBytes, true)
+		}()
+		wg.Wait()
+
+		if _, exists := mgr.Get("account-quality"); exists {
+			manifestPath := filepath.Join(dataDir, "plugins", "account-quality", "plugin.json")
+			jsPath := filepath.Join(dataDir, "plugins", "account-quality", "assets", "loader.js")
+			if _, err := os.ReadFile(manifestPath); err != nil {
+				t.Fatalf("iter %d: installed plugin missing plugin.json after Uninstall+Install race: %v", iter, err)
+			}
+			rawJS, err := os.ReadFile(jsPath)
+			if err != nil || string(rawJS) != "console.log('race-safe');" {
+				t.Fatalf("iter %d: installed plugin loader.js corrupted/deleted after race: raw=%q err=%v", iter, string(rawJS), err)
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dataDir, "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".uninstalling-") || strings.HasPrefix(e.Name(), ".backup-") || strings.HasPrefix(e.Name(), ".staging-") {
+			t.Fatalf("unexpected leftover temp directory after 50 race iterations: %s", e.Name())
+		}
+	}
+}
+
+func TestManager_UninstallSaveFailureRollbackRename(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes := buildSampleZipArchive(t, "console.log('keep-me');")
+	if _, err := mgr.InstallFromArchiveBytes(archiveBytes, true); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(dataDir, "plugin-state.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(statePath)
+
+	if err := mgr.Uninstall("account-quality", true); err == nil {
+		t.Fatal("expected Uninstall to fail when state save fails")
+	}
+	if !mgr.IsEnabled("account-quality") {
+		t.Fatal("expected plugin to remain enabled after failed Uninstall rollback")
+	}
+	jsPath := filepath.Join(dataDir, "plugins", "account-quality", "assets", "loader.js")
+	raw, err := os.ReadFile(jsPath)
+	if err != nil || string(raw) != "console.log('keep-me');" {
+		t.Fatalf("expected atomic rename rollback to restore plugin files, raw=%q err=%v", string(raw), err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".uninstalling-") {
+			t.Fatalf("unexpected leftover .uninstalling-* dir after Uninstall rollback: %s", e.Name())
+		}
 	}
 }

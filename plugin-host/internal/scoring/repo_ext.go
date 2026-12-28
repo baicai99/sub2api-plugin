@@ -3,8 +3,15 @@ package scoring
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"sub2api-plugin-host/internal/telemetry"
@@ -21,11 +28,43 @@ const (
 	cacheEligiblePredSQL = `((` + cacheTotalInputTokensExprSQL + `) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0)`
 )
 
+// pgRows is a minimal row iterator abstraction implemented by pgx.Rows and unit-test fakes.
+type pgRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close()
+}
+
+// pgQueryer is a minimal read-only query abstraction for unit-testing PG SQLSTATE fail-open paths.
+type pgQueryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgRows, error)
+}
+
+type pgxPoolQueryer struct {
+	pool *pgxpool.Pool
+}
+
+func (q pgxPoolQueryer) Query(ctx context.Context, sql string, args ...any) (pgRows, error) {
+	return q.pool.Query(ctx, sql, args...)
+}
+
+func pgErrorCode(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr != nil {
+		return pgErr.Code
+	}
+	return ""
+}
+
 // PostgresFeatureRepo executes strictly read-only feature extraction SQL queries
 // against Sub2API's PostgreSQL database via the shared read-only pgxpool.
 type PostgresFeatureRepo struct {
 	*telemetry.PostgresRepo
-	pool *pgxpool.Pool
+	pool                  *pgxpool.Pool
+	queryer               pgQueryer    // optional test override
+	groupsMetaSchemaLevel atomic.Int32 // 0=full, 1=minimal_groups, 2=account_groups_only
+	noConcurrencyCol      atomic.Bool  // true after PG 42703 on accounts.concurrency
 }
 
 // NewPostgresFeatureRepo wraps an existing read-only telemetry.PostgresRepo.
@@ -40,10 +79,106 @@ func NewPostgresFeatureRepo(base *telemetry.PostgresRepo) *PostgresFeatureRepo {
 	}
 }
 
+func (r *PostgresFeatureRepo) activeQueryer() pgQueryer {
+	if r == nil {
+		return nil
+	}
+	if r.queryer != nil {
+		return r.queryer
+	}
+	if r.pool != nil {
+		return pgxPoolQueryer{pool: r.pool}
+	}
+	return nil
+}
+
 // QueryAllActiveAccounts lists all non-deleted accounts ordered by priority ASC, id ASC.
 // Bounded by LIMIT 2000 for strict memory & statement_timeout safety.
+// Fails open automatically on PG 42703 if accounts.concurrency does not exist on older schemas.
 func (r *PostgresFeatureRepo) QueryAllActiveAccounts(ctx context.Context) ([]telemetry.AccountRuntimeRow, error) {
-	const q = `
+	q := r.activeQueryer()
+	if q == nil {
+		return nil, nil
+	}
+
+	if !r.noConcurrencyCol.Load() {
+		rows, err := r.queryAllActiveAccountsWithConcurrency(ctx, q)
+		if err == nil {
+			return rows, nil
+		}
+		if pgErrorCode(err) != "42703" {
+			return nil, err
+		}
+		r.noConcurrencyCol.Store(true)
+		slog.Info("accounts.concurrency column missing; failing open to base accounts query", "pg_code", "42703")
+	}
+
+	return r.queryAllActiveAccountsBase(ctx, q)
+}
+
+func (r *PostgresFeatureRepo) queryAllActiveAccountsWithConcurrency(ctx context.Context, q pgQueryer) ([]telemetry.AccountRuntimeRow, error) {
+	const sqlText = `
+SELECT
+  id,
+  name,
+  platform,
+  type,
+  status,
+  COALESCE(priority, 50) AS priority,
+  schedulable,
+  error_message,
+  rate_limit_reset_at,
+  overload_until,
+  temp_unschedulable_until,
+  temp_unschedulable_reason,
+  last_used_at,
+  concurrency
+FROM accounts
+WHERE deleted_at IS NULL
+ORDER BY COALESCE(priority, 50) ASC, id ASC
+LIMIT 2000`
+
+	rows, err := q.Query(ctx, sqlText)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]telemetry.AccountRuntimeRow, 0, 64)
+	for rows.Next() {
+		var (
+			row  telemetry.AccountRuntimeRow
+			conc *int
+		)
+		if err := rows.Scan(
+			&row.ID,
+			&row.Name,
+			&row.Platform,
+			&row.Type,
+			&row.Status,
+			&row.Priority,
+			&row.Schedulable,
+			&row.ErrorMessage,
+			&row.RateLimitResetAt,
+			&row.OverloadUntil,
+			&row.TempUnschedulableUntil,
+			&row.TempUnschedulableReason,
+			&row.LastUsedAt,
+			&conc,
+		); err != nil {
+			return nil, err
+		}
+		if conc != nil {
+			row.Concurrency = *conc
+			row.ConcurrencyKnown = true
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (r *PostgresFeatureRepo) queryAllActiveAccountsBase(ctx context.Context, q pgQueryer) ([]telemetry.AccountRuntimeRow, error) {
+	const sqlText = `
 SELECT
   id,
   name,
@@ -63,7 +198,7 @@ WHERE deleted_at IS NULL
 ORDER BY COALESCE(priority, 50) ASC, id ASC
 LIMIT 2000`
 
-	rows, err := r.pool.Query(ctx, q)
+	rows, err := q.Query(ctx, sqlText)
 	if err != nil {
 		return nil, err
 	}
@@ -826,34 +961,237 @@ ORDER BY account_id ASC, hour_idx ASC`
 	return out, rows.Err()
 }
 
-// QueryAccountGroupsMap fetches read-only account_id -> []group_id memberships so anti-starvation
-// dead-zone recovery can check whether lower-priority peers within the same Sub2API group are
-// absorbing traffic. Strictly read-only and fail-open at the caller.
-func (r *PostgresFeatureRepo) QueryAccountGroupsMap(ctx context.Context, accountIDs []int64) (map[int64][]int64, error) {
-	out := make(map[int64][]int64, len(accountIDs))
-	if len(accountIDs) == 0 || r.pool == nil {
-		return out, nil
+// QueryAccountGroupsMeta fetches read-only active account->group memberships together with
+// groups table metadata (zero ghost groups via INNER JOIN groups filtering deleted/inactive rows).
+// Implements 3-level PG schema fail-open (42703 / 42P01) cached via atomic.Int32.
+func (r *PostgresFeatureRepo) QueryAccountGroupsMeta(ctx context.Context, accountIDs []int64) (*AccountGroupsMetaResult, error) {
+	res := &AccountGroupsMetaResult{
+		AccountGroupIDs: make(map[int64][]int64, len(accountIDs)),
+		GroupsByID:      make(map[int64]GroupMeta),
 	}
-	const q = `
-SELECT account_id, group_id
-FROM account_groups
-WHERE account_id = ANY($1)
-ORDER BY account_id ASC, group_id ASC`
+	q := r.activeQueryer()
+	if len(accountIDs) == 0 || q == nil {
+		return res, nil
+	}
 
-	rows, err := r.pool.Query(ctx, q, accountIDs)
+	level := r.groupsMetaSchemaLevel.Load()
+
+	if level == 0 {
+		out, err := queryAccountGroupsMetaFull(ctx, q, accountIDs)
+		if err == nil {
+			return out, nil
+		}
+		switch pgErrorCode(err) {
+		case "42703":
+			r.groupsMetaSchemaLevel.Store(1)
+			slog.Info("legacy schema fallback: groups missing rate_multiplier/status; using minimal_groups", "pg_code", "42703")
+			level = 1
+		case "42P01":
+			r.groupsMetaSchemaLevel.Store(2)
+			slog.Info("legacy schema fallback: groups table missing; using account_groups_only", "pg_code", "42P01")
+			level = 2
+		default:
+			return nil, err
+		}
+	}
+
+	if level == 1 {
+		out, err := queryAccountGroupsMetaMinimal(ctx, q, accountIDs)
+		if err == nil {
+			return out, nil
+		}
+		switch pgErrorCode(err) {
+		case "42703", "42P01":
+			r.groupsMetaSchemaLevel.Store(2)
+			slog.Info("legacy schema fallback: minimal_groups query unsupported; using account_groups_only", "pg_code", pgErrorCode(err))
+			level = 2
+		default:
+			return nil, err
+		}
+	}
+
+	return queryAccountGroupsMetaFallbackOnly(ctx, q, accountIDs)
+}
+
+func queryAccountGroupsMetaFull(ctx context.Context, q pgQueryer, accountIDs []int64) (*AccountGroupsMetaResult, error) {
+	const sqlText = `
+SELECT
+  ag.account_id,
+  g.id AS group_id,
+  COALESCE(NULLIF(BTRIM(g.name), ''), '') AS group_name,
+  COALESCE(NULLIF(BTRIM(g.platform), ''), '') AS group_platform,
+  COALESCE(g.rate_multiplier, 1.0)::DOUBLE PRECISION AS rate_multiplier
+FROM account_groups ag
+INNER JOIN groups g ON g.id = ag.group_id
+WHERE ag.account_id = ANY($1)
+  AND g.deleted_at IS NULL
+  AND COALESCE(g.status, 'active') = 'active'
+ORDER BY ag.account_id ASC, g.id ASC`
+
+	rows, err := q.Query(ctx, sqlText, accountIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	res := &AccountGroupsMetaResult{
+		AccountGroupIDs: make(map[int64][]int64, len(accountIDs)),
+		GroupsByID:      make(map[int64]GroupMeta),
+	}
+	seen := make(map[int64]map[int64]struct{}, len(accountIDs))
 	for rows.Next() {
-		var accID, grpID int64
-		if err := rows.Scan(&accID, &grpID); err != nil {
+		var (
+			accID, gid int64
+			name, plat string
+			rate       float64
+		)
+		if err := rows.Scan(&accID, &gid, &name, &plat, &rate); err != nil {
 			return nil, err
 		}
-		out[accID] = append(out[accID], grpID)
+		appendDedupGroupID(res.AccountGroupIDs, seen, accID, gid)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = fmt.Sprintf("Group #%d", gid)
+		}
+		res.GroupsByID[gid] = GroupMeta{
+			ID:             gid,
+			Name:           name,
+			Platform:       strings.TrimSpace(plat),
+			RateMultiplier: rate,
+			RateKnown:      true,
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortAccountGroupIDs(res.AccountGroupIDs)
+	return res, nil
+}
+
+func queryAccountGroupsMetaMinimal(ctx context.Context, q pgQueryer, accountIDs []int64) (*AccountGroupsMetaResult, error) {
+	const sqlText = `
+SELECT
+  ag.account_id,
+  g.id AS group_id,
+  COALESCE(NULLIF(BTRIM(g.name), ''), '') AS group_name,
+  COALESCE(NULLIF(BTRIM(g.platform), ''), '') AS group_platform
+FROM account_groups ag
+INNER JOIN groups g ON g.id = ag.group_id
+WHERE ag.account_id = ANY($1)
+  AND g.deleted_at IS NULL
+ORDER BY ag.account_id ASC, g.id ASC`
+
+	rows, err := q.Query(ctx, sqlText, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := &AccountGroupsMetaResult{
+		AccountGroupIDs: make(map[int64][]int64, len(accountIDs)),
+		GroupsByID:      make(map[int64]GroupMeta),
+		SchemaFallback:  "minimal_groups",
+	}
+	seen := make(map[int64]map[int64]struct{}, len(accountIDs))
+	for rows.Next() {
+		var (
+			accID, gid int64
+			name, plat string
+		)
+		if err := rows.Scan(&accID, &gid, &name, &plat); err != nil {
+			return nil, err
+		}
+		appendDedupGroupID(res.AccountGroupIDs, seen, accID, gid)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = fmt.Sprintf("Group #%d", gid)
+		}
+		res.GroupsByID[gid] = GroupMeta{
+			ID:             gid,
+			Name:           name,
+			Platform:       strings.TrimSpace(plat),
+			RateMultiplier: 1.0,
+			RateKnown:      false,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortAccountGroupIDs(res.AccountGroupIDs)
+	return res, nil
+}
+
+func queryAccountGroupsMetaFallbackOnly(ctx context.Context, q pgQueryer, accountIDs []int64) (*AccountGroupsMetaResult, error) {
+	const sqlText = `
+SELECT account_id, group_id
+FROM account_groups
+WHERE account_id = ANY($1)
+ORDER BY account_id ASC, group_id ASC`
+
+	rows, err := q.Query(ctx, sqlText, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := &AccountGroupsMetaResult{
+		AccountGroupIDs: make(map[int64][]int64, len(accountIDs)),
+		GroupsByID:      make(map[int64]GroupMeta),
+		SchemaFallback:  "account_groups_only",
+	}
+	seen := make(map[int64]map[int64]struct{}, len(accountIDs))
+	for rows.Next() {
+		var accID, gid int64
+		if err := rows.Scan(&accID, &gid); err != nil {
+			return nil, err
+		}
+		appendDedupGroupID(res.AccountGroupIDs, seen, accID, gid)
+		if _, exists := res.GroupsByID[gid]; !exists {
+			res.GroupsByID[gid] = GroupMeta{
+				ID:             gid,
+				Name:           fmt.Sprintf("Group #%d", gid),
+				RateMultiplier: 1.0,
+				RateKnown:      false,
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortAccountGroupIDs(res.AccountGroupIDs)
+	return res, nil
+}
+
+func appendDedupGroupID(out map[int64][]int64, seen map[int64]map[int64]struct{}, accID, gid int64) {
+	s, ok := seen[accID]
+	if !ok {
+		s = make(map[int64]struct{})
+		seen[accID] = s
+	}
+	if _, dup := s[gid]; dup {
+		return
+	}
+	s[gid] = struct{}{}
+	out[accID] = append(out[accID], gid)
+}
+
+func sortAccountGroupIDs(m map[int64][]int64) {
+	for accID, gids := range m {
+		if len(gids) > 1 {
+			sort.Slice(gids, func(i, j int) bool { return gids[i] < gids[j] })
+			m[accID] = gids
+		}
+	}
+}
+
+// QueryAccountGroupsMap fetches read-only active account_id -> []group_id memberships by
+// delegating to QueryAccountGroupsMeta (inheriting zero-ghost filtering and schema fail-open).
+func (r *PostgresFeatureRepo) QueryAccountGroupsMap(ctx context.Context, accountIDs []int64) (map[int64][]int64, error) {
+	meta, err := r.QueryAccountGroupsMeta(ctx, accountIDs)
+	if err != nil {
+		return nil, err
+	}
+	return meta.AccountGroupIDs, nil
 }
 
 // QueryAccountModelStatsBatch extracts per-(account_id, model) TTFT and prompt-cache aggregates

@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -99,6 +101,7 @@ type Service struct {
 	overviewCache *telemetry.TTLCache[*ScoringOverviewResponse]
 	sfGroup       singleflight.Group
 	dailySFGroup  singleflight.Group
+	cacheGen      atomic.Uint64
 	nowFunc       func() time.Time
 
 	applyMu           sync.Mutex
@@ -173,8 +176,10 @@ func (s *Service) notifyPriorityApplied() {
 	}
 }
 
-// InvalidateCache clears all cached scoring snapshots.
+// InvalidateCache clears all cached scoring snapshots and bumps cacheGen so in-flight
+// evaluations cannot overwrite fresher state (e.g. after Pin, Rollback, or config updates).
 func (s *Service) InvalidateCache() {
+	s.cacheGen.Add(1)
 	s.overviewCache.Clear()
 }
 
@@ -340,15 +345,16 @@ func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*Scor
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		sfKey := overviewCacheKeyFull
+		gen := s.cacheGen.Load()
+		sfKey := fmt.Sprintf("%d:%s", gen, overviewCacheKeyFull)
 		if filter.Refresh {
-			sfKey = fmt.Sprintf("refresh-%d", time.Now().UnixNano())
+			sfKey = fmt.Sprintf("%d:refresh-%d", gen, time.Now().UnixNano())
 		}
 		// Detach caller context inside singleflight so one cancelling HTTP client cannot poison
 		// coalesced peers, while still enforcing a bounded evaluation timeout and letting
 		// cancelling callers return promptly via select.
 		ch := s.sfGroup.DoChan(sfKey, func() (any, error) {
-			if !filter.Refresh {
+			if !filter.Refresh && s.cacheGen.Load() == gen {
 				if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok {
 					return cached, nil
 				}
@@ -362,7 +368,9 @@ func (s *Service) GetOverview(ctx context.Context, filter OverviewFilter) (*Scor
 				return nil, evalErr
 			}
 			resp := s.buildOverviewResponse(evalRes, now)
-			s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+			if s.cacheGen.Load() == gen {
+				s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+			}
 			return resp, nil
 		})
 		select {
@@ -1037,6 +1045,88 @@ func (s *Service) RollbackScheduling(
 		return resp, execErr
 	}
 	return resp, nil
+}
+
+// SetAccountPinned atomically adds or removes a single account ID from scoring.scheduling.pinned_account_ids.
+// Hard invariants:
+//   - NEVER acquires s.applyMu (never blocks behind upstream Sub2API HTTP apply/rollback calls).
+//   - NEVER mutates scoring.scheduling.mode (serializes cleanly with RollbackScheduling on ConfigStore.mu).
+//   - Immediately invalidates both scoring and telemetry caches on commit.
+func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, auth ForwardedAuth) (*SchedulingPinResponse, error) {
+	if req.AccountID <= 0 {
+		return nil, fmt.Errorf("%w: account_id must be a positive integer", telemetry.ErrInvalidArgument)
+	}
+	if req.Pinned == nil {
+		return nil, fmt.Errorf("%w: pinned is required", telemetry.ErrInvalidArgument)
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(reason) > 200 {
+		return nil, fmt.Errorf("%w: reason must be at most 200 characters", telemetry.ErrInvalidArgument)
+	}
+	if s.cfgStore == nil {
+		return nil, errors.New("config store is not configured")
+	}
+
+	wantPinned := *req.Pinned
+	var changed bool
+	updatedCfg, err := s.cfgStore.Update(func(cfg *telemetry.AccountQualityConfig) {
+		sc := cfg.EffectiveScoring()
+		// HARD INVARIANT: mutate ONLY sc.Scheduling.PinnedAccountIDs; NEVER touch sc.Scheduling.Mode!
+		cur := append([]int64(nil), sc.Scheduling.PinnedAccountIDs...)
+		idx := -1
+		for i, id := range cur {
+			if id == req.AccountID {
+				idx = i
+				break
+			}
+		}
+		if wantPinned {
+			if idx < 0 {
+				cur = append(cur, req.AccountID)
+				changed = true
+			}
+		} else {
+			if idx >= 0 {
+				cur = append(cur[:idx], cur[idx+1:]...)
+				changed = true
+			}
+		}
+		sc.Scheduling.PinnedAccountIDs = cur
+		cfg.Scoring = &sc
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	s.InvalidateCache()
+	s.notifyPriorityApplied()
+
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	scAfter := updatedCfg.EffectiveScoring()
+	pinnedIDs := append([]int64{}, scAfter.Scheduling.PinnedAccountIDs...)
+	actorType := strings.TrimSpace(auth.AuthType)
+	if actorType == "" {
+		actorType = "unknown"
+	}
+	s.logger.Info("account pin updated",
+		"account_id", req.AccountID,
+		"pinned", wantPinned,
+		"changed", changed,
+		"pinned_count", len(pinnedIDs),
+		"scheduling_mode", scAfter.Scheduling.Mode,
+		"actor_auth_type", actorType,
+		"reason", reason,
+	)
+
+	return &SchedulingPinResponse{
+		AccountID:        req.AccountID,
+		Pinned:           wantPinned,
+		Changed:          changed,
+		PinnedAccountIDs: pinnedIDs,
+		PinnedCount:      len(pinnedIDs),
+		SchedulingMode:   scAfter.Scheduling.Mode,
+		UpdatedAt:        now.Format(time.RFC3339),
+	}, nil
 }
 
 func (s *Service) executeRollbackSequential(
@@ -1890,11 +1980,12 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 // and does not acquire applyMu.
 func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 	now := s.nowFunc().UTC().Truncate(time.Second)
+	gen := s.cacheGen.Load()
 	evalRes, err := s.evaluatePool(ctx, now, false, false)
 	if err != nil {
 		return err
 	}
-	if evalRes.scCfg.Enabled {
+	if evalRes.scCfg.Enabled && s.cacheGen.Load() == gen {
 		resp := s.buildOverviewResponse(evalRes, now)
 		s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
 	}
@@ -1915,14 +2006,18 @@ func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 // -----------------------------------------------------------------------------
 
 type poolEvalResult struct {
-	items         []AccountScoringOverviewItem
-	stateFile     ScoringStateFile
-	hystStates    map[int64]AccountScoringState
-	opsEnabled    bool
-	aqCfg         telemetry.AccountQualityConfig
-	scCfg         telemetry.ScoringConfig
-	alertAccounts []AccountAlertSignal
-	alertGroups   []GroupCapacitySignal
+	items                 []AccountScoringOverviewItem
+	groups                []GroupSLATopologyItem
+	groupSummary          GroupTopologySummary
+	groupTopologyDegraded bool
+	groupTopologyWarning  string
+	stateFile             ScoringStateFile
+	hystStates            map[int64]AccountScoringState
+	opsEnabled            bool
+	aqCfg                 telemetry.AccountQualityConfig
+	scCfg                 telemetry.ScoringConfig
+	alertAccounts         []AccountAlertSignal
+	alertGroups           []GroupCapacitySignal
 }
 
 func (s *Service) evaluatePool(
@@ -1982,11 +2077,17 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		errorMap       map[int64]MultiWindowErrorRow
 		schedTestMap   map[int64]ScheduledTestAggRow
 		groupMap       map[int64][]int64
+		groupsByID     map[int64]GroupMeta
+		topoDegraded   bool
+		topoWarning    string
 		modelStatsRows []AccountModelStatsRow
 		manualFile     LatencySamplesFile
 		stateFile      ScoringStateFile
 	)
 
+	type accountGroupsMetaProvider interface {
+		QueryAccountGroupsMeta(ctx context.Context, accountIDs []int64) (*AccountGroupsMetaResult, error)
+	}
 	type accountGroupsProvider interface {
 		QueryAccountGroupsMap(ctx context.Context, accountIDs []int64) (map[int64][]int64, error)
 	}
@@ -2030,6 +2131,25 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil
 	})
 	g.Go(func() error {
+		if mp, ok := s.repo.(accountGroupsMetaProvider); ok {
+			res, grpErr := mp.QueryAccountGroupsMeta(gctx, accountIDs)
+			if grpErr != nil {
+				// Fail-open: never return 500; fall back to platform-level aggregation and surface degraded flag.
+				s.logger.Warn("failed to load account groups metadata", "error", grpErr)
+				topoDegraded = true
+				topoWarning = "分组元数据查询暂时不可用，当前按平台聚合降级展示拓扑"
+				return nil
+			}
+			if res != nil {
+				groupMap = res.AccountGroupIDs
+				groupsByID = res.GroupsByID
+				if res.SchemaFallback == "account_groups_only" {
+					topoDegraded = true
+					topoWarning = "检测到旧版数据库表结构（缺少 groups 元数据列），分组名称与倍率已降级展示"
+				}
+			}
+			return nil
+		}
 		gp, ok := s.repo.(accountGroupsProvider)
 		if !ok {
 			return nil
@@ -2038,9 +2158,26 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		if grpErr != nil {
 			// Fail-open: fall back to platform-level peer priority detection if account_groups query fails.
 			s.logger.Warn("failed to load account groups map for peer priority check", "error", grpErr)
+			topoDegraded = true
+			topoWarning = "分组元数据查询暂时不可用，当前按平台聚合降级展示拓扑"
 			return nil
 		}
 		groupMap = v
+		if len(v) > 0 {
+			groupsByID = make(map[int64]GroupMeta)
+			for _, gids := range v {
+				for _, gid := range gids {
+					if _, exists := groupsByID[gid]; !exists {
+						groupsByID[gid] = GroupMeta{
+							ID:             gid,
+							Name:           fmt.Sprintf("Group #%d", gid),
+							RateMultiplier: 1.0,
+							RateKnown:      false,
+						}
+					}
+				}
+			}
+		}
 		return nil
 	})
 	if isV2 {
@@ -2103,7 +2240,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 
 	if isV2 {
 		return s.finalizeEvaluatePoolV2(
-			accounts, usageMap, errorMap, schedTestMap, groupMap, modelStatsRows,
+			accounts, usageMap, errorMap, schedTestMap, groupMap, groupsByID, topoDegraded, topoWarning, modelStatsRows,
 			manualFile, stateFile, opsEnabled, aqCfg, scCfg, curProfileHash,
 			profileChanged, testWindowStart, testLookback, now,
 			forceIgnoreCooldown, bypassDwell, targetFilter, persistState,
@@ -2121,6 +2258,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 
 	items := make([]AccountScoringOverviewItem, 0, len(accounts))
 	alertAccounts := make([]AccountAlertSignal, 0, len(accounts))
+	topoInputs := make([]GroupTopologyAccountInput, 0, len(accounts))
 	hystStates := make(map[int64]AccountScoringState, len(accounts))
 	for _, acc := range accounts {
 		inTarget := !hasPartialTarget || targetFilter[acc.ID]
@@ -2302,7 +2440,16 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			tpsEffMs = longU.E2ETPSDurationMs
 		}
 
-		items = append(items, AccountScoringOverviewItem{
+		accGroupIDs := append([]int64{}, groupMap[acc.ID]...)
+		gKeys := resolveAccountGroupKeys(accGroupIDs, acc.Platform)
+		accGroupNames := resolveAccountGroupNames(accGroupIDs, groupsByID)
+		var concPtr *int
+		if acc.ConcurrencyKnown {
+			c := acc.Concurrency
+			concPtr = &c
+		}
+
+		v1Item := AccountScoringOverviewItem{
 			AccountID:                acc.ID,
 			Name:                     acc.Name,
 			Platform:                 acc.Platform,
@@ -2310,6 +2457,11 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			Status:                   acc.Status,
 			Schedulable:              acc.Schedulable,
 			CurrentPriority:          acc.Priority,
+			GroupIDs:                 accGroupIDs,
+			GroupKeys:                append([]string(nil), gKeys...),
+			GroupNames:               accGroupNames,
+			Concurrency:              concPtr,
+			ConcurrencyKnown:         acc.ConcurrencyKnown,
 			DynamicScore:             evalOut.DynamicScore,
 			RawScore:                 evalOut.RawScore,
 			EMAScore:                 evalOut.EMAScore,
@@ -2358,20 +2510,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			LastAppliedAt:            formatTimeOpt(finalState.LastAppliedAt),
 			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
 			Reasons:                  mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
-		})
-
-		gKeys := make([]string, 0, len(groupMap[acc.ID])+1)
-		if gids := groupMap[acc.ID]; len(gids) > 0 {
-			for _, gid := range gids {
-				gKeys = append(gKeys, fmt.Sprintf("g:%d", gid))
-			}
-		} else {
-			plat := strings.ToLower(strings.TrimSpace(acc.Platform))
-			if plat == "" {
-				plat = "unknown"
-			}
-			gKeys = append(gKeys, "p:"+plat)
 		}
+		items = append(items, v1Item)
+
 		v1AuthDead := evalOut.IsFatal && (sliceContainsString(evalOut.Reasons, "auth_error_detected") || sliceContainsString(evalOut.Reasons, "probe_auth_failed"))
 		v1Health := HealthStateHealthy
 		if v1AuthDead || evalOut.IsFatal {
@@ -2391,8 +2532,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			Status:                       acc.Status,
 			Schedulable:                  acc.Schedulable,
 			Priority:                     acc.Priority,
-			GroupIDs:                     append([]int64(nil), groupMap[acc.ID]...),
-			GroupKeys:                    gKeys,
+			GroupIDs:                     append([]int64(nil), accGroupIDs...),
+			GroupKeys:                    append([]string(nil), gKeys...),
+			GroupNames:                   append([]string(nil), accGroupNames...),
 			HealthState:                  v1Health,
 			DynamicScore:                 evalOut.DynamicScore,
 			ConfirmedAuthDead:            v1AuthDead,
@@ -2414,6 +2556,17 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			ErrorMessage:                 derefString(acc.ErrorMessage),
 			Reasons:                      mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
 		})
+		topoInputs = append(topoInputs, GroupTopologyAccountInput{
+			Item:             v1Item,
+			RuntimeStatus:    acc.Status,
+			Schedulable:      acc.Schedulable,
+			RawHealthState:   v1Health,
+			IsTempUnschedNow: isTempUnsched,
+			Concurrency:      acc.Concurrency,
+			ConcurrencyKnown: acc.ConcurrencyKnown,
+			GroupIDs:         accGroupIDs,
+			GroupKeys:        gKeys,
+		})
 	}
 
 	stateFile.UpdatedAt = now
@@ -2426,15 +2579,21 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		}
 	}
 
+	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
+
 	return &poolEvalResult{
-		items:         items,
-		stateFile:     stateFile,
-		hystStates:    hystStates,
-		opsEnabled:    opsEnabled,
-		aqCfg:         aqCfg,
-		scCfg:         scCfg,
-		alertAccounts: alertAccounts,
-		alertGroups:   buildGroupCapacitySignals(alertAccounts),
+		items:                 items,
+		groups:                topoGroups,
+		groupSummary:          topoSummary,
+		groupTopologyDegraded: topoDegraded,
+		groupTopologyWarning:  topoWarning,
+		stateFile:             stateFile,
+		hystStates:            hystStates,
+		opsEnabled:            opsEnabled,
+		aqCfg:                 aqCfg,
+		scCfg:                 scCfg,
+		alertAccounts:         alertAccounts,
+		alertGroups:           buildGroupCapacitySignals(alertAccounts, groupsByID),
 	}, nil
 }
 
@@ -2461,7 +2620,7 @@ func computeShortVisibleHardErrors(w WindowTelemetry) int64 {
 	return authVis + toVis + e5xxVis
 }
 
-func buildGroupCapacitySignals(accounts []AccountAlertSignal) []GroupCapacitySignal {
+func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int64]GroupMeta) []GroupCapacitySignal {
 	type accBucket struct {
 		key           string
 		groupID       *int64
@@ -2499,15 +2658,19 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal) []GroupCapacitySig
 		if len(acc.GroupIDs) > 0 {
 			for _, gid := range acc.GroupIDs {
 				idCopy := gid
-				key := fmt.Sprintf("group:%d", gid)
-				targets = append(targets, ensureBucket(key, &idCopy, fmt.Sprintf("Group #%d", gid)))
+				key := CanonicalGroupKey(gid)
+				display := fmt.Sprintf("Group #%d", gid)
+				if meta, ok := groupsByID[gid]; ok && strings.TrimSpace(meta.Name) != "" {
+					display = strings.TrimSpace(meta.Name)
+				}
+				targets = append(targets, ensureBucket(key, &idCopy, display))
 			}
 		} else {
 			plat := strings.ToLower(strings.TrimSpace(acc.Platform))
 			if plat == "" {
 				plat = "unknown"
 			}
-			key := "platform:" + plat
+			key := CanonicalPlatformGroupKey(plat)
 			targets = append(targets, ensureBucket(key, nil, "Platform:"+plat))
 		}
 
@@ -2604,6 +2767,9 @@ func cloneAccountAlertSignals(src []AccountAlertSignal) []AccountAlertSignal {
 		if s.GroupKeys != nil {
 			cp.GroupKeys = append([]string(nil), s.GroupKeys...)
 		}
+		if s.GroupNames != nil {
+			cp.GroupNames = append([]string(nil), s.GroupNames...)
+		}
 		if s.CircuitBreakResumeAt != nil {
 			t := *s.CircuitBreakResumeAt
 			cp.CircuitBreakResumeAt = &t
@@ -2651,6 +2817,10 @@ func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *Sco
 	if res.scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
 		curvePts = GenerateV2TierCurvePoints(res.scCfg, overviewCurveStep)
 	}
+	groups := res.groups
+	if groups == nil {
+		groups = []GroupSLATopologyItem{}
+	}
 	return &ScoringOverviewResponse{
 		GeneratedAt:              now.Format(time.RFC3339),
 		AlgorithmVersion:         res.scCfg.EffectiveAlgorithmVersion(),
@@ -2664,6 +2834,10 @@ func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *Sco
 		MissingActiveSignalCount: countMissingActiveSignals(res.items),
 		DataCompleteness:         completeness,
 		Summary:                  computeOverviewSummary(res.items, res.scCfg),
+		Groups:                   groups,
+		GroupSummary:             res.groupSummary,
+		GroupTopologyDegraded:    res.groupTopologyDegraded,
+		GroupTopologyWarning:     res.groupTopologyWarning,
 		CurvePreview:             curvePts,
 		ConfigSnapshot:           res.scCfg.Clone(),
 		Accounts:                 res.items,
@@ -2672,6 +2846,8 @@ func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *Sco
 
 func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter) *ScoringOverviewResponse {
 	filteredAccounts := filterAccountsSlice(full.Accounts, filter)
+	isV2 := full.ConfigSnapshot.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2
+	filteredGroups, groupSummary := filterAndCloneGroupTopology(full.Groups, full.Accounts, filteredAccounts, filter, isV2)
 	var activeDims, disabledDims []string
 	if len(full.ActiveDimensions) > 0 {
 		activeDims = append([]string(nil), full.ActiveDimensions...)
@@ -2692,6 +2868,10 @@ func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter
 		MissingActiveSignalCount: countMissingActiveSignals(filteredAccounts),
 		DataCompleteness:         full.DataCompleteness,
 		Summary:                  computeOverviewSummary(filteredAccounts, full.ConfigSnapshot),
+		Groups:                   filteredGroups,
+		GroupSummary:             groupSummary,
+		GroupTopologyDegraded:    full.GroupTopologyDegraded,
+		GroupTopologyWarning:     full.GroupTopologyWarning,
 		CurvePreview:             full.CurvePreview,
 		ConfigSnapshot:           full.ConfigSnapshot.Clone(),
 		Accounts:                 filteredAccounts,
@@ -2734,7 +2914,7 @@ func filterAccountsSlice(accounts []AccountScoringOverviewItem, filter OverviewF
 		if status != "" && !strings.EqualFold(a.Status, status) {
 			continue
 		}
-		out = append(out, a)
+		out = append(out, cloneAccountOverviewItem(a))
 	}
 	return out
 }

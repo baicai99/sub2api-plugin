@@ -182,3 +182,52 @@ func TestScheduler_DryRunHealthInspectZeroWritesAndAutoSingleQuery(t *testing.T)
 		t.Fatalf("expected auto_apply_failure 401 signal in snapshot, got %+v", last)
 	}
 }
+
+func TestAlertBridge_GroupCapacitySignalRealDisplayNameAndDedupeKey(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRepo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts: []telemetry.AccountRuntimeRow{
+			{ID: 1, Name: "claude-a", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+			{ID: 2, Name: "claude-b", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50},
+		},
+	}
+	metaRepo := &staticMetaRepo{
+		mockFeatureRepo: baseRepo,
+		meta: &AccountGroupsMetaResult{
+			AccountGroupIDs: map[int64][]int64{1: {21}, 2: {21}},
+			GroupsByID: map[int64]GroupMeta{
+				21: {ID: 21, Name: "Claude Pro 正式组", Platform: "anthropic", RateMultiplier: 1.0, RateKnown: true},
+			},
+		},
+	}
+	svc := NewService(metaRepo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	obs := &captureTickObserver{}
+	svc.SetTickObserver(obs)
+
+	if err := svc.RunHealthInspectTick(context.Background()); err != nil {
+		t.Fatalf("RunHealthInspectTick failed: %v", err)
+	}
+	snaps := obs.list()
+	if len(snaps) != 1 || len(snaps[0].Groups) != 1 {
+		t.Fatalf("expected 1 snapshot with 1 group, got %+v", snaps)
+	}
+	grp := snaps[0].Groups[0]
+	if grp.GroupKey != "group:21" {
+		t.Fatalf("GroupKey must stay canonical 'group:21' for dedupe stability, got %q", grp.GroupKey)
+	}
+	if grp.DisplayName != "Claude Pro 正式组" {
+		t.Fatalf("DisplayName must use real groups.name, got %q", grp.DisplayName)
+	}
+	if len(snaps[0].Accounts[0].GroupNames) != 1 || snaps[0].Accounts[0].GroupNames[0] != "Claude Pro 正式组" {
+		t.Fatalf("expected AccountAlertSignal.GroupNames to carry real group name, got %v", snaps[0].Accounts[0].GroupNames)
+	}
+}

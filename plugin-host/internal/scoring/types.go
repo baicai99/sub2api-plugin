@@ -695,14 +695,19 @@ type WindowSampleSummary struct {
 
 // AccountScoringOverviewItem is one row in GET /api/plugins/account-quality/scoring/overview.
 type AccountScoringOverviewItem struct {
-	AccountID                int64               `json:"account_id"`
-	Name                     string              `json:"name"`
-	Platform                 string              `json:"platform"`
-	Type                     string              `json:"type"`
-	Status                   string              `json:"status"`
-	Schedulable              bool                `json:"schedulable"`
-	CurrentPriority          int                 `json:"current_priority"`
-	DynamicScore             float64             `json:"dynamic_score"`
+	AccountID                     int64               `json:"account_id"`
+	Name                          string              `json:"name"`
+	Platform                      string              `json:"platform"`
+	Type                          string              `json:"type"`
+	Status                        string              `json:"status"`
+	Schedulable                   bool                `json:"schedulable"`
+	CurrentPriority               int                 `json:"current_priority"`
+	GroupIDs                      []int64             `json:"group_ids"`
+	GroupKeys                     []string            `json:"group_keys"`
+	GroupNames                    []string            `json:"group_names"`
+	Concurrency                   *int                `json:"concurrency,omitempty"`
+	ConcurrencyKnown              bool                `json:"concurrency_known"`
+	DynamicScore                  float64             `json:"dynamic_score"`
 	RawScore                 float64             `json:"raw_score"`
 	EMAScore                 float64             `json:"ema_score"`
 	Confidence               string              `json:"confidence"`
@@ -795,9 +800,149 @@ type ScoringOverviewResponse struct {
 	MissingActiveSignalCount int                          `json:"missing_active_signal_count"`
 	DataCompleteness         telemetry.DataCompleteness   `json:"data_completeness"`
 	Summary                  ScoringOverviewSummary       `json:"summary"`
+	Groups                   []GroupSLATopologyItem       `json:"groups"`
+	GroupSummary             GroupTopologySummary         `json:"group_summary"`
+	GroupTopologyDegraded    bool                         `json:"group_topology_degraded,omitempty"`
+	GroupTopologyWarning     string                       `json:"group_topology_warning,omitempty"`
 	CurvePreview             []CurvePoint                 `json:"curve_preview"`
 	ConfigSnapshot           telemetry.ScoringConfig      `json:"config_snapshot"`
 	Accounts                 []AccountScoringOverviewItem `json:"accounts"`
+}
+
+// -----------------------------------------------------------------------------
+// Group SLA Topology & Read-Only Group Metadata Types (Contract 2 & 3)
+// -----------------------------------------------------------------------------
+
+const (
+	GroupRiskCritical = "critical"
+	GroupRiskSPOF     = "spof"
+	GroupRiskWarning  = "warning"
+	GroupRiskHealthy  = "healthy"
+)
+
+// GroupMeta holds read-only metadata for an active Sub2API scheduling group.
+type GroupMeta struct {
+	ID             int64   `json:"id"`
+	Name           string  `json:"name"`
+	Platform       string  `json:"platform"`
+	RateMultiplier float64 `json:"rate_multiplier"`
+	RateKnown      bool    `json:"-"` // false on legacy schemas missing groups.rate_multiplier
+}
+
+// AccountGroupsMetaResult carries active account->group memberships and group metadata.
+type AccountGroupsMetaResult struct {
+	AccountGroupIDs map[int64][]int64   // account_id -> deduplicated sorted active group_ids
+	GroupsByID      map[int64]GroupMeta // group_id -> GroupMeta
+	SchemaFallback  string              // "" | "minimal_groups" | "account_groups_only"
+}
+
+// GroupCBCapacity captures exact Engine v2 circuit-breaker headroom and last-in-group blackout floor.
+type GroupCBCapacity struct {
+	MaxDisablePct       int
+	UsableNonDead       int
+	SchedulableNonDead  int
+	PluginDisabledCount int
+	CBMaxAllowed        int  // floor(UsableNonDead * MaxDisablePct / 100)
+	CBRemainingSlots    int  // max(0, min(CBMaxAllowed - PluginDisabledCount, SchedulableNonDead - 1))
+	BlackoutFloor       int  // 1 when UsableNonDead >= 1 else 0
+	BlackoutProtected   bool // SchedulableNonDead <= 1 (last-in-group blackout floor reached)
+	CBCapReached        bool // UsableNonDead > 0 && CBRemainingSlots == 0
+}
+
+// GroupSLATopologyItem represents one scheduling group's real-time SLA capacity & circuit-breaker headroom.
+type GroupSLATopologyItem struct {
+	// 1. Group identity & PG metadata
+	GroupKey           string   `json:"group_key"`                 // "group:<id>" | "platform:<plat>"
+	GroupID            *int64   `json:"group_id,omitempty"`        // nil for platform fallback bucket
+	DisplayName        string   `json:"display_name"`              // groups.name; fallback "Group #<id>" or "Platform:<plat>"
+	Platform           string   `json:"platform"`                  // groups.platform or account platform
+	IsPlatformFallback bool     `json:"is_platform_fallback"`      // true for platform:<plat> bucket
+	RateMultiplier     *float64 `json:"rate_multiplier,omitempty"` // real groups.rate_multiplier; nil on fallback/legacy
+
+	// 2. Deterministic risk state machine (critical > spof > warning > healthy)
+	RiskLevel   string   `json:"risk_level"`   // "critical" | "spof" | "warning" | "healthy"
+	RiskReasons []string `json:"risk_reasons"` // never nil (empty [] when healthy)
+
+	// 3. Active pool capacity counts (TotalAccounts excludes status=="disabled")
+	TotalAccounts       int     `json:"total_accounts"`
+	DisabledAccounts    int     `json:"disabled_accounts"`
+	AvailableAccounts   int     `json:"available_accounts"`
+	AvailableRatioPct   float64 `json:"available_ratio_pct"`
+	HealthyAccounts     int     `json:"healthy_accounts"`
+	IdleAccounts        *int    `json:"idle_accounts,omitempty"` // Engine v2 only (nil in v1)
+	DegradedAccounts    int     `json:"degraded_accounts"`
+	QuarantinedAccounts int     `json:"quarantined_accounts"`
+	DeadAccounts        int     `json:"dead_accounts"`
+	TempUnschedAccounts int     `json:"temp_unsched_accounts"`
+	PinnedAccounts      int     `json:"pinned_accounts"`
+
+	// 4. Concurrency summary (from accounts.concurrency; nil when ConcurrencyKnownCount == 0)
+	ConcurrencyKnownCount int  `json:"concurrency_known_count"`
+	TotalConcurrency      *int `json:"total_concurrency,omitempty"`
+	AvailableConcurrency  *int `json:"available_concurrency,omitempty"`
+
+	// 5. Quality & routing summary
+	AvgDynamicScore float64 `json:"avg_dynamic_score"`
+	BestPriority    *int    `json:"best_priority,omitempty"`
+
+	// 6. Engine v2 exclusive circuit-breaker headroom, blackout protection & tier distribution (strictly nil in v1)
+	TierDistribution     map[string]int `json:"tier_distribution,omitempty"`
+	CBEnabled            *bool          `json:"cb_enabled,omitempty"`
+	CBDisableSchedulable *bool          `json:"cb_disable_schedulable,omitempty"`
+	CBMaxDisablePct      *int           `json:"cb_max_disable_pct,omitempty"`
+	UsableNonDead        *int           `json:"usable_non_dead,omitempty"`
+	SchedulableNonDead   *int           `json:"schedulable_non_dead,omitempty"`
+	CBMaxAllowed         *int           `json:"cb_max_allowed,omitempty"`
+	CBActiveCount        *int           `json:"cb_active_count,omitempty"`
+	CBPlannedCount       *int           `json:"cb_planned_count,omitempty"`
+	CBConfirmingCount    *int           `json:"cb_confirming_count,omitempty"`
+	CBRemainingSlots     *int           `json:"cb_remaining_slots,omitempty"`
+	BlackoutFloor        *int           `json:"blackout_floor,omitempty"`
+	BlackoutProtected    *bool          `json:"blackout_protected,omitempty"`
+	CBCapReached         *bool          `json:"cb_cap_reached,omitempty"`
+	CanaryActiveCount    *int           `json:"canary_active_count,omitempty"`
+	CanaryMaxSlots       *int           `json:"canary_max_slots,omitempty"`
+	NextCBResumeAt       *string        `json:"next_cb_resume_at,omitempty"`
+	NextCBResumeSec      *int64         `json:"next_cb_resume_sec,omitempty"`
+
+	// 7. Member indexes (sorted by current_priority ASC, dynamic_score DESC, account_id ASC)
+	AccountIDs     []int64 `json:"account_ids"`
+	UnavailableIDs []int64 `json:"unavailable_account_ids,omitempty"`
+}
+
+// GroupTopologySummary aggregates pool-wide SLA risk & circuit-breaker posture across visible groups.
+type GroupTopologySummary struct {
+	TotalGroups            int `json:"total_groups"`
+	CriticalGroups         int `json:"critical_groups"`
+	SPOFGroups             int `json:"spof_groups"`
+	WarningGroups          int `json:"warning_groups"`
+	HealthyGroups          int `json:"healthy_groups"`
+	PlatformFallbackGroups int `json:"platform_fallback_groups"`
+	TotalCBActive          int `json:"total_cb_active"`
+	GroupsAtCBCap          int `json:"groups_at_cb_cap"`
+	GroupsBlackoutGuard    int `json:"groups_blackout_guard"`
+}
+
+// -----------------------------------------------------------------------------
+// Atomic Pin / Unpin Types (Contract 4)
+// -----------------------------------------------------------------------------
+
+// SchedulingPinRequest is the strict JSON payload for POST /api/plugins/account-quality/scheduling/pin.
+type SchedulingPinRequest struct {
+	AccountID int64  `json:"account_id"`
+	Pinned    *bool  `json:"pinned"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// SchedulingPinResponse is returned in Envelope.Data on HTTP 200.
+type SchedulingPinResponse struct {
+	AccountID        int64   `json:"account_id"`
+	Pinned           bool    `json:"pinned"`
+	Changed          bool    `json:"changed"`
+	PinnedAccountIDs []int64 `json:"pinned_account_ids"`
+	PinnedCount      int     `json:"pinned_count"`
+	SchedulingMode   string  `json:"scheduling_mode"`
+	UpdatedAt        string  `json:"updated_at"`
 }
 
 // -----------------------------------------------------------------------------
@@ -1473,6 +1618,7 @@ type AccountAlertSignal struct {
 	Priority                     int
 	GroupIDs                     []int64
 	GroupKeys                    []string
+	GroupNames                   []string
 	HealthState                  string
 	AssignedTier                 string
 	DynamicScore                 float64

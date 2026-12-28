@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+const (
+	// MaxPinnedAccountIDs caps the number of pinned account IDs persisted in config.
+	MaxPinnedAccountIDs = 500
+)
+
 // PresetScoringConfig returns one of the signed-off operational presets
 // ("balanced", "aggressive", "conservative").
 func PresetScoringConfig(preset string) (ScoringConfig, bool) {
@@ -404,6 +409,10 @@ func ValidateScoringConfig(sc ScoringConfig) error {
 	default:
 		return fmt.Errorf("scoring.scheduling.missing_active_data_policy must be hold_priority or fallback_prior (got %q)",
 			sc.Scheduling.MissingActiveDataPolicy)
+	}
+	if len(sc.Scheduling.PinnedAccountIDs) > MaxPinnedAccountIDs {
+		return fmt.Errorf("scoring.scheduling.pinned_account_ids exceeds maximum limit of %d (got %d)",
+			MaxPinnedAccountIDs, len(sc.Scheduling.PinnedAccountIDs))
 	}
 
 	// Daily report
@@ -802,9 +811,6 @@ func (s *ConfigStore) Save(cfg AccountQualityConfig) error {
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
-	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -813,12 +819,7 @@ func (s *ConfigStore) Save(cfg AccountQualityConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tmp := fmt.Sprintf("%s.tmp.%d", s.path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFileMode(s.path, append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("commit config: %w", err)
 	}
 	s.cfg = cfg.Clone()
@@ -828,6 +829,17 @@ func (s *ConfigStore) Save(cfg AccountQualityConfig) error {
 // Update atomically applies mutate to a deep copy of the current configuration under the
 // store write lock, validates, persists atomically to disk, and returns the updated config.
 func (s *ConfigStore) Update(mutate func(*AccountQualityConfig)) (AccountQualityConfig, error) {
+	return s.UpdateE(func(cfg *AccountQualityConfig) error {
+		if mutate != nil {
+			mutate(cfg)
+		}
+		return nil
+	})
+}
+
+// UpdateE atomically applies a fallible mutate to a deep copy of the current configuration
+// under the store write lock, validates, persists atomically with fsync, and commits in memory.
+func (s *ConfigStore) UpdateE(mutate func(*AccountQualityConfig) error) (AccountQualityConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -837,7 +849,9 @@ func (s *ConfigStore) Update(mutate func(*AccountQualityConfig)) (AccountQuality
 		cfg.Scoring = &sc
 	}
 	if mutate != nil {
-		mutate(&cfg)
+		if err := mutate(&cfg); err != nil {
+			return AccountQualityConfig{}, err
+		}
 	}
 	if cfg.Scoring == nil {
 		sc := DefaultScoringConfig()
@@ -849,22 +863,62 @@ func (s *ConfigStore) Update(mutate func(*AccountQualityConfig)) (AccountQuality
 		return AccountQualityConfig{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return AccountQualityConfig{}, fmt.Errorf("create config dir: %w", err)
-	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return AccountQualityConfig{}, err
 	}
 
-	tmp := fmt.Sprintf("%s.tmp.%d", s.path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
-		return AccountQualityConfig{}, fmt.Errorf("write temp config: %w", err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
+	if err := atomicWriteFileMode(s.path, append(data, '\n'), 0o644); err != nil {
 		return AccountQualityConfig{}, fmt.Errorf("commit config: %w", err)
 	}
 	s.cfg = cfg.Clone()
 	return s.cfg.Clone(), nil
+}
+
+func atomicWriteFileMode(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(target)+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return fmt.Errorf("rename temp config: %w", err)
+	}
+	committed = true
+	syncDirBestEffort(dir)
+	return nil
+}
+
+func syncDirBestEffort(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

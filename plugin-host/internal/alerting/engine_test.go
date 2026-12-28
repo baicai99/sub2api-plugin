@@ -576,3 +576,116 @@ func TestEngine_BatchAggregateFalseQuotaAndQueueFullRollback(t *testing.T) {
 		t.Fatalf("expected notifiedKeys rolled back on queue-full, got %+v", qfState)
 	}
 }
+
+func TestEngine_GroupDisplayNameUpgradePreservesDedupeEpisode(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cap := &capturedWebhook{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true, AllowPrivateHosts: []string{"127.0.0.1"}, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := NewDispatcher(store, guard, logger)
+	disp.Start()
+	defer disp.Shutdown(3 * time.Second)
+
+	eng, err := NewEngine(store, disp, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.nowFunc = func() time.Time { return now }
+
+	en := true
+	cd := 60
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{Enabled: &en, CooldownMinutes: &cd}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.CreateChannel(ChannelUpsertRequest{
+		Name:        "Group Hook",
+		Type:        ChannelTypeWebhook,
+		WebhookURL:  srv.URL + "/hook",
+		AuthMode:    AuthModeNone,
+		MinSeverity: SeverityInfo,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	gid := int64(21)
+	// Tick 1: Legacy DisplayName "Group #21" fires alert
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Group #21",
+			TotalActiveAccounts: 2,
+			AvailableAccounts:   0,
+			DeadAccounts:        2,
+		}},
+	})
+	waitForCount(t, cap, 1, 2*time.Second)
+
+	stateKey := EventGroupCapacityRisk + ":group:21"
+	eng.mu.Lock()
+	st1 := eng.state.Entities[stateKey]
+	eng.mu.Unlock()
+	if !st1.NotifiedInEpisode || st1.FirstFiredAt == nil {
+		t.Fatalf("expected firing state with FirstFiredAt, got %+v", st1)
+	}
+	origFirstFired := *st1.FirstFiredAt
+
+	// Tick 2 (5m later): DisplayName upgraded to real groups.name "Claude Pro 正式组" with SAME GroupKey "group:21"
+	now = now.Add(5 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Claude Pro 正式组",
+			TotalActiveAccounts: 2,
+			AvailableAccounts:   0,
+			DeadAccounts:        2,
+		}},
+	})
+	time.Sleep(60 * time.Millisecond)
+
+	// Must NOT emit duplicate firing alert, must preserve FirstFiredAt & NotifiedInEpisode, and refresh EntityName
+	if cap.count() != 1 {
+		t.Fatalf("renaming group DisplayName must not reset dedupe episode or emit duplicate alert, got %d deliveries", cap.count())
+	}
+	eng.mu.Lock()
+	st2 := eng.state.Entities[stateKey]
+	eng.mu.Unlock()
+	if !st2.NotifiedInEpisode || st2.FirstFiredAt == nil || !st2.FirstFiredAt.Equal(origFirstFired) {
+		t.Fatalf("expected FirstFiredAt & NotifiedInEpisode preserved, got %+v", st2)
+	}
+	if st2.EntityName != "Claude Pro 正式组" {
+		t.Fatalf("expected EntityName refreshed to real group name, got %q", st2.EntityName)
+	}
+
+	// Verify formatAccountGroupLabel prefers real group name and falls back to 分组 #N
+	if got := formatAccountGroupLabel([]string{"Claude Pro 正式组"}, []int64{21}, "anthropic"); got != "Claude Pro 正式组" {
+		t.Fatalf("expected real group name label, got %q", got)
+	}
+	if got := formatAccountGroupLabel(nil, []int64{21}, "anthropic"); got != "分组 #21" {
+		t.Fatalf("expected fallback group label 分组 #21, got %q", got)
+	}
+}

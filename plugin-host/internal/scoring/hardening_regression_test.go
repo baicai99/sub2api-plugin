@@ -1542,3 +1542,139 @@ func TestService_Rollback_RejectsRecursiveRollbackAndDefaultsDryRunTrue(t *testi
 		t.Fatalf("recursive rollback rejection must issue 0 upstream calls, got %d total", upstreamHits.Load())
 	}
 }
+
+func TestConcurrent_RollbackAndPin_ZeroOverwriteDryRun(t *testing.T) {
+	rbInFlight := make(chan struct{})
+	releaseRb := make(chan struct{})
+	var rbSignaled atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rbSignaled.CompareAndSwap(false, true) {
+			close(rbInFlight)
+			<-releaseRb
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc, _, _, store, cfgStore := newTestServiceHarness(t)
+	svc.syncClient = NewSub2APIAdminClient(upstream.URL, "admin-key-stress")
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "auto"
+	cfg.Scoring.Scheduling.PinnedAccountIDs = nil
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-stress-1",
+		ExecutedAt: now.Add(-time.Minute).Format(time.RFC3339),
+		Trigger:    "auto",
+		DryRun:     false,
+		Changes: []PriorityApplyChange{
+			{AccountID: 101, AccountName: "claude-01", OldPriority: 50, NewPriority: 1, Status: "applied", HTTPStatus: 200},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	telemetrySvc := telemetry.NewService(nil, cfgStore)
+	mux := http.NewServeMux()
+	NewHandler(svc, &stubEnabledChecker{enabled: true}).RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+	telemetry.NewHandler(telemetrySvc, &stubEnabledChecker{enabled: true}).RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	liveFalse := false
+	rbErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID:         "apply-stress-1",
+			DryRun:        &liveFalse,
+			PinRolledBack: true,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+		rbErrCh <- err
+	}()
+
+	select {
+	case <-rbInFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rollback to enter upstream call")
+	}
+
+	// Launch 20 concurrent POST /scheduling/pin + 10 concurrent partial PUT /config while rollback completes!
+	var wg sync.WaitGroup
+	errCh := make(chan error, 30)
+	for i := 0; i < 20; i++ {
+		accID := int64(201 + i)
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"account_id":%d,"pinned":true}`, id)
+			req := httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/pin", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer admin-jwt")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errCh <- fmt.Errorf("pin %d returned %d: %s", id, w.Code, w.Body.String())
+			}
+		}(accID)
+	}
+	for i := 0; i < 10; i++ {
+		refreshSec := 30 + i
+		wg.Add(1)
+		go func(sec int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"auto_refresh_seconds":%d}`, sec)
+			req := httptest.NewRequest(http.MethodPut, "/api/plugins/account-quality/config", strings.NewReader(body))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errCh <- fmt.Errorf("put config %d returned %d: %s", sec, w.Code, w.Body.String())
+			}
+		}(refreshSec)
+	}
+
+	// Release rollback mid-storm so rollback's dry_run + pin 101 races directly against the 30 HTTP writes.
+	close(releaseRb)
+
+	if err := <-rbErrCh; err != nil {
+		t.Fatalf("RollbackScheduling failed: %v", err)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Hard invariants: Mode MUST be "dry_run" (never overwritten back to "auto"),
+	// and PinnedAccountIDs MUST contain 101 AND all 201..220 both in memory and reloaded from disk!
+	memCfg := cfgStore.Get().EffectiveScoring().Scheduling
+	if memCfg.Mode != "dry_run" {
+		t.Fatalf("RACE REGRESSION: scheduling.mode overwritten from dry_run to %q!", memCfg.Mode)
+	}
+	wantPinned := make([]int64, 0, 21)
+	wantPinned = append(wantPinned, 101)
+	for i := 0; i < 20; i++ {
+		wantPinned = append(wantPinned, int64(201+i))
+	}
+	if len(memCfg.PinnedAccountIDs) != len(wantPinned) {
+		t.Fatalf("lost pin updates in memory: got %d (%v), want %d", len(memCfg.PinnedAccountIDs), memCfg.PinnedAccountIDs, len(wantPinned))
+	}
+	for i, want := range wantPinned {
+		if memCfg.PinnedAccountIDs[i] != want {
+			t.Fatalf("pinned[%d] mismatch: got %d, want %d (all=%v)", i, memCfg.PinnedAccountIDs[i], want, memCfg.PinnedAccountIDs)
+		}
+	}
+
+	// Reload from disk and assert 100% parity
+	if err := cfgStore.Reload(); err != nil {
+		t.Fatalf("reload config from disk failed: %v", err)
+	}
+	diskCfg := cfgStore.Get().EffectiveScoring().Scheduling
+	if diskCfg.Mode != "dry_run" || len(diskCfg.PinnedAccountIDs) != len(wantPinned) {
+		t.Fatalf("disk config mismatch after stress test: mode=%q pinned=%v", diskCfg.Mode, diskCfg.PinnedAccountIDs)
+	}
+}

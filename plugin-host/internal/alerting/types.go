@@ -719,6 +719,7 @@ type AccountSignal struct {
 	Priority                     int
 	GroupIDs                     []int64
 	GroupKeys                    []string
+	GroupNames                   []string
 	HealthState                  string
 	AssignedTier                 string
 	DynamicScore                 float64

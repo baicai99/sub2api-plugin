@@ -2,9 +2,12 @@ package scoring
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"sub2api-plugin-host/internal/telemetry"
@@ -33,6 +36,7 @@ func TestHandler_PluginDisabledGuardOnAllRoutes(t *testing.T) {
 		{http.MethodPost, "/api/plugins/account-quality/scoring/preview-curve", `{}`},
 		{http.MethodPost, "/api/plugins/account-quality/scheduling/apply", `{}`},
 		{http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", `{"run_id":"r1"}`},
+		{http.MethodPost, "/api/plugins/account-quality/scheduling/pin", `{"account_id":101,"pinned":true}`},
 		{http.MethodGet, "/api/plugins/account-quality/daily", ""},
 		{http.MethodGet, "/api/plugins/account-quality/daily/dates", ""},
 		{http.MethodGet, "/api/plugins/account-quality/period", ""},
@@ -505,4 +509,178 @@ func TestHandler_RollbackSchedulingAndAuditFiltering(t *testing.T) {
 		t.Fatalf("upstream 401 expected 502, got %d: %s", rec.Code, rec.Body.String())
 	}
 	syncClient.execErr = nil
+}
+
+func TestHandlePinAccount_StrictValidationAuthFailClosedAndCap500(t *testing.T) {
+	svc, _, _, _, cfgStore := newTestServiceHarness(t)
+
+	// 1. Fail-closed when plugins checker is nil -> 404 PLUGIN_DISABLED
+	nilMux := http.NewServeMux()
+	NewHandler(svc, nil).RegisterRoutes(nilMux, func(next http.Handler) http.Handler { return next })
+	rec := httptest.NewRecorder()
+	nilMux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/pin", strings.NewReader(`{"account_id":101,"pinned":true}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected fail-closed 404 when plugins checker is nil, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Unauthenticated request blocked by adminWrap -> 401
+	authMux := http.NewServeMux()
+	NewHandler(svc, &stubEnabledChecker{enabled: true}).RegisterRoutes(authMux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	rec = httptest.NewRecorder()
+	authMux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/pin", strings.NewReader(`{"account_id":101,"pinned":true}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated pin request, got %d", rec.Code)
+	}
+
+	// 3. Wire enabled mux with telemetry invalidation observer
+	var telemetryInvalidated atomic.Int64
+	svc.SetOnPriorityApplied(func() { telemetryInvalidated.Add(1) })
+	mux := http.NewServeMux()
+	NewHandler(svc, &stubEnabledChecker{enabled: true}).RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	postPin := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/pin", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin-jwt")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// >16 KiB body -> 413 REQUEST_BODY_TOO_LARGE
+	oversize := `{"account_id":101,"pinned":true,"reason":"` + strings.Repeat("a", 17<<10) + `"}`
+	if w := postPin(oversize); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >16KiB pin body, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Strict JSON validation rejections -> 400 INVALID_JSON
+	badJSONs := []string{
+		``,
+		`null`,
+		`{"account_id":101,"pinned":true,"unknown_field":1}`,
+		`{"account_id":101,"pinned":true}{}`,
+	}
+	for _, b := range badJSONs {
+		w := postPin(b)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("body %q: expected 400, got %d (%s)", b, w.Code, w.Body.String())
+		}
+	}
+
+	// Semantic validation rejections -> 400 INVALID_ARGUMENT
+	badArgs := []string{
+		`{"account_id":0,"pinned":true}`,
+		`{"account_id":-5,"pinned":true}`,
+		`{"account_id":101}`, // missing pinned pointer
+		`{"account_id":101,"pinned":true,"reason":"` + strings.Repeat("中", 201) + `"}`,
+	}
+	for _, b := range badArgs {
+		w := postPin(b)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("args %q: expected 400, got %d (%s)", b, w.Code, w.Body.String())
+		}
+	}
+
+	// Warm overview cache first so we prove pin immediately invalidates scoring cache too
+	cfg := cfgStore.Get()
+	cfg.Scoring.Scheduling.Mode = "auto"
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ovBefore, err := svc.GetOverview(context.Background(), OverviewFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range ovBefore.Accounts {
+		if a.AccountID == 101 && a.Pinned {
+			t.Fatal("expected account 101 unpinned before pin call")
+		}
+	}
+
+	// Valid Pin -> 200, changed=true, scheduling_mode preserved ("auto"), both caches invalidated
+	w := postPin(`{"account_id":101,"pinned":true,"reason":"keep primary"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on pin, got %d (%s)", w.Code, w.Body.String())
+	}
+	var pinEnv struct {
+		Data SchedulingPinResponse `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pinEnv); err != nil {
+		t.Fatal(err)
+	}
+	if !pinEnv.Data.Pinned || !pinEnv.Data.Changed || pinEnv.Data.SchedulingMode != "auto" || pinEnv.Data.PinnedCount != 1 {
+		t.Fatalf("unexpected pin response: %+v", pinEnv.Data)
+	}
+	if telemetryInvalidated.Load() != 1 {
+		t.Fatalf("expected telemetry cache invalidated once, got %d", telemetryInvalidated.Load())
+	}
+	// Disk reload confirms persistence & mode preserved
+	if err := cfgStore.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := cfgStore.Get().EffectiveScoring().Scheduling
+	if reloaded.Mode != "auto" || len(reloaded.PinnedAccountIDs) != 1 || reloaded.PinnedAccountIDs[0] != 101 {
+		t.Fatalf("unexpected reloaded config after pin: %+v", reloaded)
+	}
+	// Overview immediately reflects pinned=true (cache was invalidated!)
+	ovAfter, err := svc.GetOverview(context.Background(), OverviewFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPinned := false
+	for _, a := range ovAfter.Accounts {
+		if a.AccountID == 101 && a.Pinned {
+			foundPinned = true
+		}
+	}
+	if !foundPinned {
+		t.Fatal("expected /scoring/overview to immediately show account 101 pinned=true after cache invalidation")
+	}
+
+	// Unpin -> 200, changed=true, pinned_count=0
+	w = postPin(`{"account_id":101,"pinned":false}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on unpin, got %d (%s)", w.Code, w.Body.String())
+	}
+	pinEnv = struct {
+		Data SchedulingPinResponse `json:"data"`
+	}{}
+	_ = json.Unmarshal(w.Body.Bytes(), &pinEnv)
+	if pinEnv.Data.Pinned || !pinEnv.Data.Changed || pinEnv.Data.PinnedCount != 0 {
+		t.Fatalf("unexpected unpin response: %+v", pinEnv.Data)
+	}
+
+	// 500 cap enforcement: prefill 1..500 -> adding 501 fails 400, idempotent re-pin of 500 succeeds 200 changed=false
+	ids500 := make([]int64, telemetry.MaxPinnedAccountIDs)
+	for i := 0; i < telemetry.MaxPinnedAccountIDs; i++ {
+		ids500[i] = int64(i + 1)
+	}
+	if _, err := cfgStore.Update(func(c *telemetry.AccountQualityConfig) {
+		sc := c.EffectiveScoring()
+		sc.Scheduling.PinnedAccountIDs = ids500
+		c.Scoring = &sc
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := postPin(`{"account_id":501,"pinned":true}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when exceeding 500 pinned cap, got %d (%s)", w.Code, w.Body.String())
+	}
+	w = postPin(`{"account_id":500,"pinned":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for idempotent re-pin at cap 500, got %d (%s)", w.Code, w.Body.String())
+	}
+	pinEnv = struct {
+		Data SchedulingPinResponse `json:"data"`
+	}{}
+	_ = json.Unmarshal(w.Body.Bytes(), &pinEnv)
+	if pinEnv.Data.Changed || pinEnv.Data.PinnedCount != 500 {
+		t.Fatalf("expected changed=false & pinned_count=500, got %+v", pinEnv.Data)
+	}
 }

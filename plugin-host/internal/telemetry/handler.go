@@ -34,7 +34,7 @@ func NewHandler(service *Service, plugins EnabledChecker) *Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
 	guard := func(fn http.HandlerFunc) http.Handler {
 		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins != nil && !h.plugins.IsEnabled(PluginIDAccountQuality) {
+			if h.plugins == nil || !h.plugins.IsEnabled(PluginIDAccountQuality) {
 				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
 				return
 			}
@@ -106,18 +106,27 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	cfg := h.service.GetConfig()
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&cfg); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	rawBody, readErr := io.ReadAll(r.Body)
+	if readErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(readErr, &maxErr) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "request body exceeds 256KiB limit")
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 		return
 	}
-	saved, err := h.service.UpdateConfig(cfg)
+	saved, err := h.service.UpdateConfigJSON(rawBody)
 	if err != nil {
-		if errors.Is(err, ErrInvalidArgument) {
+		switch {
+		case errors.Is(err, ErrInvalidJSON):
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		case errors.Is(err, ErrInvalidArgument):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_CONFIG", err.Error())
-			return
+		default:
+			httpx.WriteError(w, http.StatusInternalServerError, "CONFIG_SAVE_FAILED", err.Error())
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "CONFIG_SAVE_FAILED", err.Error())
 		return
 	}
 	httpx.WriteJSON(w, saved)

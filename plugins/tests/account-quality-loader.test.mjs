@@ -250,6 +250,22 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         resEl.parentElement = this;
         this.children.push(resEl);
       }
+      if (this._innerHTML.includes('id="s2p-grp-topology-band"')) {
+        const bandEl = new MiniNode('section');
+        bandEl.id = 's2p-grp-topology-band';
+        bandEl.setAttribute('id', 's2p-grp-topology-band');
+        bandEl.className = 's2p-aq-grp-band';
+        bandEl.scrollIntoView = () => { bandEl._scrolled = true; };
+        bandEl.focus = () => { bandEl._focused = true; };
+        bandEl.parentElement = this;
+        this.children.push(bandEl);
+      }
+      if (this._innerHTML.includes('data-s2p-grp-active-filter-slot="1"')) {
+        const slotEl = new MiniNode('div');
+        slotEl.setAttribute('data-s2p-grp-active-filter-slot', '1');
+        slotEl.parentElement = this;
+        this.children.push(slotEl);
+      }
       const startInM = this._innerHTML.match(/<input[^>]*data-s2p-period-start-input="1"[^>]*>/);
       if (startInM) {
         const sInp = new MiniNode('input');
@@ -5567,5 +5583,539 @@ test('Scenario 29: 4th Tab crisp SVG chevron, XSS sanitization in history/Top 5 
   } finally {
     h.teardown();
     for (const id of activeIntervals.keys()) origClearInterval(id);
+  }
+});
+
+test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/warning/healthy/degraded/hidden) & 1-click jump to topology band', async () => {
+  let overviewPayload = null;
+  let overviewShouldFail = false;
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) {
+        if (overviewShouldFail) return jsonResponse({ code: 500, message: 'boom' }, 500);
+        return jsonResponse({ code: 0, data: overviewPayload });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 101, name: 'acc-101' }]);
+
+    // State 5: Error / not ready -> hidden
+    overviewShouldFail = true;
+    h.boot();
+    await wait(140);
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(!toolbar.innerHTML.includes('data-s2p-grp-open-topology="1"'), 'toolbar pill hidden on error/not-ready');
+
+    // State 1: Critical + SPOF -> highRiskCount = 2
+    overviewShouldFail = false;
+    overviewPayload = {
+      algorithm_version: 'v2',
+      mode: 'dry_run',
+      groups: [
+        { group_key: 'group:1', display_name: 'Claude-Opus-VIP', platform: 'anthropic', risk_level: 'critical', total_accounts: 3, available_accounts: 0, risk_reasons: ['zero_available_accounts'] },
+        { group_key: 'group:2', display_name: 'GPT-5-Edge', platform: 'openai', risk_level: 'spof', total_accounts: 2, available_accounts: 1, risk_reasons: ['single_point_of_failure'] },
+        { group_key: 'group:3', display_name: 'Gemini-Pool', platform: 'gemini', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, risk_reasons: [] }
+      ],
+      group_summary: { total_groups: 3, critical_groups: 1, spof_groups: 1, warning_groups: 0, healthy_groups: 1 },
+      accounts: []
+    };
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
+    await wait(120);
+    assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-critical/, 'critical toolbar pill class rendered');
+    assert.match(toolbar.innerHTML, /2 组容量高危/, 'critical+spof combined count shown');
+
+    // State 2: Warning only
+    overviewPayload = {
+      algorithm_version: 'v2',
+      mode: 'dry_run',
+      groups: [
+        { group_key: 'group:1', display_name: 'Claude-Warn', platform: 'anthropic', risk_level: 'warning', total_accounts: 4, available_accounts: 2, risk_reasons: ['degraded_accounts_present'] },
+        { group_key: 'group:2', display_name: 'OpenAI-OK', platform: 'openai', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, risk_reasons: [] }
+      ],
+      group_summary: { total_groups: 2, critical_groups: 0, spof_groups: 0, warning_groups: 1, healthy_groups: 1 },
+      accounts: []
+    };
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
+    await wait(120);
+    assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-warning/, 'warning toolbar pill class rendered');
+    assert.match(toolbar.innerHTML, /1 组容量预警/, 'warning count shown');
+
+    // State 3: Healthy minimal
+    overviewPayload = {
+      algorithm_version: 'v2',
+      mode: 'dry_run',
+      groups: [
+        { group_key: 'group:1', display_name: 'Pool-A', platform: 'anthropic', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, risk_reasons: [] },
+        { group_key: 'group:2', display_name: 'Pool-B', platform: 'openai', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, risk_reasons: [] }
+      ],
+      group_summary: { total_groups: 2, critical_groups: 0, spof_groups: 0, warning_groups: 0, healthy_groups: 2 },
+      accounts: []
+    };
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
+    await wait(120);
+    assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-healthy/, 'healthy toolbar pill class rendered');
+    assert.match(toolbar.innerHTML, /2 组健康/, 'healthy group count shown');
+
+    // State 4: Degraded with 0 highRisk/warning
+    overviewPayload = {
+      algorithm_version: 'v2',
+      mode: 'dry_run',
+      group_topology_degraded: true,
+      group_topology_warning: '分组元数据查询超时，按平台降级聚合',
+      groups: [
+        { group_key: 'platform:anthropic', display_name: 'Platform:anthropic', platform: 'anthropic', is_platform_fallback: true, risk_level: 'healthy', total_accounts: 3, available_accounts: 3, risk_reasons: [] }
+      ],
+      group_summary: { total_groups: 1, critical_groups: 0, spof_groups: 0, warning_groups: 0, healthy_groups: 1 },
+      accounts: []
+    };
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
+    await wait(120);
+    assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-degraded/, 'degraded toolbar pill class rendered');
+    assert.match(toolbar.innerHTML, /分组拓扑降级/, 'degraded label shown');
+
+    // 1-click jump from toolbar pill -> opens drawer on overview tab, expands topology, triggers flash
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
+    await wait(120);
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(schedDrawer, 'drawer opened on 1-click toolbar jump');
+    assert.match(schedDrawer.innerHTML, /aria-selected="true"[^>]*data-s2p-sched-tab="overview"/, 'overview tab active after 1-click jump');
+    assert.match(schedDrawer.innerHTML, /id="s2p-grp-topology-band"[^>]*data-collapsed="0"/, 'topology band expanded on jump');
+    const bandEl = schedDrawer.querySelector('#s2p-grp-topology-band');
+    assert.ok(bandEl && (bandEl._scrolled || schedDrawer.innerHTML.includes('s2p-aq-grp-band-flash')), 'topology band scrolled/flashed on jump');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 31 (R3): Topology >6 smart collapse, deterministic sorting, only-abnormal toggle, & bidirectional group filter + search intersection', async () => {
+  const groups = [
+    { group_key: 'group:10', display_name: 'Healthy-Z', platform: 'openai', risk_level: 'healthy', total_accounts: 5, available_accounts: 5, tier_distribution: { T1: 3, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [201] },
+    { group_key: 'group:11', display_name: 'Healthy-A', platform: 'anthropic', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, tier_distribution: { T1: 2, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [202] },
+    { group_key: 'group:12', display_name: 'Healthy-B', platform: 'anthropic', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, tier_distribution: { T1: 2, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [203] },
+    { group_key: 'group:13', display_name: 'Healthy-C', platform: 'gemini', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, tier_distribution: { T1: 2, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [204] },
+    { group_key: 'group:14', display_name: 'Healthy-D', platform: 'gemini', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, tier_distribution: { T1: 2, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [205] },
+    { group_key: 'group:15', display_name: 'Healthy-E', platform: 'openai', risk_level: 'healthy', total_accounts: 4, available_accounts: 4, tier_distribution: { T1: 2, T2: 2 }, cb_max_allowed: 2, cb_active_count: 0, cb_remaining_slots: 2, account_ids: [206] },
+    { group_key: 'group:2', display_name: 'Warning-Pool', platform: 'anthropic', risk_level: 'warning', rate_multiplier: 1.5, total_accounts: 4, available_accounts: 2, tier_distribution: { T1: 1, T4: 1, T5: 2 }, cb_max_allowed: 2, cb_active_count: 2, cb_remaining_slots: 0, cb_cap_reached: true, cb_confirming_count: 1, risk_reasons: ['cb_headroom_exhausted'], account_ids: [103] },
+    { group_key: 'group:1', display_name: 'Critical-VIP', platform: 'anthropic', risk_level: 'critical', rate_multiplier: 2.0, total_accounts: 3, available_accounts: 0, tier_distribution: { T6: 3 }, cb_max_allowed: 1, cb_active_count: 1, cb_remaining_slots: 0, cb_cap_reached: true, risk_reasons: ['zero_available_accounts', 'cb_headroom_exhausted'], account_ids: [101, 102] },
+    { group_key: 'group:3', display_name: 'SPOF-Edge', platform: 'openai', risk_level: 'spof', total_accounts: 2, available_accounts: 1, tier_distribution: { T1: 1, T5: 1 }, cb_max_allowed: 1, cb_active_count: 1, cb_remaining_slots: 0, blackout_protected: true, risk_reasons: ['single_point_of_failure', 'blackout_floor_reached'], account_ids: [104] }
+  ];
+
+  const accounts = [
+    { account_id: 101, name: 'claude-vip-alpha', platform: 'anthropic', current_priority: 1, projected_priority: 10, priority_delta: 9, dynamic_score: 45, hysteresis_status: 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Critical-VIP'], pinned: false },
+    { account_id: 102, name: 'claude-vip-beta', platform: 'anthropic', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 52, hysteresis_status: 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Critical-VIP'], pinned: false },
+    { account_id: 103, name: 'claude-warn-01', platform: 'anthropic', current_priority: 10, projected_priority: 50, priority_delta: 40, dynamic_score: 61, hysteresis_status: 'steady', group_ids: [2], group_keys: ['group:2'], group_names: ['Warning-Pool'], pinned: false },
+    { account_id: 201, name: 'openai-healthy-z', platform: 'openai', current_priority: 1, projected_priority: 1, priority_delta: 0, dynamic_score: 94, hysteresis_status: 'steady', group_ids: [10], group_keys: ['group:10'], group_names: ['Healthy-Z'], pinned: false }
+  ];
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v2',
+            mode: 'dry_run',
+            groups,
+            summary: { total_accounts: 4, pending_changes_count: 2, promote_count: 0, demote_count: 2, pinned_count: 0, avg_dynamic_score: 63 },
+            accounts
+          }
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 101, name: 'claude-vip-alpha' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+
+    // 1. Deterministic ordering: critical < spof < warning < healthy
+    const idxCrit = schedDrawer.innerHTML.indexOf('Critical-VIP');
+    const idxSpof = schedDrawer.innerHTML.indexOf('SPOF-Edge');
+    const idxWarn = schedDrawer.innerHTML.indexOf('Warning-Pool');
+    const idxHealthyA = schedDrawer.innerHTML.indexOf('Healthy-A');
+    assert.ok(idxCrit > 0 && idxCrit < idxSpof && idxSpof < idxWarn && idxWarn < idxHealthyA, 'cards sorted critical -> spof -> warning -> healthy');
+
+    // 2. Smart >6 collapse: 3 abnormal + 3 healthy visible, 3 remaining healthy collapsed
+    assert.match(schedDrawer.innerHTML, /展开其余 3 个健康组/, 'collapses remaining 3 healthy groups beyond 6');
+    const bandSliceBefore = schedDrawer.innerHTML.split('data-s2p-sched-search-bar="overview"')[0];
+    assert.ok(!bandSliceBefore.includes('data-s2p-grp-select="group:10"'), 'Healthy-Z (6th healthy) collapsed initially in topology band');
+    assert.match(schedDrawer.innerHTML, /组内无可用账号（黑洞）/, 'machine risk_reason code mapped to Chinese label');
+    assert.match(schedDrawer.innerHTML, /2\.0×/, 'rate_multiplier rendered as mono badge');
+
+    // Expand remaining healthy groups
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-toggle-more': '1' }) });
+    await wait(30);
+    const bandSliceAfter = schedDrawer.innerHTML.split('data-s2p-sched-search-bar="overview"')[0];
+    assert.ok(bandSliceAfter.includes('data-s2p-grp-select="group:10"'), 'Healthy-Z visible in topology band after expand');
+    assert.match(schedDrawer.innerHTML, /收起其余 3 个健康组/, 'expand button toggles to collapse label');
+
+    // 3. Toggle only-abnormal
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-only-abnormal': '1' }) });
+    await wait(30);
+    const bandSliceAbn = schedDrawer.innerHTML.split('data-s2p-sched-search-bar="overview"')[0];
+    assert.ok(bandSliceAbn.includes('data-s2p-grp-select="group:1"'), 'abnormal card stays visible');
+    assert.ok(!bandSliceAbn.includes('data-s2p-grp-select="group:11"'), 'healthy cards hidden in only-abnormal mode');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-only-abnormal': '1' }) });
+    await wait(30);
+
+    // 4. Bidirectional group filter + search intersection
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-select': 'group:1' }) });
+    await wait(30);
+    assert.match(schedDrawer.innerHTML, /已筛选分组：[\s\S]*Critical-VIP[\s\S]*\(2 \/ 2\)/, 'active filter chip shows group name and (2 / 2)');
+    assert.ok(schedDrawer.innerHTML.includes('claude-vip-alpha') && schedDrawer.innerHTML.includes('claude-vip-beta'), 'group accounts shown');
+    assert.ok(!schedDrawer.innerHTML.includes('claude-warn-01'), 'non-group accounts filtered out');
+
+    // Combine with search query -> narrow to 1
+    const searchInp = schedDrawer.querySelector('[data-s2p-sched-search="overview"]');
+    searchInp.value = 'alpha';
+    schedDrawer.dispatchEvent({ type: 'input', target: searchInp });
+    await wait(30);
+    const resultsEl = schedDrawer.querySelector('[data-s2p-sched-results="overview"]');
+    assert.ok(resultsEl.innerHTML.includes('claude-vip-alpha'), 'intersection matches alpha');
+    assert.ok(!resultsEl.innerHTML.includes('claude-vip-beta'), 'intersection excludes beta');
+
+    // Empty intersection -> dual reset buttons
+    searchInp.value = 'nonexistent-xyz';
+    schedDrawer.dispatchEvent({ type: 'input', target: searchInp });
+    await wait(30);
+    assert.match(resultsEl.innerHTML, /当前分组与搜索条件下无匹配账号/, 'empty intersection message shown');
+    assert.match(resultsEl.innerHTML, /data-s2p-grp-clear-filter="1"/, 'clear group filter button shown');
+    assert.match(resultsEl.innerHTML, /data-s2p-grp-reset-all-filters="1"/, 'reset all filters button shown');
+
+    // Click reset all filters -> restores all 4 accounts
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-reset-all-filters': '1' }) });
+    await wait(30);
+    assert.ok(schedDrawer.innerHTML.includes('claude-warn-01') && schedDrawer.innerHTML.includes('openai-healthy-z'), 'all accounts restored after reset all');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 32 (R3): Engine v1 hides T1-T6/CB, concurrency_known=false hides concurrency, degraded banner non-blocking, & XSS escapeHtml defense', async () => {
+  const xssName = '<img src=x onerror=alert(1)>VIP-Group';
+  const xssReason = '<script>alert(2)</script>异常说明';
+  const xssWarn = '<svg onload=alert(3)>降级原因';
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v1',
+            mode: 'dry_run',
+            group_topology_degraded: true,
+            group_topology_warning: xssWarn,
+            groups: [
+              {
+                group_key: 'group:77',
+                display_name: xssName,
+                platform: 'anthropic',
+                risk_level: 'warning',
+                total_accounts: 3,
+                available_accounts: 2,
+                concurrency_known: false,
+                total_concurrency: 0,
+                available_concurrency: 0,
+                tier_distribution: { T1: 2, T4: 1 },
+                cb_max_allowed: 1,
+                cb_active_count: 0,
+                risk_reasons: [xssReason],
+                account_ids: [301]
+              }
+            ],
+            accounts: [
+              {
+                account_id: 301,
+                name: 'v1-acc-01',
+                platform: 'anthropic',
+                current_priority: 10,
+                projected_priority: 10,
+                priority_delta: 0,
+                dynamic_score: 82,
+                hysteresis_status: 'steady',
+                group_ids: [77],
+                group_keys: ['group:77'],
+                group_names: [xssName],
+                pinned: false
+              }
+            ]
+          }
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 301, name: 'v1-acc-01' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    const html = schedDrawer.innerHTML;
+
+    // 1. Engine v1 strictly hides T1-T6 tier bar and CB headroom zone, shows v1 pill
+    assert.match(html, /v1 兼容模式/, 'v1 compatibility badge rendered');
+    assert.ok(!html.includes('data-s2p-grp-tier-zone="1"'), 'T1-T6 stacked bar strictly hidden in v1');
+    assert.ok(!html.includes('data-s2p-grp-cb-zone="1"'), 'CB headroom zone strictly hidden in v1');
+
+    // 2. concurrency_known=false strictly hides concurrency metric & mini bar
+    assert.ok(!html.includes('data-s2p-grp-concurrency="1"'), 'concurrency row hidden when concurrency_known=false');
+    assert.ok(!html.includes('并发余量'), 'no fake 并发余量 rendered');
+
+    // 3. Degraded banner shown without blocking accounts table or Pin button
+    assert.ok(html.includes('data-s2p-grp-degraded-banner="1"'), 'degraded banner rendered');
+    assert.ok(html.includes('v1-acc-01'), 'account table remains completely usable under degraded topology');
+    assert.ok(html.includes('data-s2p-grp-pin-id="301"'), 'Pin button remains usable under degraded topology');
+
+    // 4. 100% XSS sanitization across group name, risk_reasons, degraded warning, and row tags
+    assert.ok(!html.includes('<img src=x'), 'no raw <img XSS payload');
+    assert.ok(!html.includes('<script>alert(2)</script>'), 'no raw <script> XSS payload');
+    assert.ok(!html.includes('<svg onload=alert(3)>'), 'no raw <svg onload> XSS payload');
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;VIP-Group'), 'escaped group name present');
+    assert.ok(html.includes('&lt;script&gt;alert(2)&lt;/script&gt;异常说明'), 'escaped risk reason present');
+    assert.ok(html.includes('&lt;svg onload=alert(3)&gt;降级原因'), 'escaped degraded reason present');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 33 (R3): Inline row group tags (<=2, >2 +N overflow, ungrouped dashed fallback) & click-to-filter linkage', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            algorithm_version: 'v2',
+            mode: 'dry_run',
+            groups: [
+              { group_key: 'group:1', display_name: 'Grp-One', platform: 'anthropic', risk_level: 'healthy', total_accounts: 2, available_accounts: 2, account_ids: [401, 402] },
+              { group_key: 'group:2', display_name: 'Grp-Two', platform: 'anthropic', risk_level: 'healthy', total_accounts: 1, available_accounts: 1, account_ids: [402] },
+              { group_key: 'platform:openai', display_name: 'Platform:openai', platform: 'openai', is_platform_fallback: true, risk_level: 'healthy', total_accounts: 1, available_accounts: 1, account_ids: [403] }
+            ],
+            accounts: [
+              { account_id: 401, name: 'acc-single', platform: 'anthropic', current_priority: 1, projected_priority: 1, priority_delta: 0, dynamic_score: 90, hysteresis_status: 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Grp-One'], pinned: false },
+              { account_id: 402, name: 'acc-quad', platform: 'anthropic', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 85, hysteresis_status: 'steady', group_ids: [1, 2, 3, 4], group_keys: ['group:1', 'group:2', 'group:3', 'group:4'], group_names: ['Grp-One', 'Grp-Two', 'Grp-Three', 'Grp-Four'], pinned: false },
+              { account_id: 403, name: 'acc-ungrouped', platform: 'openai', current_priority: 50, projected_priority: 50, priority_delta: 0, dynamic_score: 76, hysteresis_status: 'steady', group_ids: [], group_keys: ['platform:openai'], group_names: [], pinned: false }
+            ]
+          }
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 401, name: 'acc-single' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.match(schedDrawer.innerHTML, /账号 \/ 平台 \/ 分组/, '7-col table header includes 分组');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-row-tag-more[^>]*>\+2<\/span>/, '4 groups collapse to 2 tags + +2 overflow badge');
+    assert.ok(!schedDrawer.innerHTML.includes('>Grp-Three<'), '3rd group not rendered inline as 3rd button');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-row-tag-fallback[^>]*>未分组<\/button>/, 'ungrouped account renders dashed 未分组 fallback tag');
+
+    // Click inline group tag -> filters table & activates topology card
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-select': 'group:2' }) });
+    await wait(30);
+    assert.ok(schedDrawer.innerHTML.includes('acc-quad'), 'group:2 account kept');
+    assert.ok(!schedDrawer.innerHTML.includes('acc-single'), 'non-group:2 account filtered out');
+    assert.ok(!schedDrawer.innerHTML.includes('acc-ungrouped'), 'ungrouped account filtered out');
+    assert.match(schedDrawer.innerHTML, /已筛选分组：[\s\S]*Grp-Two/, 'active filter chip synced from inline tag click');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin (never PUT /config), loading dedupe lock, success sync + toast, failure rollback + error toast, & soft-deleted boundary', async () => {
+  const pinCalls = [];
+  const putConfigCalls = [];
+  let pinMode = 'slow_ok'; // 'slow_ok' | 'fail'
+  let resolveSlowPin = null;
+  let currentPinnedIds = [503];
+
+  const buildOverview = () => ({
+    algorithm_version: 'v2',
+    mode: 'auto',
+    auto_apply_ready: true,
+    groups: [
+      { group_key: 'group:1', display_name: 'Prod-Pool', platform: 'anthropic', risk_level: 'healthy', total_accounts: 3, available_accounts: 3, account_ids: [501, 502, 503] }
+    ],
+    summary: { total_accounts: 3, pending_changes_count: 1, promote_count: 1, demote_count: 0, pinned_count: currentPinnedIds.length, avg_dynamic_score: 88 },
+    accounts: [
+      { account_id: 501, name: 'Claude-Pro-01', platform: 'anthropic', current_priority: 10, projected_priority: 1, priority_delta: -9, dynamic_score: 92, hysteresis_status: currentPinnedIds.includes(501) ? 'pinned' : 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Prod-Pool'], pinned: currentPinnedIds.includes(501) },
+      { account_id: 502, name: 'Deleted-Unpinned', platform: 'anthropic', is_deleted: true, status: 'deleted', current_priority: 50, projected_priority: 50, priority_delta: 0, dynamic_score: 0, hysteresis_status: 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Prod-Pool'], pinned: false },
+      { account_id: 503, name: 'Deleted-Pinned', platform: 'anthropic', is_deleted: true, status: 'deleted', current_priority: 10, projected_priority: 10, priority_delta: 0, dynamic_score: 0, hysteresis_status: currentPinnedIds.includes(503) ? 'pinned' : 'steady', group_ids: [1], group_keys: ['group:1'], group_names: ['Prod-Pool'], pinned: currentPinnedIds.includes(503) }
+    ]
+  });
+
+  const h = createHarness({
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      const method = String(init.method || 'GET').toUpperCase();
+      if (u.includes('/config') && method === 'PUT') {
+        putConfigCalls.push(JSON.parse(init.body || '{}'));
+        return jsonResponse({ code: 0, data: {} });
+      }
+      if (u.includes('/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            default_window: '1h',
+            auto_refresh_seconds: 0,
+            scoring: { enabled: true, scheduling: { mode: 'auto', pinned_account_ids: currentPinnedIds.slice() } }
+          }
+        });
+      }
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/scoring/overview')) return jsonResponse({ code: 0, data: buildOverview() });
+      if (u.includes('/scheduling/pin') && method === 'POST') {
+        const body = JSON.parse(init.body || '{}');
+        pinCalls.push(body);
+        if (pinMode === 'slow_ok') {
+          return new Promise((resolve) => {
+            resolveSlowPin = () => {
+              if (body.pinned) {
+                if (!currentPinnedIds.includes(body.account_id)) currentPinnedIds.push(body.account_id);
+              } else {
+                currentPinnedIds = currentPinnedIds.filter((id) => id !== body.account_id);
+              }
+              resolve(jsonResponse({
+                code: 0,
+                data: {
+                  account_id: body.account_id,
+                  pinned: !!body.pinned,
+                  changed: true,
+                  pinned_account_ids: currentPinnedIds.slice(),
+                  pinned_count: currentPinnedIds.length,
+                  scheduling_mode: 'auto',
+                  updated_at: '2026-12-28T09:30:00Z'
+                }
+              }));
+            };
+          });
+        }
+        return jsonResponse({ code: 500, message: '磁盘写入失败 <img src=x onerror=alert(9)>' }, 500);
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 501, name: 'Claude-Pro-01' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-grp-open-topology': '1' }) });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+
+    // 1. Soft-deleted boundary: #502 (deleted & unpinned) disabled; #503 (deleted & pinned) clickable
+    assert.match(schedDrawer.innerHTML, /data-s2p-grp-pin-id="502"[^>]*disabled/, 'soft-deleted unpinned account button is disabled');
+    assert.doesNotMatch(schedDrawer.innerHTML, /data-s2p-grp-pin-id="503"[^>]*disabled/, 'soft-deleted pinned account button remains clickable to unpin');
+
+    // 2. Click Pin on #501 twice rapidly -> dedupe lock sends only 1 POST /scheduling/pin & shows loading spinner
+    const pin501Btn = makeEl('button', { 'data-s2p-grp-pin-id': '501', 'data-s2p-grp-pinned': '0', 'data-s2p-grp-pin-name': 'Claude-Pro-01' });
+    schedDrawer.dispatchEvent({ type: 'click', target: pin501Btn });
+    schedDrawer.dispatchEvent({ type: 'click', target: pin501Btn });
+    await wait(25);
+    assert.equal(pinCalls.length, 1, 'loading dedupe lock prevents duplicate concurrent POST /scheduling/pin');
+    assert.deepEqual(pinCalls[0], { account_id: 501, pinned: true }, 'sends exact atomic payload {account_id, pinned}');
+    assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config for Pin');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-loading[^>]*data-s2p-grp-pin-id="501"[\s\S]*处理中/, 'loading state renders spinner + 处理中');
+
+    // Resolve Pin success -> syncs row button, KPI pinned count, & shows ok toast
+    resolveSlowPin();
+    await wait(80);
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, '#501 updated to active pinned state');
+    assert.match(schedDrawer.innerHTML, /固定保护 2/, 'KPI pinned_count updated to 2');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-ok[\s\S]*已固定「Claude-Pro-01」/, 'success toast shown inside drawer');
+    assert.equal(putConfigCalls.length, 0, 'still zero PUT /config calls after Pin');
+
+    // 3. Failure rollback on Unpin #501 -> reverts button to pinned=1 + shows escaped error toast
+    pinMode = 'fail';
+    const unpin501Btn = makeEl('button', { 'data-s2p-grp-pin-id': '501', 'data-s2p-grp-pinned': '1', 'data-s2p-grp-pin-name': 'Claude-Pro-01' });
+    schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
+    await wait(80);
+    assert.equal(pinCalls.length, 2, 'second atomic POST /scheduling/pin issued');
+    assert.deepEqual(pinCalls[1], { account_id: 501, pinned: false }, 'unpin sends pinned:false');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, 'failed unpin strictly rolled back to pinned=1');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*Pin 操作失败：磁盘写入失败 &lt;img src=x onerror=alert\(9\)&gt;/, 'error toast shown with XSS-escaped message');
+    assert.ok(!schedDrawer.innerHTML.includes('<img src=x onerror=alert(9)>'), 'error toast message XSS escaped');
+    assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config even on error');
+  } finally {
+    h.teardown();
   }
 });

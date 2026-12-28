@@ -22,15 +22,21 @@ const (
 	maxSingleFile   = 16 << 20 // 16 MiB
 )
 
-// extractPackageToDir extracts a directory, .tar.gz/.tgz, or .zip into dstDir.
-// It unwraps a single top-level folder if plugin.json is nested one level down.
+// extractPackageFromPath extracts a directory, .tar.gz/.tgz, or .zip into dstDir.
+// It uses os.Lstat to reject symlinks and non-regular files at the root.
 func extractPackageFromPath(srcPath, dstDir string) error {
-	info, err := os.Stat(srcPath)
+	info, err := os.Lstat(srcPath)
 	if err != nil {
 		return fmt.Errorf("stat source %q: %w", srcPath, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("symlinks are not permitted as plugin source")
+	}
 	if info.IsDir() {
 		return copyDirSafe(srcPath, dstDir)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("non-regular file is not permitted as plugin source")
 	}
 	data, err := readLimitedFile(srcPath, maxArchiveBytes)
 	if err != nil {
@@ -44,7 +50,7 @@ func extractArchiveBytes(data []byte, dstDir string) error {
 		return fmt.Errorf("empty archive payload")
 	}
 	if len(data) > maxArchiveBytes {
-		return fmt.Errorf("archive exceeds max size (%d bytes)", maxArchiveBytes)
+		return fmt.Errorf("%w: archive exceeds max size (%d bytes)", ErrArchiveTooLarge, maxArchiveBytes)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "s2p-extract-*")
@@ -74,7 +80,7 @@ func extractArchiveBytes(data []byte, dstDir string) error {
 }
 
 func locatePluginRoot(dir string) (string, error) {
-	if _, err := os.Stat(filepath.Join(dir, "plugin.json")); err == nil {
+	if fi, err := os.Lstat(filepath.Join(dir, "plugin.json")); err == nil && fi.Mode().IsRegular() {
 		return dir, nil
 	}
 	entries, err := os.ReadDir(dir)
@@ -87,12 +93,15 @@ func locatePluginRoot(dir string) (string, error) {
 		if name == "__MACOSX" || strings.HasPrefix(name, ".") {
 			continue
 		}
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
 		if e.IsDir() {
 			dirs = append(dirs, filepath.Join(dir, name))
 		}
 	}
 	if len(dirs) == 1 {
-		if _, err := os.Stat(filepath.Join(dirs[0], "plugin.json")); err == nil {
+		if fi, err := os.Lstat(filepath.Join(dirs[0], "plugin.json")); err == nil && fi.Mode().IsRegular() {
 			return dirs[0], nil
 		}
 	}
@@ -157,7 +166,7 @@ func extractTarGz(data []byte, dstDir string) error {
 			}
 			totalBytes += n
 			if totalBytes > maxArchiveBytes {
-				return fmt.Errorf("extracted archive exceeds max total size")
+				return fmt.Errorf("%w: extracted archive exceeds max total size", ErrArchiveTooLarge)
 			}
 			if closeErr != nil {
 				return closeErr
@@ -227,7 +236,7 @@ func extractZipWithLimits(data []byte, dstDir string, maxBytes int64, maxFiles i
 		}
 		totalBytes += n
 		if totalBytes > maxBytes {
-			return fmt.Errorf("extracted archive exceeds max total size")
+			return fmt.Errorf("%w: extracted archive exceeds max total size", ErrArchiveTooLarge)
 		}
 		if closeErr != nil {
 			return closeErr
@@ -237,14 +246,26 @@ func extractZipWithLimits(data []byte, dstDir string, maxBytes int64, maxFiles i
 }
 
 func copyDirSafe(srcDir, dstDir string) error {
+	return copyDirSafeWithLimits(srcDir, dstDir, maxArchiveBytes, maxArchiveFiles, maxSingleFile)
+}
+
+func copyDirSafeWithLimits(srcDir, dstDir string, maxTotalBytes int64, maxFiles int, maxSingle int64) error {
 	srcAbs, err := filepath.Abs(srcDir)
 	if err != nil {
 		return err
+	}
+	rootInfo, err := os.Lstat(srcAbs)
+	if err != nil {
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("plugin source root must be a real directory")
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
 	fileCount := 0
+	var totalBytes int64
 	return filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -266,18 +287,62 @@ func copyDirSafe(srcDir, dstDir string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		fileCount++
-		if fileCount > maxArchiveFiles {
-			return fmt.Errorf("plugin exceeds max file count (%d)", maxArchiveFiles)
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("non-regular file is not permitted in plugin packages (%q)", rel)
 		}
-		data, err := readLimitedFile(p, maxSingleFile)
-		if err != nil {
-			return err
+		fileCount++
+		if fileCount > maxFiles {
+			return fmt.Errorf("plugin exceeds max file count (%d)", maxFiles)
+		}
+		remaining := maxTotalBytes - totalBytes
+		if remaining <= 0 {
+			return fmt.Errorf("%w: copied bytes exceed limit", ErrArchiveTooLarge)
+		}
+		readLimit := maxSingle
+		if remaining < readLimit {
+			readLimit = remaining
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(target, data, 0o644)
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		fi, statErr := in.Stat()
+		if statErr != nil {
+			_ = in.Close()
+			return statErr
+		}
+		if !fi.Mode().IsRegular() {
+			_ = in.Close()
+			return fmt.Errorf("non-regular file is not permitted in plugin packages (%q)", rel)
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(in, readLimit+1))
+		closeOutErr := out.Close()
+		closeInErr := in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeOutErr != nil {
+			return closeOutErr
+		}
+		if closeInErr != nil {
+			return closeInErr
+		}
+		if n > maxSingle {
+			return fmt.Errorf("%w: file %q exceeds max single file size", ErrArchiveTooLarge, rel)
+		}
+		totalBytes += n
+		if totalBytes > maxTotalBytes {
+			return fmt.Errorf("%w: copied bytes exceed limit", ErrArchiveTooLarge)
+		}
+		return nil
 	})
 }
 
@@ -337,12 +402,19 @@ func readLimitedFile(p string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("non-regular file is not permitted")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %q exceeds max size (%d bytes)", p, maxBytes)
+		return nil, fmt.Errorf("%w: file exceeds max size (%d bytes)", ErrArchiveTooLarge, maxBytes)
 	}
 	return data, nil
 }

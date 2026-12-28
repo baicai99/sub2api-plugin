@@ -1,7 +1,6 @@
 package scoring
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -81,20 +80,9 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 		hMargin = 0
 	}
 
-	// Build group membership keys (fallback to "platform:<name>" for ungrouped accounts).
+	// Build group membership keys ("group:<id>" or "platform:<name>" for ungrouped accounts).
 	groupKeysFor := func(c V2TierCandidate) []string {
-		if len(c.GroupIDs) > 0 {
-			keys := make([]string, 0, len(c.GroupIDs))
-			for _, gid := range c.GroupIDs {
-				keys = append(keys, fmt.Sprintf("g:%d", gid))
-			}
-			return keys
-		}
-		plat := strings.ToLower(strings.TrimSpace(c.Account.Platform))
-		if plat == "" {
-			plat = "unknown"
-		}
-		return []string{"p:" + plat}
+		return resolveAccountGroupKeys(c.GroupIDs, c.Account.Platform)
 	}
 
 	dims := cfg.EffectiveDimensions()

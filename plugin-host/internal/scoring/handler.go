@@ -1,9 +1,11 @@
 package scoring
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +13,8 @@ import (
 	"sub2api-plugin-host/internal/httpx"
 	"sub2api-plugin-host/internal/telemetry"
 )
+
+const maxPinRequestBodyBytes = 16 << 10 // 16 KiB
 
 // Handler exposes all dynamic scoring, curve preview, priority sync, daily evaluation,
 // audit, and manual latency sample HTTP endpoints under /api/plugins/account-quality/*.
@@ -27,11 +31,11 @@ func NewHandler(svc *Service, plugins telemetry.EnabledChecker) *Handler {
 	}
 }
 
-// RegisterRoutes mounts all 7 scoring endpoints behind both adminWrap and plugin enabled guard.
+// RegisterRoutes mounts all scoring endpoints behind both adminWrap and strict fail-closed enabled guard.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
 	guard := func(fn http.HandlerFunc) http.Handler {
 		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins != nil && !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
+			if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
 				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
 				return
 			}
@@ -43,6 +47,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("POST /api/plugins/account-quality/scoring/preview-curve", guard(h.handlePreviewCurve))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/apply", guard(h.handleApplyScheduling))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/rollback", guard(h.handleRollbackScheduling))
+	mux.Handle("POST /api/plugins/account-quality/scheduling/pin", guard(h.handlePinAccount))
 	mux.Handle("GET /api/plugins/account-quality/daily", guard(h.handleDailyReport))
 	mux.Handle("GET /api/plugins/account-quality/daily/dates", guard(h.handleDailyDates))
 	mux.Handle("GET /api/plugins/account-quality/period", guard(h.handlePeriodReport))
@@ -172,6 +177,62 @@ func (h *Handler) handleRollbackScheduling(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	httpx.WriteJSON(w, resp)
+}
+
+func (h *Handler) handlePinAccount(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPinRequestBodyBytes)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "request body exceeds 16KiB limit")
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "READ_FAILED", "failed to read request body")
+		return
+	}
+
+	var req SchedulingPinRequest
+	if decErr := decodeStrictJSON(bodyBytes, &req); decErr != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+
+	forwarded := extractForwardedAuth(r)
+	resp, err := h.service.SetAccountPinned(r.Context(), req, forwarded)
+	if err != nil {
+		if errors.Is(err, telemetry.ErrInvalidArgument) {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+			return
+		}
+		slog.Error("failed to update pinned account", "account_id", req.AccountID, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "PIN_UPDATE_FAILED", "failed to update pinned account")
+		return
+	}
+	httpx.WriteJSON(w, resp)
+}
+
+func decodeStrictJSON(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON body")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("JSON body must not be null")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected trailing JSON data")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
 }
 
 func (h *Handler) handleDailyReport(w http.ResponseWriter, r *http.Request) {

@@ -1,8 +1,6 @@
 package scoring
 
 import (
-	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +15,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 	errorMap map[int64]MultiWindowErrorRow,
 	schedTestMap map[int64]ScheduledTestAggRow,
 	groupMap map[int64][]int64,
+	groupsByID map[int64]GroupMeta,
+	topoDegraded bool,
+	topoWarning string,
 	modelStatsRows []AccountModelStatsRow,
 	manualFile LatencySamplesFile,
 	stateFile ScoringStateFile,
@@ -52,18 +53,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 	}
 
 	groupKeysFor := func(acc telemetry.AccountRuntimeRow) []string {
-		if gids := groupMap[acc.ID]; len(gids) > 0 {
-			keys := make([]string, 0, len(gids))
-			for _, gid := range gids {
-				keys = append(keys, fmt.Sprintf("g:%d", gid))
-			}
-			return keys
-		}
-		plat := strings.ToLower(strings.TrimSpace(acc.Platform))
-		if plat == "" {
-			plat = "unknown"
-		}
-		return []string{"p:" + plat}
+		return resolveAccountGroupKeys(groupMap[acc.ID], acc.Platform)
 	}
 
 	// Pass 0: Merge scheduled/manual latency signals and compute per-group passing probe
@@ -226,24 +216,24 @@ func (s *Service) finalizeEvaluatePoolV2(
 
 	// Pass 3: Stage 4b — Dwell-Time Anti-Flap Controller & Group-Relative Bounded Canary.
 	// Pre-count per-group active schedulable, usable non-DEAD, and already plugin-disabled counts
-	// to enforce BOTH last-in-group blackout protection AND max-group-disable-pct blast-radius cap.
+	// via shared SSOT ClassifyCBUsableMember to enforce BOTH last-in-group blackout protection
+	// AND max-group-disable-pct blast-radius cap.
 	remainingSchedByGroup := make(map[string]int)
 	usableNonDeadByGroup := make(map[string]int)
 	pluginDisabledByGroup := make(map[string]int)
 	for i := range prepared {
 		p := &prepared[i]
-		stNorm := strings.ToLower(strings.TrimSpace(p.acc.Status))
-		if (stNorm == "" || stNorm == "active") && p.evalOut.Health.State != HealthStateDead {
-			if p.acc.Schedulable {
-				for _, gk := range p.groupKeys {
-					remainingSchedByGroup[gk]++
-					usableNonDeadByGroup[gk]++
-				}
-			} else if p.prevState.CircuitBrokenByPlugin {
-				for _, gk := range p.groupKeys {
-					usableNonDeadByGroup[gk]++
-					pluginDisabledByGroup[gk]++
-				}
+		usable, sched, pluginDis := ClassifyCBUsableMember(p.acc.Status, p.evalOut.Health.State, p.acc.Schedulable, p.prevState.CircuitBrokenByPlugin)
+		if !usable {
+			continue
+		}
+		for _, gk := range p.groupKeys {
+			usableNonDeadByGroup[gk]++
+			if sched {
+				remainingSchedByGroup[gk]++
+			}
+			if pluginDis {
+				pluginDisabledByGroup[gk]++
 			}
 		}
 	}
@@ -298,10 +288,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 		return pa.acc.ID < pb.acc.ID
 	})
 
-	maxGroupDisablePct := v2Cfg.TTFTCircuitBreakMaxGroupDisablePct
-	if maxGroupDisablePct <= 0 {
-		maxGroupDisablePct = 50
-	}
+	maxGroupDisablePct := NormalizeCBMaxDisablePct(v2Cfg.TTFTCircuitBreakMaxGroupDisablePct)
 
 	ttftEnabled := dimsEff.TTFT
 	pureProbeMode := dimsEff.Latency && !dimsEff.Reliability && !dimsEff.TTFT && !dimsEff.Stability && !dimsEff.CacheRate && !scCfg.EffectiveAllowDurationFallback()
@@ -309,6 +296,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 	hasPartialTarget := len(targetFilter) > 0
 	items := make([]AccountScoringOverviewItem, len(prepared))
 	alertAccounts := make([]AccountAlertSignal, len(prepared))
+	topoInputs := make([]GroupTopologyAccountInput, len(prepared))
 	hystStates := make(map[int64]AccountScoringState, len(prepared))
 
 	for _, i := range evalOrder {
@@ -338,22 +326,23 @@ func (s *Service) finalizeEvaluatePoolV2(
 			}
 		}
 
-		// Group blackout protection + blast-radius cap:
+		// Group blackout protection + blast-radius cap (SSOT with topology.go):
 		// 1) Disabling this account must leave >= 1 active schedulable non-DEAD peer in EVERY group.
 		// 2) Total plugin-disabled accounts in EVERY group must remain <= floor(usable * maxGroupDisablePct / 100).
 		groupHasOtherSched := len(p.groupKeys) > 0
 		groupCapExceeded := false
 		for _, gk := range p.groupKeys {
-			minNeeded := 1
-			if acc.Schedulable {
-				minNeeded = 2
-			}
-			if remainingSchedByGroup[gk] < minNeeded {
+			hasOther, capHit := CanCircuitBreakDisableInGroup(
+				usableNonDeadByGroup[gk],
+				remainingSchedByGroup[gk],
+				pluginDisabledByGroup[gk],
+				maxGroupDisablePct,
+				acc.Schedulable,
+			)
+			if !hasOther {
 				groupHasOtherSched = false
 			}
-			usable := usableNonDeadByGroup[gk]
-			maxAllowed := int(math.Floor(float64(usable) * float64(maxGroupDisablePct) / 100.0))
-			if pluginDisabledByGroup[gk]+1 > maxAllowed {
+			if capHit {
 				groupCapExceeded = true
 			}
 		}
@@ -549,6 +538,14 @@ func (s *Service) finalizeEvaluatePoolV2(
 			tpsEffMs = longU.E2ETPSDurationMs
 		}
 
+		accGroupIDs := append([]int64{}, groupMap[acc.ID]...)
+		accGroupNames := resolveAccountGroupNames(accGroupIDs, groupsByID)
+		var concPtr *int
+		if acc.ConcurrencyKnown {
+			c := acc.Concurrency
+			concPtr = &c
+		}
+
 		items[i] = AccountScoringOverviewItem{
 			AccountID:                acc.ID,
 			Name:                     acc.Name,
@@ -557,6 +554,11 @@ func (s *Service) finalizeEvaluatePoolV2(
 			Status:                   acc.Status,
 			Schedulable:              acc.Schedulable,
 			CurrentPriority:          acc.Priority,
+			GroupIDs:                 accGroupIDs,
+			GroupKeys:                append([]string(nil), p.groupKeys...),
+			GroupNames:               accGroupNames,
+			Concurrency:              concPtr,
+			ConcurrencyKnown:         acc.ConcurrencyKnown,
 			DynamicScore:             p.evalOut.Eval.DynamicScore,
 			RawScore:                 p.evalOut.Eval.RawScore,
 			EMAScore:                 p.evalOut.Eval.EMAScore,
@@ -637,8 +639,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 			Status:                       acc.Status,
 			Schedulable:                  acc.Schedulable,
 			Priority:                     acc.Priority,
-			GroupIDs:                     append([]int64(nil), groupMap[acc.ID]...),
+			GroupIDs:                     append([]int64(nil), accGroupIDs...),
 			GroupKeys:                    append([]string(nil), p.groupKeys...),
+			GroupNames:                   append([]string(nil), accGroupNames...),
 			HealthState:                  displayHealthState,
 			AssignedTier:                 displayTier,
 			DynamicScore:                 p.evalOut.Eval.DynamicScore,
@@ -666,6 +669,35 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ErrorMessage:                 derefString(acc.ErrorMessage),
 			Reasons:                      append([]string(nil), items[i].Reasons...),
 		}
+
+		var liveCBResumeAt *time.Time
+		if !acc.Schedulable && p.prevState.CircuitBrokenByPlugin {
+			if finalState.CircuitBreakResumeAt != nil {
+				t := finalState.CircuitBreakResumeAt.UTC()
+				liveCBResumeAt = &t
+			} else if p.prevState.CircuitBreakResumeAt != nil {
+				t := p.prevState.CircuitBreakResumeAt.UTC()
+				liveCBResumeAt = &t
+			}
+		}
+		isCBPlanned := acc.Schedulable && ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak
+		isCBConfirming := !(!acc.Schedulable && p.prevState.CircuitBrokenByPlugin) && !isCBPlanned && finalState.PendingTTFTCircuitBreakTicks > 0
+		topoInputs[i] = GroupTopologyAccountInput{
+			Item:             items[i],
+			RuntimeStatus:    acc.Status,
+			Schedulable:      acc.Schedulable,
+			RawHealthState:   p.evalOut.Health.State,
+			PrevCBByPlugin:   p.prevState.CircuitBrokenByPlugin,
+			IsCBPlanned:      isCBPlanned,
+			IsCBConfirming:   isCBConfirming,
+			IsTempUnschedNow: isTempUnsched,
+			LiveCBResumeAt:   liveCBResumeAt,
+			CanaryActive:     p.prevState.CanaryStartedAt != nil || p.prevState.ExploreStartedAt != nil,
+			Concurrency:      acc.Concurrency,
+			ConcurrencyKnown: acc.ConcurrencyKnown,
+			GroupIDs:         accGroupIDs,
+			GroupKeys:        p.groupKeys,
+		}
 	}
 
 	stateFile.UpdatedAt = now
@@ -678,15 +710,21 @@ func (s *Service) finalizeEvaluatePoolV2(
 		}
 	}
 
+	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
+
 	return &poolEvalResult{
-		items:         items,
-		stateFile:     stateFile,
-		hystStates:    hystStates,
-		opsEnabled:    opsEnabled,
-		aqCfg:         aqCfg,
-		scCfg:         scCfg,
-		alertAccounts: alertAccounts,
-		alertGroups:   buildGroupCapacitySignals(alertAccounts),
+		items:                 items,
+		groups:                topoGroups,
+		groupSummary:          topoSummary,
+		groupTopologyDegraded: topoDegraded,
+		groupTopologyWarning:  topoWarning,
+		stateFile:             stateFile,
+		hystStates:            hystStates,
+		opsEnabled:            opsEnabled,
+		aqCfg:                 aqCfg,
+		scCfg:                 scCfg,
+		alertAccounts:         alertAccounts,
+		alertGroups:           buildGroupCapacitySignals(alertAccounts, groupsByID),
 	}, nil
 }
 
