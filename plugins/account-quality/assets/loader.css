@@ -2508,7 +2508,12 @@ html.dark .s2p-aq-breakdown-foot {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  color-scheme: light;
   animation: s2p-aq-slide-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html.dark .s2p-aq-sched-drawer {
+  color-scheme: dark;
 }
 
 @media (max-width: 767px) {
@@ -5769,6 +5774,7 @@ html.dark .s2p-aq-rb-scope-pill {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
 }
 
 .s2p-aq-rb-check-title {
@@ -5810,9 +5816,9 @@ html.dark .s2p-aq-rb-scope-pill {
 }
 
 html.dark .s2p-aq-rb-guard-warn {
-  background-color: rgba(239, 68, 68, 0.18);
-  border-color: rgba(248, 113, 113, 0.35);
-  color: #f87171;
+  background-color: rgba(127, 29, 29, 0.48);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
 }
 
 .s2p-aq-rb-reason-wrap {
@@ -5850,8 +5856,8 @@ html.dark .s2p-aq-rb-partial-banner {
   color: #f87171;
 }
 
-.s2p-aq-rb-partial-banner-warn,
-html.dark .s2p-aq-rb-partial-banner-warn {
+.s2p-aq-rb-partial-banner.s2p-aq-rb-partial-banner-warn,
+html.dark .s2p-aq-rb-partial-banner.s2p-aq-rb-partial-banner-warn {
   background-color: var(--s2p-degraded-bg);
   border-color: var(--s2p-degraded-border);
   color: var(--s2p-degraded-fg);
