@@ -35,6 +35,10 @@ type Config struct {
 
 	AuthCacheTTLSeconds int
 	LogLevel            string
+
+	// Environment-only proactive alerting SSRF controls (NEVER writable via HTTP API or policy.json).
+	AlertAllowInsecureHTTP        bool
+	AlertWebhookAllowPrivateHosts []string
 }
 
 // Load reads host configuration from environment variables with safe defaults.
@@ -56,8 +60,10 @@ func Load() (*Config, error) {
 		AutoEnablePlugins:   parseCSV(os.Getenv("AUTO_ENABLE_PLUGINS")),
 		PluginCtlToken:      strings.TrimSpace(os.Getenv("PLUGIN_CTL_TOKEN")),
 		Sub2APIAdminAPIKey:  strings.TrimSpace(os.Getenv("SUB2API_ADMIN_API_KEY")),
-		AuthCacheTTLSeconds: envInt("AUTH_CACHE_TTL_SECONDS", 30),
-		LogLevel:            strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
+		AuthCacheTTLSeconds:           envInt("AUTH_CACHE_TTL_SECONDS", 30),
+		LogLevel:                      strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
+		AlertAllowInsecureHTTP:        envBool("ALERT_ALLOW_INSECURE_HTTP", false),
+		AlertWebhookAllowPrivateHosts: parseCSV(os.Getenv("ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS")),
 	}
 
 	if _, err := url.ParseRequestURI(cfg.Sub2APIUpstreamURL); err != nil {
@@ -118,6 +124,14 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return fallback
+	}
+	return v == "true"
 }
 
 func parseCSV(raw string) []string {

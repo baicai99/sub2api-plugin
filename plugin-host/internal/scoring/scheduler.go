@@ -26,9 +26,11 @@ type Scheduler struct {
 	cfgStore *telemetry.ConfigStore
 	logger   *slog.Logger
 
-	startOnce        sync.Once
-	done             chan struct{}
-	overrideInterval time.Duration // optional test-only override
+	startOnce            sync.Once
+	done                 chan struct{}
+	overrideInterval     time.Duration // optional test-only override
+	healthInspectMu      sync.RWMutex
+	healthInspectEnabled func() bool
 }
 
 // NewScheduler constructs a background priority sync scheduler.
@@ -42,6 +44,27 @@ func NewScheduler(svc SchedulerRunner, cfgStore *telemetry.ConfigStore, logger *
 		logger:   logger,
 		done:     make(chan struct{}),
 	}
+}
+
+// SetHealthInspectEnabled registers an optional predicate that enables read-only
+// health inspection ticks when auto-apply is inactive (e.g. dry_run mode with proactive alerting enabled).
+func (s *Scheduler) SetHealthInspectEnabled(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.healthInspectMu.Lock()
+	s.healthInspectEnabled = fn
+	s.healthInspectMu.Unlock()
+}
+
+func (s *Scheduler) isHealthInspectEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.healthInspectMu.RLock()
+	fn := s.healthInspectEnabled
+	s.healthInspectMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // Start launches the background ticker goroutine. It returns immediately and stops
@@ -101,22 +124,8 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 		return
 	}
 	sc := s.cfgStore.Get().EffectiveScoring()
-
-	// Gate 1: scoring must be enabled and scheduling mode explicitly set to "auto".
-	if !sc.Enabled || !strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto") {
-		*warnedNotReady = false
-		return
-	}
-
-	// Gate 2: service must have default SUB2API_ADMIN_API_KEY configured (AutoApplyReady).
-	if !s.svc.AutoApplyReady() {
-		if !*warnedNotReady {
-			s.logger.Warn("scoring auto-apply mode enabled but SUB2API_ADMIN_API_KEY is not configured; staying idle in dry-run safety mode")
-			*warnedNotReady = true
-		}
-		return
-	}
-	*warnedNotReady = false
+	autoMode := sc.Enabled && strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto")
+	inspectEnabled := s.isHealthInspectEnabled()
 
 	tickTimeout := s.nextInterval()
 	if tickTimeout > maxTickDuration {
@@ -126,11 +135,33 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 		tickTimeout = 5 * time.Second
 	}
 
+	if autoMode && s.svc.AutoApplyReady() {
+		*warnedNotReady = false
+		tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
+		defer cancel()
+		if err := s.svc.RunScheduledTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Warn("scoring scheduled auto-apply tick failed", "error", err)
+		}
+		return
+	}
+
+	if autoMode && !s.svc.AutoApplyReady() {
+		if !*warnedNotReady {
+			s.logger.Warn("scoring auto-apply mode enabled but SUB2API_ADMIN_API_KEY is not configured; staying idle in dry-run safety mode")
+			*warnedNotReady = true
+		}
+	} else {
+		*warnedNotReady = false
+	}
+
+	if !inspectEnabled {
+		return
+	}
+
 	tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
-
-	if err := s.svc.RunScheduledTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
-		s.logger.Warn("scoring scheduled auto-apply tick failed", "error", err)
+	if err := s.svc.RunHealthInspectTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+		s.logger.Warn("scoring read-only health inspect tick failed", "error", err)
 	}
 }
 

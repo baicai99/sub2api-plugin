@@ -308,6 +308,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 	allowColdStartExplore := !pureProbeMode && v2Cfg.EffectiveColdStartExploreEnabled()
 	hasPartialTarget := len(targetFilter) > 0
 	items := make([]AccountScoringOverviewItem, len(prepared))
+	alertAccounts := make([]AccountAlertSignal, len(prepared))
 	hystStates := make(map[int64]AccountScoringState, len(prepared))
 
 	for _, i := range evalOrder {
@@ -619,6 +620,52 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ShortTTFTAvgMs:           copyIntPtr(p.shortWin.TTFTAvgMs),
 			Reasons:                  mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
 		}
+
+		var cbResumeCopy *time.Time
+		if finalState.CircuitBreakResumeAt != nil {
+			t := finalState.CircuitBreakResumeAt.UTC()
+			cbResumeCopy = &t
+		}
+		confirmTicks := v2Cfg.TTFTCircuitBreakConfirmTicks
+		if confirmTicks <= 0 {
+			confirmTicks = 3
+		}
+		alertAccounts[i] = AccountAlertSignal{
+			AccountID:                    acc.ID,
+			Name:                         acc.Name,
+			Platform:                     acc.Platform,
+			Status:                       acc.Status,
+			Schedulable:                  acc.Schedulable,
+			Priority:                     acc.Priority,
+			GroupIDs:                     append([]int64(nil), groupMap[acc.ID]...),
+			GroupKeys:                    append([]string(nil), p.groupKeys...),
+			HealthState:                  displayHealthState,
+			AssignedTier:                 displayTier,
+			DynamicScore:                 p.evalOut.Eval.DynamicScore,
+			ConfirmedAuthDead:            p.evalOut.Health.ConfirmedAuthDead,
+			IsBalanceExhausted:           p.evalOut.Health.IsBalanceExhausted,
+			SevereTTFTCircuitBreak:       p.evalOut.Health.SevereTTFTCircuitBreak,
+			CircuitBrokenByPlugin:        finalState.CircuitBrokenByPlugin || (p.prevState.CircuitBrokenByPlugin && !acc.Schedulable),
+			CircuitBreakReason:           finalState.CircuitBreakReason,
+			CircuitBreakResumeAt:         cbResumeCopy,
+			PriorityAction:               ctrlOut.Hysteresis.PriorityAction,
+			HysteresisStatus:             ctrlOut.Hysteresis.HysteresisStatus,
+			BurstFastDemote:              p.evalOut.Health.BurstFastDemote,
+			BurstSuccesses:               p.uRow.BurstSuccessCount,
+			BurstHardErrors:              p.eRow.BurstHardErrorCount,
+			BurstVisibleHardErrors:       p.eRow.BurstVisibleHardErrorCount,
+			ShortVisibleHardErrors:       computeShortVisibleHardErrors(p.shortWin),
+			ShortTotalRequests:           p.shortWin.TotalRequests(),
+			ShortSuccesses:               p.shortWin.SuccessCount,
+			ShortAuthErrors:              p.shortWin.ErrorAuthCount,
+			LatestProbeStatus:            p.latSig.LatestStatus,
+			ShortTTFTAvgMs:               copyIntPtr(p.shortWin.TTFTAvgMs),
+			TTFTCircuitBreakAvgMs:        v2Cfg.TTFTCircuitBreakAvgMs,
+			TTFTCircuitBreakConfirmTicks: confirmTicks,
+			IsTempUnschedNow:             isTempUnsched,
+			ErrorMessage:                 derefString(acc.ErrorMessage),
+			Reasons:                      append([]string(nil), items[i].Reasons...),
+		}
 	}
 
 	stateFile.UpdatedAt = now
@@ -632,12 +679,14 @@ func (s *Service) finalizeEvaluatePoolV2(
 	}
 
 	return &poolEvalResult{
-		items:      items,
-		stateFile:  stateFile,
-		hystStates: hystStates,
-		opsEnabled: opsEnabled,
-		aqCfg:      aqCfg,
-		scCfg:      scCfg,
+		items:         items,
+		stateFile:     stateFile,
+		hystStates:    hystStates,
+		opsEnabled:    opsEnabled,
+		aqCfg:         aqCfg,
+		scCfg:         scCfg,
+		alertAccounts: alertAccounts,
+		alertGroups:   buildGroupCapacitySignals(alertAccounts),
 	}, nil
 }
 

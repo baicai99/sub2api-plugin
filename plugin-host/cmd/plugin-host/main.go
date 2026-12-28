@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"sub2api-plugin-host/internal/alerting"
 	"sub2api-plugin-host/internal/auth"
 	"sub2api-plugin-host/internal/config"
 	"sub2api-plugin-host/internal/plugin"
@@ -80,6 +81,30 @@ func main() {
 	syncClient := scoring.NewSub2APIAdminClient(cfg.Sub2APIUpstreamURL, cfg.Sub2APIAdminAPIKey)
 	scoringSvc := scoring.NewService(scoringRepo, scoringStore, cfgStore, syncClient, logger)
 
+	// 3.55 Initialize proactive alerting engine (zero circular import with scoring)
+	alertStore, err := alerting.NewStore(pluginMgr.DataDir())
+	if err != nil {
+		logger.Error("failed to initialize alerting store", "error", err)
+		os.Exit(1)
+	}
+	ssrfGuard, err := alerting.NewSSRFGuard(alerting.SSRFConfig{
+		AllowInsecureHTTP: cfg.AlertAllowInsecureHTTP,
+		AllowPrivateHosts: cfg.AlertWebhookAllowPrivateHosts,
+		Logger:            logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize alerting SSRF guard", "error", err)
+		os.Exit(1)
+	}
+	alertDispatcher := alerting.NewDispatcher(alertStore, ssrfGuard, logger)
+	alertEngine, err := alerting.NewEngine(alertStore, alertDispatcher, logger)
+	if err != nil {
+		logger.Error("failed to initialize alerting engine", "error", err)
+		os.Exit(1)
+	}
+
+	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine))
+
 	telemetrySvc.SetScoreEnricher(scoringSvc)
 	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
 	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
@@ -90,11 +115,17 @@ func main() {
 			if purgeErr := scoringSvc.PurgeAll(); purgeErr != nil {
 				logger.Warn("failed to purge scoring data", "error", purgeErr)
 			}
+			if purgeErr := alertEngine.PurgeAll(); purgeErr != nil {
+				logger.Warn("failed to purge alerting data", "error", purgeErr)
+			}
 		}
 	})
 
-	// 3.6 Background scoring & optional opt-in auto-apply scheduler (started after router init)
+	// 3.6 Background scoring & optional opt-in auto-apply / read-only health-inspect scheduler
 	scoringScheduler := scoring.NewScheduler(scoringSvc, cfgStore, logger)
+	scoringScheduler.SetHealthInspectEnabled(func() bool {
+		return pluginMgr.IsEnabled(telemetry.PluginIDAccountQuality) && alertEngine.IsEnabled()
+	})
 
 	// 4. Initialize Sub2API admin auth verifier
 	verifier := auth.NewVerifier(
@@ -116,6 +147,9 @@ func main() {
 	scoringHandler := scoring.NewHandler(scoringSvc, pluginMgr)
 	scoringHandler.RegisterRoutes(mux, verifier.RequireAdmin)
 
+	alertHandler := alerting.NewHandler(alertEngine, pluginMgr)
+	alertHandler.RegisterRoutes(mux, verifier.RequireAdmin)
+
 	revProxy, err := proxy.NewReverseProxy(cfg.Sub2APIUpstreamURL, pluginMgr, logger)
 	if err != nil {
 		logger.Error("failed to create reverse proxy", "error", err)
@@ -131,6 +165,7 @@ func main() {
 		IdleTimeout: 120 * time.Second,
 	}
 
+	alertDispatcher.Start()
 	scoringScheduler.Start(ctx)
 
 	errCh := make(chan error, 1)
@@ -163,8 +198,12 @@ func main() {
 		stop()
 	}
 
-	// Ensure the background scoring scheduler goroutine has fully exited before defer pool.Close().
+	// Strict shutdown sequence:
+	// [1] HTTP Server already drained above
+	// [2] Wait for background scoring scheduler to finish last tick & enqueue
 	waitForScheduler(scoringScheduler.Done(), 15*time.Second, logger)
+	// [3] Drain bounded alert dispatcher queue (up to 10s) before closing PG pool
+	alertDispatcher.Shutdown(10 * time.Second)
 
 	if serverErr != nil {
 		logger.Error("http server error", "error", serverErr)
@@ -172,6 +211,94 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("sub2api-plugin-host stopped")
+}
+
+type alertTickBridge struct {
+	engine *alerting.Engine
+}
+
+func newAlertTickBridge(engine *alerting.Engine) scoring.TickObserver {
+	return &alertTickBridge{engine: engine}
+}
+
+func (b *alertTickBridge) ObserveTick(snap scoring.TickSnapshot) {
+	if b == nil || b.engine == nil {
+		return
+	}
+	var accounts []alerting.AccountSignal
+	if snap.Accounts != nil {
+		accounts = make([]alerting.AccountSignal, len(snap.Accounts))
+		for i, a := range snap.Accounts {
+			accounts[i] = alerting.AccountSignal{
+				AccountID:                    a.AccountID,
+				Name:                         a.Name,
+				Platform:                     a.Platform,
+				Status:                       a.Status,
+				Schedulable:                  a.Schedulable,
+				Priority:                     a.Priority,
+				GroupIDs:                     a.GroupIDs,
+				GroupKeys:                    a.GroupKeys,
+				HealthState:                  a.HealthState,
+				AssignedTier:                 a.AssignedTier,
+				DynamicScore:                 a.DynamicScore,
+				ConfirmedAuthDead:            a.ConfirmedAuthDead,
+				IsBalanceExhausted:           a.IsBalanceExhausted,
+				SevereTTFTCircuitBreak:       a.SevereTTFTCircuitBreak,
+				CircuitBrokenByPlugin:        a.CircuitBrokenByPlugin,
+				CircuitBreakReason:           a.CircuitBreakReason,
+				CircuitBreakResumeAt:         a.CircuitBreakResumeAt,
+				PriorityAction:               a.PriorityAction,
+				HysteresisStatus:             a.HysteresisStatus,
+				BurstFastDemote:              a.BurstFastDemote,
+				BurstSuccesses:               a.BurstSuccesses,
+				BurstHardErrors:              a.BurstHardErrors,
+				BurstVisibleHardErrors:       a.BurstVisibleHardErrors,
+				ShortVisibleHardErrors:       a.ShortVisibleHardErrors,
+				ShortTotalRequests:           a.ShortTotalRequests,
+				ShortSuccesses:               a.ShortSuccesses,
+				ShortAuthErrors:              a.ShortAuthErrors,
+				LatestProbeStatus:            a.LatestProbeStatus,
+				ShortTTFTAvgMs:               a.ShortTTFTAvgMs,
+				TTFTCircuitBreakAvgMs:        a.TTFTCircuitBreakAvgMs,
+				TTFTCircuitBreakConfirmTicks: a.TTFTCircuitBreakConfirmTicks,
+				IsTempUnschedNow:             a.IsTempUnschedNow,
+				ErrorMessage:                 a.ErrorMessage,
+				Reasons:                      a.Reasons,
+			}
+		}
+	}
+	var groups []alerting.GroupSignal
+	if snap.Groups != nil {
+		groups = make([]alerting.GroupSignal, len(snap.Groups))
+		for i, g := range snap.Groups {
+			groups[i] = alerting.GroupSignal{
+				GroupKey:              g.GroupKey,
+				GroupID:               g.GroupID,
+				DisplayName:           g.DisplayName,
+				TotalActiveAccounts:   g.TotalActiveAccounts,
+				AvailableAccounts:     g.AvailableAccounts,
+				DeadAccounts:          g.DeadAccounts,
+				QuarantinedAccounts:   g.QuarantinedAccounts,
+				CircuitBrokenAccounts: g.CircuitBrokenAccounts,
+				UnavailableAccountIDs: g.UnavailableAccountIDs,
+			}
+		}
+	}
+	b.engine.EvaluateSnapshot(alerting.HealthSnapshot{
+		ObservedAt:          snap.ObservedAt,
+		Trigger:             snap.Trigger,
+		Mode:                snap.Mode,
+		OpsEnabled:          snap.OpsEnabled,
+		Accounts:            accounts,
+		Groups:              groups,
+		AutoApplyRunID:      snap.AutoApplyRunID,
+		AutoApplyError:      snap.AutoApplyError,
+		AutoApplyHTTPStatus: snap.AutoApplyHTTPStatus,
+		AutoApplyEligible:   snap.AutoApplyEligible,
+		AutoApplyApplied:    snap.AutoApplyApplied,
+		AutoApplyFailed:     snap.AutoApplyFailed,
+		AutoApplyFailedIDs:  snap.AutoApplyFailedIDs,
+	})
 }
 
 func waitForScheduler(done <-chan struct{}, timeout time.Duration, logger *slog.Logger) bool {

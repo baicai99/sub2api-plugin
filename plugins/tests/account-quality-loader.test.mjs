@@ -4806,3 +4806,355 @@ test('Scenario 25: HTTP 502 mid-rollback abort syncs local config/mode/paused-hi
     h.teardown();
   }
 });
+
+test('Scenario 26: Settings Card 5 alert CRUD, secret preservation & clear_secret linkage, mute countdown, 10s test cooldown, SSRF shield card, and 5/5 cap', async () => {
+  const putChannelBodies = [];
+  const putConfigBodies = [];
+  let channels = [
+    {
+      id: 'ch_feishu_1',
+      name: '运维值班主群',
+      type: 'feishu',
+      enabled: true,
+      webhook_url_masked: 'https://open.feishu.cn/open-apis/bot/v2/hook/a1b2****8f3a',
+      has_webhook_url: true,
+      secret_masked: 'f8a2****19cd',
+      has_secret: true,
+      min_severity: 'high',
+      last_delivery: { status: 'sent', timestamp: new Date().toISOString(), http_status: 200, latency_ms: 142 }
+    }
+  ];
+  let policy = {
+    schema_version: 1,
+    enabled: true,
+    cooldown_minutes: 30,
+    max_alerts_per_hour: 30,
+    send_recovery: true,
+    batch_aggregate: true,
+    silenced_until: null,
+    rules: {
+      account_auth_dead: { enabled: true, severity: 'critical' },
+      account_balance_exhausted: { enabled: true, severity: 'high' },
+      ttft_circuit_break: { enabled: true, severity: 'critical' },
+      group_capacity_risk: { enabled: true, severity: 'critical' },
+      burst_hard_error: { enabled: true, severity: 'high' },
+      auto_apply_failure: { enabled: true, severity: 'critical' }
+    }
+  };
+  let testMode = 'ok';
+
+  const buildConfigResp = () => ({
+    code: 0,
+    data: {
+      policy,
+      channels,
+      runtime: {
+        alerting_active: policy.enabled && channels.some(c => c.enabled) && !policy.silenced_until,
+        silenced: !!policy.silenced_until,
+        active_channels: channels.filter(c => c.enabled).length,
+        failed_24h: 0
+      }
+    }
+  });
+
+  const h = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      const method = (opts && opts.method) || 'GET';
+      if (u.endsWith('/alerts/config') && method === 'GET') {
+        return jsonResponse(buildConfigResp());
+      }
+      if (u.endsWith('/alerts/config') && method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        putConfigBodies.push(body);
+        if ('silenced_until' in body) policy.silenced_until = body.silenced_until;
+        if ('cooldown_minutes' in body) policy.cooldown_minutes = body.cooldown_minutes;
+        if ('enabled' in body) policy.enabled = body.enabled;
+        return jsonResponse(buildConfigResp());
+      }
+      if (u.includes('/alerts/channels/') && u.endsWith('/test') && method === 'POST') {
+        if (testMode === 'ssrf') {
+          return jsonResponse({
+            code: 400,
+            reason: 'SSRF_BLOCKED',
+            message: 'webhook target blocked by SSRF guard',
+            data: { status: 'blocked_ssrf', error_code: 'SSRF_BLOCKED', error_message: 'blocked private IP' }
+          }, 400);
+        }
+        return jsonResponse({
+          code: 0,
+          data: { delivery_id: 'dlv-test-1', status: 'sent', http_status: 200, latency_ms: 138 }
+        });
+      }
+      if (u.includes('/alerts/channels/') && method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        putChannelBodies.push(body);
+        const id = u.split('/alerts/channels/')[1];
+        channels = channels.map(c => c.id === id ? Object.assign({}, c, {
+          name: body.name || c.name,
+          has_secret: body.clear_secret ? false : c.has_secret,
+          secret_masked: body.clear_secret ? '' : c.secret_masked
+        }) : c);
+        return jsonResponse({ code: 0, data: channels.find(c => c.id === id) });
+      }
+      if (u.includes('/alerts/channels/') && method === 'DELETE') {
+        const id = u.split('/alerts/channels/')[1];
+        channels = channels.filter(c => c.id !== id);
+        return jsonResponse({ code: 0, data: { id, deleted: true } });
+      }
+      if (u.endsWith('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true, scheduling: { mode: 'dry_run' } } } });
+      if (u.endsWith('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.4.0' } });
+      if (u.endsWith('/metrics/batch')) return jsonResponse({ code: 0, data: { data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.endsWith('/scoring/overview')) return jsonResponse({ code: 0, data: { mode: 'dry_run', auto_apply_ready: false, accounts: [] } });
+      if (u.endsWith('/scoring/preview-curve')) return jsonResponse({ code: 0, data: { curve_points: [], distribution: [], impact_summary: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  const container = h.document.createElement('div');
+  const form = h.document.createElement('form');
+  const tabsShell = h.document.createElement('div');
+  tabsShell.className = 'settings-tabs-shell';
+  const tabsEl = h.document.createElement('div');
+  tabsEl.className = 'settings-tabs';
+  const nativeTab = h.document.createElement('button');
+  nativeTab.className = 'settings-tab settings-tab-active';
+  tabsEl.appendChild(nativeTab);
+  tabsShell.appendChild(tabsEl);
+  form.appendChild(tabsShell);
+  container.appendChild(form);
+  h.document.body.appendChild(container);
+
+  try {
+    h.boot();
+    await wait(160);
+
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel mounted');
+    assert.match(panel.innerHTML, /id="s2p-alert-settings-card"/, 'Card 5 rendered');
+    assert.match(panel.innerHTML, /当前调度处于干跑模式（dry_run）/, 'dry_run banner visible');
+    assert.match(panel.innerHTML, /运维值班主群/, 'channel card rendered');
+    assert.match(panel.innerHTML, /1 \/ 5/, 'channel count pill 1/5');
+
+    // 1. Mute 1h -> active countdown banner appears, then unmute
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-mute': '60' }) });
+    await wait(80);
+    assert.ok(putConfigBodies.length >= 1 && putConfigBodies[0].silenced_until, 'mute PUT sent silenced_until');
+    assert.match(panel.innerHTML, /维护静默生效中/, 'active mute banner rendered');
+    assert.match(panel.innerHTML, /data-s2p-alert-mute-countdown="card"/, 'in-place countdown span present');
+
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-unmute': '1' }) });
+    await wait(80);
+    assert.equal(putConfigBodies[putConfigBodies.length - 1].silenced_until, null, 'unmute sends silenced_until: null');
+
+    // 2. Test channel from card -> inline success card + 10s cooldown button
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-ch-test': 'ch_feishu_1' }) });
+    await wait(80);
+    assert.match(panel.innerHTML, /测试消息发送成功/, 'inline test success feedback shown');
+    assert.match(panel.innerHTML, /s2p-aq-alert-btn-cooldown/, '10s cooldown class applied');
+    assert.match(panel.innerHTML, /冷却 \d+s/, '10s cooldown label shown');
+
+    // 3. Edit modal -> secret preserved when empty, clear_secret disables input & sends clear_secret:true, SSRF shield card shown
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-ch-edit': 'ch_feishu_1' }) });
+    await wait(60);
+    const modal = h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+    assert.ok(modal, 'edit channel modal opened');
+    assert.match(modal.innerHTML, /渠道类型创建后不可变更/, 'edit mode locks channel type');
+    assert.match(modal.innerHTML, /已安全加密保存，留空保持不变/, 'secret preservation placeholder rendered');
+
+    // Toggle clear_secret checkbox -> input disabled & red warning rendered
+    const clearCb = makeEl('input', { type: 'checkbox', 'data-s2p-alert-clear-secret': 'secret' });
+    clearCb.checked = true;
+    modal.dispatchEvent({ type: 'change', target: clearCb });
+    await wait(30);
+    assert.match(modal.innerHTML, /保存后将永久移除当前加密密钥/, 'clear_secret warning displayed');
+
+    // Save edit -> sends clear_secret: true and does NOT send masked secret back!
+    modal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-save': '1' }) });
+    await wait(80);
+    assert.equal(putChannelBodies.length, 1);
+    assert.equal(putChannelBodies[0].clear_secret, true, 'PUT sent clear_secret: true');
+    assert.equal(putChannelBodies[0].secret, undefined, 'PUT omitted secret when clearing');
+
+    // 4. SSRF_BLOCKED inline test shield card in new channel modal
+    testMode = 'ssrf';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-add-ch': 'webhook' }) });
+    await wait(40);
+    const createModal = h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+    assert.ok(createModal, 'create modal opened');
+    const nameIn = makeEl('input', { 'data-s2p-alert-m-field': 'name' });
+    nameIn.value = '内网探测测试';
+    createModal.dispatchEvent({ type: 'input', target: nameIn });
+    const urlIn = makeEl('input', { 'data-s2p-alert-m-field': 'webhook_url' });
+    urlIn.value = 'http://169.254.169.254/latest/meta-data';
+    createModal.dispatchEvent({ type: 'input', target: urlIn });
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-test': '1' }) });
+    await wait(80);
+    assert.match(createModal.innerHTML, /s2p-aq-alert-test-ssrf/, 'SSRF shield banner class rendered');
+    assert.match(createModal.innerHTML, /SSRF_BLOCKED/, 'SSRF_BLOCKED title rendered');
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-close': '1' }) });
+    await wait(30);
+
+    // 5. Inline delete confirmation -> deletes channel & shows empty state with 4 quick chips
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-ch-del': 'ch_feishu_1' }) });
+    await wait(30);
+    assert.match(panel.innerHTML, /确认删除通道「运维值班主群」/, 'inline delete confirm strip shown');
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-del-confirm': 'ch_feishu_1' }) });
+    await wait(80);
+    assert.match(panel.innerHTML, /尚未配置告警推送通道/, 'empty state rendered after deleting last channel');
+    assert.match(panel.innerHTML, /data-s2p-alert-add-ch="feishu"/, '4 quick channel chips rendered');
+
+    // 6. 5/5 channel cap disables "+ 新增通道" button
+    channels = [1, 2, 3, 4, 5].map(n => ({
+      id: 'ch_' + n, name: '通道 ' + n, type: 'feishu', enabled: true,
+      webhook_url_masked: 'https://open.feishu.cn/hook/****' + n, has_webhook_url: true, min_severity: 'high'
+    }));
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-mute': '60' }) });
+    await wait(80);
+    assert.match(panel.innerHTML, /5 \/ 5/, '5/5 count badge rendered');
+    assert.match(panel.innerHTML, /data-s2p-alert-add-ch="1" disabled/, '+ 新增通道 button disabled at 5/5 cap');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 27: 860px Drawer header pill priority, 4th Tab filtering, Top 5 entity expand, 404 isolation, and zero unmount leftovers', async () => {
+  const historyQueries = [];
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/alerts/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            policy: { enabled: true, silenced_until: new Date(Date.now() + 3600000).toISOString() },
+            channels: [{ id: 'ch_1', name: 'Ops', type: 'feishu', enabled: true }],
+            runtime: { alerting_active: false, silenced: true, active_channels: 1, failed_24h: 2 }
+          }
+        });
+      }
+      if (u.includes('/alerts/history')) {
+        historyQueries.push(u);
+        if (u.includes('event_type=test_alert')) {
+          return jsonResponse({ code: 404, reason: 'ALERT_HISTORY_NOT_FOUND', message: 'not found' }, 404);
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            limit: 30,
+            offset: 0,
+            total: 2,
+            total_returned: 2,
+            has_more: false,
+            entries: [
+              {
+                delivery_id: 'dlv-batch-01',
+                timestamp: '2026-12-28T07:10:00Z',
+                event_type: 'ttft_circuit_break',
+                action: 'firing',
+                severity: 'critical',
+                channel_id: 'ch_1',
+                channel_name: '运维值班主群',
+                channel_type: 'feishu',
+                channel_target_masked: 'https://open.feishu.cn/open-apis/bot/v2/hook/a1b2****8f3a',
+                entity_count: 6,
+                entities: [
+                  { entity_key: 'account:104', entity_name: 'claude-prod-us-01', group_label: '分组 #21', summary: 'TTFT avg=18400ms' },
+                  { entity_key: 'account:108', entity_name: 'claude-prod-us-04', group_label: '分组 #21', summary: 'TTFT avg=16900ms' }
+                ],
+                title: '[Sub2API 告警][CRITICAL] TTFT 熔断',
+                status: 'sent',
+                attempts: 1,
+                http_status: 200,
+                latency_ms: 142
+              },
+              {
+                delivery_id: 'dlv-sup-02',
+                timestamp: '2026-12-28T07:05:00Z',
+                event_type: 'account_auth_dead',
+                action: 'firing',
+                severity: 'critical',
+                channel_id: '',
+                channel_name: '全局静默期',
+                channel_type: '',
+                entity_count: 1,
+                title: 'auth dead',
+                status: 'suppressed_silenced',
+                attempts: 0,
+                error_code: 'SILENCED'
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-28', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 104, name: 'claude-prod-us-01' }]);
+    h.boot();
+    await wait(140);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(schedDrawer, 'scheduling drawer opened');
+    // Priority 1: failed_24h=2 overrides silenced state in header pill!
+    assert.match(schedDrawer.innerHTML, /s2p-aq-alert-hp-fail/, 'header pill prioritizes 24h failures over mute');
+    assert.match(schedDrawer.innerHTML, /24h 失败 2/, 'header pill displays 24h failure count');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-alert-tab-badge[^>]*>2</, '4th tab badge displays 2');
+
+    // Click header pill -> jumps straight to 4th tab "告警投递记录"
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-jump-tab': '1' }) });
+    await wait(120);
+    assert.match(schedDrawer.innerHTML, /id="s2p-aq-panel-alerts"/, '4th tab panel rendered');
+    assert.match(schedDrawer.innerHTML, /当前处于维护静默中/, 'mute context strip shown in 4th tab');
+    assert.match(schedDrawer.innerHTML, /批量聚合 · 影响 6 项/, 'batch aggregation chip rendered');
+    assert.match(schedDrawer.innerHTML, /已抑制 · 静默/, 'suppression label rendered');
+
+    // Expand Top 5 entities on dlv-batch-01
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-h-toggle': 'dlv-batch-01' }) });
+    await wait(40);
+    assert.match(schedDrawer.innerHTML, /claude-prod-us-01/, 'expanded entity name rendered');
+    assert.match(schedDrawer.innerHTML, /TTFT avg=18400ms/, 'expanded entity snapshot rendered');
+
+    // Switch status segment to "failed" -> queries status=failed,blocked_ssrf
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-h-status': 'failed' }) });
+    await wait(80);
+    assert.ok(historyQueries.some(q => q.includes('status=failed%2Cblocked_ssrf')), 'failed filter queries failed,blocked_ssrf');
+
+    // 404 on /alerts/history MUST NOT tear down the plugin!
+    const evSel = makeEl('select', { 'data-s2p-alert-h-event': '1' });
+    evSel.value = 'test_alert';
+    schedDrawer.dispatchEvent({ type: 'change', target: evSel });
+    await wait(80);
+    assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), 'toolbar remains mounted after alerting 404');
+
+    // Unmount leaves zero DOM leftovers
+    h.teardown();
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'unmount leaves 0 plugin DOM nodes');
+  } finally {
+    h.teardown();
+  }
+});

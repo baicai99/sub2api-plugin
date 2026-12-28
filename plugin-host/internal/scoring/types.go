@@ -1455,7 +1455,85 @@ type AdminKeyUpdateRequest struct {
 // SchedulerRunner is the narrow interface required by background Scheduler.
 type SchedulerRunner interface {
 	RunScheduledTick(ctx context.Context) error
+	RunHealthInspectTick(ctx context.Context) error
 	AutoApplyReady() bool
+}
+
+// -----------------------------------------------------------------------------
+// Read-Only Alerting Tick Snapshot & Observer (Decoupled from internal/alerting)
+// -----------------------------------------------------------------------------
+
+// AccountAlertSignal carries read-only per-account health & burst signals from an existing pool evaluation.
+type AccountAlertSignal struct {
+	AccountID                    int64
+	Name                         string
+	Platform                     string
+	Status                       string
+	Schedulable                  bool
+	Priority                     int
+	GroupIDs                     []int64
+	GroupKeys                    []string
+	HealthState                  string
+	AssignedTier                 string
+	DynamicScore                 float64
+	ConfirmedAuthDead            bool
+	IsBalanceExhausted           bool
+	SevereTTFTCircuitBreak       bool
+	CircuitBrokenByPlugin        bool
+	CircuitBreakReason           string
+	CircuitBreakResumeAt         *time.Time
+	PriorityAction               string
+	HysteresisStatus             string
+	BurstFastDemote              bool
+	BurstSuccesses               int64
+	BurstHardErrors              int64
+	BurstVisibleHardErrors       int64
+	ShortVisibleHardErrors       int64
+	ShortTotalRequests           int64
+	ShortSuccesses               int64
+	ShortAuthErrors              int64
+	LatestProbeStatus            string
+	ShortTTFTAvgMs               *int
+	TTFTCircuitBreakAvgMs        int
+	TTFTCircuitBreakConfirmTicks int
+	IsTempUnschedNow             bool
+	ErrorMessage                 string
+	Reasons                      []string
+}
+
+// GroupCapacitySignal aggregates available vs active account counts per scheduling group or platform.
+type GroupCapacitySignal struct {
+	GroupKey              string
+	GroupID               *int64
+	DisplayName           string
+	TotalActiveAccounts   int
+	AvailableAccounts     int
+	DeadAccounts          int
+	QuarantinedAccounts   int
+	CircuitBrokenAccounts int
+	UnavailableAccountIDs []int64
+}
+
+// TickSnapshot is an immutable deep-copied snapshot pushed to TickObserver AFTER releasing applyMu/hookMu.
+type TickSnapshot struct {
+	ObservedAt          time.Time
+	Trigger             string // "auto" | "health_inspect"
+	Mode                string // "auto" | "dry_run"
+	OpsEnabled          bool
+	Accounts            []AccountAlertSignal
+	Groups              []GroupCapacitySignal
+	AutoApplyRunID      string
+	AutoApplyError      string
+	AutoApplyHTTPStatus int
+	AutoApplyEligible   int
+	AutoApplyApplied    int
+	AutoApplyFailed     int
+	AutoApplyFailedIDs  []int64
+}
+
+// TickObserver receives read-only tick snapshots for decoupled proactive alerting.
+type TickObserver interface {
+	ObserveTick(snap TickSnapshot)
 }
 
 // -----------------------------------------------------------------------------

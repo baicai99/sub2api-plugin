@@ -84,17 +84,72 @@
 
   var MOUNT_ROUTES = [HOST_DOM.routes.accounts, HOST_DOM.routes.settings];
   var pendingAutoOpenSettingsTab = false;
+  var pendingScrollToAlertCard = false;
+  var pendingAutoOpenAlertsTab = false;
   var navigateHashTimer = null;
   var navigationEpoch = 0;
 
   function clearPendingNavigation() {
     navigationEpoch += 1;
     pendingAutoOpenSettingsTab = false;
+    pendingScrollToAlertCard = false;
+    pendingAutoOpenAlertsTab = false;
     if (navigateHashTimer) {
       window.clearTimeout(navigateHashTimer);
       navigateHashTimer = null;
     }
   }
+
+  var ALERT_MAX_UI_CHANNELS = 5;
+  var ALERT_COOLDOWN_PRESETS = [5, 15, 30, 60];
+  var ALERT_CHANNEL_TYPES = ['feishu', 'dingtalk', 'telegram', 'webhook'];
+  var ALERT_CHANNEL_META = {
+    feishu: { label: '飞书', fullLabel: '飞书机器人', cls: 's2p-aq-alert-ch-feishu' },
+    dingtalk: { label: '钉钉', fullLabel: '钉钉机器人', cls: 's2p-aq-alert-ch-dingtalk' },
+    telegram: { label: 'Telegram', fullLabel: 'Telegram', cls: 's2p-aq-alert-ch-telegram' },
+    webhook: { label: 'Webhook', fullLabel: '通用 Webhook', cls: 's2p-aq-alert-ch-webhook' }
+  };
+  var ALERT_RULE_DEFS = [
+    { key: 'account_auth_dead', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '账号鉴权彻底失效', desc: '连续 401/403 凭证失效或进入鉴权死锁，无法继续承接流量' },
+    { key: 'account_balance_exhausted', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '账号余额 / 额度耗尽', desc: '上游返回余额或配额不足错误，需及时充值或切换主力账号' },
+    { key: 'ttft_circuit_break', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: 'TTFT 慢响应自动熔断', desc: '首字延迟持续超阈触发 V2 熔断隔离，避免拖慢用户响应' },
+    { key: 'group_capacity_risk', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '分组可用容量告急', desc: '调度分组内健康可用账号占比跌破安全阈值，存在雪崩风险' },
+    { key: 'burst_hard_error', badge: 'P1', badgeCls: 's2p-aq-alert-sev-p1', label: '短窗硬错误突发', desc: '短时间窗口内 5xx 或上游超时错误率异常飙升' },
+    { key: 'auto_apply_failure', badge: 'P1', badgeCls: 's2p-aq-alert-sev-p1', label: '后台自动回填失败', desc: 'auto 模式下同步优先级或调度开关至 Sub2API 失败' },
+    { key: 'recovery_notify', badge: '恢复', badgeCls: 's2p-aq-alert-sev-resolved', label: '故障恢复通知', desc: '此前触发告警的账号或分组恢复健康后推送恢复确认消息', isPolicyFlag: true }
+  ];
+  var ALERT_EVENT_LABELS = {
+    account_auth_dead: '账号鉴权彻底失效',
+    account_balance_exhausted: '账号余额 / 额度耗尽',
+    ttft_circuit_break: 'TTFT 慢响应自动熔断',
+    group_capacity_risk: '分组可用容量告急',
+    burst_hard_error: '短窗硬错误突发',
+    auto_apply_failure: '后台自动回填失败',
+    test_alert: '通道连通性测试'
+  };
+  var ALERT_SUPPRESS_META = {
+    suppressed_cooldown: { label: '已抑制 · 冷却', desc: '同类告警处于冷却保护窗内，已跳过重复发送。' },
+    suppressed_rate_limit: { label: '已抑制 · 限流', desc: '该通道已达每小时推送上限，事件已限流留痕。' },
+    suppressed_silenced: { label: '已抑制 · 静默', desc: '处于手动维护静默窗口内，未对外推送。' },
+    suppressed_queue_full: { label: '已抑制 · 队满', desc: '异步投递队列已满，为保护主服务已丢弃本次外发。' }
+  };
+  var DEFAULT_ALERT_POLICY = {
+    schema_version: 1,
+    enabled: false,
+    cooldown_minutes: 30,
+    max_alerts_per_hour: 30,
+    send_recovery: true,
+    batch_aggregate: true,
+    silenced_until: null,
+    rules: {
+      account_auth_dead: { enabled: true, severity: 'critical' },
+      account_balance_exhausted: { enabled: true, severity: 'high' },
+      ttft_circuit_break: { enabled: true, severity: 'critical' },
+      group_capacity_risk: { enabled: true, severity: 'critical', min_available_accounts: 1, min_available_ratio: 0.30 },
+      burst_hard_error: { enabled: true, severity: 'high', min_burst_errors: 3, min_burst_rate: 0.20 },
+      auto_apply_failure: { enabled: true, severity: 'critical' }
+    }
+  };
   var WINDOWS = ['15m', '1h', '6h', '24h', '7d'];
   var WINDOW_LABELS = {
     '15m': '近 15 分钟',
@@ -5338,6 +5393,1723 @@
       }
     }
 
+    /* -------------------- Proactive Alerting Engine State & Helpers -------------------- */
+
+    function cloneDefaultAlertPolicy() {
+      return JSON.parse(JSON.stringify(DEFAULT_ALERT_POLICY));
+    }
+
+    function normalizeAlertPolicy(raw) {
+      var base = cloneDefaultAlertPolicy();
+      if (!raw || typeof raw !== 'object') return base;
+      base.enabled = !!raw.enabled;
+      if (isFinite(Number(raw.cooldown_minutes))) base.cooldown_minutes = Number(raw.cooldown_minutes);
+      if (isFinite(Number(raw.max_alerts_per_hour))) base.max_alerts_per_hour = Number(raw.max_alerts_per_hour);
+      if (typeof raw.send_recovery === 'boolean') base.send_recovery = raw.send_recovery;
+      if (typeof raw.batch_aggregate === 'boolean') base.batch_aggregate = raw.batch_aggregate;
+      base.silenced_until = raw.silenced_until || null;
+      if (raw.rules && typeof raw.rules === 'object') {
+        var rKeys = Object.keys(base.rules);
+        for (var i = 0; i < rKeys.length; i++) {
+          var rk = rKeys[i];
+          if (raw.rules[rk] && typeof raw.rules[rk] === 'object') {
+            base.rules[rk] = Object.assign({}, base.rules[rk], raw.rules[rk]);
+          }
+        }
+      }
+      return base;
+    }
+
+    var alerts = {
+      loaded: false,
+      loading: false,
+      error: null,
+      policy: cloneDefaultAlertPolicy(),
+      policyDraft: cloneDefaultAlertPolicy(),
+      policyDirty: false,
+      policySaving: false,
+      policyStatusText: '策略已同步',
+      policyStatusType: 'muted',
+      channels: [],
+      runtime: {
+        alerting_active: false,
+        silenced: false,
+        firing_count: 0,
+        active_channels: 0,
+        failed_24h: 0,
+        queue_depth: 0,
+        queue_capacity: 256,
+        hourly_sent_count: 0,
+        hourly_limit: 30
+      },
+      muteBusy: '',
+      toggleBusy: Object.create(null),
+      confirmDeleteId: '',
+      deleteBusyId: '',
+      testBusy: Object.create(null),
+      testCooldownUntil: Object.create(null),
+      testResults: Object.create(null),
+      modal: {
+        open: false,
+        mode: 'create',
+        channelId: '',
+        lastFocusEl: null,
+        el: null,
+        draft: null,
+        secretVisible: false,
+        fieldErrors: Object.create(null),
+        saving: false,
+        testing: false,
+        testResult: null
+      },
+      histLoading: false,
+      histLoadingMore: false,
+      histError: null,
+      histStatus: 'all',
+      histEventType: 'all',
+      histData: null,
+      histExpanded: Object.create(null),
+      histReqSeq: 0,
+      histAbortController: null,
+      configAbortController: null,
+      tickTimer: null,
+      highlightTimer: null
+    };
+
+    function getAlertMuteRemainingMs() {
+      var until = alerts.policy && alerts.policy.silenced_until;
+      if (!until) return 0;
+      var ts = Date.parse(until);
+      if (!isFinite(ts)) return 0;
+      var rem = ts - Date.now();
+      return rem > 0 ? rem : 0;
+    }
+
+    function formatAlertHMS(ms) {
+      var totalSec = Math.max(0, Math.ceil(ms / 1000));
+      var h = Math.floor(totalSec / 3600);
+      var m = Math.floor((totalSec % 3600) / 60);
+      var s = totalSec % 60;
+      return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    function formatAlertCompactRem(ms) {
+      var totalMin = Math.max(1, Math.ceil(ms / 60000));
+      var h = Math.floor(totalMin / 60);
+      var m = totalMin % 60;
+      if (h > 0) return h + 'h' + (m > 0 ? m + 'm' : '');
+      return m + 'm';
+    }
+
+    function formatAlertUntilClock(iso) {
+      if (!iso) return '';
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return '';
+      var now = new Date();
+      var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+      var hh = (d.getHours() < 10 ? '0' : '') + d.getHours();
+      var mm = (d.getMinutes() < 10 ? '0' : '') + d.getMinutes();
+      if (sameDay) return '今日 ' + hh + ':' + mm;
+      return (d.getMonth() + 1) + '-' + d.getDate() + ' ' + hh + ':' + mm;
+    }
+
+    function formatAlertShortTs(iso) {
+      if (!iso) return '—';
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+      return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+
+    function formatAlertFullTs(iso) {
+      if (!iso) return '';
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+
+    function formatAlertRelativeTime(iso) {
+      if (!iso) return '';
+      var ts = Date.parse(iso);
+      if (!isFinite(ts)) return '';
+      var diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diffSec < 60) return diffSec <= 5 ? '刚刚' : (diffSec + '秒前');
+      if (diffSec < 3600) return Math.floor(diffSec / 60) + '分钟前';
+      if (diffSec < 86400) return Math.floor(diffSec / 3600) + '小时前';
+      return Math.floor(diffSec / 86400) + '天前';
+    }
+
+    function getChannelTestCooldownSec(channelId) {
+      var until = alerts.testCooldownUntil[channelId];
+      if (!until) return 0;
+      var rem = until - Date.now();
+      if (rem <= 0) {
+        delete alerts.testCooldownUntil[channelId];
+        return 0;
+      }
+      return Math.ceil(rem / 1000);
+    }
+
+    function setChannelTestCooldown(channelId, seconds) {
+      var sec = Math.max(1, Number(seconds) || 10);
+      alerts.testCooldownUntil[channelId] = Date.now() + sec * 1000;
+      syncAlertTimers();
+    }
+
+    function hasActiveAlertCountdowns() {
+      if (getAlertMuteRemainingMs() > 0) return true;
+      var keys = Object.keys(alerts.testCooldownUntil);
+      var now = Date.now();
+      for (var i = 0; i < keys.length; i++) {
+        if (alerts.testCooldownUntil[keys[i]] > now) return true;
+      }
+      return false;
+    }
+
+    function stopAlertTimers() {
+      if (alerts.tickTimer) {
+        window.clearInterval(alerts.tickTimer);
+        alerts.tickTimer = null;
+      }
+      if (alerts.highlightTimer) {
+        window.clearTimeout(alerts.highlightTimer);
+        alerts.highlightTimer = null;
+      }
+    }
+
+    function syncAlertTimers() {
+      if (!state.mounted && !settings.mounted) {
+        stopAlertTimers();
+        return;
+      }
+      if (hasActiveAlertCountdowns()) {
+        if (!alerts.tickTimer) {
+          alerts.tickTimer = window.setInterval(updateAlertCountdownsInPlace, 1000);
+        }
+      } else if (alerts.tickTimer) {
+        window.clearInterval(alerts.tickTimer);
+        alerts.tickTimer = null;
+      }
+    }
+
+    // Lightweight in-place textContent countdown updates — NEVER rebuilds Card 5 DOM so input focus stays intact.
+    function updateAlertCountdownsInPlace() {
+      var muteRem = getAlertMuteRemainingMs();
+      var needReRenderCard = false;
+      var muteNodes = document.querySelectorAll('[data-s2p-alert-mute-countdown]');
+      if (muteNodes.length > 0) {
+        if (muteRem <= 0) {
+          alerts.policy.silenced_until = null;
+          alerts.runtime.silenced = false;
+          needReRenderCard = true;
+        } else {
+          var hms = formatAlertHMS(muteRem);
+          for (var i = 0; i < muteNodes.length; i++) {
+            muteNodes[i].textContent = hms;
+          }
+        }
+      }
+
+      var cdBtns = document.querySelectorAll('[data-s2p-alert-cd-key]');
+      for (var j = 0; j < cdBtns.length; j++) {
+        var btn = cdBtns[j];
+        var key = btn.getAttribute('data-s2p-alert-cd-key');
+        if (!key) continue;
+        if (alerts.testBusy[key] || (alerts.modal.open && alerts.modal.testing && key === (alerts.modal.channelId || '_draft'))) {
+          continue;
+        }
+        var sec = getChannelTestCooldownSec(key);
+        if (sec > 0) {
+          btn.disabled = true;
+          btn.classList.add('s2p-aq-alert-btn-cooldown');
+          btn.textContent = '冷却 ' + sec + 's';
+        } else if (btn.classList.contains('s2p-aq-alert-btn-cooldown')) {
+          btn.disabled = false;
+          btn.classList.remove('s2p-aq-alert-btn-cooldown');
+          btn.textContent = '发送测试';
+        }
+      }
+
+      if (needReRenderCard) {
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        if (sched.open) renderSchedPanel();
+      }
+      if (!hasActiveAlertCountdowns()) {
+        if (alerts.tickTimer) {
+          window.clearInterval(alerts.tickTimer);
+          alerts.tickTimer = null;
+        }
+      }
+    }
+
+    function applyAlertConfigResponse(res) {
+      if (!res || typeof res !== 'object') return;
+      alerts.loaded = true;
+      alerts.error = null;
+      alerts.policy = normalizeAlertPolicy(res.policy);
+      if (!alerts.policyDirty) {
+        alerts.policyDraft = normalizeAlertPolicy(res.policy);
+      }
+      alerts.channels = Array.isArray(res.channels) ? res.channels : [];
+      if (res.runtime && typeof res.runtime === 'object') {
+        alerts.runtime = Object.assign({}, alerts.runtime, res.runtime);
+      } else {
+        var act = 0;
+        for (var i = 0; i < alerts.channels.length; i++) {
+          if (alerts.channels[i] && alerts.channels[i].enabled) act++;
+        }
+        alerts.runtime.active_channels = act;
+        alerts.runtime.silenced = getAlertMuteRemainingMs() > 0;
+        alerts.runtime.alerting_active = alerts.policy.enabled && act > 0 && !alerts.runtime.silenced;
+      }
+      syncAlertTimers();
+    }
+
+    function loadAlertConfig(silent) {
+      if (alerts.configAbortController) {
+        try { alerts.configAbortController.abort(); } catch (_) {}
+      }
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      alerts.configAbortController = ctrl;
+      if (!silent) {
+        alerts.loading = true;
+        alerts.error = null;
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      }
+      return apiFetch('/alerts/config', {
+        ignore404: true,
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function (data) {
+        alerts.loading = false;
+        applyAlertConfigResponse(data);
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        if (sched.open) renderSchedPanel();
+        return data;
+      }).catch(function (err) {
+        alerts.loading = false;
+        if (err && err.name === 'AbortError') return null;
+        if (!silent) {
+          alerts.error = (err && (err.code === 401 || err.code === 403))
+            ? '管理员会话已过期，请刷新页面重新登录'
+            : ((err && err.message) || '加载主动告警配置失败');
+          if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        }
+        return null;
+      });
+    }
+
+    function validateAlertPolicyDraft(p) {
+      if (!p || typeof p !== 'object') return '告警策略格式无效';
+      var cd = Number(p.cooldown_minutes);
+      if (!isFinite(cd) || cd < 5 || cd > 1440 || Math.floor(cd) !== cd) {
+        return '同类告警冷却时长须为 5~1440 之间的整数分钟';
+      }
+      var maxH = Number(p.max_alerts_per_hour);
+      if (!isFinite(maxH) || maxH < 5 || maxH > 300 || Math.floor(maxH) !== maxH) {
+        return '每小时推送上限须为 5~300 之间的整数';
+      }
+      return null;
+    }
+
+    function saveAlertPolicy() {
+      var errMsg = validateAlertPolicyDraft(alerts.policyDraft);
+      if (errMsg) {
+        alerts.policyStatusText = '⚠ ' + errMsg;
+        alerts.policyStatusType = 'err';
+        updateAlertPolicyFooterInPlace();
+        return Promise.resolve(false);
+      }
+      alerts.policySaving = true;
+      alerts.policyStatusText = '正在保存告警策略...';
+      alerts.policyStatusType = 'muted';
+      updateAlertPolicyFooterInPlace();
+
+      var p = alerts.policyDraft;
+      var payload = {
+        enabled: !!p.enabled,
+        cooldown_minutes: Number(p.cooldown_minutes),
+        max_alerts_per_hour: Number(p.max_alerts_per_hour),
+        send_recovery: !!p.send_recovery,
+        batch_aggregate: p.batch_aggregate !== false,
+        rules: {
+          account_auth_dead: { enabled: !!(p.rules && p.rules.account_auth_dead && p.rules.account_auth_dead.enabled) },
+          account_balance_exhausted: { enabled: !!(p.rules && p.rules.account_balance_exhausted && p.rules.account_balance_exhausted.enabled) },
+          ttft_circuit_break: { enabled: !!(p.rules && p.rules.ttft_circuit_break && p.rules.ttft_circuit_break.enabled) },
+          group_capacity_risk: { enabled: !!(p.rules && p.rules.group_capacity_risk && p.rules.group_capacity_risk.enabled) },
+          burst_hard_error: { enabled: !!(p.rules && p.rules.burst_hard_error && p.rules.burst_hard_error.enabled) },
+          auto_apply_failure: { enabled: !!(p.rules && p.rules.auto_apply_failure && p.rules.auto_apply_failure.enabled) }
+        }
+      };
+
+      return apiFetch('/alerts/config', {
+        method: 'PUT',
+        body: payload,
+        ignore404: true
+      }).then(function (res) {
+        alerts.policySaving = false;
+        alerts.policyDirty = false;
+        applyAlertConfigResponse(res);
+        alerts.policyStatusText = '✓ 告警策略已保存并生效';
+        alerts.policyStatusType = 'ok';
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        if (sched.open) renderSchedPanel();
+        return true;
+      }).catch(function (err) {
+        alerts.policySaving = false;
+        alerts.policyStatusText = '保存告警策略失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusType = 'err';
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        return false;
+      });
+    }
+
+    function setAlertMuteMinutes(minutes) {
+      if (alerts.muteBusy) return;
+      var isUnmute = !minutes || minutes <= 0;
+      alerts.muteBusy = isUnmute ? 'unmute' : String(minutes);
+      if (settings.mounted && settings.panelEl) renderSettingsPanel();
+
+      var silencedUntil = isUnmute ? null : new Date(Date.now() + minutes * 60 * 1000).toISOString();
+      apiFetch('/alerts/config', {
+        method: 'PUT',
+        body: { silenced_until: silencedUntil },
+        ignore404: true
+      }).then(function (res) {
+        alerts.muteBusy = '';
+        applyAlertConfigResponse(res);
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+        if (sched.open) renderSchedPanel();
+      }).catch(function (err) {
+        alerts.muteBusy = '';
+        alerts.policyStatusText = (isUnmute ? '解除静默失败：' : '设置静默失败：') + ((err && err.message) || '网络异常');
+        alerts.policyStatusType = 'err';
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      });
+    }
+
+    function toggleAlertChannelEnabled(channelId, nextEnabled) {
+      if (!channelId || alerts.toggleBusy[channelId]) return;
+      var ch = null;
+      for (var i = 0; i < alerts.channels.length; i++) {
+        if (alerts.channels[i].id === channelId) { ch = alerts.channels[i]; break; }
+      }
+      if (!ch) return;
+      alerts.toggleBusy[channelId] = true;
+      if (settings.mounted && settings.panelEl) renderSettingsPanel();
+
+      apiFetch('/alerts/channels/' + encodeURIComponent(channelId), {
+        method: 'PUT',
+        body: { type: ch.type, enabled: !!nextEnabled },
+        ignore404: true
+      }).then(function (updated) {
+        delete alerts.toggleBusy[channelId];
+        for (var j = 0; j < alerts.channels.length; j++) {
+          if (alerts.channels[j].id === channelId && updated) {
+            alerts.channels[j] = updated;
+          }
+        }
+        loadAlertConfig(true);
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      }).catch(function (err) {
+        delete alerts.toggleBusy[channelId];
+        alerts.policyStatusText = '切换通道状态失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusType = 'err';
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      });
+    }
+
+    function deleteAlertChannel(channelId) {
+      if (!channelId || alerts.deleteBusyId) return;
+      alerts.deleteBusyId = channelId;
+      if (settings.mounted && settings.panelEl) renderSettingsPanel();
+
+      apiFetch('/alerts/channels/' + encodeURIComponent(channelId), {
+        method: 'DELETE',
+        ignore404: true
+      }).then(function () {
+        alerts.deleteBusyId = '';
+        alerts.confirmDeleteId = '';
+        delete alerts.testResults[channelId];
+        delete alerts.testCooldownUntil[channelId];
+        alerts.channels = alerts.channels.filter(function (c) { return c.id !== channelId; });
+        loadAlertConfig(true);
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      }).catch(function (err) {
+        alerts.deleteBusyId = '';
+        alerts.policyStatusText = '删除通道失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusType = 'err';
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      });
+    }
+
+    function testAlertChannelFromCard(channelId) {
+      if (!channelId || alerts.testBusy[channelId] || getChannelTestCooldownSec(channelId) > 0) return;
+      alerts.testBusy[channelId] = true;
+      if (settings.mounted && settings.panelEl) renderSettingsPanel();
+
+      apiFetch('/alerts/channels/' + encodeURIComponent(channelId) + '/test', {
+        method: 'POST',
+        body: {},
+        ignore404: true
+      }).then(function (res) {
+        delete alerts.testBusy[channelId];
+        setChannelTestCooldown(channelId, 10);
+        alerts.testResults[channelId] = {
+          ok: true,
+          ssrf: false,
+          http_status: (res && res.http_status) || 200,
+          latency_ms: (res && res.latency_ms) || 0,
+          error_message: ''
+        };
+        loadAlertConfig(true);
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      }).catch(function (err) {
+        delete alerts.testBusy[channelId];
+        var retrySec = (err && err.code === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
+        setChannelTestCooldown(channelId, retrySec);
+        var isSSRF = !!(err && (err.reason === 'SSRF_BLOCKED' || (err.data && err.data.error_code === 'SSRF_BLOCKED')));
+        alerts.testResults[channelId] = {
+          ok: false,
+          ssrf: isSSRF,
+          http_status: (err && err.data && err.data.http_status) || (err && err.code) || 0,
+          latency_ms: (err && err.data && err.data.latency_ms) || 0,
+          error_code: (err && err.reason) || (err && err.data && err.data.error_code) || '',
+          error_message: (err && err.data && err.data.error_message) || (err && err.message) || '发送失败'
+        };
+        if (settings.mounted && settings.panelEl) renderSettingsPanel();
+      });
+    }
+
+    function updateAlertPolicyFooterInPlace() {
+      if (!settings.panelEl) return;
+      var pErr = validateAlertPolicyDraft(alerts.policyDraft);
+      var stEl = settings.panelEl.querySelector('[data-s2p-alert-policy-status="1"]');
+      var saveBtn = settings.panelEl.querySelector('[data-s2p-alert-policy-save="1"]');
+      if (stEl) {
+        var cls = 's2p-aq-alert-policy-status';
+        if (pErr || alerts.policyStatusType === 'err') cls += ' s2p-aq-st-err';
+        else if (alerts.policyDirty) cls += ' s2p-aq-st-warn';
+        else if (alerts.policyStatusType === 'ok') cls += ' s2p-aq-st-ok';
+        stEl.className = cls;
+        stEl.textContent = pErr ? ('⚠ ' + pErr) : (alerts.policyDirty ? '有未保存的策略更改' : alerts.policyStatusText);
+      }
+      if (saveBtn) {
+        saveBtn.disabled = alerts.policySaving || !alerts.policyDirty || !!pErr;
+      }
+      var chips = settings.panelEl.querySelectorAll('[data-s2p-alert-cd-preset]');
+      for (var i = 0; i < chips.length; i++) {
+        var v = parseInt(chips[i].getAttribute('data-s2p-alert-cd-preset'), 10);
+        chips[i].classList.toggle('s2p-aq-active', Number(alerts.policyDraft.cooldown_minutes) === v);
+      }
+    }
+
+    /* -------------------- Alert Channel Create / Edit Portal Modal -------------------- */
+
+    function onAlertModalKeyDown(e) {
+      if (!alerts.modal.open || e.key !== 'Escape') return;
+      if (alerts.modal.saving || alerts.modal.testing) return;
+      e.preventDefault();
+      closeAlertChannelModal(false);
+    }
+
+    function openAlertChannelModal(mode, channelId, presetType, triggerEl) {
+      var m = alerts.modal;
+      m.mode = mode === 'edit' ? 'edit' : 'create';
+      m.channelId = m.mode === 'edit' ? String(channelId || '') : '';
+      m.lastFocusEl = triggerEl || document.activeElement || null;
+      m.secretVisible = false;
+      m.fieldErrors = Object.create(null);
+      m.saving = false;
+      m.testing = false;
+      m.testResult = null;
+
+      if (m.mode === 'edit') {
+        var found = null;
+        for (var i = 0; i < alerts.channels.length; i++) {
+          if (alerts.channels[i].id === m.channelId) { found = alerts.channels[i]; break; }
+        }
+        if (!found) return;
+        m.draft = {
+          type: found.type || 'feishu',
+          name: found.name || '',
+          enabled: found.enabled !== false,
+          min_severity: found.min_severity === 'critical' ? 'critical' : 'high',
+          webhook_url: '',
+          secret: '',
+          clear_secret: false,
+          bot_token: '',
+          chat_id: found.chat_id || '',
+          thread_id: found.thread_id ? String(found.thread_id) : '',
+          api_base_url: found.api_base_url || '',
+          auth_mode: found.auth_mode || (found.has_secret ? 'hmac' : 'none'),
+          has_webhook_url: !!found.has_webhook_url,
+          webhook_url_masked: found.webhook_url_masked || '',
+          has_secret: !!found.has_secret,
+          secret_masked: found.secret_masked || '',
+          has_bot_token: !!found.has_bot_token,
+          bot_token_masked: found.bot_token_masked || ''
+        };
+      } else {
+        var initType = (presetType && ALERT_CHANNEL_META[presetType]) ? presetType : 'feishu';
+        m.draft = {
+          type: initType,
+          name: '',
+          enabled: true,
+          min_severity: 'high',
+          webhook_url: '',
+          secret: '',
+          clear_secret: false,
+          bot_token: '',
+          chat_id: '',
+          thread_id: '',
+          api_base_url: '',
+          auth_mode: 'none',
+          has_webhook_url: false,
+          webhook_url_masked: '',
+          has_secret: false,
+          secret_masked: '',
+          has_bot_token: false,
+          bot_token_masked: ''
+        };
+      }
+
+      m.open = true;
+      document.removeEventListener('keydown', onAlertModalKeyDown);
+      document.addEventListener('keydown', onAlertModalKeyDown);
+      renderAlertChannelModal(true);
+    }
+
+    function closeAlertChannelModal(skipFocusRestore) {
+      var m = alerts.modal;
+      var restoreEl = m.lastFocusEl;
+      m.open = false;
+      m.saving = false;
+      m.testing = false;
+      m.lastFocusEl = null;
+      document.removeEventListener('keydown', onAlertModalKeyDown);
+      if (m.el) {
+        m.el.remove();
+        m.el = null;
+      }
+      if (!skipFocusRestore && restoreEl && restoreEl.isConnected && typeof restoreEl.focus === 'function') {
+        try { restoreEl.focus(); } catch (_) {}
+      }
+    }
+
+    function validateAlertModalDraft(d, isEdit) {
+      var errs = Object.create(null);
+      if (!d) return errs;
+      var name = String(d.name || '').trim();
+      if (!name) {
+        errs.name = '请输入通道名称（例如：核心运维值班群）';
+      } else if (name.length > 48) {
+        errs.name = '通道名称不能超过 48 个字符';
+      }
+
+      if (d.type === 'feishu' || d.type === 'dingtalk' || d.type === 'webhook') {
+        var u = String(d.webhook_url || '').trim();
+        if (!u && !(isEdit && d.has_webhook_url)) {
+          errs.webhook_url = '请输入合法的 Webhook URL';
+        } else if (u && !/^https?:\/\/\S+$/i.test(u)) {
+          errs.webhook_url = 'URL 须以 https:// 或 http:// 开头';
+        }
+        if (d.type === 'webhook' && (d.auth_mode === 'hmac' || d.auth_mode === 'bearer')) {
+          var sec = String(d.secret || '').trim();
+          var kept = isEdit && d.has_secret && !d.clear_secret;
+          if (!sec && !kept) {
+            errs.secret = d.auth_mode === 'bearer' ? '请填写 Bearer Token' : '请填写 HMAC Signing Secret';
+          }
+        }
+      } else if (d.type === 'telegram') {
+        var tok = String(d.bot_token || '').trim();
+        if (!tok && !(isEdit && d.has_bot_token)) {
+          errs.bot_token = '请填写 Telegram Bot Token';
+        } else if (tok && /[\s/?#]/.test(tok)) {
+          errs.bot_token = 'Bot Token 不得包含空白或 URL 特殊字符';
+        }
+        var cid = String(d.chat_id || '').trim();
+        if (!cid) {
+          errs.chat_id = '请填写 Telegram Chat ID';
+        } else if (!/^(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$/.test(cid)) {
+          errs.chat_id = 'Chat ID 须为数字（可带负号）或 @channel_name';
+        }
+        var tid = String(d.thread_id || '').trim();
+        if (tid && !/^[1-9][0-9]*$/.test(tid)) {
+          errs.thread_id = 'Topic / Thread ID 须为正整数';
+        }
+      }
+      return errs;
+    }
+
+    function buildAlertChannelPayloadFromDraft(d, isEdit) {
+      var payload = {
+        name: String(d.name || '').trim(),
+        type: d.type,
+        enabled: !!d.enabled,
+        min_severity: d.min_severity === 'critical' ? 'critical' : 'high'
+      };
+      if (d.type === 'telegram') {
+        if (String(d.bot_token || '').trim()) payload.bot_token = String(d.bot_token).trim();
+        payload.chat_id = String(d.chat_id || '').trim();
+        var tidStr = String(d.thread_id || '').trim();
+        payload.thread_id = tidStr ? parseInt(tidStr, 10) : 0;
+        if (String(d.api_base_url || '').trim()) payload.api_base_url = String(d.api_base_url).trim();
+      } else {
+        if (String(d.webhook_url || '').trim()) payload.webhook_url = String(d.webhook_url).trim();
+        if (d.type === 'webhook') {
+          payload.auth_mode = d.clear_secret ? 'none' : (d.auth_mode || 'none');
+        }
+        if (isEdit && d.clear_secret) {
+          payload.clear_secret = true;
+        } else if (String(d.secret || '').trim()) {
+          payload.secret = String(d.secret).trim();
+        }
+      }
+      return payload;
+    }
+
+    function submitAlertChannelModal() {
+      var m = alerts.modal;
+      if (!m.open || m.saving || m.testing) return;
+      var isEdit = m.mode === 'edit';
+      m.fieldErrors = validateAlertModalDraft(m.draft, isEdit);
+      if (Object.keys(m.fieldErrors).length > 0) {
+        renderAlertChannelModal(false);
+        focusFirstAlertModalError();
+        return;
+      }
+
+      var payload = buildAlertChannelPayloadFromDraft(m.draft, isEdit);
+      m.saving = true;
+      m.testResult = null;
+      renderAlertChannelModal(false);
+
+      var url = isEdit
+        ? ('/alerts/channels/' + encodeURIComponent(m.channelId))
+        : '/alerts/channels';
+      apiFetch(url, {
+        method: isEdit ? 'PUT' : 'POST',
+        body: payload,
+        ignore404: true
+      }).then(function () {
+        m.saving = false;
+        closeAlertChannelModal(false);
+        loadAlertConfig(true);
+      }).catch(function (err) {
+        m.saving = false;
+        var isSSRF = !!(err && err.reason === 'SSRF_BLOCKED');
+        m.testResult = {
+          ok: false,
+          ssrf: isSSRF,
+          http_status: (err && err.code) || 400,
+          latency_ms: 0,
+          error_code: (err && err.reason) || '',
+          error_message: (err && err.message) || '保存通道失败'
+        };
+        renderAlertChannelModal(false);
+      });
+    }
+
+    function testAlertChannelFromModal() {
+      var m = alerts.modal;
+      if (!m.open || m.saving || m.testing) return;
+      var cdKey = m.mode === 'edit' ? m.channelId : '_draft';
+      if (getChannelTestCooldownSec(cdKey) > 0) return;
+
+      var isEdit = m.mode === 'edit';
+      m.fieldErrors = validateAlertModalDraft(m.draft, isEdit);
+      if (Object.keys(m.fieldErrors).length > 0) {
+        renderAlertChannelModal(false);
+        focusFirstAlertModalError();
+        return;
+      }
+
+      var payload = buildAlertChannelPayloadFromDraft(m.draft, isEdit);
+      m.testing = true;
+      m.testResult = null;
+      renderAlertChannelModal(false);
+
+      apiFetch('/alerts/channels/' + encodeURIComponent(cdKey) + '/test', {
+        method: 'POST',
+        body: payload,
+        ignore404: true
+      }).then(function (res) {
+        m.testing = false;
+        setChannelTestCooldown(cdKey, 10);
+        m.testResult = {
+          ok: true,
+          ssrf: false,
+          http_status: (res && res.http_status) || 200,
+          latency_ms: (res && res.latency_ms) || 0,
+          error_message: ''
+        };
+        renderAlertChannelModal(false);
+      }).catch(function (err) {
+        m.testing = false;
+        var retrySec = (err && err.code === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
+        setChannelTestCooldown(cdKey, retrySec);
+        var isSSRF = !!(err && (err.reason === 'SSRF_BLOCKED' || (err.data && err.data.error_code === 'SSRF_BLOCKED')));
+        m.testResult = {
+          ok: false,
+          ssrf: isSSRF,
+          http_status: (err && err.data && err.data.http_status) || (err && err.code) || 0,
+          latency_ms: (err && err.data && err.data.latency_ms) || 0,
+          error_code: (err && err.reason) || (err && err.data && err.data.error_code) || '',
+          error_message: (err && err.data && err.data.error_message) || (err && err.message) || '发送失败'
+        };
+        renderAlertChannelModal(false);
+      });
+    }
+
+    function focusFirstAlertModalError() {
+      var m = alerts.modal;
+      if (!m.el) return;
+      var bad = m.el.querySelector('[aria-invalid="true"]');
+      if (bad && typeof bad.focus === 'function') {
+        try {
+          if (typeof bad.scrollIntoView === 'function') bad.scrollIntoView({ block: 'nearest' });
+          bad.focus();
+        } catch (_) {}
+      }
+    }
+
+    function renderAlertChannelIconSvg(type) {
+      if (type === 'feishu') {
+        return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>';
+      }
+      if (type === 'dingtalk') {
+        return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
+      }
+      if (type === 'telegram') {
+        return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 3.5L2.5 11l6.5 2.5L18 7l-6.5 8.5V20l3.5-3 4.5 2.5 2-16z"/></svg>';
+      }
+      return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>';
+    }
+
+    function renderAlertTestFeedbackHtml(res, dismissAttr) {
+      if (!res) return '';
+      var closeBtn = dismissAttr
+        ? '<button type="button" class="s2p-aq-alert-test-close" ' + dismissAttr + ' aria-label="关闭提示">×</button>'
+        : '';
+      if (res.ssrf) {
+        return '<div class="s2p-aq-alert-test-card s2p-aq-alert-test-ssrf" role="alert">' +
+          '<div class="s2p-aq-alert-test-body">' +
+            '<div class="s2p-aq-alert-test-head"><span>🛡 目标地址已被安全策略拦截（SSRF_BLOCKED）</span></div>' +
+            '<div class="s2p-aq-alert-test-desc">系统禁止向内网私网段（10.x / 172.16.x / 192.168.x）、本机回环（localhost / 127.0.0.1）、链路本地或云主机元数据地址推送告警。请更换为公网 HTTPS Webhook 地址，或在受控内网环境中核对插件允许列表配置。</div>' +
+          '</div>' + closeBtn + '</div>';
+      }
+      if (res.ok) {
+        return '<div class="s2p-aq-alert-test-card s2p-aq-alert-test-ok" role="status">' +
+          '<div class="s2p-aq-alert-test-body">' +
+            '<div class="s2p-aq-alert-test-head">' +
+              '<span>✓ 测试消息发送成功</span>' +
+              '<span>· HTTP ' + escapeHtml(res.http_status || 200) + '</span>' +
+              '<span>· ' + escapeHtml(res.latency_ms || 0) + 'ms</span>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-test-desc">目标通道已正常接收测试卡片，可直接保存启用。</div>' +
+          '</div>' + closeBtn + '</div>';
+      }
+      var excerpt = String(res.error_message || '未知错误');
+      if (excerpt.length > 160) excerpt = excerpt.slice(0, 160) + '…';
+      return '<div class="s2p-aq-alert-test-card s2p-aq-alert-test-fail" role="alert">' +
+        '<div class="s2p-aq-alert-test-body">' +
+          '<div class="s2p-aq-alert-test-head">' +
+            '<span>✕ 测试发送失败</span>' +
+            (res.http_status ? '<span>· HTTP ' + escapeHtml(res.http_status) + '</span>' : '') +
+            (res.latency_ms ? '<span>· ' + escapeHtml(res.latency_ms) + 'ms</span>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-alert-test-desc">' + escapeHtml(excerpt) + '</div>' +
+        '</div>' + closeBtn + '</div>';
+    }
+
+    function renderAlertChannelModal(autoFocus) {
+      var m = alerts.modal;
+      if (!m.open || !m.draft) return;
+      var portal = ensurePortal();
+      if (!m.el || !m.el.isConnected) {
+        m.el = document.createElement('div');
+        m.el.className = 's2p-aq-modal-backdrop s2p-aq-alert-modal-backdrop';
+        m.el.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        m.el.addEventListener('click', onAlertModalClick);
+        m.el.addEventListener('input', onAlertModalInput);
+        m.el.addEventListener('change', onAlertModalInput);
+        portal.appendChild(m.el);
+      }
+
+      var d = m.draft;
+      var isEdit = m.mode === 'edit';
+      var errs = m.fieldErrors || {};
+      var meta = ALERT_CHANNEL_META[d.type] || ALERT_CHANNEL_META.webhook;
+      var cdKey = isEdit ? m.channelId : '_draft';
+      var cdSec = getChannelTestCooldownSec(cdKey);
+      var testBtnCls = 's2p-aq-btn s2p-aq-alert-btn' + (cdSec > 0 && !m.testing ? ' s2p-aq-alert-btn-cooldown' : '');
+      var testBtnText = m.testing ? '⟳ 发送中...' : (cdSec > 0 ? ('冷却 ' + cdSec + 's') : '发送测试');
+
+      var typeSelectorHtml = isEdit
+        ? '<div class="s2p-aq-alert-locked-ch">' +
+            '<span class="s2p-aq-alert-ch-badge ' + meta.cls + '">' + renderAlertChannelIconSvg(d.type) + '<span>' + escapeHtml(meta.label) + '</span></span>' +
+            '<span>渠道类型创建后不可变更；如需更换渠道请新增通道</span>' +
+          '</div>'
+        : '<div class="s2p-aq-alert-ch-picker" role="radiogroup" aria-label="选择推送渠道">' +
+            ALERT_CHANNEL_TYPES.map(function (tp) {
+              var cm = ALERT_CHANNEL_META[tp];
+              var act = d.type === tp;
+              return '<button type="button" class="s2p-aq-alert-ch-opt' + (act ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-type="' + tp + '" aria-pressed="' + (act ? 'true' : 'false') + '">' +
+                renderAlertChannelIconSvg(tp) +
+                '<span>' + escapeHtml(cm.fullLabel) + '</span>' +
+              '</button>';
+            }).join('') +
+          '</div>';
+
+      var dynamicFieldsHtml = '';
+      if (d.type === 'feishu' || d.type === 'dingtalk') {
+        var urlPh = isEdit && d.has_webhook_url
+          ? ('已保存 (' + d.webhook_url_masked + ')，留空保持不变')
+          : (d.type === 'feishu' ? 'https://open.feishu.cn/open-apis/bot/v2/hook/...' : 'https://oapi.dingtalk.com/robot/send?access_token=...');
+        var secLabel = d.type === 'feishu' ? '签名校验密钥 Secret（可选）' : '加签密钥 Secret（可选）';
+        var secPh = d.clear_secret
+          ? '保存后将清空该密钥'
+          : (isEdit && d.has_secret ? '已安全加密保存，留空保持不变' : (d.type === 'dingtalk' ? '通常以 SEC 开头' : '开启机器人签名校验时填写'));
+        dynamicFieldsHtml =
+          '<div class="s2p-aq-alert-form-field">' +
+            '<div class="s2p-aq-alert-field-label-row">' +
+              '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-url">Webhook URL<span class="s2p-aq-alert-req">*</span></label>' +
+              (isEdit && d.has_webhook_url ? '<span class="s2p-aq-alert-saved-pill">🔒 已安全保存</span>' : '') +
+            '</div>' +
+            '<input id="s2p-alert-m-url" type="text" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="webhook_url" value="' + escapeHtml(d.webhook_url) + '" placeholder="' + escapeHtml(urlPh) + '" autocomplete="off" spellcheck="false"' + (errs.webhook_url ? ' aria-invalid="true"' : '') + ' />' +
+            (errs.webhook_url ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.webhook_url) + '</div>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-alert-form-field">' +
+            '<div class="s2p-aq-alert-field-label-row">' +
+              '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-secret">' + escapeHtml(secLabel) + '</label>' +
+              (isEdit && d.has_secret ? '<span class="s2p-aq-alert-saved-pill">🔒 已安全加密保存' + (d.secret_masked ? ' (' + escapeHtml(d.secret_masked) + ')' : '') + '</span>' : '') +
+            '</div>' +
+            '<div class="s2p-aq-alert-secret-wrap">' +
+              '<input id="s2p-alert-m-secret" type="' + (m.secretVisible ? 'text' : 'password') + '" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="secret" value="' + escapeHtml(d.secret) + '" placeholder="' + escapeHtml(secPh) + '" autocomplete="new-password" spellcheck="false"' + (d.clear_secret ? ' disabled' : '') + (errs.secret ? ' aria-invalid="true"' : '') + ' />' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-m-toggle-sec="1"' + (d.clear_secret ? ' disabled' : '') + '>' + (m.secretVisible ? '隐藏' : '显示') + '</button>' +
+            '</div>' +
+            (isEdit && d.has_secret
+              ? '<label class="s2p-aq-alert-clear-secret-row">' +
+                  '<input type="checkbox" data-s2p-alert-clear-secret="secret"' + (d.clear_secret ? ' checked' : '') + ' />' +
+                  '<span>清空已保存的密钥（保存后不再携带签名/鉴权）</span>' +
+                '</label>' +
+                (d.clear_secret ? '<div class="s2p-aq-alert-clear-warn">保存后将永久移除当前加密密钥</div>' : '')
+              : '') +
+          '</div>';
+      } else if (d.type === 'telegram') {
+        var tokPh = isEdit && d.has_bot_token ? '已安全加密保存，留空保持不变' : '例如：123456789:ABC-DEF...';
+        dynamicFieldsHtml =
+          '<div class="s2p-aq-alert-form-field">' +
+            '<div class="s2p-aq-alert-field-label-row">' +
+              '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-token">Bot Token<span class="s2p-aq-alert-req">*</span></label>' +
+              (isEdit && d.has_bot_token ? '<span class="s2p-aq-alert-saved-pill">🔒 已安全加密保存' + (d.bot_token_masked ? ' (' + escapeHtml(d.bot_token_masked) + ')' : '') + '</span>' : '') +
+            '</div>' +
+            '<div class="s2p-aq-alert-secret-wrap">' +
+              '<input id="s2p-alert-m-token" type="' + (m.secretVisible ? 'text' : 'password') + '" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="bot_token" value="' + escapeHtml(d.bot_token) + '" placeholder="' + escapeHtml(tokPh) + '" autocomplete="new-password" spellcheck="false"' + (errs.bot_token ? ' aria-invalid="true"' : '') + ' />' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-m-toggle-sec="1">' + (m.secretVisible ? '隐藏' : '显示') + '</button>' +
+            '</div>' +
+            (errs.bot_token ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.bot_token) + '</div>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-alert-form-field">' +
+            '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-chatid">Chat ID<span class="s2p-aq-alert-req">*</span></label>' +
+            '<input id="s2p-alert-m-chatid" type="text" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="chat_id" value="' + escapeHtml(d.chat_id) + '" placeholder="支持负群组 ID 如 -100192837465 或 @channel" autocomplete="off" spellcheck="false"' + (errs.chat_id ? ' aria-invalid="true"' : '') + ' />' +
+            (errs.chat_id ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.chat_id) + '</div>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-alert-form-field">' +
+            '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-thread">Topic / Thread ID（可选）</label>' +
+            '<input id="s2p-alert-m-thread" type="text" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="thread_id" value="' + escapeHtml(d.thread_id) + '" placeholder="超级群话题分区正整数 ID（留空发往主群）" autocomplete="off" spellcheck="false"' + (errs.thread_id ? ' aria-invalid="true"' : '') + ' />' +
+            (errs.thread_id ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.thread_id) + '</div>' : '') +
+          '</div>';
+      } else {
+        var whUrlPh = isEdit && d.has_webhook_url
+          ? ('已保存 (' + d.webhook_url_masked + ')，留空保持不变')
+          : 'https://example.com/alerts';
+        var showWhSec = d.auth_mode === 'bearer' || d.auth_mode === 'hmac';
+        var whSecLbl = d.auth_mode === 'bearer' ? 'Bearer Token' : 'HMAC Signing Secret';
+        var whSecPh = d.clear_secret
+          ? '保存后将清空该密钥'
+          : (isEdit && d.has_secret ? '已安全加密保存，留空保持不变' : (d.auth_mode === 'bearer' ? '输入 Bearer Token' : '输入 HMAC-SHA256 签名密钥'));
+        dynamicFieldsHtml =
+          '<div class="s2p-aq-alert-form-field">' +
+            '<div class="s2p-aq-alert-field-label-row">' +
+              '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-url">目标 JSON URL<span class="s2p-aq-alert-req">*</span></label>' +
+              (isEdit && d.has_webhook_url ? '<span class="s2p-aq-alert-saved-pill">🔒 已安全保存</span>' : '') +
+            '</div>' +
+            '<input id="s2p-alert-m-url" type="text" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="webhook_url" value="' + escapeHtml(d.webhook_url) + '" placeholder="' + escapeHtml(whUrlPh) + '" autocomplete="off" spellcheck="false"' + (errs.webhook_url ? ' aria-invalid="true"' : '') + ' />' +
+            (errs.webhook_url ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.webhook_url) + '</div>' : '') +
+          '</div>' +
+          '<div class="s2p-aq-alert-form-field">' +
+            '<span class="s2p-aq-alert-field-label">鉴权方式<span class="s2p-aq-alert-req">*</span></span>' +
+            '<div class="s2p-aq-alert-seg-row s2p-aq-alert-seg-row-3">' +
+              '<button type="button" class="s2p-aq-alert-seg-btn' + (d.auth_mode === 'none' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-auth="none">无鉴权</button>' +
+              '<button type="button" class="s2p-aq-alert-seg-btn' + (d.auth_mode === 'bearer' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-auth="bearer">Bearer Token</button>' +
+              '<button type="button" class="s2p-aq-alert-seg-btn' + (d.auth_mode === 'hmac' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-auth="hmac">HMAC-SHA256</button>' +
+            '</div>' +
+          '</div>' +
+          (showWhSec
+            ? '<div class="s2p-aq-alert-form-field">' +
+                '<div class="s2p-aq-alert-field-label-row">' +
+                  '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-secret">' + escapeHtml(whSecLbl) + '<span class="s2p-aq-alert-req">*</span></label>' +
+                  (isEdit && d.has_secret ? '<span class="s2p-aq-alert-saved-pill">🔒 已安全加密保存' + (d.secret_masked ? ' (' + escapeHtml(d.secret_masked) + ')' : '') + '</span>' : '') +
+                '</div>' +
+                '<div class="s2p-aq-alert-secret-wrap">' +
+                  '<input id="s2p-alert-m-secret" type="' + (m.secretVisible ? 'text' : 'password') + '" class="s2p-aq-alert-input s2p-aq-mono" data-s2p-alert-m-field="secret" value="' + escapeHtml(d.secret) + '" placeholder="' + escapeHtml(whSecPh) + '" autocomplete="new-password" spellcheck="false"' + (d.clear_secret ? ' disabled' : '') + (errs.secret ? ' aria-invalid="true"' : '') + ' />' +
+                  '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-m-toggle-sec="1"' + (d.clear_secret ? ' disabled' : '') + '>' + (m.secretVisible ? '隐藏' : '显示') + '</button>' +
+                '</div>' +
+                (d.auth_mode === 'hmac' ? '<div class="s2p-aq-alert-field-hint">请求头携带 X-S2P-Timestamp 与 X-S2P-Signature: sha256=HMAC(secret, ts + "." + rawBody)</div>' : '') +
+                (errs.secret ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.secret) + '</div>' : '') +
+                (isEdit && d.has_secret
+                  ? '<label class="s2p-aq-alert-clear-secret-row">' +
+                      '<input type="checkbox" data-s2p-alert-clear-secret="secret"' + (d.clear_secret ? ' checked' : '') + ' />' +
+                      '<span>清空已保存的密钥（保存后自动切为无鉴权）</span>' +
+                    '</label>' +
+                    (d.clear_secret ? '<div class="s2p-aq-alert-clear-warn">保存后将永久移除当前加密密钥</div>' : '')
+                  : '') +
+              '</div>'
+            : '');
+      }
+
+      var hasErrors = Object.keys(validateAlertModalDraft(d, isEdit)).length > 0;
+      m.el.innerHTML =
+        '<div class="s2p-aq-alert-modal" role="dialog" aria-modal="true" aria-labelledby="s2p-alert-modal-title">' +
+          '<div class="s2p-aq-alert-modal-head">' +
+            '<h3 class="s2p-aq-alert-modal-title" id="s2p-alert-modal-title">' + (isEdit ? '编辑告警通道' : '新增告警通道') + '</h3>' +
+            '<button type="button" class="s2p-aq-close-btn" data-s2p-alert-m-close="1" aria-label="关闭"' + ((m.saving || m.testing) ? ' disabled' : '') + '>×</button>' +
+          '</div>' +
+          '<div class="s2p-aq-alert-modal-body">' +
+            typeSelectorHtml +
+            '<div class="s2p-aq-alert-form-field">' +
+              '<label class="s2p-aq-alert-field-label" for="s2p-alert-m-name">通道名称<span class="s2p-aq-alert-req">*</span></label>' +
+              '<input id="s2p-alert-m-name" type="text" maxlength="48" class="s2p-aq-alert-input" data-s2p-alert-m-field="name" value="' + escapeHtml(d.name) + '" placeholder="例如：核心运维值班群" autocomplete="off"' + (errs.name ? ' aria-invalid="true"' : '') + ' />' +
+              (errs.name ? '<div class="s2p-aq-alert-field-err">' + escapeHtml(errs.name) + '</div>' : '') +
+            '</div>' +
+            dynamicFieldsHtml +
+            '<div class="s2p-aq-alert-form-field">' +
+              '<span class="s2p-aq-alert-field-label">订阅告警级别<span class="s2p-aq-alert-req">*</span></span>' +
+              '<div class="s2p-aq-alert-seg-row">' +
+                '<button type="button" class="s2p-aq-alert-seg-btn' + (d.min_severity !== 'critical' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-sev="high">全部 P0 / P1（推荐）</button>' +
+                '<button type="button" class="s2p-aq-alert-seg-btn' + (d.min_severity === 'critical' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-sev="critical">仅 P0 紧急故障</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="s2p-aq-sp-row" style="padding:4px 0;border-bottom:none;">' +
+              '<div class="s2p-aq-sp-row-info">' +
+                '<span class="s2p-aq-alert-field-label">' + (isEdit ? '启用该通道' : '创建后立即启用') + '</span>' +
+                '<span class="s2p-aq-alert-field-hint">关闭后保留配置与密钥，但暂停向该通道外发消息。</span>' +
+              '</div>' +
+              '<label class="s2p-aq-switch s2p-aq-switch-sm">' +
+                '<input type="checkbox" data-s2p-alert-m-field="enabled"' + (d.enabled ? ' checked' : '') + ' />' +
+                '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+              '</label>' +
+            '</div>' +
+            renderAlertTestFeedbackHtml(m.testResult, 'data-s2p-alert-m-dismiss-test="1"') +
+          '</div>' +
+          '<div class="s2p-aq-alert-modal-foot">' +
+            '<button type="button" class="' + testBtnCls + '" data-s2p-alert-m-test="1" data-s2p-alert-cd-key="' + escapeHtml(cdKey) + '"' + ((m.testing || m.saving || cdSec > 0) ? ' disabled' : '') + '>' + escapeHtml(testBtnText) + '</button>' +
+            '<div class="s2p-aq-alert-modal-foot-right">' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-alert-m-close="1"' + ((m.saving || m.testing) ? ' disabled' : '') + '>取消</button>' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-m-save="1"' + ((m.saving || m.testing || hasErrors) ? ' disabled' : '') + '>' + (m.saving ? '保存中...' : '保存通道') + '</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+
+      if (autoFocus) {
+        try {
+          var firstInput = m.el.querySelector('#s2p-alert-m-name');
+          if (firstInput && typeof firstInput.focus === 'function') firstInput.focus();
+        } catch (_) {}
+      }
+    }
+
+    function updateAlertModalSaveDisabledInPlace() {
+      var m = alerts.modal;
+      if (!m.el || !m.draft) return;
+      var hasErrors = Object.keys(validateAlertModalDraft(m.draft, m.mode === 'edit')).length > 0;
+      var btn = m.el.querySelector('[data-s2p-alert-m-save="1"]');
+      if (btn) btn.disabled = m.saving || m.testing || hasErrors;
+    }
+
+    function onAlertModalInput(e) {
+      var m = alerts.modal;
+      if (!m.open || !m.draft) return;
+      var target = e.target;
+      if (!target || typeof target.getAttribute !== 'function') return;
+
+      var clearSec = target.getAttribute('data-s2p-alert-clear-secret');
+      if (clearSec) {
+        if (e.type === 'input') return;
+        m.draft.clear_secret = !!target.checked;
+        if (m.draft.clear_secret) {
+          m.draft.secret = '';
+        }
+        delete m.fieldErrors.secret;
+        renderAlertChannelModal(false);
+        return;
+      }
+
+      var f = target.getAttribute('data-s2p-alert-m-field');
+      if (!f) return;
+      if (f === 'enabled') {
+        if (e.type === 'input') return;
+        m.draft.enabled = !!target.checked;
+        return;
+      }
+      m.draft[f] = target.value;
+      if (m.fieldErrors[f]) {
+        delete m.fieldErrors[f];
+        target.removeAttribute('aria-invalid');
+        var errNode = target.closest('.s2p-aq-alert-form-field') && target.closest('.s2p-aq-alert-form-field').querySelector('.s2p-aq-alert-field-err');
+        if (errNode) errNode.remove();
+      }
+      updateAlertModalSaveDisabledInPlace();
+    }
+
+    function onAlertModalClick(e) {
+      var m = alerts.modal;
+      if (!m.open) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+
+      if (target === m.el || target.closest('[data-s2p-alert-m-close]')) {
+        if (!m.saving && !m.testing) closeAlertChannelModal(false);
+        return;
+      }
+      var typeBtn = target.closest('[data-s2p-alert-m-type]');
+      if (typeBtn && m.mode === 'create') {
+        var nextType = typeBtn.getAttribute('data-s2p-alert-m-type');
+        if (nextType && ALERT_CHANNEL_META[nextType] && nextType !== m.draft.type) {
+          m.draft.type = nextType;
+          m.fieldErrors = Object.create(null);
+          m.testResult = null;
+          renderAlertChannelModal(false);
+        }
+        return;
+      }
+      var authBtn = target.closest('[data-s2p-alert-m-auth]');
+      if (authBtn) {
+        var nextAuth = authBtn.getAttribute('data-s2p-alert-m-auth');
+        if (nextAuth && nextAuth !== m.draft.auth_mode) {
+          m.draft.auth_mode = nextAuth;
+          if (nextAuth === 'none') {
+            m.draft.secret = '';
+            m.draft.clear_secret = false;
+          }
+          delete m.fieldErrors.secret;
+          renderAlertChannelModal(false);
+        }
+        return;
+      }
+      var sevBtn = target.closest('[data-s2p-alert-m-sev]');
+      if (sevBtn) {
+        var nextSev = sevBtn.getAttribute('data-s2p-alert-m-sev');
+        if (nextSev === 'high' || nextSev === 'critical') {
+          m.draft.min_severity = nextSev;
+          renderAlertChannelModal(false);
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-alert-m-toggle-sec]')) {
+        m.secretVisible = !m.secretVisible;
+        renderAlertChannelModal(false);
+        return;
+      }
+      if (target.closest('[data-s2p-alert-m-dismiss-test]')) {
+        m.testResult = null;
+        renderAlertChannelModal(false);
+        return;
+      }
+      if (target.closest('[data-s2p-alert-m-test]')) {
+        testAlertChannelFromModal();
+        return;
+      }
+      if (target.closest('[data-s2p-alert-m-save]')) {
+        submitAlertChannelModal();
+      }
+    }
+
+    /* -------------------- Settings Card 5 HTML Renderer -------------------- */
+
+    function renderSettingsCard5AlertsHtml(scCfg) {
+      var pol = alerts.policyDraft || cloneDefaultAlertPolicy();
+      var channels = Array.isArray(alerts.channels) ? alerts.channels : [];
+      var activeCount = 0;
+      for (var i = 0; i < channels.length; i++) {
+        if (channels[i] && channels[i].enabled) activeCount++;
+      }
+      var muteRem = getAlertMuteRemainingMs();
+      var isMuted = muteRem > 0;
+      var isDryRun = !(scCfg && scCfg.scheduling && scCfg.scheduling.mode === 'auto');
+
+      var badgeCls = 's2p-aq-alert-st-off';
+      var badgeText = '未开启';
+      if (isMuted) {
+        badgeCls = 's2p-aq-alert-st-mute';
+        badgeText = '静默中';
+      } else if (pol.enabled && activeCount > 0) {
+        badgeCls = 's2p-aq-alert-st-on';
+        badgeText = '运行中 · ' + activeCount + ' 通道';
+      } else if (pol.enabled && activeCount === 0) {
+        badgeCls = 's2p-aq-alert-st-warn';
+        badgeText = '待配置通道';
+      }
+
+      // Zone A: dry_run banner + mute bar
+      var dryRunHtml = isDryRun
+        ? '<div class="s2p-aq-alert-dryrun-banner">' +
+            '<div class="s2p-aq-alert-dryrun-main">' +
+              '<svg class="s2p-aq-alert-dryrun-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>' +
+              '<span>当前调度处于干跑模式（dry_run）：即使处于干跑模式，开启后仍会周期只读巡检并推送高危告警，绝不自动改写 Sub2API 账号配置。</span>' +
+            '</div>' +
+            '<span class="s2p-aq-alert-dryrun-tag">只读巡检 · 零写副作用</span>' +
+          '</div>'
+        : '';
+
+      var muteBarHtml = isMuted
+        ? '<div class="s2p-aq-alert-mute-bar s2p-aq-alert-mute-active">' +
+            '<div class="s2p-aq-alert-mute-info">' +
+              '<div class="s2p-aq-alert-mute-title"><span>🔕 维护静默生效中 · 剩余 </span><span class="s2p-aq-alert-mute-countdown" data-s2p-alert-mute-countdown="card">' + escapeHtml(formatAlertHMS(muteRem)) + '</span></div>' +
+              '<div class="s2p-aq-alert-mute-sub">将于' + escapeHtml(formatAlertUntilClock(alerts.policy.silenced_until)) + '自动恢复推送（静默期间触发的事件仅记录为「已抑制·静默」）</div>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-mute-actions">' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-alert-unmute-btn" data-s2p-alert-unmute="1"' + (alerts.muteBusy ? ' disabled' : '') + '>' + (alerts.muteBusy === 'unmute' ? '解除中...' : '立即解除') + '</button>' +
+            '</div>' +
+          '</div>'
+        : '<div class="s2p-aq-alert-mute-bar">' +
+            '<div class="s2p-aq-alert-mute-info">' +
+              '<div class="s2p-aq-alert-mute-title"><span>🔕 维护静默</span></div>' +
+              '<div class="s2p-aq-alert-mute-sub">变更/发版期间临时压制外发（仍记入抑制日志）</div>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-mute-actions">' +
+              [60, 240, 1440].map(function (mins) {
+                var lbl = mins === 60 ? '静默 1h' : (mins === 240 ? '静默 4h' : '静默 24h');
+                var busyThis = alerts.muteBusy === String(mins);
+                return '<button type="button" class="s2p-aq-btn s2p-aq-alert-mute-btn" data-s2p-alert-mute="' + mins + '"' + (alerts.muteBusy ? ' disabled' : '') + '>' + (busyThis ? '⟳ 设置中...' : lbl) + '</button>';
+              }).join('') +
+            '</div>' +
+          '</div>';
+
+      // Zone B: Channels List (max 5 UI)
+      var atLimit = channels.length >= ALERT_MAX_UI_CHANNELS;
+      var channelsBodyHtml = '';
+      if (alerts.loading && !alerts.loaded) {
+        channelsBodyHtml = '<div class="s2p-aq-alert-ch-list"><div class="s2p-aq-alert-ch-skel"></div><div class="s2p-aq-alert-ch-skel"></div></div>';
+      } else if (alerts.error && !alerts.loaded) {
+        channelsBodyHtml = '<div class="s2p-aq-audit-err-box">' +
+          '<span>' + escapeHtml(alerts.error) + '</span>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-alert-reload="1">重试加载</button>' +
+        '</div>';
+      } else if (channels.length === 0) {
+        channelsBodyHtml = '<div class="s2p-aq-alert-empty-card">' +
+          '<svg class="s2p-aq-alert-empty-ico" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>' +
+          '<div class="s2p-aq-alert-empty-title">尚未配置告警推送通道</div>' +
+          '<div class="s2p-aq-alert-empty-desc">接入飞书、钉钉、Telegram 或通用 Webhook，账号鉴权失效、余额耗尽或 TTFT 熔断时第一时间触达值班人员。</div>' +
+          '<div class="s2p-aq-alert-quick-chips">' +
+            '<button type="button" class="s2p-aq-alert-quick-chip" data-s2p-alert-add-ch="feishu">+ 飞书机器人</button>' +
+            '<button type="button" class="s2p-aq-alert-quick-chip" data-s2p-alert-add-ch="dingtalk">+ 钉钉机器人</button>' +
+            '<button type="button" class="s2p-aq-alert-quick-chip" data-s2p-alert-add-ch="telegram">+ Telegram</button>' +
+            '<button type="button" class="s2p-aq-alert-quick-chip" data-s2p-alert-add-ch="webhook">+ 通用 Webhook</button>' +
+          '</div>' +
+        '</div>';
+      } else {
+        channelsBodyHtml = '<div class="s2p-aq-alert-ch-list">' + channels.map(function (ch) {
+          var cm = ALERT_CHANNEL_META[ch.type] || ALERT_CHANNEL_META.webhook;
+          var isP0 = ch.min_severity === 'critical';
+          var targetStr = ch.type === 'telegram'
+            ? ((ch.api_base_url || 'https://api.telegram.org') + ' · chat ' + (ch.chat_id || '—') + (ch.thread_id ? (' (topic ' + ch.thread_id + ')') : ''))
+            : (ch.webhook_url_masked || '—');
+
+          var lastHtml = '<span class="s2p-aq-alert-last-pill s2p-aq-alert-last-none">○ 尚未投递</span>';
+          if (ch.last_delivery && ch.last_delivery.status) {
+            var ld = ch.last_delivery;
+            var rel = formatAlertRelativeTime(ld.timestamp);
+            if (ld.status === 'sent') {
+              lastHtml = '<span class="s2p-aq-alert-last-pill s2p-aq-alert-last-ok">● 最近送达' + (rel ? ' · ' + escapeHtml(rel) : '') + (ld.latency_ms ? ' · ' + escapeHtml(ld.latency_ms) + 'ms' : '') + '</span>';
+            } else {
+              var failTip = ld.error_message || (ld.http_status ? ('HTTP ' + ld.http_status) : '投递失败');
+              lastHtml = '<span class="s2p-aq-alert-last-pill s2p-aq-alert-last-fail" title="' + escapeHtml(failTip) + '">● 最近失败' + (rel ? ' · ' + escapeHtml(rel) : '') + (ld.http_status ? ' · HTTP ' + escapeHtml(ld.http_status) : (ld.error_code === 'SSRF_BLOCKED' ? ' · SSRF_BLOCKED' : '')) + '</span>';
+            }
+          }
+
+          var tBusy = !!alerts.testBusy[ch.id];
+          var cdSec = getChannelTestCooldownSec(ch.id);
+          var tBtnCls = 's2p-aq-btn s2p-aq-alert-btn s2p-aq-alert-test-btn' + (cdSec > 0 && !tBusy ? ' s2p-aq-alert-btn-cooldown' : '');
+          var tBtnTxt = tBusy ? '⟳ 发送中...' : (cdSec > 0 ? ('冷却 ' + cdSec + 's') : '发送测试');
+
+          var delConfirmHtml = alerts.confirmDeleteId === ch.id
+            ? '<div class="s2p-aq-alert-del-confirm">' +
+                '<span>确认删除通道「' + escapeHtml(ch.name) + '」？删除后立即停止推送，已产生的历史投递记录仍保留。</span>' +
+                '<div class="s2p-aq-alert-del-btns">' +
+                  '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-del-cancel="1"' + (alerts.deleteBusyId === ch.id ? ' disabled' : '') + '>取消</button>' +
+                  '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn s2p-aq-btn-danger-solid" data-s2p-alert-del-confirm="' + escapeHtml(ch.id) + '"' + (alerts.deleteBusyId === ch.id ? ' disabled' : '') + '>' + (alerts.deleteBusyId === ch.id ? '删除中...' : '确认删除') + '</button>' +
+                '</div>' +
+              '</div>'
+            : '';
+
+          var inlineTestHtml = alerts.testResults[ch.id]
+            ? renderAlertTestFeedbackHtml(alerts.testResults[ch.id], 'data-s2p-alert-dismiss-test="' + escapeHtml(ch.id) + '"')
+            : '';
+
+          return '<div class="s2p-aq-alert-ch-card' + (!ch.enabled ? ' s2p-aq-alert-ch-disabled' : '') + '" data-s2p-alert-ch-id="' + escapeHtml(ch.id) + '">' +
+            '<div class="s2p-aq-alert-ch-row">' +
+              '<div class="s2p-aq-alert-ch-main">' +
+                '<div class="s2p-aq-alert-ch-head">' +
+                  '<span class="s2p-aq-alert-ch-badge ' + cm.cls + '">' + renderAlertChannelIconSvg(ch.type) + '<span>' + escapeHtml(cm.label) + '</span></span>' +
+                  '<span class="s2p-aq-alert-ch-name" title="' + escapeHtml(ch.name) + '">' + escapeHtml(ch.name) + '</span>' +
+                  '<span class="s2p-aq-alert-lvl-pill ' + (isP0 ? 's2p-aq-alert-lvl-p0' : 's2p-aq-alert-lvl-all') + '">' + (isP0 ? '仅 P0' : '全部 P0/P1') + '</span>' +
+                  (!ch.enabled ? '<span class="s2p-aq-alert-instant-badge">已停用</span>' : '') +
+                '</div>' +
+                '<div class="s2p-aq-alert-ch-meta">' +
+                  '<span class="s2p-aq-alert-target" title="' + escapeHtml(targetStr) + '">' + escapeHtml(targetStr) + '</span>' +
+                  lastHtml +
+                '</div>' +
+              '</div>' +
+              '<div class="s2p-aq-alert-ch-actions">' +
+                '<label class="s2p-aq-switch s2p-aq-switch-sm" title="' + (ch.enabled ? '停用该通道' : '启用该通道') + '">' +
+                  '<input type="checkbox" data-s2p-alert-ch-toggle="' + escapeHtml(ch.id) + '"' + (ch.enabled ? ' checked' : '') + (alerts.toggleBusy[ch.id] ? ' disabled' : '') + ' />' +
+                  '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+                '</label>' +
+                '<button type="button" class="' + tBtnCls + '" data-s2p-alert-ch-test="' + escapeHtml(ch.id) + '" data-s2p-alert-cd-key="' + escapeHtml(ch.id) + '"' + ((tBusy || cdSec > 0) ? ' disabled' : '') + '>' + escapeHtml(tBtnTxt) + '</button>' +
+                '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-ch-edit="' + escapeHtml(ch.id) + '">编辑</button>' +
+                '<button type="button" class="s2p-aq-btn s2p-aq-alert-btn" data-s2p-alert-ch-del="' + escapeHtml(ch.id) + '">删除</button>' +
+              '</div>' +
+            '</div>' +
+            inlineTestHtml +
+            delConfirmHtml +
+          '</div>';
+        }).join('') + '</div>';
+      }
+
+      // Zone D: 7 Event Rules + Storm Control + Policy Save Footer
+      var rulesRowsHtml = ALERT_RULE_DEFS.map(function (def) {
+        var checked = def.isPolicyFlag
+          ? !!pol.send_recovery
+          : !!(pol.rules && pol.rules[def.key] && pol.rules[def.key].enabled);
+        return '<div class="s2p-aq-alert-rule-row">' +
+          '<div class="s2p-aq-alert-rule-info">' +
+            '<span class="s2p-aq-alert-sev-badge ' + def.badgeCls + '">' + escapeHtml(def.badge) + '</span>' +
+            '<div class="s2p-aq-alert-rule-text">' +
+              '<span class="s2p-aq-alert-rule-name">' + escapeHtml(def.label) + '</span>' +
+              '<span class="s2p-aq-alert-rule-desc">' + escapeHtml(def.desc) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<label class="s2p-aq-switch s2p-aq-switch-sm">' +
+            '<input type="checkbox" data-s2p-alert-rule="' + def.key + '"' + (checked ? ' checked' : '') + ' />' +
+            '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+          '</label>' +
+        '</div>';
+      }).join('');
+
+      var policyErr = validateAlertPolicyDraft(pol);
+      var polStCls = 's2p-aq-alert-policy-status' + (policyErr || alerts.policyStatusType === 'err' ? ' s2p-aq-st-err' : (alerts.policyDirty ? ' s2p-aq-st-warn' : (alerts.policyStatusType === 'ok' ? ' s2p-aq-st-ok' : '')));
+      var polStTxt = policyErr ? ('⚠ ' + policyErr) : (alerts.policyDirty ? '有未保存的策略更改' : alerts.policyStatusText);
+
+      return '<section class="s2p-aq-sp-card s2p-aq-alert-card-root" id="s2p-alert-settings-card">' +
+        '<div class="s2p-aq-sp-card-head">' +
+          '<div>' +
+            '<div class="s2p-aq-sp-title-row">' +
+              '<h3 class="s2p-aq-sp-title">高危故障与熔断主动告警</h3>' +
+              '<span class="s2p-aq-alert-status-pill ' + badgeCls + '" data-s2p-alert-card-badge="1">' +
+                '<span class="s2p-aq-dot"></span><span>' + escapeHtml(badgeText) + '</span>' +
+              '</span>' +
+            '</div>' +
+            '<p class="s2p-aq-sp-desc">周期只读巡检账号鉴权、余额、TTFT 熔断与分组容量，异常发生时主动推送至值班群或 Webhook。</p>' +
+          '</div>' +
+          '<button type="button" class="s2p-aq-btn s2p-aq-alert-head-link" data-s2p-alert-open-history="1">查看投递记录 ↗</button>' +
+        '</div>' +
+
+        // Zone A
+        '<div class="s2p-aq-alert-top-zone">' +
+          '<div class="s2p-aq-sp-row">' +
+            '<div class="s2p-aq-sp-row-info">' +
+              '<span class="s2p-aq-sp-row-label">启用主动告警引擎</span>' +
+              '<span class="s2p-aq-sp-row-desc">关闭后停止所有告警规则评估与消息外发；已配置的通道与历史记录会保留。</span>' +
+            '</div>' +
+            '<label class="s2p-aq-switch">' +
+              '<input type="checkbox" data-s2p-alert-policy="enabled"' + (pol.enabled ? ' checked' : '') + ' />' +
+              '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+            '</label>' +
+          '</div>' +
+          dryRunHtml +
+          muteBarHtml +
+        '</div>' +
+
+        // Zone B
+        '<div class="s2p-aq-alert-zone-b">' +
+          '<div class="s2p-aq-alert-subhead">' +
+            '<div class="s2p-aq-alert-subhead-left">' +
+              '<h4 class="s2p-aq-alert-subtitle">推送通道</h4>' +
+              '<span class="s2p-aq-alert-count-pill' + (atLimit ? ' s2p-aq-alert-count-full' : '') + '">' + escapeHtml(channels.length) + ' / ' + ALERT_MAX_UI_CHANNELS + '</span>' +
+              '<span class="s2p-aq-alert-instant-badge">即时生效</span>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-subhead-right">' +
+              (atLimit ? '<span class="s2p-aq-alert-cap-hint">已达 ' + ALERT_MAX_UI_CHANNELS + ' 条上限</span>' : '') +
+              '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-add-ch="1"' + (atLimit ? ' disabled' : '') + '>+ 新增通道</button>' +
+            '</div>' +
+          '</div>' +
+          channelsBodyHtml +
+        '</div>' +
+
+        // Zone D
+        '<div class="s2p-aq-thresh-block s2p-aq-alert-zone-d' + (!pol.enabled ? ' s2p-aq-alert-section-muted' : '') + '">' +
+          '<div class="s2p-aq-thresh-head">' +
+            '<span class="s2p-aq-thresh-title">告警事件与防风暴策略</span>' +
+            '<span class="s2p-aq-section-hint">修改后点击下方「保存告警策略」生效</span>' +
+          '</div>' +
+          '<div class="s2p-aq-alert-rules-list">' + rulesRowsHtml + '</div>' +
+          '<div class="s2p-aq-alert-storm-grid">' +
+            '<div class="s2p-aq-alert-storm-card">' +
+              '<span class="s2p-aq-alert-storm-label">同类告警冷却时长</span>' +
+              '<div class="s2p-aq-alert-unit-input">' +
+                '<input type="number" min="5" max="1440" step="1" class="s2p-aq-input" data-s2p-alert-policy="cooldown_minutes" value="' + escapeHtml(pol.cooldown_minutes) + '" />' +
+                '<span class="s2p-aq-alert-unit-suffix">分钟</span>' +
+              '</div>' +
+              '<div class="s2p-aq-alert-cd-chips">' +
+                ALERT_COOLDOWN_PRESETS.map(function (m) {
+                  return '<button type="button" class="s2p-aq-alert-cd-chip' + (Number(pol.cooldown_minutes) === m ? ' s2p-aq-active' : '') + '" data-s2p-alert-cd-preset="' + m + '">' + m + 'm</button>';
+                }).join('') +
+              '</div>' +
+              '<span class="s2p-aq-alert-storm-hint">同事件同实体在冷却窗内抑制重复推送（故障恢复不受冷却阻断）。</span>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-storm-card">' +
+              '<span class="s2p-aq-alert-storm-label">每小时推送上限</span>' +
+              '<div class="s2p-aq-alert-unit-input">' +
+                '<input type="number" min="5" max="300" step="1" class="s2p-aq-input" data-s2p-alert-policy="max_alerts_per_hour" value="' + escapeHtml(pol.max_alerts_per_hour) + '" />' +
+                '<span class="s2p-aq-alert-unit-suffix">条/h</span>' +
+              '</div>' +
+              '<span class="s2p-aq-alert-storm-hint">达到滑动 1 小时上限后，新告警转入「已抑制 · 限流」防止刷屏。</span>' +
+            '</div>' +
+            '<div class="s2p-aq-alert-storm-card">' +
+              '<div class="s2p-aq-alert-storm-head">' +
+                '<span class="s2p-aq-alert-storm-label">单 Tick 批量聚合</span>' +
+                '<label class="s2p-aq-switch s2p-aq-switch-sm">' +
+                  '<input type="checkbox" data-s2p-alert-policy="batch_aggregate"' + (pol.batch_aggregate !== false ? ' checked' : '') + ' />' +
+                  '<span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span>' +
+                '</label>' +
+              '</div>' +
+              '<span class="s2p-aq-alert-storm-hint">单次巡检同事件多账号异常合并为 1 条摘要卡（面板展示 Top 5 明细）。</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="s2p-aq-alert-rules-foot">' +
+            '<span class="' + polStCls + '" data-s2p-alert-policy-status="1">' + escapeHtml(polStTxt) + '</span>' +
+            '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-policy-save="1"' + ((alerts.policySaving || !alerts.policyDirty || !!policyErr) ? ' disabled' : '') + '>' + (alerts.policySaving ? '保存中...' : '保存告警策略') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</section>';
+    }
+
+    /* -------------------- Drawer Header Pill & 4th Tab "告警投递记录" -------------------- */
+
+    function renderAlertDrawerHeaderPillHtml() {
+      var rt = alerts.runtime || {};
+      var muteRem = getAlertMuteRemainingMs();
+      var failed24h = Number(rt.failed_24h) || 0;
+      var activeCh = Number(rt.active_channels) || 0;
+      if (activeCh === 0 && Array.isArray(alerts.channels)) {
+        for (var i = 0; i < alerts.channels.length; i++) {
+          if (alerts.channels[i] && alerts.channels[i].enabled) activeCh++;
+        }
+      }
+
+      var cls = 's2p-aq-alert-hp-off';
+      var label = alerts.policy && alerts.policy.enabled ? '○ 告警待配置' : '○ 告警未开启';
+      var title = '点击查看告警投递记录';
+      var dot = '';
+
+      if (failed24h > 0) {
+        cls = 's2p-aq-alert-hp-fail';
+        dot = '<span class="s2p-aq-dot"></span>';
+        label = '24h 失败 ' + failed24h;
+        title = '最近 24 小时存在 ' + failed24h + ' 次告警投递失败' + (muteRem > 0 ? '（且当前维护静默中）' : '') + '，点击排查';
+      } else if (muteRem > 0) {
+        cls = 's2p-aq-alert-hp-mute';
+        label = '🔕 静默中 · ' + formatAlertCompactRem(muteRem);
+        title = '维护静默中，剩余 ' + formatAlertHMS(muteRem) + '，点击查看投递记录';
+      } else if (alerts.policy && alerts.policy.enabled && activeCh > 0) {
+        cls = 's2p-aq-alert-hp-on';
+        dot = '<span class="s2p-aq-dot"></span>';
+        label = '告警开启 · ' + activeCh + ' 通道';
+        title = '主动告警引擎运行中（' + activeCh + ' 个启用通道），点击查看投递记录';
+      }
+
+      return '<button type="button" class="s2p-aq-alert-head-pill ' + cls + '" data-s2p-alert-jump-tab="1" title="' + escapeHtml(title) + '">' +
+        dot + '<span>' + escapeHtml(label) + '</span>' +
+      '</button>';
+    }
+
+    function loadAlertHistory(forceRefresh, append) {
+      if (!state.mounted || !sched.open) return;
+      var seq = ++alerts.histReqSeq;
+      if (alerts.histAbortController) {
+        try { alerts.histAbortController.abort(); } catch (_) {}
+      }
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      alerts.histAbortController = ctrl;
+
+      var offset = 0;
+      if (append && alerts.histData && Array.isArray(alerts.histData.entries)) {
+        offset = alerts.histData.entries.length;
+        alerts.histLoadingMore = true;
+      } else {
+        alerts.histLoading = true;
+        if (!forceRefresh) alerts.histError = null;
+      }
+      renderSchedPanel();
+
+      var statusParam = 'all';
+      if (alerts.histStatus === 'delivered') statusParam = 'sent';
+      else if (alerts.histStatus === 'failed') statusParam = 'failed,blocked_ssrf';
+      else if (alerts.histStatus === 'suppressed') statusParam = 'suppressed';
+
+      var qs = 'limit=30&offset=' + offset +
+        '&status=' + encodeURIComponent(statusParam) +
+        '&event_type=' + encodeURIComponent(alerts.histEventType || 'all');
+
+      apiFetch('/alerts/history?' + qs, {
+        ignore404: true,
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function (data) {
+        if (!state.mounted || !sched.open || seq !== alerts.histReqSeq) return;
+        alerts.histLoading = false;
+        alerts.histLoadingMore = false;
+        alerts.histError = null;
+        var entries = (data && Array.isArray(data.entries)) ? data.entries : [];
+        if (append && alerts.histData && Array.isArray(alerts.histData.entries)) {
+          alerts.histData = Object.assign({}, data, {
+            entries: alerts.histData.entries.concat(entries)
+          });
+        } else {
+          alerts.histData = Object.assign({}, data, { entries: entries });
+        }
+        renderSchedPanel();
+      }).catch(function (err) {
+        if (seq !== alerts.histReqSeq) return;
+        alerts.histLoading = false;
+        alerts.histLoadingMore = false;
+        if (!state.mounted || !sched.open) return;
+        if (err && err.name === 'AbortError') return;
+        alerts.histError = (err && (err.code === 401 || err.code === 403))
+          ? '管理员会话已过期，请刷新页面重新登录'
+          : ((err && err.message) || '加载告警投递记录失败');
+        renderSchedPanel();
+      });
+    }
+
+    function renderSchedAlertsTabHtml() {
+      var segItems = [
+        { k: 'all', label: '全部' },
+        { k: 'delivered', label: '已送达' },
+        { k: 'failed', label: '失败' },
+        { k: 'suppressed', label: '已抑制' }
+      ];
+      var segHtml = '<div class="s2p-aq-seg" role="group" aria-label="按投递状态筛选">' +
+        segItems.map(function (it) {
+          var act = alerts.histStatus === it.k;
+          return '<button type="button" class="s2p-aq-seg-btn' + (act ? ' s2p-aq-active' : '') + '" data-s2p-alert-h-status="' + it.k + '" aria-pressed="' + (act ? 'true' : 'false') + '">' + it.label + '</button>';
+        }).join('') +
+      '</div>';
+
+      var evOptions = ['all', 'account_auth_dead', 'account_balance_exhausted', 'ttft_circuit_break', 'group_capacity_risk', 'burst_hard_error', 'auto_apply_failure', 'test_alert'];
+      var evSelectHtml = '<select class="s2p-aq-select s2p-aq-alert-event-select" data-s2p-alert-h-event="1" aria-label="按事件类型筛选">' +
+        evOptions.map(function (k) {
+          var lbl = k === 'all' ? '全部事件' : (ALERT_EVENT_LABELS[k] || k);
+          return '<option value="' + k + '"' + (alerts.histEventType === k ? ' selected' : '') + '>' + escapeHtml(lbl) + '</option>';
+        }).join('') +
+      '</select>';
+
+      var toolbarHtml = '<div class="s2p-aq-alert-toolbar">' +
+        segHtml +
+        '<div class="s2p-aq-alert-toolbar-right">' +
+          evSelectHtml +
+          '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-refresh="1"' + (alerts.histLoading ? ' disabled' : '') + '>' +
+            '<span class="' + (alerts.histLoading ? 's2p-aq-spin' : '') + '">↻</span> 刷新' +
+          '</button>' +
+          '<button type="button" class="s2p-aq-link-btn" data-s2p-alert-goto-settings="1">前往告警设置 ↗</button>' +
+        '</div>' +
+      '</div>';
+
+      var muteRem = getAlertMuteRemainingMs();
+      var muteCtxHtml = muteRem > 0
+        ? '<div class="s2p-aq-alert-mute-ctx">' +
+            '<span>🔕 当前处于维护静默中（剩余 <strong class="s2p-aq-alert-mute-countdown" data-s2p-alert-mute-countdown="tab">' + escapeHtml(formatAlertHMS(muteRem)) + '</strong>），期间告警将记为「已抑制·静默」。</span>' +
+            '<button type="button" class="s2p-aq-alert-mute-ctx-link" data-s2p-alert-goto-settings="1">前往解除 →</button>' +
+          '</div>'
+        : '';
+
+      var contentHtml = '';
+      var hasFilter = alerts.histStatus !== 'all' || alerts.histEventType !== 'all';
+
+      if (alerts.histLoading && !alerts.histData) {
+        contentHtml = '<div class="s2p-aq-alert-ch-list"><div class="s2p-aq-alert-skel-card"></div><div class="s2p-aq-alert-skel-card"></div><div class="s2p-aq-alert-skel-card"></div></div>';
+      } else if (alerts.histError && !alerts.histData) {
+        contentHtml = '<div class="s2p-aq-audit-err-box">' +
+          '<span>' + escapeHtml(alerts.histError) + '</span>' +
+          '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-refresh="1">重新加载</button>' +
+        '</div>';
+      } else {
+        var entries = (alerts.histData && Array.isArray(alerts.histData.entries)) ? alerts.histData.entries : [];
+        if (entries.length === 0) {
+          if (hasFilter) {
+            contentHtml = '<div class="s2p-aq-empty-box">' +
+              '<div class="s2p-aq-alert-empty-title">当前筛选条件下无匹配记录</div>' +
+              '<div class="s2p-aq-alert-empty-desc">可切换状态分段或选择「全部事件」查看完整投递历史。</div>' +
+              '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-reset="1">重置筛选</button>' +
+            '</div>';
+          } else {
+            contentHtml = '<div class="s2p-aq-empty-box">' +
+              '<div class="s2p-aq-alert-empty-title">暂无告警投递记录</div>' +
+              '<div class="s2p-aq-alert-empty-desc">系统运行平稳，尚未触发高危告警。可前往告警设置配置推送通道并发送测试消息。</div>' +
+              '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-goto-settings="1">前往告警设置</button>' +
+            '</div>';
+          }
+        } else {
+          var cardsHtml = entries.map(function (entry) {
+            var did = entry.delivery_id || '';
+            var expanded = !!alerts.histExpanded[did];
+            var isSent = entry.status === 'sent';
+            var isSSRF = entry.status === 'blocked_ssrf' || entry.error_code === 'SSRF_BLOCKED';
+            var isFailed = entry.status === 'failed' || isSSRF;
+            var isSuppressed = !isSent && !isFailed;
+            var isResolved = entry.action === 'resolved';
+
+            var itemCls = 's2p-aq-alert-item' +
+              (expanded ? ' s2p-aq-alert-item-expanded' : '') +
+              (isFailed ? ' s2p-aq-alert-item-failed' : (isSuppressed ? ' s2p-aq-alert-item-suppressed' : (isResolved ? ' s2p-aq-alert-item-resolved' : ' s2p-aq-alert-item-sent')));
+
+            var sevBadgeHtml = '';
+            if (isResolved) {
+              sevBadgeHtml = '<span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-resolved">已恢复</span>';
+            } else if (entry.severity === 'critical') {
+              sevBadgeHtml = '<span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p0">P0</span>';
+            } else if (entry.severity === 'high' || entry.severity === 'warning') {
+              sevBadgeHtml = '<span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p1">P1</span>';
+            } else {
+              sevBadgeHtml = '<span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-info">测试</span>';
+            }
+
+            var resPillHtml = '';
+            if (isSent) {
+              resPillHtml = '<span class="s2p-aq-alert-res-pill s2p-aq-alert-res-sent">已送达</span>';
+            } else if (isFailed) {
+              resPillHtml = '<span class="s2p-aq-alert-res-pill s2p-aq-alert-res-failed">失败</span>';
+            } else {
+              var supMeta = ALERT_SUPPRESS_META[entry.status] || { label: '已抑制' };
+              resPillHtml = '<span class="s2p-aq-alert-res-pill s2p-aq-alert-res-suppressed">' + escapeHtml(supMeta.label) + '</span>';
+            }
+
+            var countChip = Number(entry.entity_count) > 1
+              ? '<span class="s2p-aq-alert-batch-chip">批量聚合 · 影响 ' + escapeHtml(entry.entity_count) + ' 项</span>'
+              : '<span class="s2p-aq-alert-batch-chip">影响 ' + escapeHtml(Math.max(1, Number(entry.entity_count) || 1)) + ' 项</span>';
+
+            var chMeta = ALERT_CHANNEL_META[entry.channel_type];
+            var chBadgeHtml = chMeta
+              ? '<span class="s2p-aq-alert-ch-badge s2p-aq-alert-ch-badge-xs ' + chMeta.cls + '">' + escapeHtml(chMeta.label) + '</span>'
+              : '';
+            var retryCount = Math.max(0, (Number(entry.attempts) || 0) - 1);
+            var metaParts = [];
+            if (entry.channel_name) metaParts.push('<span>' + escapeHtml(entry.channel_name) + '</span>');
+            if (entry.channel_target_masked) metaParts.push('<span class="s2p-aq-alert-meta-target" title="' + escapeHtml(entry.channel_target_masked) + '">' + escapeHtml(entry.channel_target_masked) + '</span>');
+            if (!isSuppressed && entry.http_status) metaParts.push('<span>HTTP ' + escapeHtml(entry.http_status) + '</span>');
+            if (!isSuppressed && entry.latency_ms) metaParts.push('<span>' + escapeHtml(entry.latency_ms) + 'ms</span>');
+            if (retryCount > 0) metaParts.push('<span class="s2p-aq-alert-retry-pill">重试 ' + retryCount + ' 次</span>');
+
+            var reasonStripHtml = '';
+            if (isSSRF) {
+              reasonStripHtml = '<div class="s2p-aq-alert-reason-strip s2p-aq-alert-reason-ssrf">' +
+                '<span class="s2p-aq-alert-ssrf-tag">🛡 SSRF_BLOCKED</span>' +
+                '<span>目标地址命中反 SSRF 安全拦截，请修改通道回调 URL。</span>' +
+              '</div>';
+            } else if (isFailed) {
+              reasonStripHtml = '<div class="s2p-aq-alert-reason-strip s2p-aq-alert-reason-fail">' +
+                '<span>✕ 失败原因：' + escapeHtml(entry.error_message || ('HTTP ' + (entry.http_status || '异常'))) + (retryCount > 0 ? ('（已重试 ' + retryCount + ' 次）') : '') + '</span>' +
+              '</div>';
+            } else if (isSuppressed) {
+              var sMeta = ALERT_SUPPRESS_META[entry.status] || { desc: entry.error_message || '已按防风暴策略抑制外发。' };
+              reasonStripHtml = '<div class="s2p-aq-alert-reason-strip s2p-aq-alert-reason-suppressed">' +
+                '<span>ℹ ' + escapeHtml(sMeta.desc) + '</span>' +
+              '</div>';
+            }
+
+            var entityExpandHtml = '';
+            if (expanded) {
+              var entList = Array.isArray(entry.entities) && entry.entities.length > 0
+                ? entry.entities.slice(0, 5)
+                : (Array.isArray(entry.entity_keys) ? entry.entity_keys.slice(0, 5).map(function (ek) {
+                    return { entity_key: ek, entity_name: ek, summary: entry.title || '' };
+                  }) : []);
+              var totalAffected = Math.max(Number(entry.entity_count) || 0, entList.length);
+              var extraCnt = Math.max(0, totalAffected - entList.length);
+              entityExpandHtml = '<div class="s2p-aq-alert-entity-box">' +
+                '<div class="s2p-aq-alert-entity-title">受影响实体明细（展示 Top ' + entList.length + ' / 共 ' + totalAffected + ' 项）</div>' +
+                (entList.length > 0
+                  ? '<div class="s2p-aq-alert-entity-list">' + entList.map(function (ent) {
+                      return '<div class="s2p-aq-alert-entity-row">' +
+                        '<div class="s2p-aq-alert-entity-left">' +
+                          '<span class="s2p-aq-alert-entity-name">' + escapeHtml(ent.entity_name || ent.entity_key || '—') + '</span>' +
+                          (ent.entity_key ? '<span class="s2p-aq-alert-entity-key">' + escapeHtml(ent.entity_key) + '</span>' : '') +
+                          (ent.group_label ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.group_label) + '</span>' : (ent.platform ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.platform) + '</span>' : '')) +
+                        '</div>' +
+                        '<span class="s2p-aq-alert-entity-snap">' + escapeHtml(ent.summary || '—') + '</span>' +
+                      '</div>';
+                    }).join('') + '</div>'
+                  : '<div class="s2p-aq-alert-entity-more">无受影响实体明细</div>') +
+                (extraCnt > 0 ? '<div class="s2p-aq-alert-entity-more">已展示受影响最严重的 Top 5 实体，另有 ' + extraCnt + ' 项未展开。</div>' : '') +
+              '</div>';
+            }
+
+            return '<article class="' + itemCls + '">' +
+              '<span class="s2p-aq-alert-item-dot" aria-hidden="true"></span>' +
+              '<button type="button" class="s2p-aq-alert-item-head" data-s2p-alert-h-toggle="' + escapeHtml(did) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '">' +
+                '<div class="s2p-aq-alert-item-top">' +
+                  '<div class="s2p-aq-alert-item-top-left">' +
+                    '<span class="s2p-aq-alert-chev" aria-hidden="true">▸</span>' +
+                    '<span class="s2p-aq-alert-ts" title="' + escapeHtml(formatAlertFullTs(entry.timestamp)) + '">' + escapeHtml(formatAlertShortTs(entry.timestamp)) + '</span>' +
+                    sevBadgeHtml +
+                    '<span class="s2p-aq-alert-ev-title">' + escapeHtml(ALERT_EVENT_LABELS[entry.event_type] || entry.event_type || '主动告警') + '</span>' +
+                    countChip +
+                  '</div>' +
+                  resPillHtml +
+                '</div>' +
+                '<div class="s2p-aq-alert-meta-row">' + chBadgeHtml + metaParts.join('<span>·</span>') + '</div>' +
+              '</button>' +
+              reasonStripHtml +
+              entityExpandHtml +
+            '</article>';
+          }).join('');
+
+          var totalCount = (alerts.histData && typeof alerts.histData.total === 'number') ? alerts.histData.total : entries.length;
+          var hasMore = !!(alerts.histData && alerts.histData.has_more);
+          contentHtml =
+            (alerts.histError ? '<div class="s2p-aq-audit-err-box" style="margin-bottom:10px;"><span>' + escapeHtml(alerts.histError) + '</span><button type="button" class="s2p-aq-btn" data-s2p-alert-h-refresh="1">重试</button></div>' : '') +
+            '<div class="s2p-aq-alert-timeline' + (alerts.histLoading ? ' s2p-aq-alert-refreshing' : '') + '">' + cardsHtml + '</div>' +
+            '<div class="s2p-aq-alert-pager">' +
+              '<span>已加载 ' + entries.length + ' / ' + totalCount + ' 条</span>' +
+              (hasMore
+                ? '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-more="1"' + (alerts.histLoadingMore ? ' disabled' : '') + '>' + (alerts.histLoadingMore ? '加载中...' : '加载更多') + '</button>'
+                : '<span>已显示全部记录</span>') +
+            '</div>';
+        }
+      }
+
+      return '<div id="s2p-aq-panel-alerts" role="tabpanel">' + toolbarHtml + muteCtxHtml + contentHtml + '</div>';
+    }
+
+    function scrollAndHighlightAlertCard() {
+      if (!settings.panelEl) return;
+      var card = settings.panelEl.querySelector('#s2p-alert-settings-card');
+      if (!card) return;
+      try {
+        if (typeof card.scrollIntoView === 'function') {
+          card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      } catch (_) {}
+      card.classList.add('s2p-aq-alert-card-highlight');
+      if (alerts.highlightTimer) window.clearTimeout(alerts.highlightTimer);
+      alerts.highlightTimer = window.setTimeout(function () {
+        alerts.highlightTimer = null;
+        if (card && card.isConnected) card.classList.remove('s2p-aq-alert-card-highlight');
+      }, 1200);
+    }
+
     function openSchedPanel(initialTab) {
       hideTooltip();
       closePopover();
@@ -5346,12 +7118,15 @@
       sched.confirmApplyLive = false;
       renderToolbar();
       renderSchedPanel();
+      loadAlertConfig(true);
       if (sched.tab === 'daily') {
         loadActiveEvalReport(false);
       } else if (sched.tab === 'overview') {
         loadScoringOverview(false);
       } else if (sched.tab === 'audit') {
         loadAuditList(false, false);
+      } else if (sched.tab === 'alerts') {
+        loadAlertHistory(false, false);
       }
     }
 
@@ -5359,6 +7134,7 @@
       closeRollbackModal(true);
       sched.reqSeq += 1;
       sched.auditReqSeq += 1;
+      alerts.histReqSeq += 1;
       if (sched.abortController) {
         try { sched.abortController.abort(); } catch (_) {}
         sched.abortController = null;
@@ -5367,6 +7143,17 @@
         try { sched.auditAbortController.abort(); } catch (_) {}
         sched.auditAbortController = null;
       }
+      if (alerts.histAbortController) {
+        try { alerts.histAbortController.abort(); } catch (_) {}
+        alerts.histAbortController = null;
+      }
+      if (alerts.configAbortController) {
+        try { alerts.configAbortController.abort(); } catch (_) {}
+        alerts.configAbortController = null;
+      }
+      alerts.histLoading = false;
+      alerts.histLoadingMore = false;
+      if (!settings.mounted) stopAlertTimers();
       clearAuditTimers();
       sched.auditCopiedRunId = '';
       sched.auditHighlightedRunId = '';
@@ -6718,7 +8505,13 @@
 
       var tabBodyHtml = sched.tab === 'daily'
         ? renderSchedDailyTabHtml()
-        : (sched.tab === 'audit' ? renderSchedAuditTabHtml() : renderSchedOverviewTabHtml());
+        : (sched.tab === 'audit'
+          ? renderSchedAuditTabHtml()
+          : (sched.tab === 'alerts' ? renderSchedAlertsTabHtml() : renderSchedOverviewTabHtml()));
+
+      var failed24hBadge = (alerts.runtime && Number(alerts.runtime.failed_24h) > 0)
+        ? '<span class="s2p-aq-alert-tab-badge">' + escapeHtml(alerts.runtime.failed_24h) + '</span>'
+        : '';
 
       sched.el.innerHTML =
         '<div class="s2p-aq-sched-drawer" role="dialog" aria-label="智能调度与周期质量评估">' +
@@ -6728,6 +8521,7 @@
                 '<div class="s2p-aq-drawer-title-row">' +
                   '<span class="s2p-aq-drawer-name">智能调度与周期质量评估</span>' +
                   '<span class="s2p-aq-sp-ver-badge">v' + escapeHtml(PLUGIN_VERSION) + '</span>' +
+                  renderAlertDrawerHeaderPillHtml() +
                 '</div>' +
                 '<span class="s2p-aq-section-hint">只读遥测聚合 · 非线性优先级投影 · 日 / 周 / 月周期稳定性与变更审计回滚</span>' +
               '</div>' +
@@ -6738,9 +8532,19 @@
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'daily' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-daily" class="s2p-aq-sched-tab' + (sched.tab === 'daily' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="daily">周期评估（日 / 周 / 月）</button>' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'overview' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-overview" class="s2p-aq-sched-tab' + (sched.tab === 'overview' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="overview">实时动态评分与优先级调度</button>' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'audit' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-audit" class="s2p-aq-sched-tab' + (sched.tab === 'audit' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="audit">变更审计与回滚</button>' +
+            '<button type="button" role="tab" aria-selected="' + (sched.tab === 'alerts' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-alerts" class="s2p-aq-sched-tab' + (sched.tab === 'alerts' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="alerts"><span>告警投递记录</span>' + failed24hBadge + '</button>' +
           '</div>' +
           '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
         '</div>';
+
+      if (sched.tab === 'alerts') {
+        try {
+          var tabsBarEl = sched.el.querySelector('.s2p-aq-sched-tabs');
+          if (tabsBarEl && tabsBarEl.scrollWidth > tabsBarEl.clientWidth) {
+            tabsBarEl.scrollLeft = tabsBarEl.scrollWidth;
+          }
+        } catch (_) {}
+      }
 
       if (activeSearchTab) {
         try {
@@ -7601,12 +9405,66 @@
         closeSchedPanel();
         return;
       }
+      if (target.closest('[data-s2p-alert-jump-tab]')) {
+        sched.tab = 'alerts';
+        sched.confirmApplyLive = false;
+        renderSchedPanel();
+        try {
+          var alertTabEl = sched.el && sched.el.querySelector('[data-s2p-sched-tab="alerts"]');
+          if (alertTabEl && typeof alertTabEl.scrollIntoView === 'function') {
+            alertTabEl.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+          }
+        } catch (_) {}
+        loadAlertHistory(true, false);
+        return;
+      }
+      var alertStBtn = target.closest('[data-s2p-alert-h-status]');
+      if (alertStBtn) {
+        var nextAlertSt = alertStBtn.getAttribute('data-s2p-alert-h-status') || 'all';
+        if (nextAlertSt !== alerts.histStatus) {
+          alerts.histStatus = nextAlertSt;
+          loadAlertHistory(true, false);
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-alert-h-refresh]')) {
+        loadAlertConfig(true);
+        loadAlertHistory(true, false);
+        return;
+      }
+      if (target.closest('[data-s2p-alert-h-reset]')) {
+        alerts.histStatus = 'all';
+        alerts.histEventType = 'all';
+        loadAlertHistory(true, false);
+        return;
+      }
+      if (target.closest('[data-s2p-alert-h-more]')) {
+        loadAlertHistory(false, true);
+        return;
+      }
+      var alertToggleBtn = target.closest('[data-s2p-alert-h-toggle]');
+      if (alertToggleBtn) {
+        var did = alertToggleBtn.getAttribute('data-s2p-alert-h-toggle');
+        if (did) {
+          if (alerts.histExpanded[did]) delete alerts.histExpanded[did];
+          else alerts.histExpanded[did] = true;
+          renderSchedPanel();
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-alert-goto-settings]')) {
+        closeSchedPanel();
+        navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+        pendingScrollToAlertCard = true;
+        return;
+      }
       var tabBtn = target.closest('[data-s2p-sched-tab]');
       if (tabBtn) {
         var nextTab = tabBtn.getAttribute('data-s2p-sched-tab');
         if (nextTab && nextTab !== sched.tab) {
           sched.reqSeq += 1;
           sched.auditReqSeq += 1;
+          alerts.histReqSeq += 1;
           if (sched.abortController) {
             try { sched.abortController.abort(); } catch (_) {}
             sched.abortController = null;
@@ -7615,11 +9473,25 @@
             try { sched.auditAbortController.abort(); } catch (_) {}
             sched.auditAbortController = null;
           }
+          if (alerts.histAbortController) {
+            try { alerts.histAbortController.abort(); } catch (_) {}
+            alerts.histAbortController = null;
+          }
           clearSchedLoadingFlags();
+          alerts.histLoading = false;
+          alerts.histLoadingMore = false;
           sched.tab = nextTab;
           sched.confirmApplyLive = false;
           renderSchedPanel();
-          if (nextTab === 'daily') {
+          if (nextTab === 'alerts') {
+            try {
+              var nextTabEl = sched.el && sched.el.querySelector('[data-s2p-sched-tab="alerts"]');
+              if (nextTabEl && typeof nextTabEl.scrollIntoView === 'function') {
+                nextTabEl.scrollIntoView({ inline: 'end', block: 'nearest' });
+              }
+            } catch (_) {}
+            loadAlertHistory(false, false);
+          } else if (nextTab === 'daily') {
             if (sched.periodPreset === 'single' ? !sched.dailyData : !sched.periodData) {
               loadActiveEvalReport(false);
             }
@@ -7862,6 +9734,14 @@
       }
       if (target.getAttribute('data-s2p-period-end-input') === '1') {
         sched.periodEndDate = target.value || '';
+        return;
+      }
+      if (target.getAttribute('data-s2p-alert-h-event') === '1') {
+        var nextEv = target.value || 'all';
+        if (nextEv !== alerts.histEventType) {
+          alerts.histEventType = nextEv;
+          loadAlertHistory(true, false);
+        }
       }
     }
 
@@ -8442,8 +10322,17 @@
         .catch(function () { return null; });
       var keyReq = apiFetch('/scheduling/admin-key', { ignore404: true, signal: sig })
         .catch(function () { return null; });
+      var alertReq = apiFetch('/alerts/config', { ignore404: true, signal: sig })
+        .catch(function (err) {
+          if (err && err.name !== 'AbortError') {
+            alerts.error = (err && (err.code === 401 || err.code === 403))
+              ? '管理员会话已过期，请刷新页面重新登录'
+              : ((err && err.message) || '加载主动告警配置失败');
+          }
+          return null;
+        });
 
-      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq]).then(function (results) {
+      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq, alertReq]).then(function (results) {
         if (!settings.mounted) return;
         settings.loading = false;
         var cfgData = results[0];
@@ -8451,6 +10340,10 @@
         var opsData = results[2];
         var ovData = results[3];
         var keyData = results[4];
+        var alertData = results[5];
+        if (alertData) {
+          applyAlertConfigResponse(alertData);
+        }
 
         state.config = mergeConfig(cfgData);
         applyThresholdsFromConfig(state.config);
@@ -9873,6 +11766,9 @@
         // ---- Card 4: 智能动态评分与非线性优先级映射 ----
         renderSettingsCard4Html(cfg.scoring) +
 
+        // ---- Card 5: 高危故障与熔断主动告警 ----
+        renderSettingsCard5AlertsHtml(cfg.scoring) +
+
         // ---- Independent Action Bar (Strictly Outside Native <form>) ----
         '<div class="s2p-aq-sp-action-bar">' +
           '<span class="' + statusCls + '" data-s2p-sp-status="1">' + escapeHtml(statusLabel) + '</span>' +
@@ -9881,6 +11777,12 @@
             '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary s2p-aq-btn-lg" data-s2p-sp-save="1"' + ((settings.saving || !!validationErr) ? ' disabled' : '') + '>' + (settings.saving ? '保存中...' : '保存插件配置') + '</button>' +
           '</div>' +
         '</div>';
+
+      if (pendingScrollToAlertCard) {
+        pendingScrollToAlertCard = false;
+        window.setTimeout(scrollAndHighlightAlertCard, 60);
+      }
+      syncAlertTimers();
     }
 
     function updateSettingsLiveFeedbackInPlace() {
@@ -9950,6 +11852,47 @@
         if (akSaveBtn) {
           akSaveBtn.disabled = settings.adminKeySaving || settings.adminKeyClearing || !settings.adminKeyInput.trim();
         }
+        return;
+      }
+
+      // Card 5: Alerting policy controls & channel enable switch
+      var alertChToggle = target.getAttribute('data-s2p-alert-ch-toggle');
+      if (alertChToggle) {
+        if (e.type === 'input') return;
+        toggleAlertChannelEnabled(alertChToggle, !!target.checked);
+        return;
+      }
+      var alertPolField = target.getAttribute('data-s2p-alert-policy');
+      if (alertPolField) {
+        if (alertPolField === 'enabled' || alertPolField === 'batch_aggregate') {
+          if (e.type === 'input') return;
+          alerts.policyDraft[alertPolField] = !!target.checked;
+          alerts.policyDirty = true;
+          alerts.policyStatusType = 'warn';
+          renderSettingsPanel();
+          return;
+        }
+        if (alertPolField === 'cooldown_minutes' || alertPolField === 'max_alerts_per_hour') {
+          alerts.policyDraft[alertPolField] = target.value === '' ? NaN : parseInt(target.value, 10);
+          alerts.policyDirty = true;
+          alerts.policyStatusType = 'warn';
+          updateAlertPolicyFooterInPlace();
+          return;
+        }
+      }
+      var alertRuleKey = target.getAttribute('data-s2p-alert-rule');
+      if (alertRuleKey) {
+        if (e.type === 'input') return;
+        if (alertRuleKey === 'recovery_notify') {
+          alerts.policyDraft.send_recovery = !!target.checked;
+        } else {
+          if (!alerts.policyDraft.rules) alerts.policyDraft.rules = cloneDefaultAlertPolicy().rules;
+          if (!alerts.policyDraft.rules[alertRuleKey]) alerts.policyDraft.rules[alertRuleKey] = { enabled: true, severity: 'high' };
+          alerts.policyDraft.rules[alertRuleKey].enabled = !!target.checked;
+        }
+        alerts.policyDirty = true;
+        alerts.policyStatusType = 'warn';
+        updateAlertPolicyFooterInPlace();
         return;
       }
 
@@ -10387,7 +12330,88 @@
         return;
       }
 
+      // Card 5: Alerting interactive actions
+      if (target.closest('[data-s2p-alert-open-history]')) {
+        navigateToRoute(HOST_DOM.routes.accounts, '');
+        pendingAutoOpenAlertsTab = true;
+        return;
+      }
+      if (target.closest('[data-s2p-alert-reload]')) {
+        loadAlertConfig(false);
+        return;
+      }
+      var muteBtn = target.closest('[data-s2p-alert-mute]');
+      if (muteBtn) {
+        var mins = parseInt(muteBtn.getAttribute('data-s2p-alert-mute'), 10);
+        if (mins > 0) setAlertMuteMinutes(mins);
+        return;
+      }
+      if (target.closest('[data-s2p-alert-unmute]')) {
+        setAlertMuteMinutes(0);
+        return;
+      }
+      var addChBtn = target.closest('[data-s2p-alert-add-ch]');
+      if (addChBtn && !addChBtn.disabled) {
+        var preset = addChBtn.getAttribute('data-s2p-alert-add-ch');
+        openAlertChannelModal('create', '', preset === '1' ? 'feishu' : preset, addChBtn);
+        return;
+      }
+      var editChBtn = target.closest('[data-s2p-alert-ch-edit]');
+      if (editChBtn) {
+        openAlertChannelModal('edit', editChBtn.getAttribute('data-s2p-alert-ch-edit'), '', editChBtn);
+        return;
+      }
+      var testChBtn = target.closest('[data-s2p-alert-ch-test]');
+      if (testChBtn && !testChBtn.disabled) {
+        testAlertChannelFromCard(testChBtn.getAttribute('data-s2p-alert-ch-test'));
+        return;
+      }
+      var dismissTestBtn = target.closest('[data-s2p-alert-dismiss-test]');
+      if (dismissTestBtn) {
+        var dtId = dismissTestBtn.getAttribute('data-s2p-alert-dismiss-test');
+        if (dtId) delete alerts.testResults[dtId];
+        renderSettingsPanel();
+        return;
+      }
+      var delStartBtn = target.closest('[data-s2p-alert-ch-del]');
+      if (delStartBtn) {
+        var delId = delStartBtn.getAttribute('data-s2p-alert-ch-del');
+        alerts.confirmDeleteId = alerts.confirmDeleteId === delId ? '' : delId;
+        renderSettingsPanel();
+        return;
+      }
+      if (target.closest('[data-s2p-alert-del-cancel]')) {
+        alerts.confirmDeleteId = '';
+        renderSettingsPanel();
+        return;
+      }
+      var delConfirmBtn = target.closest('[data-s2p-alert-del-confirm]');
+      if (delConfirmBtn && !delConfirmBtn.disabled) {
+        deleteAlertChannel(delConfirmBtn.getAttribute('data-s2p-alert-del-confirm'));
+        return;
+      }
+      var cdPresetBtn = target.closest('[data-s2p-alert-cd-preset]');
+      if (cdPresetBtn) {
+        var cdVal = parseInt(cdPresetBtn.getAttribute('data-s2p-alert-cd-preset'), 10);
+        if (cdVal >= 5) {
+          alerts.policyDraft.cooldown_minutes = cdVal;
+          alerts.policyDirty = true;
+          alerts.policyStatusType = 'warn';
+          var cdInput = settings.panelEl && settings.panelEl.querySelector('[data-s2p-alert-policy="cooldown_minutes"]');
+          if (cdInput) cdInput.value = String(cdVal);
+          updateAlertPolicyFooterInPlace();
+        }
+        return;
+      }
+      if (target.closest('[data-s2p-alert-policy-save]')) {
+        saveAlertPolicy();
+        return;
+      }
+
       if (target.closest('[data-s2p-sp-save]')) {
+        if (alerts.policyDirty && !validateAlertPolicyDraft(alerts.policyDraft)) {
+          saveAlertPolicy();
+        }
         saveSettingsPanelConfig();
       }
     }
@@ -10618,6 +12642,15 @@
         try { settings.curveAbortController.abort(); } catch (_) {}
         settings.curveAbortController = null;
       }
+      closeAlertChannelModal(true);
+      if (alerts.configAbortController) {
+        try { alerts.configAbortController.abort(); } catch (_) {}
+        alerts.configAbortController = null;
+      }
+      stopAlertTimers();
+      alerts.confirmDeleteId = '';
+      alerts.deleteBusyId = '';
+      alerts.muteBusy = '';
       window.removeEventListener('hashchange', onSettingsHashChange);
 
       if (settings.tabsEl) {
@@ -10681,6 +12714,12 @@
 
       syncDOM();
       loadInitialConfig();
+      if (pendingAutoOpenAlertsTab) {
+        pendingAutoOpenAlertsTab = false;
+        window.setTimeout(function () {
+          if (state.mounted) openSchedPanel('alerts');
+        }, 50);
+      }
     }
 
     function mount(ctx) {
@@ -10694,10 +12733,27 @@
 
     function unmount(opts) {
       var preserveSettingsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.settings);
-      if (!preserveSettingsNav) {
+      var preserveAccountsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.accounts);
+      if (!preserveSettingsNav && !preserveAccountsNav) {
         clearPendingNavigation();
       }
       unmountSettings();
+      closeAlertChannelModal(true);
+      stopAlertTimers();
+      alerts.histReqSeq += 1;
+      if (alerts.histAbortController) {
+        try { alerts.histAbortController.abort(); } catch (_) {}
+        alerts.histAbortController = null;
+      }
+      if (alerts.configAbortController) {
+        try { alerts.configAbortController.abort(); } catch (_) {}
+        alerts.configAbortController = null;
+      }
+      alerts.histLoading = false;
+      alerts.histLoadingMore = false;
+      alerts.histData = null;
+      alerts.histError = null;
+      alerts.histExpanded = Object.create(null);
 
       if (state.mounted) {
         state.mounted = false;

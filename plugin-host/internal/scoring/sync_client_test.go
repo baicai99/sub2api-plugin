@@ -330,6 +330,10 @@ func (m *mockSchedulerRunner) RunScheduledTick(ctx context.Context) error {
 	return nil
 }
 
+func (m *mockSchedulerRunner) RunHealthInspectTick(ctx context.Context) error {
+	return nil
+}
+
 func TestScheduler_DoubleGateAndGracefulShutdown(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))

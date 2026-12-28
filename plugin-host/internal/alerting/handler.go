@@ -1,0 +1,355 @@
+package alerting
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"sub2api-plugin-host/internal/httpx"
+	"sub2api-plugin-host/internal/telemetry"
+)
+
+// Handler exposes all 7 Admin HTTP endpoints under /api/plugins/account-quality/alerts/*.
+type Handler struct {
+	engine  *Engine
+	plugins telemetry.EnabledChecker
+}
+
+// NewHandler creates the HTTP handler for proactive alerting endpoints.
+func NewHandler(engine *Engine, plugins telemetry.EnabledChecker) *Handler {
+	return &Handler{
+		engine:  engine,
+		plugins: plugins,
+	}
+}
+
+// RegisterRoutes mounts the 7 alerting routes behind adminWrap + account-quality plugin enabled guard.
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
+	guard := func(fn http.HandlerFunc) http.Handler {
+		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if h.plugins != nil && !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
+				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
+				return
+			}
+			fn(w, r)
+		}))
+	}
+
+	mux.Handle("GET /api/plugins/account-quality/alerts/config", guard(h.handleGetConfig))
+	mux.Handle("PUT /api/plugins/account-quality/alerts/config", guard(h.handlePutConfig))
+	mux.Handle("POST /api/plugins/account-quality/alerts/channels", guard(h.handleCreateChannel))
+	mux.Handle("PUT /api/plugins/account-quality/alerts/channels/{id}", guard(h.handleUpdateChannel))
+	mux.Handle("DELETE /api/plugins/account-quality/alerts/channels/{id}", guard(h.handleDeleteChannel))
+	mux.Handle("POST /api/plugins/account-quality/alerts/channels/{id}/test", guard(h.handleTestChannel))
+	mux.Handle("GET /api/plugins/account-quality/alerts/history", guard(h.handleGetHistory))
+}
+
+func (h *Handler) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
+	httpx.WriteJSON(w, h.engine.GetConfig())
+}
+
+func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	body, err := readBoundedBody(r)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
+		return
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rawMap); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+
+	var req PolicyUpdateRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid alert config payload")
+		return
+	}
+
+	if rawSilenced, exists := rawMap["silenced_until"]; exists {
+		req.SilencedUntilSet = true
+		trimmed := bytes.TrimSpace(rawSilenced)
+		if !bytes.Equal(trimmed, []byte("null")) {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "silenced_until must be RFC3339 string or null")
+				return
+			}
+			req.SilencedUntil = &s
+		}
+	}
+
+	resp, err := h.engine.UpdatePolicy(req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidAlertConfig) || errors.Is(err, ErrInvalidArgument) {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "ALERT_CONFIG_SAVE_FAILED", "failed to save alert config")
+		return
+	}
+	httpx.WriteJSON(w, resp)
+}
+
+func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	body, err := readBoundedBody(r)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
+		return
+	}
+	var req ChannelUpsertRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+
+	view, err := h.engine.CreateChannel(req)
+	if err != nil {
+		writeChannelError(w, err, "ALERT_CHANNEL_SAVE_FAILED")
+		return
+	}
+	httpx.WriteJSONStatus(w, http.StatusCreated, view)
+}
+
+func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "channel id is required")
+		return
+	}
+	body, err := readBoundedBody(r)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
+		return
+	}
+	var req ChannelUpsertRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+
+	view, err := h.engine.UpdateChannel(id, req)
+	if err != nil {
+		writeChannelError(w, err, "ALERT_CHANNEL_SAVE_FAILED")
+		return
+	}
+	httpx.WriteJSON(w, view)
+}
+
+func (h *Handler) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "channel id is required")
+		return
+	}
+	if err := h.engine.DeleteChannel(id); err != nil {
+		if errors.Is(err, ErrChannelNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "ALERT_CHANNEL_NOT_FOUND", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "ALERT_CHANNEL_DELETE_FAILED", "failed to delete alert channel")
+		return
+	}
+	httpx.WriteJSON(w, map[string]any{
+		"id":      id,
+		"deleted": true,
+	})
+}
+
+func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "channel id is required")
+		return
+	}
+
+	body, err := readBoundedBody(r)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
+		return
+	}
+
+	var override *ChannelUpsertRequest
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("{}")) {
+		var parsed ChannelUpsertRequest
+		if err := json.Unmarshal(trimmed, &parsed); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+			return
+		}
+		override = &parsed
+	}
+
+	res, err := h.engine.TestChannel(r.Context(), id, override)
+	if err != nil {
+		var rlErr *TestRateLimitError
+		if errors.As(err, &rlErr) {
+			w.Header().Set("Retry-After", strconv.Itoa(rlErr.RetryAfterSeconds))
+			httpx.WriteErrorData(w, http.StatusTooManyRequests, "TEST_RATE_LIMITED", rlErr.Error(), map[string]any{
+				"retry_after_seconds": rlErr.RetryAfterSeconds,
+			})
+			return
+		}
+		if errors.Is(err, ErrChannelNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "ALERT_CHANNEL_NOT_FOUND", err.Error())
+			return
+		}
+		if errors.Is(err, ErrInvalidArgument) {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+			return
+		}
+		if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrRedirectBlocked) {
+			msg := res.ErrorMessage
+			if msg == "" {
+				msg = err.Error()
+			}
+			httpx.WriteErrorData(w, http.StatusBadRequest, "SSRF_BLOCKED", msg, map[string]any{
+				"delivery_id":   res.DeliveryID,
+				"channel_id":    res.ChannelID,
+				"status":        StatusBlockedSSRF,
+				"error_code":    "SSRF_BLOCKED",
+				"error_message": msg,
+			})
+			return
+		}
+		if errors.Is(err, ErrDeliveryFailed) {
+			httpx.WriteErrorData(w, http.StatusBadGateway, "ALERT_DELIVERY_FAILED", res.ErrorMessage, map[string]any{
+				"delivery_id":      res.DeliveryID,
+				"channel_id":       res.ChannelID,
+				"status":           StatusFailed,
+				"http_status":      res.HTTPStatus,
+				"latency_ms":       res.LatencyMs,
+				"error_code":       res.ErrorCode,
+				"error_message":    res.ErrorMessage,
+				"response_excerpt": res.ResponseExcerpt,
+			})
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "ALERT_DELIVERY_FAILED", "failed to execute channel test")
+		return
+	}
+	httpx.WriteJSON(w, res)
+}
+
+func (h *Handler) handleGetHistory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 200 {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "limit must be an integer in [1, 200]")
+			return
+		}
+		limit = v
+	}
+	offset := 0
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "offset must be a non-negative integer")
+			return
+		}
+		offset = v
+	}
+
+	evType := strings.ToLower(strings.TrimSpace(q.Get("event_type")))
+	if evType == "" {
+		evType = "all"
+	} else if evType != "all" && !IsValidEventType(evType) {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid event_type filter")
+		return
+	}
+
+	sev := strings.ToLower(strings.TrimSpace(q.Get("severity")))
+	if sev == "" {
+		sev = "all"
+	} else if sev != "all" && !IsValidSeverity(sev) {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid severity filter")
+		return
+	}
+
+	statusRaw := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	if statusRaw == "" {
+		statusRaw = "all"
+	}
+	statuses, ok := parseHistoryStatusFilter(statusRaw)
+	if !ok {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid status filter")
+		return
+	}
+
+	resp, err := h.engine.ListHistory(HistoryFilter{
+		Limit:     limit,
+		Offset:    offset,
+		EventType: evType,
+		Statuses:  statuses,
+		StatusRaw: statusRaw,
+		ChannelID: strings.TrimSpace(q.Get("channel_id")),
+		Severity:  sev,
+	})
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "ALERT_HISTORY_READ_FAILED", "failed to load alert history")
+		return
+	}
+	httpx.WriteJSON(w, resp)
+}
+
+func parseHistoryStatusFilter(raw string) ([]string, bool) {
+	if raw == "" || raw == "all" {
+		return nil, true
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		switch p {
+		case "delivered":
+			out = append(out, StatusSent)
+		case "suppressed":
+			out = append(out, StatusSuppressedCooldown, StatusSuppressedRateLimit, StatusSuppressedSilenced, StatusSuppressedQueueFull)
+		default:
+			if !IsValidHistoryStatus(p) {
+				return nil, false
+			}
+			out = append(out, p)
+		}
+	}
+	return out, true
+}
+
+func readBoundedBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, MaxRequestBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxRequestBodyBytes {
+		return nil, errors.New("body exceeds 64KiB limit")
+	}
+	return data, nil
+}
+
+func writeChannelError(w http.ResponseWriter, err error, internalReason string) {
+	switch {
+	case errors.Is(err, ErrChannelNotFound):
+		httpx.WriteError(w, http.StatusNotFound, "ALERT_CHANNEL_NOT_FOUND", err.Error())
+	case errors.Is(err, ErrChannelLimitReached):
+		httpx.WriteError(w, http.StatusBadRequest, "ALERT_CHANNEL_LIMIT_EXCEEDED", err.Error())
+	case errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrRedirectBlocked):
+		httpx.WriteError(w, http.StatusBadRequest, "SSRF_BLOCKED", err.Error())
+	case errors.Is(err, ErrInvalidArgument):
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+	default:
+		httpx.WriteError(w, http.StatusInternalServerError, internalReason, "failed to save alert channel")
+	}
+}

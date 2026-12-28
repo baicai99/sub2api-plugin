@@ -1,0 +1,1564 @@
+package alerting
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Engine owns the alert policy, channel registry, 7-event state machine,
+// storm-control rate limiter, and dispatches batches asynchronously.
+// Lock order: Engine.mu -> Store.*Mu (never hold locks during network I/O).
+type Engine struct {
+	store      *Store
+	dispatcher *Dispatcher
+	logger     *slog.Logger
+	nowFunc    func() time.Time
+
+	mu           sync.Mutex
+	policy       PolicyConfig
+	channels     []Channel
+	state        StateFile
+	lastTestAt   map[string]time.Time
+	lastDelivery map[string]ChannelLastDelivery
+	failed24h    int
+}
+
+// NewEngine loads policy.json, state.json (with .bak fallback), channels.json, and recent history summary.
+func NewEngine(store *Store, dispatcher *Dispatcher, logger *slog.Logger) (*Engine, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if store == nil {
+		return nil, fmt.Errorf("alert store must not be nil")
+	}
+
+	policy, err := store.LoadPolicy()
+	if err != nil {
+		logger.Warn("failed to load alerts policy.json; using defaults", "error", err)
+		policy = DefaultPolicy()
+	}
+	channels, err := store.LoadChannels()
+	if err != nil {
+		logger.Warn("failed to load alerts channels.json; starting with empty list", "error", err)
+		channels = []Channel{}
+	}
+	state := store.LoadState(logger)
+	now := time.Now().UTC()
+	lastDel, failed24h := store.ComputeRecentMetrics(now)
+
+	eng := &Engine{
+		store:        store,
+		dispatcher:   dispatcher,
+		logger:       logger,
+		nowFunc:      func() time.Time { return time.Now().UTC() },
+		policy:       policy,
+		channels:     channels,
+		state:        state,
+		lastTestAt:   make(map[string]time.Time),
+		lastDelivery: lastDel,
+		failed24h:    failed24h,
+	}
+
+	if dispatcher != nil {
+		dispatcher.SetOnDelivered(eng.onDeliveryRecorded)
+	}
+	return eng, nil
+}
+
+func (e *Engine) onDeliveryRecorded(entry HistoryEntry) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if entry.ChannelID != "" && (entry.Status == StatusSent || entry.Status == StatusFailed || entry.Status == StatusBlockedSSRF) {
+		e.lastDelivery[entry.ChannelID] = ChannelLastDelivery{
+			Status:       entry.Status,
+			Timestamp:    entry.Timestamp,
+			HTTPStatus:   entry.HTTPStatus,
+			LatencyMs:    entry.LatencyMs,
+			ErrorCode:    entry.ErrorCode,
+			ErrorMessage: entry.ErrorMessage,
+		}
+	}
+	if entry.Status == StatusFailed || entry.Status == StatusBlockedSSRF {
+		e.failed24h++
+	}
+}
+
+// IsEnabled returns whether the alert engine is enabled in policy.json.
+func (e *Engine) IsEnabled() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.policy.Enabled
+}
+
+// PurgeAll resets in-memory alerting state and deletes PLUGIN_DATA_DIR/alerts completely.
+func (e *Engine) PurgeAll() error {
+	e.mu.Lock()
+	e.policy = DefaultPolicy()
+	e.channels = []Channel{}
+	e.state = NewEmptyStateFile()
+	e.lastTestAt = make(map[string]time.Time)
+	e.lastDelivery = make(map[string]ChannelLastDelivery)
+	e.failed24h = 0
+	e.mu.Unlock()
+
+	return e.store.PurgeAll()
+}
+
+// -----------------------------------------------------------------------------
+// Config & Channel CRUD APIs
+// -----------------------------------------------------------------------------
+
+func (e *Engine) GetConfig() ConfigResponse {
+	e.mu.Lock()
+	now := e.nowFunc().UTC()
+	policy := e.policy.Clone()
+	if policy.SilencedUntil != nil && !policy.SilencedUntil.After(now) {
+		policy.SilencedUntil = nil
+	}
+	channels := make([]Channel, len(e.channels))
+	for i, c := range e.channels {
+		channels[i] = c.Clone()
+	}
+	firingCount := 0
+	for _, st := range e.state.Entities {
+		if st.State == EntityStateFiring {
+			firingCount++
+		}
+	}
+	hourlyUsed := countRecentHours(e.state.HourlySentTimestamps, now)
+	lastDelCopy := make(map[string]ChannelLastDelivery, len(e.lastDelivery))
+	for k, v := range e.lastDelivery {
+		lastDelCopy[k] = v
+	}
+	e.mu.Unlock()
+
+	// Refresh accurate 24h failed count from disk history (bounded & fast).
+	_, failed24h := e.store.ComputeRecentMetrics(now)
+
+	views := make([]ChannelView, 0, len(channels))
+	activeChannels := 0
+	for _, c := range channels {
+		if c.Enabled {
+			activeChannels++
+		}
+		var ldPtr *ChannelLastDelivery
+		if ld, ok := lastDelCopy[c.ID]; ok {
+			ldCopy := ld
+			ldPtr = &ldCopy
+		}
+		views = append(views, MaskChannel(c, ldPtr))
+	}
+
+	silenced := policy.SilencedUntil != nil && now.Before(*policy.SilencedUntil)
+	queueDepth := 0
+	queueCap := DispatchQueueCap
+	allowInsecure := false
+	privAllowlist := false
+	if e.dispatcher != nil {
+		queueDepth = e.dispatcher.QueueDepth()
+		queueCap = e.dispatcher.QueueCapacity()
+		if g := e.dispatcher.SSRFGuard(); g != nil {
+			allowInsecure = g.AllowInsecureHTTP()
+			privAllowlist = g.HasPrivateHostsAllowlist()
+		}
+	}
+
+	return ConfigResponse{
+		Policy:   policy,
+		Channels: views,
+		Runtime: RuntimeStatus{
+			AlertingActive:                  policy.Enabled && activeChannels > 0 && !silenced,
+			Silenced:                        silenced,
+			FiringCount:                     firingCount,
+			ActiveChannels:                  activeChannels,
+			Failed24h:                       failed24h,
+			QueueDepth:                      queueDepth,
+			QueueCapacity:                   queueCap,
+			HourlySentCount:                 hourlyUsed,
+			HourlyLimit:                     policy.MaxAlertsPerHour,
+			AllowInsecureHTTP:               allowInsecure,
+			PrivateHostsAllowlistConfigured: privAllowlist,
+		},
+	}
+}
+
+func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
+	e.mu.Lock()
+	now := e.nowFunc().UTC()
+	next := e.policy.Clone()
+
+	if req.Enabled != nil {
+		next.Enabled = *req.Enabled
+	}
+	if req.CooldownMinutes != nil {
+		next.CooldownMinutes = *req.CooldownMinutes
+	}
+	if req.MaxAlertsPerHour != nil {
+		next.MaxAlertsPerHour = *req.MaxAlertsPerHour
+	}
+	if req.SendRecovery != nil {
+		next.SendRecovery = *req.SendRecovery
+	}
+	if req.BatchAggregate != nil {
+		v := *req.BatchAggregate
+		next.BatchAggregate = &v
+	}
+	if req.SilencedUntilSet {
+		if req.SilencedUntil == nil || strings.TrimSpace(*req.SilencedUntil) == "" {
+			next.SilencedUntil = nil
+		} else {
+			parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*req.SilencedUntil))
+			if err != nil {
+				e.mu.Unlock()
+				return ConfigResponse{}, fmt.Errorf("%w: silenced_until must be valid RFC3339", ErrInvalidAlertConfig)
+			}
+			utc := parsed.UTC()
+			next.SilencedUntil = &utc
+		}
+	}
+
+	for ruleName, patch := range req.Rules {
+		var dst *RuleConfig
+		switch strings.TrimSpace(ruleName) {
+		case EventAccountAuthDead:
+			dst = &next.Rules.AccountAuthDead
+		case EventAccountBalanceExhausted:
+			dst = &next.Rules.AccountBalanceExhausted
+		case EventTTFTCircuitBreak:
+			dst = &next.Rules.TTFTCircuitBreak
+		case EventGroupCapacityRisk:
+			dst = &next.Rules.GroupCapacityRisk
+		case EventBurstHardError:
+			dst = &next.Rules.BurstHardError
+		case EventAutoApplyFailure:
+			dst = &next.Rules.AutoApplyFailure
+		default:
+			e.mu.Unlock()
+			return ConfigResponse{}, fmt.Errorf("%w: unknown rule %q", ErrInvalidAlertConfig, ruleName)
+		}
+		if patch.Enabled != nil {
+			dst.Enabled = *patch.Enabled
+		}
+		if patch.Severity != nil {
+			dst.Severity = *patch.Severity
+		}
+		if patch.MinAvailableAccounts != nil {
+			dst.MinAvailableAccounts = *patch.MinAvailableAccounts
+		}
+		if patch.MinAvailableRatio != nil {
+			dst.MinAvailableRatio = *patch.MinAvailableRatio
+		}
+		if patch.MinBurstErrors != nil {
+			dst.MinBurstErrors = *patch.MinBurstErrors
+		}
+		if patch.MinBurstRate != nil {
+			dst.MinBurstRate = *patch.MinBurstRate
+		}
+	}
+
+	if err := ValidatePolicy(&next, now); err != nil {
+		e.mu.Unlock()
+		return ConfigResponse{}, err
+	}
+	next.UpdatedAt = now
+
+	if err := e.store.SavePolicy(next); err != nil {
+		e.mu.Unlock()
+		return ConfigResponse{}, err
+	}
+	e.policy = next
+	e.mu.Unlock()
+
+	return e.GetConfig(), nil
+}
+
+func (e *Engine) CreateChannel(req ChannelUpsertRequest) (ChannelView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if len(e.channels) >= MaxChannels {
+		return ChannelView{}, fmt.Errorf("%w: max %d channels allowed", ErrChannelLimitReached, MaxChannels)
+	}
+
+	now := e.nowFunc().UTC()
+	ch, err := e.validateNewChannel(req, now)
+	if err != nil {
+		return ChannelView{}, err
+	}
+
+	next := append(append([]Channel(nil), e.channels...), ch)
+	if err := e.store.SaveChannels(next); err != nil {
+		return ChannelView{}, err
+	}
+	e.channels = next
+	return MaskChannel(ch, nil), nil
+}
+
+func (e *Engine) UpdateChannel(id string, req ChannelUpsertRequest) (ChannelView, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	idx := -1
+	for i := range e.channels {
+		if e.channels[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ChannelView{}, ErrChannelNotFound
+	}
+
+	old := e.channels[idx]
+	now := e.nowFunc().UTC()
+	updated, err := e.mergeChannelUpdate(old, req, now)
+	if err != nil {
+		return ChannelView{}, err
+	}
+
+	next := append([]Channel(nil), e.channels...)
+	next[idx] = updated
+	if err := e.store.SaveChannels(next); err != nil {
+		return ChannelView{}, err
+	}
+	e.channels = next
+
+	var ldPtr *ChannelLastDelivery
+	if ld, ok := e.lastDelivery[id]; ok {
+		ldCopy := ld
+		ldPtr = &ldCopy
+	}
+	return MaskChannel(updated, ldPtr), nil
+}
+
+func (e *Engine) DeleteChannel(id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	idx := -1
+	for i := range e.channels {
+		if e.channels[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ErrChannelNotFound
+	}
+
+	next := make([]Channel, 0, len(e.channels)-1)
+	next = append(next, e.channels[:idx]...)
+	next = append(next, e.channels[idx+1:]...)
+
+	if err := e.store.SaveChannels(next); err != nil {
+		return err
+	}
+	e.channels = next
+	delete(e.lastTestAt, id)
+	delete(e.lastDelivery, id)
+	return nil
+}
+
+// TestChannel executes a synchronous, zero-retry test delivery with 10s per-channel rate limiting.
+// If optionalOverride != nil, merges non-empty fields against the saved channel (or validates a "_draft" channel).
+func (e *Engine) TestChannel(ctx context.Context, id string, optionalOverride *ChannelUpsertRequest) (TestDeliveryResult, error) {
+	e.mu.Lock()
+	now := e.nowFunc().UTC()
+
+	var target Channel
+	if id == "_draft" {
+		if optionalOverride == nil {
+			e.mu.Unlock()
+			return TestDeliveryResult{}, fmt.Errorf("%w: draft channel payload required", ErrInvalidArgument)
+		}
+		draft, err := e.validateNewChannel(*optionalOverride, now)
+		if err != nil {
+			e.mu.Unlock()
+			return TestDeliveryResult{}, err
+		}
+		draft.ID = "_draft"
+		target = draft
+	} else {
+		found := false
+		for _, c := range e.channels {
+			if c.ID == id {
+				target = c.Clone()
+				found = true
+				break
+			}
+		}
+		if !found {
+			e.mu.Unlock()
+			return TestDeliveryResult{}, ErrChannelNotFound
+		}
+		if optionalOverride != nil {
+			merged, err := e.mergeChannelUpdate(target, *optionalOverride, now)
+			if err != nil {
+				e.mu.Unlock()
+				return TestDeliveryResult{}, err
+			}
+			target = merged
+		}
+	}
+
+	// Atomic 10s per-channel cooldown reservation BEFORE unlocking so concurrent double-clicks cannot bypass.
+	if prev, ok := e.lastTestAt[id]; ok {
+		elapsed := now.Sub(prev)
+		if elapsed < TestRateLimitWindow {
+			retryAfter := int(math.Ceil((TestRateLimitWindow - elapsed).Seconds()))
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			e.mu.Unlock()
+			return TestDeliveryResult{}, &TestRateLimitError{RetryAfterSeconds: retryAfter}
+		}
+	}
+	e.lastTestAt[id] = now
+	e.mu.Unlock()
+
+	deliveryID := generateDeliveryID(now)
+	batch := AlertBatch{
+		DeliveryID:      deliveryID,
+		CreatedAt:       now,
+		BatchKind:       ActionTest,
+		HighestSeverity: SeverityInfo,
+		Title:           fmt.Sprintf("[Sub2API 测试告警] 通道连通性验证 — %s", target.Name),
+		TotalEvents:     1,
+		OverflowCount:   0,
+		CountsByType:    map[string]int{EventTestAlert: 1},
+		Events: []AlertEventItem{
+			{
+				EventType:  EventTestAlert,
+				Action:     ActionTest,
+				Severity:   SeverityInfo,
+				EntityKey:  "channel:" + target.ID,
+				EntityName: target.Name,
+				Summary:    "这是一条由 Sub2API 主动告警引擎发起的连通性测试消息。",
+				ObservedAt: now,
+			},
+		},
+	}
+
+	outcome := e.dispatcher.SendSync(ctx, target, batch)
+	res := TestDeliveryResult{
+		DeliveryID:      outcome.Entry.DeliveryID,
+		ChannelID:       target.ID,
+		ChannelName:     target.Name,
+		ChannelType:     target.Type,
+		EventType:       EventTestAlert,
+		Status:          outcome.Entry.Status,
+		HTTPStatus:      outcome.Entry.HTTPStatus,
+		LatencyMs:       outcome.Entry.LatencyMs,
+		ErrorCode:       outcome.Entry.ErrorCode,
+		ErrorMessage:    outcome.Entry.ErrorMessage,
+		ResponseExcerpt: outcome.Entry.ResponseExcerpt,
+		SentAt:          now,
+	}
+
+	if outcome.SSRFBlock {
+		return res, ErrSSRFBlocked
+	}
+	if outcome.Entry.Status != StatusSent {
+		return res, ErrDeliveryFailed
+	}
+	return res, nil
+}
+
+func (e *Engine) ListHistory(filter HistoryFilter) (HistoryResponse, error) {
+	return e.store.ListHistory(filter)
+}
+
+// -----------------------------------------------------------------------------
+// Channel Validation & Secret-Preservation Logic (§5.3)
+// -----------------------------------------------------------------------------
+
+func (e *Engine) ssrfGuard() *SSRFGuard {
+	if e.dispatcher != nil && e.dispatcher.SSRFGuard() != nil {
+		return e.dispatcher.SSRFGuard()
+	}
+	g, _ := NewSSRFGuard(SSRFConfig{})
+	return g
+}
+
+func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Channel, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" || utf8.RuneCountInString(name) > MaxChannelNameRunes {
+		return Channel{}, fmt.Errorf("%w: channel name must be 1..%d characters", ErrInvalidArgument, MaxChannelNameRunes)
+	}
+	chType := strings.ToLower(strings.TrimSpace(req.Type))
+	if !IsValidChannelType(chType) {
+		return Channel{}, fmt.Errorf("%w: unsupported channel type %q", ErrInvalidArgument, req.Type)
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	events, err := normalizeChannelEvents(req.Events)
+	if err != nil {
+		return Channel{}, err
+	}
+	minSev, err := normalizeMinSeverity(req.MinSeverity)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	ch := Channel{
+		ID:          generateChannelID(),
+		Name:        name,
+		Type:        chType,
+		Enabled:     enabled,
+		Events:      events,
+		MinSeverity: minSev,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	guard := e.ssrfGuard()
+
+	switch chType {
+	case ChannelTypeFeishu, ChannelTypeDingTalk:
+		urlStr := strings.TrimSpace(req.WebhookURL)
+		if _, err := guard.ValidateWebhookURL(urlStr); err != nil {
+			return Channel{}, err
+		}
+		sec := strings.TrimSpace(req.Secret)
+		if len(sec) > MaxSecretLength {
+			return Channel{}, fmt.Errorf("%w: secret exceeds %d bytes", ErrInvalidArgument, MaxSecretLength)
+		}
+		ch.WebhookURL = urlStr
+		ch.Secret = sec
+
+	case ChannelTypeWebhook:
+		urlStr := strings.TrimSpace(req.WebhookURL)
+		if _, err := guard.ValidateWebhookURL(urlStr); err != nil {
+			return Channel{}, err
+		}
+		sec := strings.TrimSpace(req.Secret)
+		if len(sec) > MaxSecretLength {
+			return Channel{}, fmt.Errorf("%w: secret exceeds %d bytes", ErrInvalidArgument, MaxSecretLength)
+		}
+		authMode := strings.ToLower(strings.TrimSpace(req.AuthMode))
+		if authMode == "" {
+			if sec != "" {
+				authMode = AuthModeHMAC
+			} else {
+				authMode = AuthModeNone
+			}
+		}
+		if !IsValidAuthMode(authMode) {
+			return Channel{}, fmt.Errorf("%w: invalid auth_mode %q", ErrInvalidArgument, req.AuthMode)
+		}
+		if authMode == AuthModeNone {
+			sec = ""
+		} else if sec == "" {
+			return Channel{}, fmt.Errorf("%w: secret is required when auth_mode is %s", ErrInvalidArgument, authMode)
+		}
+		ch.WebhookURL = urlStr
+		ch.Secret = sec
+		ch.AuthMode = authMode
+
+	case ChannelTypeTelegram:
+		tok := strings.TrimSpace(req.BotToken)
+		if err := validateBotToken(tok); err != nil {
+			return Channel{}, err
+		}
+		chatID := strings.TrimSpace(req.ChatID)
+		if !reTelegramChatID.MatchString(chatID) {
+			return Channel{}, fmt.Errorf("%w: invalid telegram chat_id", ErrInvalidArgument)
+		}
+		if req.ThreadID < 0 {
+			return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
+		}
+		apiBase := strings.TrimRight(strings.TrimSpace(req.APIBaseURL), "/")
+		if apiBase != "" {
+			if strings.Contains(strings.ToLower(apiBase), "/bot") {
+				return Channel{}, fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+			}
+			if _, err := guard.ValidateWebhookURL(apiBase); err != nil {
+				return Channel{}, err
+			}
+		}
+		ch.BotToken = tok
+		ch.ChatID = chatID
+		ch.ThreadID = req.ThreadID
+		ch.APIBaseURL = apiBase
+	}
+
+	return ch, nil
+}
+
+func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now time.Time) (Channel, error) {
+	if t := strings.ToLower(strings.TrimSpace(req.Type)); t != "" && t != old.Type {
+		return Channel{}, fmt.Errorf("%w: channel type cannot be changed after creation", ErrInvalidArgument)
+	}
+
+	next := old.Clone()
+	next.UpdatedAt = now
+
+	if name := strings.TrimSpace(req.Name); name != "" {
+		if utf8.RuneCountInString(name) > MaxChannelNameRunes {
+			return Channel{}, fmt.Errorf("%w: channel name exceeds %d characters", ErrInvalidArgument, MaxChannelNameRunes)
+		}
+		next.Name = name
+	}
+	if req.Enabled != nil {
+		next.Enabled = *req.Enabled
+	}
+	if req.Events != nil {
+		evs, err := normalizeChannelEvents(req.Events)
+		if err != nil {
+			return Channel{}, err
+		}
+		next.Events = evs
+	}
+	if strings.TrimSpace(req.MinSeverity) != "" {
+		minSev, err := normalizeMinSeverity(req.MinSeverity)
+		if err != nil {
+			return Channel{}, err
+		}
+		next.MinSeverity = minSev
+	}
+
+	guard := e.ssrfGuard()
+
+	switch old.Type {
+	case ChannelTypeFeishu, ChannelTypeDingTalk, ChannelTypeWebhook:
+		if rawURL := strings.TrimSpace(req.WebhookURL); rawURL != "" {
+			if old.WebhookURL != "" && rawURL == MaskWebhookURL(old.WebhookURL) {
+				return Channel{}, fmt.Errorf("%w: masked webhook_url cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
+			}
+			if _, err := guard.ValidateWebhookURL(rawURL); err != nil {
+				return Channel{}, err
+			}
+			next.WebhookURL = rawURL
+		}
+
+		rawSecret := strings.TrimSpace(req.Secret)
+		if req.ClearSecret && rawSecret != "" {
+			return Channel{}, fmt.Errorf("%w: clear_secret and non-empty secret cannot both be specified", ErrInvalidArgument)
+		}
+		if req.ClearSecret {
+			next.Secret = ""
+			if old.Type == ChannelTypeWebhook {
+				next.AuthMode = AuthModeNone
+			}
+		} else if rawSecret != "" {
+			if old.Secret != "" && rawSecret == MaskSecret(old.Secret) {
+				return Channel{}, fmt.Errorf("%w: masked secret cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
+			}
+			if len(rawSecret) > MaxSecretLength {
+				return Channel{}, fmt.Errorf("%w: secret exceeds %d bytes", ErrInvalidArgument, MaxSecretLength)
+			}
+			next.Secret = rawSecret
+		}
+
+		if old.Type == ChannelTypeWebhook {
+			if am := strings.ToLower(strings.TrimSpace(req.AuthMode)); am != "" {
+				if !IsValidAuthMode(am) {
+					return Channel{}, fmt.Errorf("%w: invalid auth_mode %q", ErrInvalidArgument, req.AuthMode)
+				}
+				next.AuthMode = am
+			}
+			if req.ClearSecret {
+				next.AuthMode = AuthModeNone
+			}
+			if next.AuthMode == AuthModeNone {
+				next.Secret = ""
+			} else if strings.TrimSpace(next.Secret) == "" {
+				return Channel{}, fmt.Errorf("%w: secret is required when auth_mode is %s", ErrInvalidArgument, next.AuthMode)
+			}
+		}
+
+	case ChannelTypeTelegram:
+		if req.ClearSecret {
+			return Channel{}, fmt.Errorf("%w: clear_secret is not supported for telegram channels", ErrInvalidArgument)
+		}
+		if rawTok := strings.TrimSpace(req.BotToken); rawTok != "" {
+			if old.BotToken != "" && rawTok == MaskBotToken(old.BotToken) {
+				return Channel{}, fmt.Errorf("%w: masked bot_token cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
+			}
+			if err := validateBotToken(rawTok); err != nil {
+				return Channel{}, err
+			}
+			next.BotToken = rawTok
+		}
+		if chatID := strings.TrimSpace(req.ChatID); chatID != "" {
+			if !reTelegramChatID.MatchString(chatID) {
+				return Channel{}, fmt.Errorf("%w: invalid telegram chat_id", ErrInvalidArgument)
+			}
+			next.ChatID = chatID
+		}
+		if req.ThreadID < 0 {
+			return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
+		}
+		next.ThreadID = req.ThreadID
+		if apiBase := strings.TrimRight(strings.TrimSpace(req.APIBaseURL), "/"); apiBase != "" {
+			if strings.Contains(strings.ToLower(apiBase), "/bot") {
+				return Channel{}, fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+			}
+			if _, err := guard.ValidateWebhookURL(apiBase); err != nil {
+				return Channel{}, err
+			}
+			next.APIBaseURL = apiBase
+		}
+	}
+
+	return next, nil
+}
+
+func validateBotToken(tok string) error {
+	if tok == "" {
+		return fmt.Errorf("%w: telegram bot_token is required", ErrInvalidArgument)
+	}
+	if len(tok) > MaxBotTokenLength {
+		return fmt.Errorf("%w: telegram bot_token exceeds %d bytes", ErrInvalidArgument, MaxBotTokenLength)
+	}
+	if strings.ContainsAny(tok, " \t\r\n/?#") {
+		return fmt.Errorf("%w: telegram bot_token contains illegal characters", ErrInvalidArgument)
+	}
+	return nil
+}
+
+func normalizeChannelEvents(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return append([]string(nil), AllRuntimeEventTypes...), nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, ev := range raw {
+		e := strings.ToLower(strings.TrimSpace(ev))
+		if !IsValidRuntimeEventType(e) {
+			return nil, fmt.Errorf("%w: invalid channel event type %q", ErrInvalidArgument, ev)
+		}
+		if _, ok := seen[e]; !ok {
+			seen[e] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func normalizeMinSeverity(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return SeverityHigh, nil
+	}
+	if !IsValidSeverity(s) {
+		return "", fmt.Errorf("%w: invalid min_severity %q", ErrInvalidArgument, raw)
+	}
+	return s, nil
+}
+
+// -----------------------------------------------------------------------------
+// 7-Event State Machine, Single-Tick Aggregation & Storm Control
+// -----------------------------------------------------------------------------
+
+type evaluatedCandidate struct {
+	eventType   string
+	entityKey   string
+	entityName  string
+	platform    string
+	groupLabel  string
+	groupIDs    []int64
+	active      bool
+	resolvedOK  bool // true when recovery conditions are explicitly satisfied
+	silentClose bool // true when account disabled/deleted or group vanished
+	severity    string
+	summary     string
+	details     map[string]any
+}
+
+// EvaluateSnapshot processes one read-only HealthSnapshot from scoring.Service.
+// Strict lock hygiene: acquires Engine.mu for pure state evaluation and releases BEFORE dispatching or logging.
+func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
+	if e == nil {
+		return
+	}
+
+	e.mu.Lock()
+	if !e.policy.Enabled {
+		e.mu.Unlock()
+		return
+	}
+
+	now := snap.ObservedAt.UTC()
+	if now.IsZero() {
+		now = e.nowFunc().UTC()
+	}
+
+	policy := e.policy.Clone()
+	channels := make([]Channel, 0, len(e.channels))
+	for _, c := range e.channels {
+		if c.Enabled {
+			channels = append(channels, c.Clone())
+		}
+	}
+
+	stateDirty := false
+	silenced := policy.SilencedUntil != nil && now.Before(*policy.SilencedUntil)
+	cooldown := time.Duration(policy.CooldownMinutes) * time.Minute
+
+	// Prune expired hourly timestamps in-memory first.
+	hourCutoff := now.Add(-time.Hour)
+	prunedHours := make([]time.Time, 0, len(e.state.HourlySentTimestamps))
+	for _, ts := range e.state.HourlySentTimestamps {
+		if ts.After(hourCutoff) {
+			prunedHours = append(prunedHours, ts)
+		}
+	}
+	if len(prunedHours) != len(e.state.HourlySentTimestamps) {
+		e.state.HourlySentTimestamps = prunedHours
+		stateDirty = true
+	}
+
+	// Build candidate evaluations for this tick.
+	candidates, evaluatedTypes := e.buildTickCandidates(snap, policy)
+
+	presentKeys := make(map[string]struct{}, len(candidates))
+	var poolEvents []AlertEventItem
+	var suppressedEntries []HistoryEntry
+	newEdgeDuringSilence := make([]AlertEventItem, 0)
+
+	for _, cand := range candidates {
+		stateKey := cand.eventType + ":" + cand.entityKey
+		presentKeys[stateKey] = struct{}{}
+
+		ruleCfg, _ := policy.RuleByType(cand.eventType)
+		prev, existed := e.state.Entities[stateKey]
+		next := prev
+		next.EventType = cand.eventType
+		next.EntityKey = cand.entityKey
+		next.EntityName = cand.entityName
+		next.Platform = cand.platform
+		next.GroupLabel = cand.groupLabel
+		next.GroupIDs = append([]int64(nil), cand.groupIDs...)
+		next.LastEvaluatedAt = now
+		if next.State == "" {
+			next.State = EntityStateOK
+		}
+
+		// Silent close (disabled account / vanished group) -> reset to OK without recovery alert.
+		if cand.silentClose {
+			if existed && (prev.State != EntityStateOK || prev.PendingConfirmTicks != 0 || prev.ConsecutiveCleanTicks != 0) {
+				next.State = EntityStateOK
+				next.PendingConfirmTicks = 0
+				next.ConsecutiveCleanTicks = 0
+				next.NotifiedInEpisode = false
+				next.LastSummary = cand.summary
+				e.state.Entities[stateKey] = next
+				stateDirty = true
+			}
+			continue
+		}
+
+		// Handle dry-run confirmation ticks for ttft_circuit_break.
+		activeNow := cand.active
+		resolvedNow := cand.resolvedOK
+		if cand.eventType == EventTTFTCircuitBreak && snap.Mode != "auto" {
+			// Check if this is dry-run severe TTFT confirmation vs already circuit-broken by plugin.
+			if cb, _ := cand.details["circuit_broken_by_plugin"].(bool); !cb {
+				confirmNeeded := 3
+				if v, ok := cand.details["confirm_ticks"].(int); ok && v > 0 {
+					confirmNeeded = v
+				}
+				if severe, _ := cand.details["severe_ttft"].(bool); severe {
+					next.PendingConfirmTicks++
+					next.ConsecutiveCleanTicks = 0
+					stateDirty = true
+					activeNow = next.PendingConfirmTicks >= confirmNeeded
+					resolvedNow = false
+				} else {
+					if next.PendingConfirmTicks != 0 {
+						next.PendingConfirmTicks = 0
+						stateDirty = true
+					}
+					if prev.State == EntityStateFiring {
+						next.ConsecutiveCleanTicks++
+						stateDirty = true
+						resolvedNow = next.ConsecutiveCleanTicks >= 2
+					}
+					activeNow = false
+				}
+			}
+		}
+
+		if activeNow {
+			next.Severity = cand.severity
+			next.LastSummary = cand.summary
+			next.ConsecutiveCleanTicks = 0
+
+			if prev.State != EntityStateFiring {
+				// Transition: ok -> firing
+				t := now
+				next.State = EntityStateFiring
+				next.FirstFiredAt = &t
+				next.FireCount++
+				next.NotifiedInEpisode = false
+				stateDirty = true
+
+				if ruleCfg.Enabled {
+					item := AlertEventItem{
+						EventType:    cand.eventType,
+						Action:       ActionFiring,
+						Severity:     cand.severity,
+						EntityKey:    cand.entityKey,
+						EntityName:   cand.entityName,
+						Platform:     cand.platform,
+						GroupLabel:   cand.groupLabel,
+						GroupIDs:     append([]int64(nil), cand.groupIDs...),
+						Summary:      cand.summary,
+						FirstFiredAt: next.FirstFiredAt,
+						ObservedAt:   now,
+						Details:      cand.details,
+					}
+					if silenced {
+						next.SuppressedCount++
+						newEdgeDuringSilence = append(newEdgeDuringSilence, item)
+					} else if prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown {
+						next.SuppressedCount++
+						suppressedEntries = append(suppressedEntries, buildSuppressedHistoryEntry(item, StatusSuppressedCooldown, "COOLDOWN", "suppressed by entity cooldown_minutes", now))
+					} else {
+						poolEvents = append(poolEvents, item)
+					}
+				}
+			} else {
+				// Persistent firing -> firing
+				if prev.LastSummary != cand.summary || prev.Severity != cand.severity {
+					stateDirty = true
+				}
+				if ruleCfg.Enabled {
+					if silenced {
+						next.SuppressedCount++
+						stateDirty = true
+					} else if prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown {
+						next.SuppressedCount++
+						stateDirty = true
+					} else {
+						// Cooldown expired (or never notified yet, e.g. after silence/rate-limit) -> reminder/retry.
+						item := AlertEventItem{
+							EventType:    cand.eventType,
+							Action:       ActionFiring,
+							Severity:     cand.severity,
+							EntityKey:    cand.entityKey,
+							EntityName:   cand.entityName,
+							Platform:     cand.platform,
+							GroupLabel:   cand.groupLabel,
+							GroupIDs:     append([]int64(nil), cand.groupIDs...),
+							Summary:      cand.summary,
+							Reminder:     prev.NotifiedInEpisode,
+							FirstFiredAt: prev.FirstFiredAt,
+							ObservedAt:   now,
+							Details:      cand.details,
+						}
+						poolEvents = append(poolEvents, item)
+					}
+				}
+			}
+			e.state.Entities[stateKey] = next
+		} else if prev.State == EntityStateFiring && resolvedNow {
+			// Transition: firing -> resolved (ok)
+			t := now
+			next.State = EntityStateOK
+			next.LastResolvedAt = &t
+			next.PendingConfirmTicks = 0
+			next.ConsecutiveCleanTicks = 0
+			next.LastSummary = cand.summary
+			wasNotified := prev.NotifiedInEpisode
+			next.NotifiedInEpisode = false
+			e.state.Entities[stateKey] = next
+			stateDirty = true
+
+			// Recovery notifications bypass cooldown_minutes, ONLY if notified_in_episode && policy.SendRecovery && rule enabled.
+			if wasNotified && policy.SendRecovery && ruleCfg.Enabled {
+				item := AlertEventItem{
+					EventType:    cand.eventType,
+					Action:       ActionResolved,
+					Severity:     SeverityInfo,
+					EntityKey:    cand.entityKey,
+					EntityName:   cand.entityName,
+					Platform:     cand.platform,
+					GroupLabel:   cand.groupLabel,
+					GroupIDs:     append([]int64(nil), cand.groupIDs...),
+					Summary:      cand.summary,
+					FirstFiredAt: prev.FirstFiredAt,
+					ObservedAt:   now,
+					Details:      cand.details,
+				}
+				if silenced {
+					newEdgeDuringSilence = append(newEdgeDuringSilence, item)
+				} else {
+					poolEvents = append(poolEvents, item)
+				}
+			}
+		} else if existed || next.PendingConfirmTicks > 0 {
+			// Keep existing state updated if confirmation/clean counters changed.
+			e.state.Entities[stateKey] = next
+		}
+	}
+
+	// Silently close firing entities that disappeared from the snapshot (e.g. soft-deleted account or vanished group),
+	// ONLY for event types evaluated in this tick (never touch account entities on a credential-only auto_apply_failure snapshot!).
+	for stateKey, st := range e.state.Entities {
+		if !evaluatedTypes[st.EventType] {
+			continue
+		}
+		if _, present := presentKeys[stateKey]; present {
+			continue
+		}
+		if st.State == EntityStateFiring || st.PendingConfirmTicks != 0 {
+			st.State = EntityStateOK
+			st.PendingConfirmTicks = 0
+			st.ConsecutiveCleanTicks = 0
+			st.NotifiedInEpisode = false
+			st.LastEvaluatedAt = now
+			st.LastSummary = "entity no longer present; silently closed"
+			e.state.Entities[stateKey] = st
+			stateDirty = true
+		}
+	}
+
+	// Record a single aggregated silenced audit item if new edges happened during silence.
+	if silenced && len(newEdgeDuringSilence) > 0 {
+		batch := buildAlertBatch(newEdgeDuringSilence, now)
+		entry := buildBaseHistoryEntry(Channel{Name: "全局静默期"}, batch, now)
+		entry.Status = StatusSuppressedSilenced
+		entry.ErrorCode = "SILENCED"
+		entry.ErrorMessage = "suppressed while global silenced_until is active"
+		suppressedEntries = append(suppressedEntries, entry)
+	}
+
+	// Route poolEvents to enabled channels respecting per-channel events/min_severity and hourly quota.
+	var jobsToEnqueue []DispatchJob
+	notifiedKeys := make(map[string]bool)
+
+	if len(poolEvents) > 0 && len(channels) > 0 {
+		for _, ch := range channels {
+			chEvents := filterEventsForChannel(poolEvents, ch)
+			if len(chEvents) == 0 {
+				continue
+			}
+
+			var batches []AlertBatch
+			if policy.EffectiveBatchAggregate() {
+				batches = []AlertBatch{buildAlertBatch(chEvents, now)}
+			} else {
+				batches = make([]AlertBatch, 0, len(chEvents))
+				for _, ev := range chEvents {
+					batches = append(batches, buildAlertBatch([]AlertEventItem{ev}, now))
+				}
+			}
+
+			for _, batch := range batches {
+				if len(e.state.HourlySentTimestamps) >= policy.MaxAlertsPerHour {
+					entry := buildBaseHistoryEntry(ch, batch, now)
+					entry.Status = StatusSuppressedRateLimit
+					entry.ErrorCode = "RATE_LIMIT"
+					entry.ErrorMessage = fmt.Sprintf("suppressed by hourly quota (%d/%d)", len(e.state.HourlySentTimestamps), policy.MaxAlertsPerHour)
+					suppressedEntries = append(suppressedEntries, entry)
+					continue
+				}
+
+				e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps, now)
+				stateDirty = true
+				jobsToEnqueue = append(jobsToEnqueue, DispatchJob{
+					Channel: ch,
+					Batch:   batch,
+				})
+				for _, ev := range chEvents {
+					if ev.Action == ActionFiring {
+						notifiedKeys[ev.EventType+":"+ev.EntityKey] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Mark notified firing entities' LastNotifiedAt & NotifiedInEpisode ONLY when actually queued (not rate-limited).
+	for stateKey := range notifiedKeys {
+		if st, ok := e.state.Entities[stateKey]; ok && st.State == EntityStateFiring {
+			t := now
+			st.LastNotifiedAt = &t
+			st.NotifiedInEpisode = true
+			e.state.Entities[stateKey] = st
+			stateDirty = true
+		}
+	}
+
+	var stateToSave *StateFile
+	if stateDirty {
+		cp := e.state.Clone()
+		stateToSave = &cp
+	}
+	e.mu.Unlock()
+
+	// Persist state & suppressed entries OUTSIDE Engine.mu, then enqueue non-blocking async deliveries.
+	if stateToSave != nil {
+		if err := e.store.SaveState(*stateToSave, now); err != nil {
+			e.logger.Warn("failed to persist alerts state.json", "error", err)
+		}
+	}
+	for _, entry := range suppressedEntries {
+		if err := e.store.AppendHistory(entry); err != nil {
+			e.logger.Warn("failed to append suppressed alert history", "error", err)
+		}
+	}
+	if e.dispatcher != nil {
+		for _, job := range jobsToEnqueue {
+			e.dispatcher.Enqueue(job)
+		}
+	}
+}
+
+func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) ([]evaluatedCandidate, map[string]bool) {
+	evaluatedTypes := make(map[string]bool)
+	candidates := make([]evaluatedCandidate, 0, len(snap.Accounts)*4+len(snap.Groups)+1)
+
+	if snap.Accounts != nil {
+		evaluatedTypes[EventAccountAuthDead] = true
+		evaluatedTypes[EventAccountBalanceExhausted] = true
+		evaluatedTypes[EventTTFTCircuitBreak] = true
+		evaluatedTypes[EventBurstHardError] = true
+
+		for _, acc := range snap.Accounts {
+			entityKey := fmt.Sprintf("account:%d", acc.AccountID)
+			statusNorm := strings.ToLower(strings.TrimSpace(acc.Status))
+			isDisabled := statusNorm == "disabled"
+			isActiveStatus := statusNorm == "" || statusNorm == "active"
+			groupLabel := formatAccountGroupLabel(acc.GroupIDs, acc.Platform)
+
+			// 1) account_auth_dead
+			authActive := !isDisabled && acc.ConfirmedAuthDead
+			authResolved := isActiveStatus && !acc.ConfirmedAuthDead &&
+				((acc.ShortSuccesses >= 2 && acc.ShortAuthErrors == 0) || strings.EqualFold(acc.LatestProbeStatus, "success"))
+			authSummary := "confirmed_auth_error"
+			if authActive {
+				authSummary = fmt.Sprintf("confirmed_auth_error (status=%s, short_auth_err=%d)", nonEmpty(acc.Status, "active"), acc.ShortAuthErrors)
+			} else if authResolved {
+				authSummary = fmt.Sprintf("auth recovered (short_ok=%d, probe=%s)", acc.ShortSuccesses, nonEmpty(acc.LatestProbeStatus, "n/a"))
+			}
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:   EventAccountAuthDead,
+				entityKey:   entityKey,
+				entityName:  acc.Name,
+				platform:    acc.Platform,
+				groupLabel:  groupLabel,
+				groupIDs:    acc.GroupIDs,
+				active:      authActive,
+				resolvedOK:  authResolved,
+				silentClose: isDisabled,
+				severity:    policy.Rules.AccountAuthDead.Severity,
+				summary:     authSummary,
+				details: map[string]any{
+					"account_id":      acc.AccountID,
+					"short_auth_errs": acc.ShortAuthErrors,
+					"short_successes": acc.ShortSuccesses,
+				},
+			})
+
+			// 2) account_balance_exhausted
+			balActive := !isDisabled && acc.IsBalanceExhausted
+			balResolved := isActiveStatus && !acc.IsBalanceExhausted
+			balSummary := "account balance exhausted"
+			if balResolved {
+				balSummary = "account balance recovered"
+			}
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:   EventAccountBalanceExhausted,
+				entityKey:   entityKey,
+				entityName:  acc.Name,
+				platform:    acc.Platform,
+				groupLabel:  groupLabel,
+				groupIDs:    acc.GroupIDs,
+				active:      balActive,
+				resolvedOK:  balResolved,
+				silentClose: isDisabled,
+				severity:    policy.Rules.AccountBalanceExhausted.Severity,
+				summary:     balSummary,
+				details: map[string]any{
+					"account_id": acc.AccountID,
+				},
+			})
+
+			// 3) ttft_circuit_break
+			var ttftActive, ttftResolved bool
+			if snap.Mode == "auto" {
+				ttftActive = !isDisabled && (acc.CircuitBrokenByPlugin ||
+					strings.EqualFold(acc.PriorityAction, "circuit_break") ||
+					strings.EqualFold(acc.HysteresisStatus, "circuit_broken"))
+				ttftResolved = !isDisabled && !acc.CircuitBrokenByPlugin &&
+					!strings.EqualFold(acc.PriorityAction, "circuit_break") &&
+					!strings.EqualFold(acc.HysteresisStatus, "circuit_broken") &&
+					!acc.SevereTTFTCircuitBreak
+			} else {
+				ttftActive = !isDisabled && acc.CircuitBrokenByPlugin
+				ttftResolved = !isDisabled && !acc.CircuitBrokenByPlugin && !acc.SevereTTFTCircuitBreak
+			}
+			ttftSummary := "TTFT circuit break active"
+			if acc.ShortTTFTAvgMs != nil {
+				ttftSummary = fmt.Sprintf("TTFT avg=%dms (threshold=%dms, reason=%s)", *acc.ShortTTFTAvgMs, acc.TTFTCircuitBreakAvgMs, nonEmpty(acc.CircuitBreakReason, "severe_ttft"))
+			}
+			if !ttftActive && ttftResolved {
+				ttftSummary = "TTFT latency recovered below circuit-break threshold"
+			}
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:   EventTTFTCircuitBreak,
+				entityKey:   entityKey,
+				entityName:  acc.Name,
+				platform:    acc.Platform,
+				groupLabel:  groupLabel,
+				groupIDs:    acc.GroupIDs,
+				active:      ttftActive,
+				resolvedOK:  ttftResolved,
+				silentClose: isDisabled,
+				severity:    policy.Rules.TTFTCircuitBreak.Severity,
+				summary:     ttftSummary,
+				details: map[string]any{
+					"account_id":               acc.AccountID,
+					"circuit_broken_by_plugin": acc.CircuitBrokenByPlugin,
+					"severe_ttft":              acc.SevereTTFTCircuitBreak,
+					"confirm_ticks":            acc.TTFTCircuitBreakConfirmTicks,
+					"short_ttft_avg_ms":        acc.ShortTTFTAvgMs,
+				},
+			})
+
+			// 5) burst_hard_error (suppressed when account_auth_dead is active to avoid duplicate dual alerts)
+			burstRule := policy.Rules.BurstHardError
+			burstTotal := acc.BurstSuccesses + acc.BurstVisibleHardErrors
+			burstRate := 0.0
+			if burstTotal > 0 {
+				burstRate = float64(acc.BurstVisibleHardErrors) / float64(burstTotal)
+			}
+			shortVisRate := 0.0
+			if acc.ShortTotalRequests > 0 {
+				shortVisRate = float64(acc.ShortVisibleHardErrors) / float64(acc.ShortTotalRequests)
+			}
+			burstActive := !isDisabled && snap.OpsEnabled && !authActive &&
+				((acc.BurstFastDemote && !acc.SevereTTFTCircuitBreak) ||
+					(acc.BurstVisibleHardErrors >= int64(burstRule.MinBurstErrors) && burstRate >= burstRule.MinBurstRate))
+			burstResolved := !isDisabled && acc.BurstVisibleHardErrors == 0 &&
+				(acc.ShortVisibleHardErrors == 0 || shortVisRate < 0.05)
+
+			burstSev := burstRule.Severity
+			if burstActive && acc.BurstSuccesses == 0 && acc.BurstVisibleHardErrors >= 5 {
+				burstSev = SeverityCritical
+			}
+			burstSummary := fmt.Sprintf("burst_vis_hard_err=%d, burst_ok=%d (rate=%.0f%%)", acc.BurstVisibleHardErrors, acc.BurstSuccesses, burstRate*100)
+			if !burstActive && burstResolved {
+				burstSummary = "burst hard errors cleared"
+			}
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:   EventBurstHardError,
+				entityKey:   entityKey,
+				entityName:  acc.Name,
+				platform:    acc.Platform,
+				groupLabel:  groupLabel,
+				groupIDs:    acc.GroupIDs,
+				active:      burstActive,
+				resolvedOK:  burstResolved,
+				silentClose: isDisabled,
+				severity:    burstSev,
+				summary:     burstSummary,
+				details: map[string]any{
+					"account_id":                acc.AccountID,
+					"burst_visible_hard_errors": acc.BurstVisibleHardErrors,
+					"burst_successes":           acc.BurstSuccesses,
+					"burst_rate":                math.Round(burstRate*1000) / 1000,
+				},
+			})
+		}
+	}
+
+	// 4) group_capacity_risk
+	if snap.Groups != nil {
+		evaluatedTypes[EventGroupCapacityRisk] = true
+		gRule := policy.Rules.GroupCapacityRisk
+
+		for _, grp := range snap.Groups {
+			if grp.TotalActiveAccounts <= 0 {
+				candidates = append(candidates, evaluatedCandidate{
+					eventType:   EventGroupCapacityRisk,
+					entityKey:   grp.GroupKey,
+					entityName:  grp.DisplayName,
+					silentClose: true,
+					summary:     "group has no active accounts",
+				})
+				continue
+			}
+
+			ratio := float64(grp.AvailableAccounts) / float64(grp.TotalActiveAccounts)
+			var grpActive, grpResolved bool
+			if grp.TotalActiveAccounts == 1 {
+				grpActive = grp.AvailableAccounts == 0
+				grpResolved = grp.AvailableAccounts >= 1
+			} else {
+				grpActive = grp.AvailableAccounts <= gRule.MinAvailableAccounts || ratio < gRule.MinAvailableRatio
+				grpResolved = grp.AvailableAccounts > gRule.MinAvailableAccounts && ratio >= gRule.MinAvailableRatio+0.05
+			}
+
+			grpSev := gRule.Severity
+			if grp.AvailableAccounts == 0 {
+				grpSev = SeverityCritical
+			} else if grpSev == SeverityCritical && grp.AvailableAccounts > 0 {
+				grpSev = SeverityHigh
+			}
+
+			var gids []int64
+			if grp.GroupID != nil {
+				gids = []int64{*grp.GroupID}
+			}
+			grpSummary := fmt.Sprintf("可用 %d/%d (%.0f%%), dead=%d, quarantined=%d, cb=%d",
+				grp.AvailableAccounts, grp.TotalActiveAccounts, ratio*100,
+				grp.DeadAccounts, grp.QuarantinedAccounts, grp.CircuitBrokenAccounts)
+
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:  EventGroupCapacityRisk,
+				entityKey:  grp.GroupKey,
+				entityName: grp.DisplayName,
+				groupLabel: grp.DisplayName,
+				groupIDs:   gids,
+				active:     grpActive,
+				resolvedOK: grpResolved,
+				severity:   grpSev,
+				summary:    grpSummary,
+				details: map[string]any{
+					"available": grp.AvailableAccounts,
+					"total":     grp.TotalActiveAccounts,
+					"ratio":     math.Round(ratio*1000) / 1000,
+				},
+			})
+		}
+	}
+
+	// 6) auto_apply_failure (ONLY evaluated when snap.Trigger == "auto")
+	if strings.EqualFold(snap.Trigger, "auto") {
+		evaluatedTypes[EventAutoApplyFailure] = true
+		failed := strings.TrimSpace(snap.AutoApplyError) != "" || snap.AutoApplyFailed > 0
+		sev := policy.Rules.AutoApplyFailure.Severity
+		if failed {
+			if snap.AutoApplyHTTPStatus == 401 || snap.AutoApplyHTTPStatus == 403 || snap.AutoApplyHTTPStatus == 423 ||
+				(snap.AutoApplyEligible > 0 && snap.AutoApplyApplied == 0) || strings.TrimSpace(snap.AutoApplyError) != "" {
+				sev = SeverityCritical
+			} else {
+				sev = SeverityHigh
+			}
+		}
+		summary := "auto priority apply succeeded"
+		if failed {
+			if strings.TrimSpace(snap.AutoApplyError) != "" {
+				summary = fmt.Sprintf("auto apply failed: %s (applied=%d, failed=%d)", SanitizeText(snap.AutoApplyError), snap.AutoApplyApplied, snap.AutoApplyFailed)
+			} else {
+				summary = fmt.Sprintf("auto apply partial failure: applied=%d, failed=%d/%d", snap.AutoApplyApplied, snap.AutoApplyFailed, snap.AutoApplyEligible)
+			}
+		}
+		candidates = append(candidates, evaluatedCandidate{
+			eventType:  EventAutoApplyFailure,
+			entityKey:  "scheduler:auto_apply",
+			entityName: "后台自动调权调度器",
+			active:     failed,
+			resolvedOK: !failed,
+			severity:   sev,
+			summary:    summary,
+			details: map[string]any{
+				"run_id":      snap.AutoApplyRunID,
+				"http_status": snap.AutoApplyHTTPStatus,
+				"eligible":    snap.AutoApplyEligible,
+				"applied":     snap.AutoApplyApplied,
+				"failed":      snap.AutoApplyFailed,
+			},
+		})
+	}
+
+	return candidates, evaluatedTypes
+}
+
+func filterEventsForChannel(events []AlertEventItem, ch Channel) []AlertEventItem {
+	allowed := make(map[string]bool, len(ch.Events))
+	for _, ev := range ch.Events {
+		allowed[ev] = true
+	}
+	minRank := SeverityRank(ch.MinSeverity)
+	out := make([]AlertEventItem, 0, len(events))
+	for _, ev := range events {
+		if len(allowed) > 0 && !allowed[ev.EventType] {
+			continue
+		}
+		// Recovery notifications always pass min_severity filter if the channel subscribes to the event type.
+		if ev.Action != ActionResolved && SeverityRank(ev.Severity) < minRank {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func buildAlertBatch(events []AlertEventItem, now time.Time) AlertBatch {
+	sorted := make([]AlertEventItem, len(events))
+	copy(sorted, events)
+
+	// Deterministic sort: firing before resolved -> severity desc -> event_type asc -> entity_key asc.
+	sort.Slice(sorted, func(i, j int) bool {
+		ai := actionOrder(sorted[i].Action)
+		aj := actionOrder(sorted[j].Action)
+		if ai != aj {
+			return ai < aj
+		}
+		si := SeverityRank(sorted[i].Severity)
+		sj := SeverityRank(sorted[j].Severity)
+		if si != sj {
+			return si > sj
+		}
+		if sorted[i].EventType != sorted[j].EventType {
+			return sorted[i].EventType < sorted[j].EventType
+		}
+		return sorted[i].EntityKey < sorted[j].EntityKey
+	})
+
+	firingCount := 0
+	resolvedCount := 0
+	highestSev := SeverityInfo
+	countsByType := make(map[string]int)
+
+	for _, ev := range sorted {
+		countsByType[ev.EventType]++
+		if ev.Action == ActionResolved {
+			resolvedCount++
+		} else {
+			firingCount++
+		}
+		if SeverityRank(ev.Severity) > SeverityRank(highestSev) {
+			highestSev = ev.Severity
+		}
+	}
+
+	kind := ActionFiring
+	switch {
+	case firingCount > 0 && resolvedCount > 0:
+		kind = ActionMixed
+	case firingCount == 0 && resolvedCount > 0:
+		kind = ActionResolved
+	}
+
+	overflow := 0
+	visible := sorted
+	if len(sorted) > MaxBatchEvents {
+		overflow = len(sorted) - MaxBatchEvents
+		visible = sorted[:MaxBatchEvents]
+	}
+
+	title := buildBatchTitle(kind, highestSev, sorted, firingCount, resolvedCount, countsByType)
+
+	return AlertBatch{
+		DeliveryID:      generateDeliveryID(now),
+		CreatedAt:       now.UTC(),
+		BatchKind:       kind,
+		HighestSeverity: highestSev,
+		Title:           title,
+		TotalEvents:     len(sorted),
+		OverflowCount:   overflow,
+		Events:          visible,
+		CountsByType:    countsByType,
+	}
+}
+
+func buildBatchTitle(kind, highestSev string, sorted []AlertEventItem, firingCount, resolvedCount int, countsByType map[string]int) string {
+	sevTag := strings.ToUpper(highestSev)
+	switch kind {
+	case ActionResolved:
+		if len(sorted) == 1 {
+			ev := sorted[0]
+			return fmt.Sprintf("[Sub2API 恢复] %s 已恢复 — %s", EventDisplayName(ev.EventType), nonEmpty(ev.EntityName, ev.EntityKey))
+		}
+		return fmt.Sprintf("[Sub2API 恢复] %d 项异常已恢复正常", resolvedCount)
+	case ActionMixed:
+		return fmt.Sprintf("[Sub2API 告警][%s] %d 项异常触发 / %d 项已恢复", sevTag, firingCount, resolvedCount)
+	default:
+		if len(sorted) == 1 {
+			ev := sorted[0]
+			return fmt.Sprintf("[Sub2API 告警][%s] %s — %s", sevTag, EventDisplayName(ev.EventType), nonEmpty(ev.EntityName, ev.EntityKey))
+		}
+		types := make([]string, 0, len(countsByType))
+		for t := range countsByType {
+			types = append(types, t)
+		}
+		sort.Strings(types)
+		parts := make([]string, 0, len(types))
+		for _, t := range types {
+			parts = append(parts, fmt.Sprintf("%s×%d", EventDisplayName(t), countsByType[t]))
+		}
+		return fmt.Sprintf("[Sub2API 告警][%s] 发现 %d 项异常（%s）", sevTag, firingCount, strings.Join(parts, ", "))
+	}
+}
+
+func buildSuppressedHistoryEntry(item AlertEventItem, status, code, msg string, now time.Time) HistoryEntry {
+	batch := buildAlertBatch([]AlertEventItem{item}, now)
+	entry := buildBaseHistoryEntry(Channel{Name: "策略防风暴"}, batch, now)
+	entry.Status = status
+	entry.ErrorCode = code
+	entry.ErrorMessage = msg
+	return entry
+}
+
+func actionOrder(action string) int {
+	switch action {
+	case ActionFiring:
+		return 0
+	case ActionResolved:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func countRecentHours(timestamps []time.Time, now time.Time) int {
+	cutoff := now.UTC().Add(-time.Hour)
+	n := 0
+	for _, ts := range timestamps {
+		if ts.After(cutoff) {
+			n++
+		}
+	}
+	return n
+}
+
+func formatAccountGroupLabel(groupIDs []int64, platform string) string {
+	if len(groupIDs) > 0 {
+		return fmt.Sprintf("分组 #%d", groupIDs[0])
+	}
+	if p := strings.TrimSpace(platform); p != "" {
+		return "平台:" + p
+	}
+	return ""
+}
+
+func nonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func generateChannelID() string {
+	buf := make([]byte, 6)
+	_, _ = rand.Read(buf)
+	return "ch_" + hex.EncodeToString(buf)
+}
+
+func generateDeliveryID(now time.Time) string {
+	buf := make([]byte, 4)
+	_, _ = rand.Read(buf)
+	return fmt.Sprintf("dlv-%s-%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(buf))
+}

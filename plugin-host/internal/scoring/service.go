@@ -104,6 +104,7 @@ type Service struct {
 	applyMu           sync.Mutex
 	hookMu            sync.RWMutex
 	onPriorityApplied func()
+	tickObserver      TickObserver
 }
 
 // NewService creates the scoring orchestration service.
@@ -144,6 +145,23 @@ func (s *Service) SetOnPriorityApplied(fn func()) {
 	s.hookMu.Lock()
 	defer s.hookMu.Unlock()
 	s.onPriorityApplied = fn
+}
+
+// SetTickObserver registers a read-only observer notified after scheduled auto-apply or
+// read-only health-inspect ticks (strictly invoked after applyMu and hookMu are released).
+func (s *Service) SetTickObserver(obs TickObserver) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.tickObserver = obs
+}
+
+func (s *Service) notifyTickObserver(snap TickSnapshot) {
+	s.hookMu.RLock()
+	obs := s.tickObserver
+	s.hookMu.RUnlock()
+	if obs != nil {
+		obs.ObserveTick(snap)
+	}
 }
 
 func (s *Service) notifyPriorityApplied() {
@@ -566,10 +584,39 @@ func (s *Service) ApplyScheduling(
 
 	if !dryRun {
 		if auth.BearerToken == "" && auth.APIKey == "" && (s.syncClient == nil || !s.syncClient.HasDefaultAPIKey()) {
+			if trigger == "auto" {
+				s.notifyTickObserver(TickSnapshot{
+					ObservedAt:     s.nowFunc().UTC().Truncate(time.Second),
+					Trigger:        "auto",
+					Mode:           "auto",
+					AutoApplyError: "admin_credential_required",
+				})
+			}
 			return nil, ErrAdminCredentialRequired
 		}
 	}
 
+	rec, evalRes, execErr, ranAt := s.applySchedulingLocked(ctx, req, auth, trigger, dryRun, targetFilter)
+
+	if trigger == "auto" && !dryRun && evalRes != nil {
+		snap := buildAutoTickSnapshot(ranAt, evalRes, rec, execErr)
+		s.notifyTickObserver(snap)
+	}
+
+	if execErr != nil {
+		return rec, execErr
+	}
+	return rec, nil
+}
+
+func (s *Service) applySchedulingLocked(
+	ctx context.Context,
+	req PriorityApplyRequest,
+	auth ForwardedAuth,
+	trigger string,
+	dryRun bool,
+	targetFilter map[int64]bool,
+) (*PriorityAuditRecord, *poolEvalResult, error, time.Time) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -577,7 +624,7 @@ func (s *Service) ApplyScheduling(
 	if trigger == "auto" && !dryRun {
 		sc := aqCfg.EffectiveScoring()
 		if !sc.Enabled || !strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto") || s.syncClient == nil || !s.syncClient.HasDefaultAPIKey() {
-			return nil, nil
+			return nil, nil, nil, time.Time{}
 		}
 	}
 
@@ -586,7 +633,7 @@ func (s *Service) ApplyScheduling(
 	bypassDwell := trigger == "manual"
 	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err, now
 	}
 
 	plans := buildPriorityPlans(evalRes.items, evalRes.scCfg, targetFilter)
@@ -684,10 +731,7 @@ func (s *Service) ApplyScheduling(
 		s.notifyPriorityApplied()
 	}
 
-	if execErr != nil {
-		return &rec, execErr
-	}
-	return &rec, nil
+	return &rec, evalRes, execErr, now
 }
 
 // RollbackScheduling previews (dry_run=true) or executes (dry_run=false) an idempotent reverse
@@ -1840,17 +1884,45 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 	return nil
 }
 
+// RunHealthInspectTick runs a strictly read-only pool evaluation for proactive alerting when
+// auto-apply is disabled (dry_run, !AutoApplyReady(), or !scoring.enabled).
+// Guarantees: 0 Sub2API Admin API writes, 0 scoring/state.json writes, 0 priority-audit.jsonl writes,
+// and does not acquire applyMu.
+func (s *Service) RunHealthInspectTick(ctx context.Context) error {
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	evalRes, err := s.evaluatePool(ctx, now, false, false)
+	if err != nil {
+		return err
+	}
+	if evalRes.scCfg.Enabled {
+		resp := s.buildOverviewResponse(evalRes, now)
+		s.overviewCache.Set(overviewCacheKeyFull, resp, overviewCacheTTL)
+	}
+	snap := TickSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       evalRes.scCfg.Scheduling.Mode,
+		OpsEnabled: evalRes.opsEnabled,
+		Accounts:   cloneAccountAlertSignals(evalRes.alertAccounts),
+		Groups:     cloneGroupCapacitySignals(evalRes.alertGroups),
+	}
+	s.notifyTickObserver(snap)
+	return nil
+}
+
 // -----------------------------------------------------------------------------
 // Internal Pool Evaluation & Helper Functions
 // -----------------------------------------------------------------------------
 
 type poolEvalResult struct {
-	items      []AccountScoringOverviewItem
-	stateFile  ScoringStateFile
-	hystStates map[int64]AccountScoringState
-	opsEnabled bool
-	aqCfg      telemetry.AccountQualityConfig
-	scCfg      telemetry.ScoringConfig
+	items         []AccountScoringOverviewItem
+	stateFile     ScoringStateFile
+	hystStates    map[int64]AccountScoringState
+	opsEnabled    bool
+	aqCfg         telemetry.AccountQualityConfig
+	scCfg         telemetry.ScoringConfig
+	alertAccounts []AccountAlertSignal
+	alertGroups   []GroupCapacitySignal
 }
 
 func (s *Service) evaluatePool(
@@ -2048,6 +2120,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	hasPartialTarget := len(targetFilter) > 0
 
 	items := make([]AccountScoringOverviewItem, 0, len(accounts))
+	alertAccounts := make([]AccountAlertSignal, 0, len(accounts))
 	hystStates := make(map[int64]AccountScoringState, len(accounts))
 	for _, acc := range accounts {
 		inTarget := !hasPartialTarget || targetFilter[acc.ID]
@@ -2286,6 +2359,61 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
 			Reasons:                  mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
 		})
+
+		gKeys := make([]string, 0, len(groupMap[acc.ID])+1)
+		if gids := groupMap[acc.ID]; len(gids) > 0 {
+			for _, gid := range gids {
+				gKeys = append(gKeys, fmt.Sprintf("g:%d", gid))
+			}
+		} else {
+			plat := strings.ToLower(strings.TrimSpace(acc.Platform))
+			if plat == "" {
+				plat = "unknown"
+			}
+			gKeys = append(gKeys, "p:"+plat)
+		}
+		v1AuthDead := evalOut.IsFatal && (sliceContainsString(evalOut.Reasons, "auth_error_detected") || sliceContainsString(evalOut.Reasons, "probe_auth_failed"))
+		v1Health := HealthStateHealthy
+		if v1AuthDead || evalOut.IsFatal {
+			v1Health = HealthStateDead
+		} else if evalOut.IsBalanceExhausted {
+			v1Health = HealthStateQuarantined
+		}
+		v2Cfg := scCfg.EffectiveV2()
+		confirmTicks := v2Cfg.TTFTCircuitBreakConfirmTicks
+		if confirmTicks <= 0 {
+			confirmTicks = 3
+		}
+		alertAccounts = append(alertAccounts, AccountAlertSignal{
+			AccountID:                    acc.ID,
+			Name:                         acc.Name,
+			Platform:                     acc.Platform,
+			Status:                       acc.Status,
+			Schedulable:                  acc.Schedulable,
+			Priority:                     acc.Priority,
+			GroupIDs:                     append([]int64(nil), groupMap[acc.ID]...),
+			GroupKeys:                    gKeys,
+			HealthState:                  v1Health,
+			DynamicScore:                 evalOut.DynamicScore,
+			ConfirmedAuthDead:            v1AuthDead,
+			IsBalanceExhausted:           evalOut.IsBalanceExhausted,
+			PriorityAction:               hystOut.PriorityAction,
+			HysteresisStatus:             hystOut.HysteresisStatus,
+			BurstSuccesses:               uRow.BurstSuccessCount,
+			BurstHardErrors:              eRow.BurstHardErrorCount,
+			BurstVisibleHardErrors:       eRow.BurstVisibleHardErrorCount,
+			ShortVisibleHardErrors:       computeShortVisibleHardErrors(shortWin),
+			ShortTotalRequests:           shortWin.TotalRequests(),
+			ShortSuccesses:               shortWin.SuccessCount,
+			ShortAuthErrors:              shortWin.ErrorAuthCount,
+			LatestProbeStatus:            latSig.LatestStatus,
+			ShortTTFTAvgMs:               copyIntPtr(shortWin.TTFTAvgMs),
+			TTFTCircuitBreakAvgMs:        v2Cfg.TTFTCircuitBreakAvgMs,
+			TTFTCircuitBreakConfirmTicks: confirmTicks,
+			IsTempUnschedNow:             isTempUnsched,
+			ErrorMessage:                 derefString(acc.ErrorMessage),
+			Reasons:                      mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
+		})
 	}
 
 	stateFile.UpdatedAt = now
@@ -2299,13 +2427,216 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	}
 
 	return &poolEvalResult{
-		items:      items,
-		stateFile:  stateFile,
-		hystStates: hystStates,
-		opsEnabled: opsEnabled,
-		aqCfg:      aqCfg,
-		scCfg:      scCfg,
+		items:         items,
+		stateFile:     stateFile,
+		hystStates:    hystStates,
+		opsEnabled:    opsEnabled,
+		aqCfg:         aqCfg,
+		scCfg:         scCfg,
+		alertAccounts: alertAccounts,
+		alertGroups:   buildGroupCapacitySignals(alertAccounts),
 	}, nil
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func computeShortVisibleHardErrors(w WindowTelemetry) int64 {
+	authVis := w.ErrorAuthCount - w.ErrorAuthRecovered
+	if authVis < 0 {
+		authVis = 0
+	}
+	toVis := w.ErrorTimeoutCount - w.ErrorTimeoutRecovered
+	if toVis < 0 {
+		toVis = 0
+	}
+	e5xxVis := w.Error5xxCount - w.Error5xxRecovered
+	if e5xxVis < 0 {
+		e5xxVis = 0
+	}
+	return authVis + toVis + e5xxVis
+}
+
+func buildGroupCapacitySignals(accounts []AccountAlertSignal) []GroupCapacitySignal {
+	type accBucket struct {
+		key           string
+		groupID       *int64
+		displayName   string
+		totalActive   int
+		available     int
+		dead          int
+		quarantined   int
+		circuitBroken int
+		unavailable   []int64
+	}
+	buckets := make(map[string]*accBucket)
+	ensureBucket := func(key string, gid *int64, display string) *accBucket {
+		b, ok := buckets[key]
+		if !ok {
+			b = &accBucket{key: key, groupID: gid, displayName: display}
+			buckets[key] = b
+		}
+		return b
+	}
+
+	for _, acc := range accounts {
+		stNorm := strings.ToLower(strings.TrimSpace(acc.Status))
+		if stNorm == "disabled" {
+			continue
+		}
+		isAvail := (stNorm == "" || stNorm == "active") &&
+			acc.Schedulable &&
+			acc.HealthState != HealthStateDead &&
+			acc.HealthState != HealthStateQuarantined &&
+			!acc.CircuitBrokenByPlugin &&
+			!acc.IsTempUnschedNow
+
+		var targets []*accBucket
+		if len(acc.GroupIDs) > 0 {
+			for _, gid := range acc.GroupIDs {
+				idCopy := gid
+				key := fmt.Sprintf("group:%d", gid)
+				targets = append(targets, ensureBucket(key, &idCopy, fmt.Sprintf("Group #%d", gid)))
+			}
+		} else {
+			plat := strings.ToLower(strings.TrimSpace(acc.Platform))
+			if plat == "" {
+				plat = "unknown"
+			}
+			key := "platform:" + plat
+			targets = append(targets, ensureBucket(key, nil, "Platform:"+plat))
+		}
+
+		for _, b := range targets {
+			b.totalActive++
+			if isAvail {
+				b.available++
+			} else {
+				b.unavailable = append(b.unavailable, acc.AccountID)
+			}
+			if acc.HealthState == HealthStateDead {
+				b.dead++
+			}
+			if acc.HealthState == HealthStateQuarantined {
+				b.quarantined++
+			}
+			if acc.CircuitBrokenByPlugin {
+				b.circuitBroken++
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]GroupCapacitySignal, 0, len(keys))
+	for _, k := range keys {
+		b := buckets[k]
+		out = append(out, GroupCapacitySignal{
+			GroupKey:              b.key,
+			GroupID:               b.groupID,
+			DisplayName:           b.displayName,
+			TotalActiveAccounts:   b.totalActive,
+			AvailableAccounts:     b.available,
+			DeadAccounts:          b.dead,
+			QuarantinedAccounts:   b.quarantined,
+			CircuitBrokenAccounts: b.circuitBroken,
+			UnavailableAccountIDs: b.unavailable,
+		})
+	}
+	return out
+}
+
+func buildAutoTickSnapshot(now time.Time, evalRes *poolEvalResult, rec *PriorityAuditRecord, execErr error) TickSnapshot {
+	snap := TickSnapshot{
+		ObservedAt: now,
+		Trigger:    "auto",
+		Mode:       evalRes.scCfg.Scheduling.Mode,
+		OpsEnabled: evalRes.opsEnabled,
+		Accounts:   cloneAccountAlertSignals(evalRes.alertAccounts),
+		Groups:     cloneGroupCapacitySignals(evalRes.alertGroups),
+	}
+	if rec != nil {
+		snap.AutoApplyRunID = rec.RunID
+		snap.AutoApplyEligible = rec.Summary.Eligible
+		snap.AutoApplyApplied = rec.Summary.Applied
+		snap.AutoApplyFailed = rec.Summary.Failed
+		for _, ch := range rec.Changes {
+			if ch.Status == "failed" {
+				snap.AutoApplyFailedIDs = append(snap.AutoApplyFailedIDs, ch.AccountID)
+			}
+		}
+	}
+	if execErr != nil {
+		var authErr *UpstreamAuthError
+		switch {
+		case errors.As(execErr, &authErr) && authErr != nil:
+			snap.AutoApplyHTTPStatus = authErr.StatusCode
+			snap.AutoApplyError = fmt.Sprintf("upstream_auth_failed_%d", authErr.StatusCode)
+		case errors.Is(execErr, ErrAdminCredentialRequired):
+			snap.AutoApplyError = "admin_credential_required"
+		case errors.Is(execErr, ErrUpstreamUnreachable):
+			snap.AutoApplyError = "upstream_unreachable"
+		default:
+			snap.AutoApplyError = "auto_apply_exec_error"
+		}
+	}
+	return snap
+}
+
+func cloneAccountAlertSignals(src []AccountAlertSignal) []AccountAlertSignal {
+	if src == nil {
+		return nil
+	}
+	out := make([]AccountAlertSignal, len(src))
+	for i, s := range src {
+		cp := s
+		if s.GroupIDs != nil {
+			cp.GroupIDs = append([]int64(nil), s.GroupIDs...)
+		}
+		if s.GroupKeys != nil {
+			cp.GroupKeys = append([]string(nil), s.GroupKeys...)
+		}
+		if s.CircuitBreakResumeAt != nil {
+			t := *s.CircuitBreakResumeAt
+			cp.CircuitBreakResumeAt = &t
+		}
+		if s.ShortTTFTAvgMs != nil {
+			v := *s.ShortTTFTAvgMs
+			cp.ShortTTFTAvgMs = &v
+		}
+		if s.Reasons != nil {
+			cp.Reasons = append([]string(nil), s.Reasons...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneGroupCapacitySignals(src []GroupCapacitySignal) []GroupCapacitySignal {
+	if src == nil {
+		return nil
+	}
+	out := make([]GroupCapacitySignal, len(src))
+	for i, g := range src {
+		cp := g
+		if g.GroupID != nil {
+			v := *g.GroupID
+			cp.GroupID = &v
+		}
+		if g.UnavailableAccountIDs != nil {
+			cp.UnavailableAccountIDs = append([]int64(nil), g.UnavailableAccountIDs...)
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *ScoringOverviewResponse {
