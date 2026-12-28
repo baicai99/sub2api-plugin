@@ -5789,10 +5789,14 @@
       } catch (_) {}
     }
 
-    function renderAuditSchedBadgeHtml(ch) {
-      var changed = !!ch.schedulable_changed ||
+    function hasAuditSchedChange(ch) {
+      if (!ch) return false;
+      return !!ch.schedulable_changed ||
         (ch.old_schedulable != null && ch.new_schedulable != null && ch.old_schedulable !== ch.new_schedulable);
-      if (!changed) {
+    }
+
+    function renderAuditSchedBadgeHtml(ch) {
+      if (!hasAuditSchedChange(ch)) {
         return '<span class="s2p-aq-audit-sched-none">—</span>';
       }
       if (ch.new_schedulable === false) {
@@ -5957,9 +5961,13 @@
             (stats.failed > 0 ? '<span class="s2p-aq-audit-stat s2p-aq-audit-stat-fail">失败 ' + escapeHtml(stats.failed) + '</span>' : '') +
           '</div>';
 
+          var isRollbackTrigger = trigger === 'rollback';
           var batchDisabled = false;
           var batchTitle = '预览并确认回滚本批次变更';
-          if (entry.dry_run || stats.applied <= 0) {
+          if (isRollbackTrigger) {
+            batchDisabled = true;
+            batchTitle = '回滚批次不支持递归回滚';
+          } else if (entry.dry_run || stats.applied <= 0) {
             batchDisabled = true;
             batchTitle = '预演或无真实成功变更，无需回滚';
           } else if (state.authPaused) {
@@ -5990,17 +5998,20 @@
                 chList.map(function (ch) {
                   var accId = ch.account_id != null ? String(ch.account_id) : '';
                   var accName = ch.account_name || ('账号 #' + accId);
-                  var rowDisabled = entry.dry_run || ch.status !== 'applied' || state.authPaused;
-                  var rowTitle = state.authPaused
-                    ? '当前无管理员写权限'
-                    : (entry.dry_run || ch.status !== 'applied' ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号');
+                  var rowDisabled = isRollbackTrigger || entry.dry_run || ch.status !== 'applied' || state.authPaused;
+                  var rowTitle = isRollbackTrigger
+                    ? '回滚批次不支持递归回滚'
+                    : (state.authPaused
+                      ? '当前无管理员写权限'
+                      : (entry.dry_run || ch.status !== 'applied' ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号'));
+                  var schedColCls = 's2p-aq-audit-col-sched' + (hasAuditSchedChange(ch) ? '' : ' s2p-aq-audit-sched-empty');
                   return '<div class="s2p-aq-audit-row" data-s2p-audit-row-acc="' + escapeHtml(accId) + '">' +
                     '<div class="s2p-aq-audit-col-acc">' +
                       '<button type="button" class="s2p-aq-acc-link s2p-aq-audit-acc-name" data-s2p-sched-open-detail="' + escapeHtml(accId) + '" title="' + escapeHtml(accName) + '">' + escapeHtml(accName) + '</button>' +
                       '<span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span>' +
                     '</div>' +
                     '<div class="s2p-aq-audit-col-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</div>' +
-                    '<div class="s2p-aq-audit-col-sched">' + renderAuditSchedBadgeHtml(ch) + '</div>' +
+                    '<div class="' + schedColCls + '">' + renderAuditSchedBadgeHtml(ch) + '</div>' +
                     '<div class="s2p-aq-audit-col-status">' + renderAuditRowStatusHtml(ch) + '</div>' +
                     '<div class="s2p-aq-audit-col-act">' +
                       '<button type="button" class="s2p-aq-btn s2p-aq-audit-row-rb-btn" data-s2p-rb-preview-row="' + escapeHtml(runId) + '" data-s2p-rb-account-id="' + escapeHtml(accId) + '" data-s2p-rb-account-name="' + escapeHtml(accName) + '"' + (rowDisabled ? ' disabled' : '') + ' title="' + escapeHtml(rowTitle) + '">单号回滚</button>' +
@@ -6153,6 +6164,30 @@
       });
     }
 
+    function applyPostRollbackClientSync(res) {
+      var sum = (res && res.summary) || {};
+      var appliedCnt = Number(sum.applied) || 0;
+      sched.overviewData = null;
+      if (res && res.paused_auto_mode) {
+        sched.auditPausedAutoInSession = true;
+        if (state.config && state.config.scoring && state.config.scoring.scheduling) {
+          state.config.scoring.scheduling.mode = res.scheduling_mode_after || 'dry_run';
+        }
+      }
+      if (res && Array.isArray(res.pinned_account_ids) && state.config && state.config.scoring && state.config.scoring.scheduling) {
+        state.config.scoring.scheduling.pinned_account_ids = res.pinned_account_ids.slice();
+      }
+      if (appliedCnt > 0 || (res && (res.paused_auto_mode || (Array.isArray(res.newly_pinned_account_ids) && res.newly_pinned_account_ids.length > 0)))) {
+        state.metricsCache.clear();
+        triggerBatchFetch(true);
+        apiFetch('/config', { ignore404: true }).then(function (cfgData) {
+          if (!state.mounted || !cfgData) return;
+          state.config = mergeConfig(cfgData);
+          renderToolbar();
+        }).catch(function () {});
+      }
+    }
+
     function submitRollbackExecution() {
       if (!state.mounted || !sched.rbOpen || !sched.rbTarget || sched.rbStage === 'submitting') return;
       var seq = ++sched.rbReqSeq;
@@ -6182,26 +6217,7 @@
         var failedCnt = Number(sum.failed) || 0;
         var appliedCnt = Number(sum.applied) || 0;
 
-        // Cross-tab & main-table invalidation whenever any write or config change occurred
-        sched.overviewData = null;
-        if (res && res.paused_auto_mode) {
-          sched.auditPausedAutoInSession = true;
-          if (state.config && state.config.scoring && state.config.scoring.scheduling) {
-            state.config.scoring.scheduling.mode = res.scheduling_mode_after || 'dry_run';
-          }
-        }
-        if (res && Array.isArray(res.pinned_account_ids) && state.config && state.config.scoring && state.config.scoring.scheduling) {
-          state.config.scoring.scheduling.pinned_account_ids = res.pinned_account_ids.slice();
-        }
-        if (appliedCnt > 0 || (res && (res.paused_auto_mode || (Array.isArray(res.newly_pinned_account_ids) && res.newly_pinned_account_ids.length > 0)))) {
-          state.metricsCache.clear();
-          triggerBatchFetch(true);
-          apiFetch('/config', { ignore404: true }).then(function (cfgData) {
-            if (!state.mounted || !cfgData) return;
-            state.config = mergeConfig(cfgData);
-            renderToolbar();
-          }).catch(function () {});
-        }
+        applyPostRollbackClientSync(res);
 
         if (failedCnt > 0 || (res && res.aborted)) {
           // Stay inside modal to show per-account failure details!
@@ -6241,8 +6257,9 @@
         if (seq !== sched.rbReqSeq || !state.mounted || !sched.rbOpen) return;
         if (err && err.name === 'AbortError') return;
 
-        // If backend returned structured rollback response on 502 abort, show exact per-account failure details
+        // If backend returned structured rollback response on 502 abort, sync local config/cache & show per-account failure details
         if (err && err.data && Array.isArray(err.data.changes)) {
+          applyPostRollbackClientSync(err.data);
           sched.rbExecResult = err.data;
           sched.rbExecResult._errorMessage = err.message || '回滚执行中止';
           sched.rbStage = 'done_partial';
@@ -6301,7 +6318,7 @@
           '</div>';
         footHtml =
           '<button type="button" class="s2p-aq-btn" data-s2p-rb-close="1">取消</button>' +
-          '<button type="button" class="s2p-aq-btn-danger-solid" disabled>正在计算逆向预演...</button>';
+          '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" disabled>正在计算逆向预演...</button>';
       } else if (sched.rbStage === 'preview_error') {
         var peMsg = (sched.rbPreviewError && sched.rbPreviewError.message) || '预演加载失败';
         bodyHtml =
@@ -6335,8 +6352,11 @@
           '<span class="s2p-aq-rb-scope-pill">' + escapeHtml(tgt.label) + '</span>' +
           '<div class="s2p-aq-rb-summary-metrics">' +
             '<span>预计恢复 <strong>' + escapeHtml(eligibleCnt) + '</strong> 个账号</span>' +
+            '<span class="s2p-aq-rb-summary-sep" aria-hidden="true">·</span>' +
             '<span>调权 ' + escapeHtml(prioDiffCnt) + '</span>' +
+            '<span class="s2p-aq-rb-summary-sep" aria-hidden="true">·</span>' +
             '<span>恢复启停 ' + escapeHtml(schedDiffCnt) + '</span>' +
+            '<span class="s2p-aq-rb-summary-sep" aria-hidden="true">·</span>' +
             '<span>跳过 ' + escapeHtml(skipCnt) + '</span>' +
           '</div>' +
         '</div>';
@@ -6345,7 +6365,7 @@
           '<table class="s2p-aq-rb-diff-table">' +
             '<thead><tr>' +
               '<th>账号</th>' +
-              '<th>优先级变化</th>' +
+              '<th>优先级（现→恢复）</th>' +
               '<th>调度启停</th>' +
               '<th>预检状态</th>' +
             '</tr></thead>' +
@@ -6361,10 +6381,11 @@
                 } else {
                   precheckHtml = '<span class="s2p-aq-audit-st-ok">待恢复</span>';
                 }
+                var tdSchedCls = 's2p-aq-rb-td-sched' + (hasAuditSchedChange(ch) ? '' : ' s2p-aq-audit-sched-empty');
                 return '<tr class="' + (isSkipped ? 's2p-aq-rb-row-dimmed' : '') + '">' +
                   '<td class="s2p-aq-rb-td-acc"><div class="s2p-aq-rb-acc-cell"><span class="s2p-aq-rb-acc-title" title="' + escapeHtml(accName) + '">' + escapeHtml(accName) + '</span><span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span></div></td>' +
                   '<td class="s2p-aq-rb-td-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</td>' +
-                  '<td class="s2p-aq-rb-td-sched">' + renderAuditSchedBadgeHtml(ch) + '</td>' +
+                  '<td class="' + tdSchedCls + '">' + renderAuditSchedBadgeHtml(ch) + '</td>' +
                   '<td class="s2p-aq-rb-td-status">' + precheckHtml + '</td>' +
                 '</tr>';
               }).join('') +
@@ -6396,14 +6417,14 @@
 
         var reasonHtml = '<div class="s2p-aq-rb-reason-wrap">' +
           '<label class="s2p-aq-rb-reason-label" for="s2p-aq-rb-reason-input">可选回滚备注</label>' +
-          '<input id="s2p-aq-rb-reason-input" type="text" class="s2p-aq-input s2p-aq-rb-reason-input" data-s2p-rb-reason="1" maxlength="200" placeholder="可选：填写回滚原因，将记录至新审计批次（如：误熔断恢复）" value="' + escapeHtml(sched.rbReason || '') + '"' + (isSubmitting ? ' disabled' : '') + ' />' +
+          '<input id="s2p-aq-rb-reason-input" type="text" class="s2p-aq-input s2p-aq-rb-reason-input" data-s2p-rb-reason="1" maxlength="200" placeholder="可选：填写回滚原因（如：误熔断恢复）" value="' + escapeHtml(sched.rbReason || '') + '"' + (isSubmitting ? ' disabled' : '') + ' />' +
         '</div>';
 
         bodyHtml = summaryHtml + tableHtml + emptyDiffHtml + guardrailHtml + reasonHtml;
 
         var ctaHtml = isSubmitting
-          ? '<button type="button" class="s2p-aq-btn-danger-solid" disabled aria-busy="true"><span class="s2p-aq-spin" aria-hidden="true">↻</span> 回滚执行中...</button>'
-          : '<button type="button" class="s2p-aq-btn-danger-solid" data-s2p-rb-confirm="1"' + (eligibleCnt === 0 ? ' disabled' : '') + '>确认执行回滚</button>';
+          ? '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" disabled aria-busy="true"><span class="s2p-aq-spin" aria-hidden="true">↻</span> 回滚执行中...</button>'
+          : '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-solid" data-s2p-rb-confirm="1"' + (eligibleCnt === 0 ? ' disabled' : '') + '>确认执行回滚</button>';
 
         footHtml =
           '<button type="button" class="s2p-aq-btn" data-s2p-rb-close="1"' + (isSubmitting ? ' disabled' : '') + '>取消</button>' +
@@ -6447,7 +6468,7 @@
                   var isFail = ch.status === 'failed';
                   return '<tr>' +
                     '<td class="s2p-aq-rb-td-acc"><div class="s2p-aq-rb-acc-cell"><span class="s2p-aq-rb-acc-title">' + escapeHtml(accName) + '</span><span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span></div></td>' +
-                    '<td class="s2p-aq-rb-td-status">' + (isFail ? '<span class="s2p-aq-audit-st-err-badge">失败</span>' : '<span class="s2p-aq-audit-st-ok">已恢复</span>') + '</td>' +
+                    '<td class="s2p-aq-rb-td-status">' + (isFail ? '<span class="s2p-aq-audit-st-err-badge">失败</span>' : '<span class="s2p-aq-audit-sched-on">已恢复</span>') + '</td>' +
                     '<td class="s2p-aq-rb-td-reason">' + escapeHtml((ch.http_status ? ('HTTP ' + ch.http_status + ' · ') : '') + (ch.reason || (isFail ? '执行失败' : '200 成功'))) + '</td>' +
                   '</tr>';
                 }).join('') +
@@ -6456,7 +6477,7 @@
           '</div>';
         }
 
-        footHtml = '<button type="button" class="s2p-aq-btn" data-s2p-rb-close-refresh="1">关闭并刷新审计</button>';
+        footHtml = '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-rb-close-refresh="1">关闭并刷新审计</button>';
       }
 
       sched.rbModalEl.innerHTML =

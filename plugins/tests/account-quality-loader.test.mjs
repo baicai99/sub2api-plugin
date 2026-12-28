@@ -4391,6 +4391,10 @@ test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirection
     assert.match(schedDrawer.innerHTML, /已回滚 · #e4f91a2c/);
     assert.match(schedDrawer.innerHTML, /复检回滚/);
 
+    // P1-2: trigger="rollback" batch & its row rollback buttons MUST be disabled with clear tooltip!
+    assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-batch="rollback-20261220T121000Z-e4f91a2c" disabled title="回滚批次不支持递归回滚"/);
+    assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-row="rollback-20261220T121000Z-e4f91a2c"[^>]*disabled title="回滚批次不支持递归回滚"/);
+
     // Newest 1 batch expanded by default -> shows P600→P1 ↑ (promote green) + 已恢复 badge
     assert.match(schedDrawer.innerHTML, /s2p-aq-prio-promote[^>]*>P600→P1 ↑/);
     assert.match(schedDrawer.innerHTML, /已恢复/);
@@ -4668,6 +4672,136 @@ test('Scenario 24: Audit/Rollback 404 never triggers teardownPermanent, and clos
     h.teardown();
     const leftovers = h.document.querySelectorAll('[data-s2p-plugin="account-quality"]');
     assert.equal(leftovers.length, 0, 'unmount must remove all plugin DOM nodes with zero residue');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 25: HTTP 502 mid-rollback abort syncs local config/mode/paused-hint/batch cache via shared applyPostRollbackClientSync', async () => {
+  let configFetches = 0;
+  let batchFetches = 0;
+  let serverMode = 'auto';
+
+  const h = createHarness({
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config')) {
+        configFetches++;
+        return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: serverMode, pinned_account_ids: [101] } } } });
+      }
+      if (u.includes('/metrics/batch')) {
+        batchFetches++;
+        return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      }
+      if (u.includes('/scheduling/audit')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            limit: 20, offset: 0, trigger: 'all', total_returned: 1, total_available: 1, has_more: false,
+            entries: [
+              {
+                run_id: 'apply-20261228T050000Z-abort502',
+                executed_at: '2026-12-28T05:00:00Z',
+                trigger: 'auto',
+                dry_run: false,
+                summary: { total_evaluated: 2, eligible: 2, applied: 2 },
+                changes: [
+                  { account_id: 101, account_name: 'acc-ok-101', old_priority: 1, new_priority: 600, status: 'applied', http_status: 200 },
+                  { account_id: 102, account_name: 'acc-auth-102', old_priority: 10, new_priority: 200, status: 'applied', http_status: 200 }
+                ]
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/scheduling/rollback')) {
+        const body = JSON.parse(init && init.body ? init.body : '{}');
+        if (body.dry_run) {
+          return jsonResponse({
+            code: 0,
+            data: {
+              target_run_id: body.run_id,
+              dry_run: true,
+              summary: { total_evaluated: 2, eligible: 2, dry_run_planned: 2 },
+              changes: [
+                { account_id: 101, account_name: 'acc-ok-101', old_priority: 600, new_priority: 1, status: 'dry_run' },
+                { account_id: 102, account_name: 'acc-auth-102', old_priority: 200, new_priority: 10, status: 'dry_run' }
+              ]
+            }
+          });
+        }
+        // Live rollback partially applied 101, paused auto mode -> dry_run, then aborted 102 on 401 -> HTTP 502 with structured data!
+        serverMode = 'dry_run';
+        return jsonResponse({
+          code: 502,
+          reason: 'UPSTREAM_AUTH_FAILED',
+          message: 'sub2api admin api authentication or compliance failed (status=401)',
+          data: {
+            run_id: 'rollback-20261228T050500Z-ab502001',
+            target_run_id: body.run_id,
+            dry_run: false,
+            aborted: true,
+            abort_reason: 'upstream_auth_failed_401',
+            paused_auto_mode: true,
+            scheduling_mode_after: 'dry_run',
+            pinned_account_ids: [101],
+            newly_pinned_account_ids: [101],
+            summary: { total_evaluated: 2, eligible: 2, applied: 1, failed: 1 },
+            changes: [
+              { account_id: 101, account_name: 'acc-ok-101', old_priority: 600, new_priority: 1, status: 'applied', http_status: 200, reason: 'rollback_restore_priority' },
+              { account_id: 102, account_name: 'acc-auth-102', old_priority: 200, new_priority: 10, status: 'failed', http_status: 401, reason: 'upstream_auth_failed_401' }
+            ]
+          }
+        }, 502);
+      }
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-28', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 101, name: 'acc-ok-101' }]);
+    h.boot();
+    await wait(140);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(100);
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(120);
+
+    const cfgBefore = configFetches;
+    const batchBefore = batchFetches;
+
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-preview-batch': 'apply-20261228T050000Z-abort502' }) });
+    await wait(120);
+
+    const rbModal = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(rbModal, 'preview modal opened');
+    rbModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-confirm': '1' }) });
+    await wait(180);
+
+    // 1. Modal stays open in done_partial showing both failed 401 and applied 200 rows + primary close button!
+    const stillOpen = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(stillOpen, '502 partial abort must keep rollback modal open');
+    assert.match(stillOpen.innerHTML, /部分回滚完成：成功 1 个 · 失败 1 个/);
+    assert.match(stillOpen.innerHTML, /HTTP 401 · upstream_auth_failed_401/);
+    assert.match(stillOpen.innerHTML, /s2p-aq-audit-sched-on[^>]*>已恢复/);
+    assert.match(stillOpen.innerHTML, /s2p-aq-btn s2p-aq-btn-primary[^>]*data-s2p-rb-close-refresh="1"/);
+
+    // 2. Shared applyPostRollbackClientSync triggered /config refetch, batch refetch, AND paused-auto hint!
+    assert.ok(configFetches > cfgBefore, '502 partial abort must refetch /config');
+    assert.ok(batchFetches > batchBefore, '502 partial abort must refresh main table metrics batch');
+    assert.match(schedDrawer.innerHTML, /data-s2p-audit-paused-hint="1"/, '502 partial abort with paused_auto_mode=true must display paused-auto hint');
   } finally {
     h.teardown();
   }

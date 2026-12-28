@@ -573,10 +573,18 @@ func (s *Service) ApplyScheduling(
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
+	aqCfg := s.cfgStore.Get()
+	if trigger == "auto" && !dryRun {
+		sc := aqCfg.EffectiveScoring()
+		if !sc.Enabled || !strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto") || s.syncClient == nil || !s.syncClient.HasDefaultAPIKey() {
+			return nil, nil
+		}
+	}
+
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	forceIgnoreCooldown := req.ForceIgnoreCooldown && trigger == "manual"
 	bypassDwell := trigger == "manual"
-	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, s.cfgStore.Get(), now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
+	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
 	if err != nil {
 		return nil, err
 	}
@@ -697,12 +705,14 @@ func (s *Service) RollbackScheduling(
 		return nil, fmt.Errorf("%w: run_id must not be empty", telemetry.ErrInvalidArgument)
 	}
 
+	dryRun := req.EffectiveDryRun()
+
 	requestedIDs, err := normalizeRollbackAccountIDs(req.AccountIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	if !req.DryRun {
+	if !dryRun {
 		if auth.BearerToken == "" && auth.APIKey == "" && (s.syncClient == nil || !s.syncClient.HasDefaultAPIKey()) {
 			return nil, ErrAdminCredentialRequired
 		}
@@ -727,6 +737,9 @@ func (s *Service) RollbackScheduling(
 	if target.DryRun {
 		return nil, fmt.Errorf("%w: target run_id %q was a dry-run and cannot be rolled back", telemetry.ErrInvalidArgument, targetRunID)
 	}
+	if strings.EqualFold(strings.TrimSpace(target.Trigger), "rollback") {
+		return nil, fmt.Errorf("%w: target run_id %q is a rollback batch and cannot be rolled back recursively", telemetry.ErrInvalidArgument, targetRunID)
+	}
 
 	appliedByID := make(map[int64]PriorityApplyChange)
 	appliedOrder := make([]int64, 0, len(target.Changes))
@@ -749,48 +762,36 @@ func (s *Service) RollbackScheduling(
 	}
 
 	var candidateOrder []int64
-	var skippedAlreadyIDs []int64
-
 	if len(requestedIDs) > 0 {
 		var missingIDs []int64
-		var conflictingIDs []int64
 		for _, id := range requestedIDs {
 			if _, ok := appliedByID[id]; !ok {
 				missingIDs = append(missingIDs, id)
-				continue
-			}
-			if _, done := alreadyRolledBack[id]; done {
-				conflictingIDs = append(conflictingIDs, id)
 			}
 		}
 		if len(missingIDs) > 0 {
 			sort.Slice(missingIDs, func(i, j int) bool { return missingIDs[i] < missingIDs[j] })
 			return nil, fmt.Errorf("%w: requested account_ids %v were not applied in run_id %q", telemetry.ErrInvalidArgument, missingIDs, targetRunID)
 		}
-		if len(conflictingIDs) > 0 {
-			sort.Slice(conflictingIDs, func(i, j int) bool { return conflictingIDs[i] < conflictingIDs[j] })
-			if !req.DryRun {
-				return nil, buildRollbackConflictError(targetRunID, conflictingIDs, alreadyRolledBack, rbState.RollbackRunIDs)
-			}
-			skippedAlreadyIDs = append(skippedAlreadyIDs, conflictingIDs...)
-		}
 		candidateOrder = requestedIDs
 	} else {
 		candidateOrder = appliedOrder
-		eligibleCount := 0
-		for _, id := range appliedOrder {
-			if _, done := alreadyRolledBack[id]; done {
-				skippedAlreadyIDs = append(skippedAlreadyIDs, id)
-			} else {
-				eligibleCount++
-			}
+	}
+
+	var skippedAlreadyIDs []int64
+	eligibleCount := 0
+	for _, id := range candidateOrder {
+		if _, done := alreadyRolledBack[id]; done {
+			skippedAlreadyIDs = append(skippedAlreadyIDs, id)
+		} else {
+			eligibleCount++
 		}
-		if len(skippedAlreadyIDs) > 0 {
-			sort.Slice(skippedAlreadyIDs, func(i, j int) bool { return skippedAlreadyIDs[i] < skippedAlreadyIDs[j] })
-		}
-		if eligibleCount == 0 && !req.DryRun {
-			return nil, buildRollbackConflictError(targetRunID, skippedAlreadyIDs, alreadyRolledBack, rbState.RollbackRunIDs)
-		}
+	}
+	if len(skippedAlreadyIDs) > 0 {
+		sort.Slice(skippedAlreadyIDs, func(i, j int) bool { return skippedAlreadyIDs[i] < skippedAlreadyIDs[j] })
+	}
+	if eligibleCount == 0 && !dryRun {
+		return nil, buildRollbackConflictError(targetRunID, skippedAlreadyIDs, alreadyRolledBack, rbState.RollbackRunIDs)
 	}
 
 	plans := make([]PriorityChangePlan, 0, len(candidateOrder))
@@ -817,7 +818,7 @@ func (s *Service) RollbackScheduling(
 	}
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
-		if req.DryRun {
+		if dryRun {
 			reason = fmt.Sprintf("dry-run rollback preview of %s", targetRunID)
 		} else {
 			reason = fmt.Sprintf("rollback of %s", targetRunID)
@@ -831,7 +832,7 @@ func (s *Service) RollbackScheduling(
 		abortReason string
 	)
 
-	if req.DryRun {
+	if dryRun {
 		if s.syncClient != nil {
 			changes, execErr = s.syncClient.ExecutePriorityPlan(ctx, plans, auth, true)
 		} else {
@@ -853,7 +854,7 @@ func (s *Service) RollbackScheduling(
 		pinnedAfter    = append([]int64{}, scCfg.Scheduling.PinnedAccountIDs...)
 	)
 
-	if !req.DryRun {
+	if !dryRun {
 		rollbackRunID = generateRollbackRunID(now)
 
 		// Collect accounts whose live rollback actually succeeded against Sub2API.
@@ -971,7 +972,7 @@ func (s *Service) RollbackScheduling(
 		RunID:                     rollbackRunID,
 		TargetRunID:               targetRunID,
 		ExecutedAt:                now.Format(time.RFC3339),
-		DryRun:                    req.DryRun,
+		DryRun:                    dryRun,
 		ActorAuthType:             actorType,
 		Reason:                    reason,
 		SchedulingModeBefore:      modeBefore,

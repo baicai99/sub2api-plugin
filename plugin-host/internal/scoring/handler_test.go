@@ -400,12 +400,21 @@ func TestHandler_RollbackSchedulingAndAuditFiltering(t *testing.T) {
 		t.Fatalf("live without creds expected 412, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Dry-run rollback preview succeeds without creds -> 200
-	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1","dry_run":true}`))
+	// 5. Omitted dry_run defaults to dry_run=true (fail-closed) and succeeds without write creds -> 200
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"apply-live-1"}`))
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("dry-run preview expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("omitted dry_run preview expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var omitDryEnv struct {
+		Data PriorityRollbackResponse `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &omitDryEnv); err != nil {
+		t.Fatalf("decode omitted dry_run resp: %v", err)
+	}
+	if !omitDryEnv.Data.DryRun || omitDryEnv.Data.Summary.DryRunPlanned != 2 {
+		t.Fatalf("omitted dry_run must default to dry_run=true preview, got %+v", omitDryEnv.Data)
 	}
 
 	// 6. Live rollback with Bearer auth -> 200, pauses auto mode, persists rollback audit
@@ -424,6 +433,15 @@ func TestHandler_RollbackSchedulingAndAuditFiltering(t *testing.T) {
 	}
 	if !rbEnv.Data.PausedAutoMode || rbEnv.Data.SchedulingModeAfter != "dry_run" || rbEnv.Data.RunID == "" {
 		t.Fatalf("unexpected live rollback resp: %+v", rbEnv.Data)
+	}
+
+	// 6b. P1-2: Recursive rollback targeting the newly created trigger="rollback" batch -> 400 INVALID_ARGUMENT
+	req = httptest.NewRequest(http.MethodPost, "/api/plugins/account-quality/scheduling/rollback", bytes.NewBufferString(`{"run_id":"`+rbEnv.Data.RunID+`","dry_run":false}`))
+	req.Header.Set("Authorization", "Bearer admin-jwt")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("recursive rollback of rollback batch expected 400, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 7. Repeat live rollback on same run_id -> 409 ALREADY_ROLLED_BACK with structured data

@@ -41,6 +41,7 @@
   --s2p-neutral-fg: #475569;
   --s2p-neutral-bg: #f1f5f9;
   --s2p-neutral-border: #cbd5e1;
+  --s2p-neutral-dot: #94a3b8;
 
   --s2p-row-unhealthy-bg: rgba(239, 68, 68, 0.035);
   --s2p-row-flash-bg: rgba(20, 184, 166, 0.14);
@@ -93,6 +94,7 @@ html.dark {
   --s2p-neutral-fg: #94a3b8;
   --s2p-neutral-bg: rgba(148, 163, 184, 0.14);
   --s2p-neutral-border: rgba(148, 163, 184, 0.25);
+  --s2p-neutral-dot: #64748b;
 
   --s2p-row-unhealthy-bg: rgba(239, 68, 68, 0.08);
   --s2p-row-flash-bg: rgba(45, 212, 191, 0.18);
@@ -316,10 +318,18 @@ html.dark {
   font-variant-numeric: tabular-nums;
 }
 
-.s2p-aq-btn:hover {
+.s2p-aq-btn:hover:not(:disabled) {
   border-color: var(--s2p-accent-border);
   color: var(--s2p-accent);
   background-color: var(--s2p-accent-bg);
+}
+
+.s2p-aq-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background-color: var(--s2p-bg-subtle);
+  color: var(--s2p-text-muted);
+  border-color: var(--s2p-border);
 }
 
 .s2p-aq-btn.s2p-aq-btn-active {
@@ -2044,9 +2054,17 @@ html.dark .s2p-aq-sp-quick-bar {
   color: #ffffff;
 }
 
-.s2p-aq-btn-danger-solid:hover {
+.s2p-aq-btn-danger-solid:hover:not(:disabled) {
   border-color: #b91c1c;
   background-color: #b91c1c;
+  color: #ffffff;
+}
+
+.s2p-aq-btn-danger-solid:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  border-color: #dc2626;
+  background-color: #dc2626;
   color: #ffffff;
 }
 
@@ -4907,17 +4925,6 @@ html.dark .s2p-aq-audit-filter-chip[aria-pressed="true"] {
   transition: opacity 0.16s ease;
 }
 
-.s2p-aq-audit-timeline::before {
-  content: '';
-  position: absolute;
-  left: 6px;
-  top: 14px;
-  bottom: 14px;
-  width: 2px;
-  background-color: var(--s2p-border);
-  border-radius: 1px;
-}
-
 .s2p-aq-audit-timeline.s2p-aq-audit-refreshing {
   opacity: 0.72;
 }
@@ -4926,6 +4933,16 @@ html.dark .s2p-aq-audit-filter-chip[aria-pressed="true"] {
   position: relative;
   min-width: 0;
   max-width: 100%;
+}
+
+.s2p-aq-audit-item:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: 23px;
+  bottom: -27px;
+  width: 2px;
+  background-color: var(--s2p-border);
 }
 
 .s2p-aq-audit-dot {
@@ -4967,7 +4984,7 @@ html.dark .s2p-aq-audit-tone-err .s2p-aq-audit-dot { background-color: #f87171; 
 
 .s2p-aq-audit-card-flash {
   border-color: var(--s2p-accent);
-  box-shadow: 0 0 0 2px var(--s2p-accent-soft);
+  box-shadow: 0 0 0 2px var(--s2p-accent-border);
 }
 
 .s2p-aq-audit-head {
@@ -5229,7 +5246,7 @@ html.dark .s2p-aq-audit-stat-fail {
 }
 
 .s2p-aq-audit-reason {
-  padding: 0 12px 8px 34px;
+  padding: 0 12px 8px 30px;
   font-size: 11.5px;
   color: var(--s2p-text-muted);
   white-space: nowrap;
@@ -5254,6 +5271,10 @@ html.dark .s2p-aq-audit-stat-fail {
   font-weight: 600;
   color: var(--s2p-text-muted);
   border-bottom: 1px solid var(--s2p-border);
+}
+
+.s2p-aq-audit-rows-head > span:last-child {
+  text-align: right;
 }
 
 .s2p-aq-audit-row {
@@ -5474,6 +5495,20 @@ html.dark .s2p-aq-audit-st-err-badge {
   color: var(--s2p-neutral-fg);
 }
 
+.s2p-aq-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s2p-text-primary);
+  margin-bottom: 4px;
+}
+
+.s2p-aq-empty-desc {
+  font-size: 12px;
+  color: var(--s2p-text-muted);
+  margin-bottom: 12px;
+  line-height: 1.5;
+}
+
 /* Rollback Preview & Confirmation Portal Modal (z-index strictly above 9995 drawer & 10000 settings modal) */
 .s2p-aq-rb-modal-backdrop {
   z-index: 10010;
@@ -5491,6 +5526,11 @@ html.dark .s2p-aq-audit-st-err-badge {
   flex-direction: column;
   overflow: hidden;
   box-sizing: border-box;
+  color-scheme: light;
+}
+
+html.dark .s2p-aq-rb-modal {
+  color-scheme: dark;
 }
 
 .s2p-aq-rb-modal-head {
@@ -5548,6 +5588,15 @@ html.dark .s2p-aq-audit-st-err-badge {
   background-color: var(--s2p-bg-toolbar);
 }
 
+.s2p-aq-rb-modal-foot .s2p-aq-btn,
+.s2p-aq-rb-modal-foot .s2p-aq-btn-danger-solid {
+  min-height: 34px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .s2p-aq-rb-summary {
   display: flex;
   align-items: center;
@@ -5569,22 +5618,33 @@ html.dark .s2p-aq-audit-st-err-badge {
   font-size: 11.5px;
   font-weight: 600;
   font-family: var(--s2p-font-mono);
-  color: var(--s2p-accent-strong);
-  background-color: var(--s2p-accent-soft);
-  border: 1px solid var(--s2p-accent-border);
+  color: #0f766e;
+  background-color: #f0fdfa;
+  border: 1px solid #99f6e4;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+html.dark .s2p-aq-rb-scope-pill {
+  color: #2dd4bf;
+  background-color: rgba(20, 184, 166, 0.16);
+  border-color: rgba(45, 212, 191, 0.35);
+}
+
 .s2p-aq-rb-summary-metrics {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
   color: var(--s2p-text-secondary);
+}
+
+.s2p-aq-rb-summary-sep {
+  color: var(--s2p-text-muted);
+  opacity: 0.7;
 }
 
 .s2p-aq-rb-diff-wrap {
@@ -5616,10 +5676,15 @@ html.dark .s2p-aq-audit-st-err-badge {
   white-space: nowrap;
 }
 
-.s2p-aq-rb-diff-table thead th:nth-child(1) { width: 38%; }
-.s2p-aq-rb-diff-table thead th:nth-child(2) { width: 25%; }
-.s2p-aq-rb-diff-table thead th:nth-child(3) { width: 19%; }
+.s2p-aq-rb-diff-table thead th:nth-child(1) { width: 36%; }
+.s2p-aq-rb-diff-table thead th:nth-child(2) { width: 28%; }
+.s2p-aq-rb-diff-table thead th:nth-child(3) { width: 18%; }
 .s2p-aq-rb-diff-table thead th:nth-child(4) { width: 18%; }
+
+.s2p-aq-rb-diff-table:not(.s2p-aq-rb-fail-table) thead th:last-child,
+.s2p-aq-rb-diff-table:not(.s2p-aq-rb-fail-table) tbody td:last-child {
+  text-align: right;
+}
 
 .s2p-aq-rb-fail-table thead th:nth-child(1) { width: 34%; }
 .s2p-aq-rb-fail-table thead th:nth-child(2) { width: 16%; }
@@ -5631,6 +5696,14 @@ html.dark .s2p-aq-audit-st-err-badge {
   color: var(--s2p-text-primary);
   vertical-align: middle;
   overflow: hidden;
+}
+
+.s2p-aq-rb-fail-table tbody td.s2p-aq-rb-td-reason {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--s2p-font-mono);
+  font-size: 11px;
+  color: var(--s2p-text-secondary);
 }
 
 .s2p-aq-rb-diff-table tbody tr:last-child td {
@@ -5645,7 +5718,7 @@ html.dark .s2p-aq-audit-st-err-badge {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-width: 160px;
+  max-width: 100%;
 }
 
 .s2p-aq-rb-acc-title {
@@ -5720,7 +5793,7 @@ html.dark .s2p-aq-audit-st-err-badge {
 
 .s2p-aq-rb-check-desc-muted {
   font-size: 11px;
-  color: var(--s2p-text-muted);
+  color: var(--s2p-text-secondary);
   line-height: 1.4;
 }
 
@@ -5759,33 +5832,6 @@ html.dark .s2p-aq-rb-guard-warn {
   box-sizing: border-box;
 }
 
-.s2p-aq-btn-danger-solid {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 7px 14px;
-  border-radius: 8px;
-  border: 1px solid #dc2626;
-  background-color: #dc2626;
-  color: #ffffff;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
-}
-
-.s2p-aq-btn-danger-solid:hover:not(:disabled) {
-  background-color: #b91c1c;
-  border-color: #b91c1c;
-}
-
-.s2p-aq-btn-danger-solid:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .s2p-aq-rb-partial-banner {
   padding: 10px 12px;
   border-radius: 9px;
@@ -5804,7 +5850,8 @@ html.dark .s2p-aq-rb-partial-banner {
   color: #f87171;
 }
 
-.s2p-aq-rb-partial-banner-warn {
+.s2p-aq-rb-partial-banner-warn,
+html.dark .s2p-aq-rb-partial-banner-warn {
   background-color: var(--s2p-degraded-bg);
   border-color: var(--s2p-degraded-border);
   color: var(--s2p-degraded-fg);
@@ -5848,16 +5895,25 @@ html.dark .s2p-aq-rb-partial-banner {
   }
 
   .s2p-aq-audit-toolbar-right {
-    justify-content: space-between;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+
+  .s2p-aq-audit-toolbar-right > .s2p-aq-btn {
+    margin-left: auto;
   }
 
   .s2p-aq-audit-timeline {
     padding-left: 0;
   }
 
-  .s2p-aq-audit-timeline::before,
+  .s2p-aq-audit-item::before,
   .s2p-aq-audit-dot {
     display: none;
+  }
+
+  .s2p-aq-audit-sched-empty {
+    display: none !important;
   }
 
   .s2p-aq-audit-tone-ok .s2p-aq-audit-card { border-left: 3px solid #0f766e; }

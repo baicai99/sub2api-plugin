@@ -914,9 +914,11 @@ func TestService_Rollback_CompositeCircuitBreakOrderStateCleanAndDryRunZeroWrite
 	}
 
 	// 1. dry_run=true -> 0 upstream writes, exact reverse diff, state.json & audit untouched.
+	dryTrue := true
+	dryFalse := false
 	dryResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
 		RunID:  targetRunID,
-		DryRun: true,
+		DryRun: &dryTrue,
 	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
 	if err != nil {
 		t.Fatalf("dry-run RollbackScheduling failed: %v", err)
@@ -942,7 +944,7 @@ func TestService_Rollback_CompositeCircuitBreakOrderStateCleanAndDryRunZeroWrite
 	// 2. dry_run=false -> restores OldPriority FIRST, then OldSchedulable=true SECOND; cleans state.json; appends audit.
 	liveResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
 		RunID:  targetRunID,
-		DryRun: false,
+		DryRun: &dryFalse,
 		Reason: "operator verified healthy",
 	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
 	if err != nil {
@@ -1042,9 +1044,10 @@ func TestService_Rollback_PauseAutoModePrevents60sOverwriteAndPinPersists(t *tes
 	}
 
 	// Omit PauseAutoMode (nil -> defaults to true!) and set PinRolledBack=true.
+	liveFalse := false
 	resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
 		RunID:         "apply-auto-overwrite-guard",
-		DryRun:        false,
+		DryRun:        &liveFalse,
 		PinRolledBack: true,
 	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
 	if err != nil {
@@ -1111,45 +1114,50 @@ func TestService_Rollback_IdempotencyPartialSubsetAndFaultTolerance(t *testing.T
 		}
 
 		// 1. Roll back subset [101] -> succeeds (1 HTTP call)
+		liveFalse := false
+		dryTrue := true
 		r1, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-			RunID: runID, AccountIDs: []int64{101}, DryRun: false,
+			RunID: runID, AccountIDs: []int64{101}, DryRun: &liveFalse,
 		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
 		if err != nil || r1.Summary.Applied != 1 || hits.Load() != 1 {
 			t.Fatalf("subset [101] rollback failed: resp=%+v err=%v hits=%d", r1, err, hits.Load())
 		}
 
-		// 2. Mixing already-rolled-back [101, 102] -> 409 Conflict, 0 additional HTTP calls
-		_, err = svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-			RunID: runID, AccountIDs: []int64{101, 102}, DryRun: false,
+		// 2. Explicit [101, 102] with dry_run=true -> 200 preview skips [101], plans [102] (0 HTTP calls)
+		pvMix, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, AccountIDs: []int64{101, 102}, DryRun: &dryTrue,
 		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
-		var conflictErr *RollbackConflictError
-		if !errors.As(err, &conflictErr) || len(conflictErr.ConflictingIDs) != 1 || conflictErr.ConflictingIDs[0] != 101 {
-			t.Fatalf("expected 409 RollbackConflictError for [101], got %v", err)
-		}
-		if hits.Load() != 1 {
-			t.Fatalf("409 conflict must issue 0 upstream calls, got %d total", hits.Load())
+		if err != nil || pvMix.Summary.DryRunPlanned != 1 || pvMix.Summary.Skipped != 1 || hits.Load() != 1 {
+			t.Fatalf("explicit mixed [101,102] preview failed: resp=%+v err=%v hits=%d", pvMix, err, hits.Load())
 		}
 
-		// 3. Full-batch rollback (empty account_ids) rolls back ONLY remaining [102] and skips [101]
+		// 3. Explicit [101, 102] with dry_run=false -> unified P2-1 contract: skips [101], applies ONLY [102] (1 HTTP call)!
 		r2, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-			RunID: runID, DryRun: false,
+			RunID: runID, AccountIDs: []int64{101, 102}, DryRun: &liveFalse,
 		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
 		if err != nil || r2.Summary.Applied != 1 || r2.Summary.Skipped != 1 || hits.Load() != 2 {
-			t.Fatalf("remaining rollback failed: resp=%+v err=%v hits=%d", r2, err, hits.Load())
+			t.Fatalf("explicit mixed [101,102] live rollback failed: resp=%+v err=%v hits=%d", r2, err, hits.Load())
 		}
 		if len(r2.SkippedAlreadyRolledBack) != 1 || r2.SkippedAlreadyRolledBack[0] != 101 {
 			t.Fatalf("expected skipped_already_rolled_back=[101], got %+v", r2.SkippedAlreadyRolledBack)
 		}
 
-		// 4. Repeat rollback after full -> 409 Conflict, 0 additional HTTP calls
+		// 4. Repeat explicit [101, 102] and full-batch rollback after all accounts restored -> 409 Conflict, 0 additional HTTP calls
 		_, err = svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-			RunID: runID, DryRun: false,
+			RunID: runID, AccountIDs: []int64{101, 102}, DryRun: &liveFalse,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
+		var conflictErr *RollbackConflictError
+		if !errors.As(err, &conflictErr) || len(conflictErr.ConflictingIDs) != 2 {
+			t.Fatalf("expected 409 RollbackConflictError for [101,102], got %v", err)
+		}
+		_, err = svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID: runID, DryRun: &liveFalse,
 		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
 		if !errors.Is(err, ErrRollbackConflict) {
 			t.Fatalf("expected ErrRollbackConflict after full rollback, got %v", err)
 		}
 		if hits.Load() != 2 {
-			t.Fatalf("duplicate full rollback must issue 0 upstream calls, got %d total", hits.Load())
+			t.Fatalf("duplicate rollbacks must issue 0 upstream calls, got %d total", hits.Load())
 		}
 	})
 
@@ -1178,8 +1186,9 @@ func TestService_Rollback_IdempotencyPartialSubsetAndFaultTolerance(t *testing.T
 			t.Fatal(err)
 		}
 
+		liveFalse := false
 		resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-			RunID: runID, DryRun: false,
+			RunID: runID, DryRun: &liveFalse,
 		}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
 		if err != nil {
 			t.Fatalf("404 on single account should not return fatal batch error, got %v", err)
@@ -1222,8 +1231,9 @@ func TestService_Rollback_IdempotencyPartialSubsetAndFaultTolerance(t *testing.T
 				t.Fatal(err)
 			}
 
+			liveFalse := false
 			resp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
-				RunID: runID, DryRun: false,
+				RunID: runID, DryRun: &liveFalse,
 			}, ForwardedAuth{AuthType: "bearer", BearerToken: "t"})
 			if !errors.Is(err, ErrUpstreamAuthFailed) {
 				t.Fatalf("status %d: expected ErrUpstreamAuthFailed, got %v", fatalCode, err)
@@ -1370,5 +1380,165 @@ func TestService_ManualPartialApply_PreservesUnselectedAccountDwellAndEMA(t *tes
 	}
 	if stB.EMAScore != 77.77 || stB.LastRawScore != 77.77 || !stB.HasEMA {
 		t.Fatalf("regression: unselected account B (102) EMA clobbered! want 77.77, got ema=%.2f raw=%.2f", stB.EMAScore, stB.LastRawScore)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 8. QA P1-1, P1-2, P1-3 Regressions: TOCTOU Auto-Apply Gate, Recursive Rollback Ban, Fail-Closed DryRun
+// -----------------------------------------------------------------------------
+
+func TestService_Rollback_TOCTOUConcurrentAutoApplySkippedUnderApplyMu(t *testing.T) {
+	rbInFlight := make(chan struct{})
+	releaseRb := make(chan struct{})
+	var rbSignaled atomic.Bool
+	var upstreamHits atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if rbSignaled.CompareAndSwap(false, true) {
+			close(rbInFlight)
+			<-releaseRb
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc, _, _, store, cfgStore := newTestServiceHarness(t)
+	svc.syncClient = NewSub2APIAdminClient(upstream.URL, "admin-key-toctou")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return now }
+
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "auto"
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-toctou-target",
+		ExecutedAt: now.Add(-time.Minute).Format(time.RFC3339),
+		Trigger:    "auto",
+		DryRun:     false,
+		Changes: []PriorityApplyChange{
+			{AccountID: 101, AccountName: "claude-01", OldPriority: 50, NewPriority: 1, Status: "applied", HTTPStatus: 200},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	liveFalse := false
+	rbDone := make(chan error, 1)
+	go func() {
+		_, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+			RunID:  "apply-toctou-target",
+			DryRun: &liveFalse,
+		}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+		rbDone <- err
+	}()
+
+	// Wait until RollbackScheduling holds applyMu and is mid-upstream call (mode is STILL "auto"!).
+	select {
+	case <-rbInFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rollback to enter upstream call under applyMu")
+	}
+
+	// Simulate RunScheduledTick passing AutoApplyReady()==true BEFORE rollback flips mode to dry_run,
+	// then blocking on ApplyScheduling's applyMu.Lock().
+	if !svc.AutoApplyReady() {
+		t.Fatal("expected AutoApplyReady=true while rollback is still in flight")
+	}
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- svc.RunScheduledTick(context.Background())
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// Release rollback -> rollback flips mode="dry_run" and releases applyMu.
+	close(releaseRb)
+
+	if err := <-rbDone; err != nil {
+		t.Fatalf("RollbackScheduling failed: %v", err)
+	}
+	if err := <-tickDone; err != nil {
+		t.Fatalf("queued RunScheduledTick failed: %v", err)
+	}
+
+	// Exactly 1 upstream write (the rollback itself) and ZERO queued auto-apply writes!
+	if got := upstreamHits.Load(); got != 1 {
+		t.Fatalf("TOCTOU regression: queued auto-apply wrote upstream after rollback paused auto mode! want 1 hit, got %d", got)
+	}
+	audits, err := store.ListAudit(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only 2 records should exist: the initial target + the rollback record (NO spurious auto record!).
+	if len(audits) != 2 || audits[0].Trigger != "rollback" {
+		t.Fatalf("expected only target + rollback audit records (no queued auto apply), got %+v", audits)
+	}
+}
+
+func TestService_Rollback_RejectsRecursiveRollbackAndDefaultsDryRunTrue(t *testing.T) {
+	var upstreamHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	svc, _, _, store, cfgStore := newTestServiceHarness(t)
+	svc.syncClient = NewSub2APIAdminClient(upstream.URL, "admin-key-p123")
+	cfg := cfgStore.Get()
+	cfg.Scoring.Scheduling.Mode = "auto"
+	if err := cfgStore.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:      "apply-orig-p123",
+		ExecutedAt: "2026-12-22T10:00:00Z",
+		Trigger:    "auto",
+		DryRun:     false,
+		Changes: []PriorityApplyChange{
+			{AccountID: 101, AccountName: "claude-01", OldPriority: 50, NewPriority: 10, Status: "applied", HTTPStatus: 200},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P1-3: Omitted DryRun (nil) defaults to dry_run=true (fail-closed) -> 0 upstream writes, 0 config/audit mutation!
+	previewResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID: "apply-orig-p123",
+	}, ForwardedAuth{})
+	if err != nil {
+		t.Fatalf("omitted dry_run should default to safe preview without error, got %v", err)
+	}
+	if !previewResp.DryRun || previewResp.Summary.DryRunPlanned != 1 || upstreamHits.Load() != 0 {
+		t.Fatalf("expected fail-closed dry_run=true with 0 upstream writes, got resp=%+v hits=%d", previewResp, upstreamHits.Load())
+	}
+	if cfgStore.Get().EffectiveScoring().Scheduling.Mode != "auto" {
+		t.Fatal("omitted dry_run preview must not mutate scheduling mode")
+	}
+
+	// Execute one live rollback to produce a trigger="rollback" audit batch.
+	liveFalse := false
+	liveResp, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  "apply-orig-p123",
+		DryRun: &liveFalse,
+	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"})
+	if err != nil || liveResp.RunID == "" {
+		t.Fatalf("live rollback failed: resp=%+v err=%v", liveResp, err)
+	}
+
+	// 2. P1-2: Attempting to roll back a trigger="rollback" batch (both preview & live) -> ErrInvalidArgument (400)!
+	if _, err := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  liveResp.RunID,
+		DryRun: &liveFalse,
+	}, ForwardedAuth{AuthType: "bearer", BearerToken: "tok"}); !errors.Is(err, telemetry.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when recursively rolling back trigger=rollback batch, got %v", err)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("recursive rollback rejection must issue 0 upstream calls, got %d total", upstreamHits.Load())
 	}
 }

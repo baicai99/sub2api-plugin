@@ -1353,16 +1353,25 @@ type AuditListResult struct {
 }
 
 // PriorityRollbackRequest is the POST body for /api/plugins/account-quality/scheduling/rollback.
+// DryRun defaults to true (fail-closed preview) when omitted/nil.
 type PriorityRollbackRequest struct {
 	RunID         string  `json:"run_id"`
 	AccountIDs    []int64 `json:"account_ids,omitempty"`
-	DryRun        bool    `json:"dry_run"`
+	DryRun        *bool   `json:"dry_run,omitempty"`
 	PauseAutoMode *bool   `json:"pause_auto_mode,omitempty"`
 	PinRolledBack bool    `json:"pin_rolled_back,omitempty"`
 	Reason        string  `json:"reason,omitempty"`
 	// Optional UI aliases for cross-client compatibility when canonical fields are omitted.
 	PauseAutoSync *bool `json:"pause_auto_sync,omitempty"`
 	PinAffected   *bool `json:"pin_affected,omitempty"`
+}
+
+// EffectiveDryRun returns true (safe fail-closed preview) unless dry_run is explicitly set to false.
+func (r PriorityRollbackRequest) EffectiveDryRun() bool {
+	if r.DryRun == nil {
+		return true
+	}
+	return *r.DryRun
 }
 
 // EffectivePauseAutoMode returns true unless pause_auto_mode (or pause_auto_sync) is explicitly false.
