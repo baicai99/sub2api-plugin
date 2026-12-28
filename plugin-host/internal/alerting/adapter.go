@@ -28,7 +28,7 @@ const (
 
 var (
 	reTelegramBotToken = regexp.MustCompile(`(?i)/bot[0-9]+:[A-Za-z0-9_-]+`)
-	reQuerySecretParam = regexp.MustCompile(`(?i)([?&](?:access_token|token|sign|secret|key|api_key)=)[^&\s"']+`)
+	reQuerySecretParam = regexp.MustCompile(`(?i)((?:[?&]|\\u0026)(?:access_token|token|sign|secret|key|api_key|apikey|auth|password|passwd|sig|signature|webhook_key)=)[^&\s"'\\]+`)
 	reBearerToken      = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
 	reTelegramChatID   = regexp.MustCompile(`^(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$`)
 )
@@ -37,7 +37,8 @@ var (
 // Secret Masking & Sanitization
 // -----------------------------------------------------------------------------
 
-// MaskSecret masks a secret string leaving at most 4 leading and 4 trailing runes.
+// MaskSecret masks a secret string with tightened short-secret exposure:
+// <=8 runes => "****", <=10 runes => 2+2, >10 runes => 4+4.
 func MaskSecret(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -46,6 +47,9 @@ func MaskSecret(raw string) string {
 	runes := []rune(s)
 	if len(runes) <= 8 {
 		return "****"
+	}
+	if len(runes) <= 10 {
+		return string(runes[:2]) + "****" + string(runes[len(runes)-2:])
 	}
 	return string(runes[:4]) + "****" + string(runes[len(runes)-4:])
 }
@@ -108,7 +112,11 @@ func MaskWebhookURL(raw string) string {
 				}
 				maskedPairs = append(maskedPairs, k+"="+MaskSecret(v))
 			} else {
-				maskedPairs = append(maskedPairs, pair)
+				v := pair
+				if dec, decErr := url.QueryUnescape(pair); decErr == nil {
+					v = dec
+				}
+				maskedPairs = append(maskedPairs, MaskSecret(v))
 			}
 		}
 		queryOut = strings.Join(maskedPairs, "&")
@@ -203,15 +211,66 @@ func TruncateUTF8(s string, maxBytes int) string {
 
 // ChannelSecrets extracts all sensitive credential strings from a channel for redaction.
 func ChannelSecrets(ch Channel) []string {
-	out := make([]string, 0, 3)
-	if s := strings.TrimSpace(ch.Secret); s != "" {
-		out = append(out, s)
+	out := make([]string, 0, 8)
+	seen := make(map[string]struct{}, 8)
+	add := func(v string, minLen int) {
+		v = strings.TrimSpace(v)
+		if len(v) < minLen {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
 	}
-	if s := strings.TrimSpace(ch.BotToken); s != "" {
-		out = append(out, s)
+
+	add(ch.Secret, 1)
+	if tok := strings.TrimSpace(ch.BotToken); tok != "" {
+		add(tok, 1)
+		if idx := strings.IndexByte(tok, ':'); idx >= 0 {
+			add(tok[idx+1:], 4)
+		}
 	}
-	if s := strings.TrimSpace(ch.WebhookURL); s != "" {
-		out = append(out, s)
+	if rawURL := strings.TrimSpace(ch.WebhookURL); rawURL != "" {
+		add(rawURL, 1)
+		if u, err := url.Parse(rawURL); err == nil {
+			// Final non-empty path segment (both raw escaped and unescaped) if len >= 6.
+			if rawPath := strings.TrimRight(u.EscapedPath(), "/"); rawPath != "" {
+				if idx := strings.LastIndexByte(rawPath, '/'); idx >= 0 && idx+1 < len(rawPath) {
+					rawSeg := rawPath[idx+1:]
+					add(rawSeg, 6)
+					if decSeg, decErr := url.PathUnescape(rawSeg); decErr == nil {
+						add(decSeg, 6)
+					}
+				}
+			}
+			if decPath := strings.TrimRight(u.Path, "/"); decPath != "" {
+				if idx := strings.LastIndexByte(decPath, '/'); idx >= 0 && idx+1 < len(decPath) {
+					add(decPath[idx+1:], 6)
+				}
+			}
+			// All query values (k=v and bare segments without '=') if len >= 4.
+			if u.RawQuery != "" {
+				for _, pair := range strings.Split(u.RawQuery, "&") {
+					if pair == "" {
+						continue
+					}
+					if eq := strings.IndexByte(pair, '='); eq >= 0 {
+						rawVal := pair[eq+1:]
+						add(rawVal, 4)
+						if decVal, decErr := url.QueryUnescape(rawVal); decErr == nil {
+							add(decVal, 4)
+						}
+					} else {
+						add(pair, 4)
+						if decVal, decErr := url.QueryUnescape(pair); decErr == nil {
+							add(decVal, 4)
+						}
+					}
+				}
+			}
+		}
 	}
 	return out
 }
@@ -308,7 +367,11 @@ func VerifyChannelResponse(chType string, httpStatus int, body []byte) DeliveryR
 	switch chType {
 	case ChannelTypeFeishu:
 		if len(trimmed) == 0 {
-			return DeliveryResponseCheck{Success: true}
+			return DeliveryResponseCheck{
+				Success:   false,
+				Retryable: false,
+				ErrorMsg:  "feishu returned empty non-JSON response",
+			}
 		}
 		var parsed struct {
 			Code       *int   `json:"code"`
@@ -317,7 +380,11 @@ func VerifyChannelResponse(chType string, httpStatus int, body []byte) DeliveryR
 			StatusMsg  string `json:"StatusMessage"`
 		}
 		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return DeliveryResponseCheck{Success: true}
+			return DeliveryResponseCheck{
+				Success:   false,
+				Retryable: false,
+				ErrorMsg:  "feishu returned non-JSON response",
+			}
 		}
 		code := 0
 		if parsed.Code != nil && *parsed.Code != 0 {
@@ -340,14 +407,22 @@ func VerifyChannelResponse(chType string, httpStatus int, body []byte) DeliveryR
 
 	case ChannelTypeDingTalk:
 		if len(trimmed) == 0 {
-			return DeliveryResponseCheck{Success: true}
+			return DeliveryResponseCheck{
+				Success:   false,
+				Retryable: false,
+				ErrorMsg:  "dingtalk returned empty non-JSON response",
+			}
 		}
 		var parsed struct {
 			ErrCode *int   `json:"errcode"`
 			ErrMsg  string `json:"errmsg"`
 		}
 		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return DeliveryResponseCheck{Success: true}
+			return DeliveryResponseCheck{
+				Success:   false,
+				Retryable: false,
+				ErrorMsg:  "dingtalk returned non-JSON response",
+			}
 		}
 		if parsed.ErrCode != nil && *parsed.ErrCode != 0 {
 			return DeliveryResponseCheck{

@@ -31,7 +31,7 @@ func NewHandler(engine *Engine, plugins telemetry.EnabledChecker) *Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
 	guard := func(fn http.HandlerFunc) http.Handler {
 		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins != nil && !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
+			if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
 				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
 				return
 			}
@@ -53,27 +53,21 @@ func (h *Handler) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	body, err := readBoundedBody(r)
+	body, err := readBoundedBody(w, r)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
 		return
 	}
 
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rawMap); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
-		return
-	}
-
 	var req PolicyUpdateRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeStrictJSON(body, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid alert config payload")
 		return
 	}
 
-	if rawSilenced, exists := rawMap["silenced_until"]; exists {
+	if len(req.SilencedUntilRaw) > 0 {
 		req.SilencedUntilSet = true
-		trimmed := bytes.TrimSpace(rawSilenced)
+		trimmed := bytes.TrimSpace(req.SilencedUntilRaw)
 		if !bytes.Equal(trimmed, []byte("null")) {
 			var s string
 			if err := json.Unmarshal(trimmed, &s); err != nil {
@@ -97,13 +91,13 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
-	body, err := readBoundedBody(r)
+	body, err := readBoundedBody(w, r)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
 		return
 	}
 	var req ChannelUpsertRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeStrictJSON(body, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 		return
 	}
@@ -122,13 +116,13 @@ func (h *Handler) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "channel id is required")
 		return
 	}
-	body, err := readBoundedBody(r)
+	body, err := readBoundedBody(w, r)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
 		return
 	}
 	var req ChannelUpsertRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeStrictJSON(body, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 		return
 	}
@@ -168,7 +162,7 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := readBoundedBody(r)
+	body, err := readBoundedBody(w, r)
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "request body too large or unreadable")
 		return
@@ -176,13 +170,16 @@ func (h *Handler) handleTestChannel(w http.ResponseWriter, r *http.Request) {
 
 	var override *ChannelUpsertRequest
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("{}")) {
+	if len(trimmed) > 0 {
 		var parsed ChannelUpsertRequest
-		if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		if err := decodeStrictJSON(trimmed, &parsed); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 			return
 		}
-		override = &parsed
+		var rawObj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &rawObj) == nil && len(rawObj) > 0 {
+			override = &parsed
+		}
 	}
 
 	res, err := h.engine.TestChannel(r.Context(), id, override)
@@ -325,11 +322,12 @@ func parseHistoryStatusFilter(raw string) ([]string, bool) {
 	return out, true
 }
 
-func readBoundedBody(r *http.Request) ([]byte, error) {
+func readBoundedBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxRequestBodyBytes+1))
+	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +335,29 @@ func readBoundedBody(r *http.Request) ([]byte, error) {
 		return nil, errors.New("body exceeds 64KiB limit")
 	}
 	return data, nil
+}
+
+func decodeStrictJSON(body []byte, dst any) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return errors.New("empty JSON body")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("JSON body must not be null")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected trailing JSON data")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON token")
+	}
+	return nil
 }
 
 func writeChannelError(w http.ResponseWriter, err error, internalReason string) {

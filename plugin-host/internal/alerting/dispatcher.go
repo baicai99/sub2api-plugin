@@ -14,8 +14,9 @@ import (
 
 // DispatchJob represents one channel-specific outbound alert batch queued for async delivery.
 type DispatchJob struct {
-	Channel Channel
-	Batch   AlertBatch
+	Channel  Channel
+	Batch    AlertBatch
+	PurgeGen uint64
 }
 
 // DeliveryOutcome is emitted after a synchronous or asynchronous delivery completes.
@@ -124,8 +125,25 @@ func (d *Dispatcher) Start() {
 	}
 }
 
+// PurgePending drains queued unstarted jobs without closing the channel.
+func (d *Dispatcher) PurgePending() {
+	if d == nil {
+		return
+	}
+	for {
+		select {
+		case _, ok := <-d.jobs:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
 // Enqueue attempts a non-blocking send to the bounded queue.
-// Returns false immediately when queue is full or shutting down (caller/dispatcher logs suppressed_queue_full).
+// Returns false immediately when shutting down (without writing QUEUE_FULL) or when queue is full.
 func (d *Dispatcher) Enqueue(job DispatchJob) bool {
 	if d == nil {
 		return false
@@ -133,7 +151,6 @@ func (d *Dispatcher) Enqueue(job DispatchJob) bool {
 	d.mu.Lock()
 	if d.closing || d.closed {
 		d.mu.Unlock()
-		d.recordQueueFull(job)
 		return false
 	}
 	// Hold lock only around the non-blocking select so Shutdown() cannot close d.jobs concurrently.
@@ -154,11 +171,15 @@ func (d *Dispatcher) recordQueueFull(job DispatchJob) {
 	entry.ErrorCode = "QUEUE_FULL"
 	entry.ErrorMessage = "alert dispatch queue full (cap=256); dropped to protect host"
 	if d.store != nil {
-		if err := d.store.AppendHistory(entry); err != nil {
+		if err := d.store.AppendHistoryIfGen(job.PurgeGen, entry); err != nil {
 			d.logger.Warn("failed to append queue-full alert history", "error", err)
 		}
+		if d.store.PurgeGen() == job.PurgeGen {
+			d.notifyDelivered(entry)
+		}
+	} else {
+		d.notifyDelivered(entry)
 	}
-	d.notifyDelivered(entry)
 	d.logger.Warn("alert dispatch queue full; dropped batch",
 		"delivery_id", job.Batch.DeliveryID,
 		"channel_id", job.Channel.ID,
@@ -212,30 +233,53 @@ func (d *Dispatcher) Shutdown(timeout time.Duration) {
 func (d *Dispatcher) worker() {
 	defer d.wg.Done()
 	for job := range d.jobs {
+		if d.drainCtx.Err() != nil {
+			return
+		}
+		if d.store != nil && d.store.PurgeGen() != job.PurgeGen {
+			continue
+		}
 		d.inFlight.Add(1)
 		entry := d.deliverWithRetries(d.drainCtx, job.Channel, job.Batch, len(d.retryBackoffs))
 		d.inFlight.Add(-1)
 		if d.store != nil {
-			if err := d.store.AppendHistory(entry); err != nil {
+			if err := d.store.AppendHistoryIfGen(job.PurgeGen, entry); err != nil {
 				d.logger.Warn("failed to persist alert history entry", "delivery_id", entry.DeliveryID, "error", err)
 			}
+			if d.store.PurgeGen() == job.PurgeGen {
+				d.notifyDelivered(entry)
+			}
+		} else {
+			d.notifyDelivered(entry)
 		}
-		d.notifyDelivered(entry)
 	}
 }
 
 // SendSync performs a single synchronous delivery with strictly 0 retries (used by /channels/{id}/test).
 func (d *Dispatcher) SendSync(ctx context.Context, ch Channel, batch AlertBatch) DeliveryOutcome {
+	var gen uint64
+	if d.store != nil {
+		gen = d.store.PurgeGen()
+	}
+	return d.SendSyncWithGen(ctx, ch, batch, gen)
+}
+
+// SendSyncWithGen executes a synchronous 0-retry delivery guarded by a caller-captured purge generation.
+func (d *Dispatcher) SendSyncWithGen(ctx context.Context, ch Channel, batch AlertBatch, gen uint64) DeliveryOutcome {
 	reqCtx, cancel := context.WithTimeout(ctx, DefaultDeliveryTimeout)
 	defer cancel()
 
 	entry := d.deliverWithRetries(reqCtx, ch, batch, 0)
 	if d.store != nil {
-		if err := d.store.AppendHistory(entry); err != nil {
+		if err := d.store.AppendHistoryIfGen(gen, entry); err != nil {
 			d.logger.Warn("failed to persist test alert history entry", "delivery_id", entry.DeliveryID, "error", err)
 		}
+		if d.store.PurgeGen() == gen {
+			d.notifyDelivered(entry)
+		}
+	} else {
+		d.notifyDelivered(entry)
 	}
-	d.notifyDelivered(entry)
 	return DeliveryOutcome{
 		Entry:      entry,
 		ChannelID:  ch.ID,

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -322,5 +323,256 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 	rlHist, err := store.ListHistory(HistoryFilter{Statuses: []string{StatusSuppressedRateLimit}})
 	if err != nil || rlHist.Total < 1 {
 		t.Fatalf("expected suppressed_rate_limit history entry, got total=%d err=%v", rlHist.Total, err)
+	}
+}
+
+func TestEngine_HealthInspectAutoModeTTFTDryRunAndNoNeedlessWrites(t *testing.T) {
+	cap := &capturedWebhook{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	guard, _ := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true, AllowPrivateHosts: []string{"127.0.0.1"}})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	disp := NewDispatcher(store, guard, logger)
+	disp.Start()
+	defer disp.Shutdown(5 * time.Second)
+
+	eng, err := NewEngine(store, disp, logger)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	eng.nowFunc = func() time.Time { return now }
+
+	en := true
+	_, _ = eng.UpdatePolicy(PolicyUpdateRequest{Enabled: &en})
+	_, _ = eng.CreateChannel(ChannelUpsertRequest{
+		Name:        "TTFT Hook",
+		Type:        ChannelTypeWebhook,
+		WebhookURL:  srv.URL + "/hook",
+		AuthMode:    AuthModeNone,
+		MinSeverity: SeverityInfo,
+	})
+
+	ttftMs := 18500
+	makeSnap := func(ts time.Time) HealthSnapshot {
+		return HealthSnapshot{
+			ObservedAt: ts,
+			Trigger:    "health_inspect",
+			Mode:       "auto", // Degraded auto -> health_inspect MUST use dry-run confirm ticks!
+			OpsEnabled: true,
+			Accounts: []AccountSignal{{
+				AccountID:                    55,
+				Name:                         "slow-acc",
+				Platform:                     "anthropic",
+				Status:                       "active",
+				Schedulable:                  true,
+				SevereTTFTCircuitBreak:       true,
+				CircuitBrokenByPlugin:        false,
+				ShortTTFTAvgMs:               &ttftMs,
+				TTFTCircuitBreakAvgMs:        15000,
+				TTFTCircuitBreakConfirmTicks: 3,
+			}},
+		}
+	}
+
+	// Tick 1 & Tick 2: pending_confirm=1/3 and 2/3 -> no alert yet.
+	eng.EvaluateSnapshot(makeSnap(now))
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(makeSnap(now))
+	time.Sleep(50 * time.Millisecond)
+	if cap.count() != 0 {
+		t.Fatalf("expected 0 alerts before 3rd confirm tick, got %d", cap.count())
+	}
+
+	// Tick 3: pending_confirm=3/3 -> FIRES!
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(makeSnap(now))
+	waitForCount(t, cap, 1, 3*time.Second)
+
+	// Disable ttft_circuit_break rule temporarily to verify Tick 4 does NOT increment PendingConfirmTicks or rewrite state.json.
+	ruleOff := false
+	_, _ = eng.UpdatePolicy(PolicyUpdateRequest{
+		Rules: map[string]RulePatchInput{
+			EventTTFTCircuitBreak: {Enabled: &ruleOff},
+		},
+	})
+	beforeStat, err := os.Stat(store.StatePath())
+	if err != nil {
+		t.Fatalf("stat state.json: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(makeSnap(now))
+
+	eng.mu.Lock()
+	st := eng.state.Entities[EventTTFTCircuitBreak+":account:55"]
+	eng.mu.Unlock()
+	if st.PendingConfirmTicks != 3 {
+		t.Fatalf("expected PendingConfirmTicks capped at 3 once firing, got %d", st.PendingConfirmTicks)
+	}
+	afterStat, err := os.Stat(store.StatePath())
+	if err != nil {
+		t.Fatalf("stat state.json after tick 4: %v", err)
+	}
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) {
+		t.Fatalf("state.json was needlessly rewritten while already firing with no state change")
+	}
+}
+
+func TestEngine_BatchAggregateFalseQuotaAndQueueFullRollback(t *testing.T) {
+	cap := &capturedWebhook{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	guard, _ := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true, AllowPrivateHosts: []string{"127.0.0.1"}})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	disp := NewDispatcher(store, guard, logger)
+	disp.Start()
+	defer disp.Shutdown(5 * time.Second)
+
+	eng, err := NewEngine(store, disp, logger)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	now := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	eng.nowFunc = func() time.Time { return now }
+
+	en := true
+	aggFalse := false
+	maxH := 5
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{
+		Enabled:          &en,
+		BatchAggregate:   &aggFalse,
+		MaxAlertsPerHour: &maxH,
+	}); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+	if _, err := eng.CreateChannel(ChannelUpsertRequest{
+		Name:        "Unaggregated Hook",
+		Type:        ChannelTypeWebhook,
+		WebhookURL:  srv.URL + "/hook",
+		AuthMode:    AuthModeNone,
+		MinSeverity: SeverityInfo,
+	}); err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+
+	// 6 dead accounts in 1 tick with BatchAggregate=false & MaxAlertsPerHour=5:
+	// First 5 pass quota and enqueue; 6th hits rate limit and MUST NOT be marked NotifiedInEpisode!
+	accs := make([]AccountSignal, 0, 6)
+	for i := 1; i <= 6; i++ {
+		accs = append(accs, AccountSignal{
+			AccountID:         int64(i),
+			Name:              fmt.Sprintf("acc-%d", i),
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		})
+	}
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts:   accs,
+	})
+	waitForCount(t, cap, 5, 3*time.Second)
+
+	eng.mu.Lock()
+	notifiedCount := 0
+	var unnotifiedID int64
+	for i := 1; i <= 6; i++ {
+		st := eng.state.Entities[fmt.Sprintf("%s:account:%d", EventAccountAuthDead, i)]
+		if st.NotifiedInEpisode {
+			notifiedCount++
+		} else {
+			unnotifiedID = int64(i)
+		}
+	}
+	eng.mu.Unlock()
+	if notifiedCount != 5 || unnotifiedID == 0 {
+		t.Fatalf("expected exactly 5 notified & 1 unnotified entity, got notified=%d unnotifiedID=%d", notifiedCount, unnotifiedID)
+	}
+
+	// Recover the 6th (rate-limited, never-notified) account after quota resets -> MUST NOT emit phantom recovery!
+	now = now.Add(65 * time.Minute)
+	accs[unnotifiedID-1].ConfirmedAuthDead = false
+	accs[unnotifiedID-1].ShortSuccesses = 3
+	accs[unnotifiedID-1].ShortAuthErrors = 0
+	// Keep the other 5 firing? No, disable cooldown reminder by advancing only 2m? Better: test with cooldown=1440m or just inspect action=resolved!
+	// Even simpler: keep other 5 dead & increase cooldown to 120m first so they don't remind at +65m.
+	cd120 := 120
+	_, _ = eng.UpdatePolicy(PolicyUpdateRequest{CooldownMinutes: &cd120})
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts:   accs,
+	})
+	time.Sleep(80 * time.Millisecond)
+	if cap.count() != 5 {
+		t.Fatalf("phantom recovery emitted for rate-limited unqueued entity #%d! count=%d", unnotifiedID, cap.count())
+	}
+
+	// Queue-full rollback test: unstarted dispatcher filled to cap=256 -> Enqueue returns false -> quota & notifiedKeys rolled back!
+	storeFull, _ := NewStore(t.TempDir())
+	dispFull := NewDispatcher(storeFull, guard, logger)
+	// Fill queue completely without starting workers.
+	for i := 0; i < DispatchQueueCap; i++ {
+		dispFull.Enqueue(DispatchJob{Channel: Channel{ID: "fill", Type: ChannelTypeWebhook}})
+	}
+	engFull, _ := NewEngine(storeFull, dispFull, logger)
+	engFull.nowFunc = func() time.Time { return now }
+	_, _ = engFull.UpdatePolicy(PolicyUpdateRequest{Enabled: &en, MaxAlertsPerHour: &maxH})
+	_, _ = engFull.CreateChannel(ChannelUpsertRequest{
+		Name:        "Full Hook",
+		Type:        ChannelTypeWebhook,
+		WebhookURL:  srv.URL + "/hook",
+		AuthMode:    AuthModeNone,
+		MinSeverity: SeverityInfo,
+	})
+	engFull.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         901,
+			Name:              "qf-acc",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		}},
+	})
+	engFull.mu.Lock()
+	hourlyLen := len(engFull.state.HourlySentTimestamps)
+	qfState := engFull.state.Entities[EventAccountAuthDead+":account:901"]
+	engFull.mu.Unlock()
+	if hourlyLen != 0 {
+		t.Fatalf("expected hourly quota rolled back to 0 on queue-full, got %d", hourlyLen)
+	}
+	if qfState.NotifiedInEpisode || qfState.LastNotifiedAt != nil {
+		t.Fatalf("expected notifiedKeys rolled back on queue-full, got %+v", qfState)
 	}
 }

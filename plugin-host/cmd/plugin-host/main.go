@@ -103,7 +103,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine))
+	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine, pluginMgr))
 
 	telemetrySvc.SetScoreEnricher(scoringSvc)
 	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
@@ -214,15 +214,19 @@ func main() {
 }
 
 type alertTickBridge struct {
-	engine *alerting.Engine
+	engine  *alerting.Engine
+	plugins telemetry.EnabledChecker
 }
 
-func newAlertTickBridge(engine *alerting.Engine) scoring.TickObserver {
-	return &alertTickBridge{engine: engine}
+func newAlertTickBridge(engine *alerting.Engine, plugins telemetry.EnabledChecker) scoring.TickObserver {
+	return &alertTickBridge{engine: engine, plugins: plugins}
 }
 
 func (b *alertTickBridge) ObserveTick(snap scoring.TickSnapshot) {
 	if b == nil || b.engine == nil {
+		return
+	}
+	if b.plugins != nil && !b.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
 		return
 	}
 	var accounts []alerting.AccountSignal

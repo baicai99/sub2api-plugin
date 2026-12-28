@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,10 +34,13 @@ const (
 type Store struct {
 	alertsDir string
 
-	channelsMu sync.Mutex
-	policyMu   sync.Mutex
-	stateMu    sync.Mutex
-	historyMu  sync.Mutex
+	purgeGen atomic.Uint64
+
+	channelsMu       sync.Mutex
+	policyMu         sync.Mutex
+	stateMu          sync.Mutex
+	lastStateSaveSeq uint64
+	historyMu        sync.Mutex
 }
 
 // NewStore validates and caches PLUGIN_DATA_DIR/alerts without creating empty directories upfront.
@@ -60,12 +64,15 @@ func (s *Store) PolicyPath() string       { return filepath.Join(s.alertsDir, po
 func (s *Store) StatePath() string        { return filepath.Join(s.alertsDir, stateFileName) }
 func (s *Store) StateBackupPath() string  { return filepath.Join(s.alertsDir, stateBackupFileName) }
 func (s *Store) HistoryPath() string      { return filepath.Join(s.alertsDir, historyFileName) }
+func (s *Store) PurgeGen() uint64         { return s.purgeGen.Load() }
 
 func (s *Store) ensureDir() error {
 	if err := os.MkdirAll(s.alertsDir, dirPerm); err != nil {
 		return fmt.Errorf("create alerts dir: %w", err)
 	}
-	_ = os.Chmod(s.alertsDir, dirPerm)
+	if err := os.Chmod(s.alertsDir, dirPerm); err != nil {
+		return fmt.Errorf("chmod alerts dir: %w", err)
+	}
 	return nil
 }
 
@@ -80,6 +87,8 @@ func (s *Store) PurgeAll() error {
 	s.historyMu.Lock()
 	defer s.historyMu.Unlock()
 
+	s.purgeGen.Add(1)
+	s.lastStateSaveSeq = 0
 	if err := os.RemoveAll(s.alertsDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("purge alerts directory: %w", err)
 	}
@@ -185,8 +194,12 @@ func (s *Store) SavePolicy(p PolicyConfig) error {
 // -----------------------------------------------------------------------------
 
 func parseStateFile(raw []byte) (StateFile, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return StateFile{}, errors.New("empty or null state.json")
+	}
 	var st StateFile
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if err := json.Unmarshal(trimmed, &st); err != nil {
 		return StateFile{}, err
 	}
 	if st.Entities == nil {
@@ -243,6 +256,41 @@ func (s *Store) SaveState(st StateFile, now time.Time) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 
+	return s.saveStateLocked(st, now)
+}
+
+// SaveStateIfGen persists state.json only if purgeGen still matches gen (prevents post-PurgeAll dir recreation).
+func (s *Store) SaveStateIfGen(gen uint64, st StateFile, now time.Time) error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return nil
+	}
+	return s.saveStateLocked(st, now)
+}
+
+// SaveStateIfGenSeq persists state.json only if purgeGen matches gen and seq is strictly newer than last written seq.
+func (s *Store) SaveStateIfGenSeq(gen, seq uint64, st StateFile, now time.Time) error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return nil
+	}
+	if seq != 0 && seq <= s.lastStateSaveSeq {
+		return nil
+	}
+	if err := s.saveStateLocked(st, now); err != nil {
+		return err
+	}
+	if seq > s.lastStateSaveSeq {
+		s.lastStateSaveSeq = seq
+	}
+	return nil
+}
+
+func (s *Store) saveStateLocked(st StateFile, now time.Time) error {
 	if err := s.ensureDir(); err != nil {
 		return err
 	}
@@ -297,6 +345,21 @@ func (s *Store) AppendHistory(entry HistoryEntry) error {
 	s.historyMu.Lock()
 	defer s.historyMu.Unlock()
 
+	return s.appendHistoryLocked(entry)
+}
+
+// AppendHistoryIfGen appends to history.jsonl only if purgeGen still matches gen.
+func (s *Store) AppendHistoryIfGen(gen uint64, entry HistoryEntry) error {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return nil
+	}
+	return s.appendHistoryLocked(entry)
+}
+
+func (s *Store) appendHistoryLocked(entry HistoryEntry) error {
 	if err := s.ensureDir(); err != nil {
 		return err
 	}

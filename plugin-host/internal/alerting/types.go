@@ -1,6 +1,7 @@
 package alerting
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -278,7 +279,7 @@ func DefaultPolicy() PolicyConfig {
 			},
 			AccountBalanceExhausted: RuleConfig{
 				Enabled:  true,
-				Severity: SeverityHigh,
+				Severity: SeverityCritical,
 			},
 			TTFTCircuitBreak: RuleConfig{
 				Enabled:  true,
@@ -298,7 +299,7 @@ func DefaultPolicy() PolicyConfig {
 			},
 			AutoApplyFailure: RuleConfig{
 				Enabled:  true,
-				Severity: SeverityCritical,
+				Severity: SeverityHigh,
 			},
 		},
 	}
@@ -411,6 +412,7 @@ type PolicyUpdateRequest struct {
 	MaxAlertsPerHour *int                      `json:"max_alerts_per_hour,omitempty"`
 	SendRecovery     *bool                     `json:"send_recovery,omitempty"`
 	BatchAggregate   *bool                     `json:"batch_aggregate,omitempty"`
+	SilencedUntilRaw json.RawMessage           `json:"silenced_until,omitempty"`
 	SilencedUntilSet bool                      `json:"-"`
 	SilencedUntil    *string                   `json:"-"`
 	Rules            map[string]RulePatchInput `json:"rules,omitempty"`
@@ -504,8 +506,8 @@ type ChannelUpsertRequest struct {
 	ClearSecret bool     `json:"clear_secret,omitempty"`
 	BotToken    string   `json:"bot_token"`
 	ChatID      string   `json:"chat_id"`
-	ThreadID    int64    `json:"thread_id,omitempty"`
-	APIBaseURL  string   `json:"api_base_url"`
+	ThreadID    *int64   `json:"thread_id,omitempty"`
+	APIBaseURL  *string  `json:"api_base_url,omitempty"`
 	AuthMode    string   `json:"auth_mode"`
 	Events      []string `json:"events"`
 	MinSeverity string   `json:"min_severity"`

@@ -206,17 +206,118 @@ func TestSSRF_MultiRecordAndDNSRebinding(t *testing.T) {
 	}
 }
 
+func TestSSRF_P0_ZoneScopedIPv4MappedIPv6BypassBlocked(t *testing.T) {
+	guard, err := NewSSRFGuard(SSRFConfig{
+		AllowPrivateHosts: []string{
+			"*.corp.local",
+			"0.0.0.0/0",
+			"::/0",
+			"fe80::1%en0",
+			"*.bad..corp.local",
+			"*.x%y.local",
+			"bad..host.local",
+			"host%zone.local",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+
+	// Only "*.corp.local" should survive allowlist validation.
+	if !guard.isHostAllowlisted("hook.corp.local") {
+		t.Fatalf("expected valid DNS host hook.corp.local to match *.corp.local")
+	}
+	// Broad CIDRs (0.0.0.0/0, ::/0) and zone-scoped IPs MUST be ignored.
+	if _, err := guard.ValidateWebhookURL("https://10.0.0.1/hook"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected 10.0.0.1 blocked despite 0.0.0.0/0 in config, got %v", err)
+	}
+	if _, err := guard.ValidateWebhookURL("https://[::1]/hook"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ::1 blocked despite ::/0 in config, got %v", err)
+	}
+	if _, err := guard.ValidateWebhookURL("https://[fe80::1]/hook"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected fe80::1 blocked despite fe80::1%%en0 in config, got %v", err)
+	}
+
+	// P0 exploit payloads: zone-scoped IPv4-mapped IPv6 smuggling *.corp.local suffix.
+	blockedURLs := []string{
+		"https://[::ffff:127.0.0.1%25.corp.local]/hook",
+		"https://[::ffff:169.254.169.254%25x.corp.local]/hook",
+		"https://[fe80::1%25.corp.local]/hook",
+		"https://[::ffff:0:127.0.0.1]/hook",   // RFC 2765 SIIT IPv4-translated (::ffff:0:0:0/96)
+		"https://[::ffff:0:0:127.0.0.1]/hook", // IETF reserved ::/8
+		"https://[2001:2::1]/hook",            // RFC 5180 Benchmarking
+		"https://[2001:10::1]/hook",           // ORCHID
+		"https://[2001:20::1]/hook",           // ORCHIDv2
+		"https://a..corp.local/hook",          // malformed double-dot not allowlisted by *.corp.local
+	}
+	for _, raw := range blockedURLs {
+		if _, err := guard.ValidateWebhookURL(raw); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateWebhookURL(%q): expected ErrSSRFBlocked, got %v", raw, err)
+		}
+	}
+
+	// Direct SafeDialContext checks for zone-scoped & SIIT addresses.
+	blockedDials := []string{
+		"[::ffff:127.0.0.1%x.corp.local]:443",
+		"[::ffff:169.254.169.254%.corp.local]:443",
+		"[::ffff:0:0:127.0.0.1]:443",
+		"[2001:2::1]:443",
+		"[2001:10::1]:443",
+		"[2001:20::1]:443",
+	}
+	for _, addr := range blockedDials {
+		conn, dialErr := guard.SafeDialContext(context.Background(), "tcp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(dialErr, ErrSSRFBlocked) {
+			t.Errorf("SafeDialContext(%q): expected ErrSSRFBlocked, got %v", addr, dialErr)
+		}
+	}
+
+	// Direct isBlockedIP checks for zone-scoped and newly added reserved IPv6 prefixes.
+	for _, rawIP := range []string{
+		"::ffff:127.0.0.1%x.corp.local",
+		"fe80::1%eth0",
+		"::ffff:0:127.0.0.1",
+		"::ffff:0:0:127.0.0.1",
+		"2001:2::1",
+		"2001:10::1",
+		"2001:20::1",
+	} {
+		ip := netip.MustParseAddr(rawIP)
+		if !isBlockedIP(ip) {
+			t.Errorf("isBlockedIP(%q): expected true, got false", rawIP)
+		}
+	}
+	// Sanity: public IPv6 and public IPv4-mapped IPv6 MUST remain allowed.
+	for _, pubIP := range []string{"2606:4700:4700::1111", "::ffff:93.184.216.34"} {
+		if isBlockedIP(netip.MustParseAddr(pubIP)) {
+			t.Errorf("isBlockedIP(%q): expected false for public IP", pubIP)
+		}
+	}
+}
+
 func TestSSRF_RejectsAll3xxRedirectsAndIgnoresEnvProxy(t *testing.T) {
-	var targetHits atomic.Int32
-	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		targetHits.Add(1)
+	var redirTargetHits atomic.Int32
+	redirTargetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirTargetHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer targetSrv.Close()
+	defer redirTargetSrv.Close()
 
-	// Set malicious proxy env vars to prove Transport.Proxy:nil ignores them.
-	t.Setenv("HTTP_PROXY", targetSrv.URL)
-	t.Setenv("HTTPS_PROXY", targetSrv.URL)
+	// Separate spy proxy server to prove Transport.Proxy:nil ignores HTTP_PROXY / HTTPS_PROXY
+	// even for a non-loopback domain (which http.ProxyFromEnvironment would normally proxy).
+	var proxyHits atomic.Int32
+	spyProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer spyProxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", spyProxySrv.URL)
+	t.Setenv("HTTPS_PROXY", spyProxySrv.URL)
+	t.Setenv("NO_PROXY", "")
 
 	codes := []int{
 		http.StatusMovedPermanently,  // 301
@@ -236,7 +337,7 @@ func TestSSRF_RejectsAll3xxRedirectsAndIgnoresEnvProxy(t *testing.T) {
 
 	for _, code := range codes {
 		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, targetSrv.URL+"/secret", code)
+			http.Redirect(w, r, redirTargetSrv.URL+"/secret", code)
 		}))
 		resp, reqErr := client.Post(redirSrv.URL+"/hook", "application/json", strings.NewReader(`{}`))
 		if resp != nil {
@@ -248,21 +349,68 @@ func TestSSRF_RejectsAll3xxRedirectsAndIgnoresEnvProxy(t *testing.T) {
 		}
 	}
 
-	if targetHits.Load() != 0 {
-		t.Fatalf("redirect target must have 0 hits, got %d", targetHits.Load())
+	if redirTargetHits.Load() != 0 {
+		t.Fatalf("redirect target must have 0 hits, got %d", redirTargetHits.Load())
 	}
 
-	// Verify HTTP_PROXY is NOT used to bypass SafeDialContext when dialing blocked host.
-	strictGuard, _ := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true})
-	strictClient := strictGuard.NewHTTPClient(2 * time.Second)
-	resp, err := strictClient.Get(targetSrv.URL + "/should-block")
+	// Non-loopback domain resolved to real local listener (allowlisted by IP 127.0.0.1):
+	// HTTP_PROXY points to spyProxySrv, so if proxy were used proxyHits would be 1 and directHits 0.
+	var directHits atomic.Int32
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer directSrv.Close()
+	_, directPort, err := net.SplitHostPort(strings.TrimPrefix(directSrv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", directSrv.URL, err)
+	}
+
+	domainResolver := &mockResolver{
+		fn: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "webhook.example.test" {
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			return nil, errors.New("unexpected host " + host)
+		},
+	}
+	directGuard, err := NewSSRFGuard(SSRFConfig{
+		AllowInsecureHTTP: true,
+		AllowPrivateHosts: []string{"127.0.0.1"},
+		Resolver:          domainResolver,
+	})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard direct: %v", err)
+	}
+	directClient := directGuard.NewHTTPClient(3 * time.Second)
+	resp, err := directClient.Get("http://webhook.example.test:" + directPort + "/direct-check")
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
-	if !errors.Is(err, ErrSSRFBlocked) {
-		t.Fatalf("expected ErrSSRFBlocked despite HTTP_PROXY env var, got %v", err)
+	if err != nil {
+		t.Fatalf("expected direct request to webhook.example.test to succeed, got %v", err)
 	}
-	if targetHits.Load() != 0 {
-		t.Fatalf("proxy bypass occurred: targetHits=%d", targetHits.Load())
+	if proxyHits.Load() != 0 {
+		t.Fatalf("HTTP_PROXY was mistakenly used! proxyHits=%d", proxyHits.Load())
+	}
+	if directHits.Load() != 1 {
+		t.Fatalf("expected direct target hit=1, got %d", directHits.Load())
+	}
+
+	// Without 127.0.0.1 allowlist, webhook.example.test resolving to 127.0.0.1 MUST be blocked and NOT proxied.
+	strictGuard, _ := NewSSRFGuard(SSRFConfig{
+		AllowInsecureHTTP: true,
+		Resolver:          domainResolver,
+	})
+	strictClient := strictGuard.NewHTTPClient(2 * time.Second)
+	resp2, err2 := strictClient.Get("http://webhook.example.test:" + directPort + "/should-block")
+	if resp2 != nil {
+		_ = resp2.Body.Close()
+	}
+	if !errors.Is(err2, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked despite HTTP_PROXY env var, got %v", err2)
+	}
+	if proxyHits.Load() != 0 || directHits.Load() != 1 {
+		t.Fatalf("proxy or SSRF bypass occurred: proxyHits=%d directHits=%d", proxyHits.Load(), directHits.Load())
 	}
 }

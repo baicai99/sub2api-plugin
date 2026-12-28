@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
+
+var reTelegramBotTokenStrict = regexp.MustCompile(`^[0-9]{1,20}:[A-Za-z0-9_-]{8,220}$`)
 
 // Engine owns the alert policy, channel registry, 7-event state machine,
 // storm-control rate limiter, and dispatches batches asynchronously.
@@ -27,6 +30,7 @@ type Engine struct {
 	policy       PolicyConfig
 	channels     []Channel
 	state        StateFile
+	stateSaveSeq uint64
 	lastTestAt   map[string]time.Time
 	lastDelivery map[string]ChannelLastDelivery
 	failed24h    int
@@ -105,15 +109,21 @@ func (e *Engine) IsEnabled() bool {
 // PurgeAll resets in-memory alerting state and deletes PLUGIN_DATA_DIR/alerts completely.
 func (e *Engine) PurgeAll() error {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.dispatcher != nil {
+		e.dispatcher.PurgePending()
+	}
+	err := e.store.PurgeAll()
+
 	e.policy = DefaultPolicy()
 	e.channels = []Channel{}
 	e.state = NewEmptyStateFile()
+	e.stateSaveSeq = 0
 	e.lastTestAt = make(map[string]time.Time)
 	e.lastDelivery = make(map[string]ChannelLastDelivery)
 	e.failed24h = 0
-	e.mu.Unlock()
-
-	return e.store.PurgeAll()
+	return err
 }
 
 // -----------------------------------------------------------------------------
@@ -426,6 +436,7 @@ func (e *Engine) TestChannel(ctx context.Context, id string, optionalOverride *C
 		}
 	}
 	e.lastTestAt[id] = now
+	purgeGen := e.store.PurgeGen()
 	e.mu.Unlock()
 
 	deliveryID := generateDeliveryID(now)
@@ -451,7 +462,7 @@ func (e *Engine) TestChannel(ctx context.Context, id string, optionalOverride *C
 		},
 	}
 
-	outcome := e.dispatcher.SendSync(ctx, target, batch)
+	outcome := e.dispatcher.SendSyncWithGen(ctx, target, batch, purgeGen)
 	res := TestDeliveryResult{
 		DeliveryID:      outcome.Entry.DeliveryID,
 		ChannelID:       target.ID,
@@ -492,7 +503,35 @@ func (e *Engine) ssrfGuard() *SSRFGuard {
 	return g
 }
 
+func isMaskedPlaceholder(v string) bool {
+	return strings.Contains(v, "****") || strings.Contains(v, "***REDACTED***") || v == "***"
+}
+
+func validateTelegramAPIBaseURL(guard *SSRFGuard, raw string) (string, error) {
+	apiBase := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if apiBase == "" {
+		return "", nil
+	}
+	if strings.Contains(strings.ToLower(apiBase), "/bot") {
+		return "", fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+	}
+	u, err := guard.ValidateWebhookURL(apiBase)
+	if err != nil {
+		return "", err
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%w: api_base_url must not contain query parameters or fragments", ErrInvalidArgument)
+	}
+	if strings.Contains(strings.ToLower(u.Path), "/bot") || strings.Contains(strings.ToLower(u.EscapedPath()), "/bot") {
+		return "", fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+	}
+	return apiBase, nil
+}
+
 func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Channel, error) {
+	if req.ClearSecret {
+		return Channel{}, fmt.Errorf("%w: clear_secret is not allowed when creating a channel", ErrInvalidArgument)
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" || utf8.RuneCountInString(name) > MaxChannelNameRunes {
 		return Channel{}, fmt.Errorf("%w: channel name must be 1..%d characters", ErrInvalidArgument, MaxChannelNameRunes)
@@ -532,10 +571,16 @@ func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Ch
 	switch chType {
 	case ChannelTypeFeishu, ChannelTypeDingTalk:
 		urlStr := strings.TrimSpace(req.WebhookURL)
+		if isMaskedPlaceholder(urlStr) {
+			return Channel{}, fmt.Errorf("%w: webhook_url must not contain masked placeholder", ErrInvalidArgument)
+		}
 		if _, err := guard.ValidateWebhookURL(urlStr); err != nil {
 			return Channel{}, err
 		}
 		sec := strings.TrimSpace(req.Secret)
+		if isMaskedPlaceholder(sec) {
+			return Channel{}, fmt.Errorf("%w: secret must not contain masked placeholder", ErrInvalidArgument)
+		}
 		if len(sec) > MaxSecretLength {
 			return Channel{}, fmt.Errorf("%w: secret exceeds %d bytes", ErrInvalidArgument, MaxSecretLength)
 		}
@@ -544,10 +589,16 @@ func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Ch
 
 	case ChannelTypeWebhook:
 		urlStr := strings.TrimSpace(req.WebhookURL)
+		if isMaskedPlaceholder(urlStr) {
+			return Channel{}, fmt.Errorf("%w: webhook_url must not contain masked placeholder", ErrInvalidArgument)
+		}
 		if _, err := guard.ValidateWebhookURL(urlStr); err != nil {
 			return Channel{}, err
 		}
 		sec := strings.TrimSpace(req.Secret)
+		if isMaskedPlaceholder(sec) {
+			return Channel{}, fmt.Errorf("%w: secret must not contain masked placeholder", ErrInvalidArgument)
+		}
 		if len(sec) > MaxSecretLength {
 			return Channel{}, fmt.Errorf("%w: secret exceeds %d bytes", ErrInvalidArgument, MaxSecretLength)
 		}
@@ -580,21 +631,24 @@ func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Ch
 		if !reTelegramChatID.MatchString(chatID) {
 			return Channel{}, fmt.Errorf("%w: invalid telegram chat_id", ErrInvalidArgument)
 		}
-		if req.ThreadID < 0 {
-			return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
-		}
-		apiBase := strings.TrimRight(strings.TrimSpace(req.APIBaseURL), "/")
-		if apiBase != "" {
-			if strings.Contains(strings.ToLower(apiBase), "/bot") {
-				return Channel{}, fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+		var threadID int64
+		if req.ThreadID != nil {
+			if *req.ThreadID < 0 {
+				return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
 			}
-			if _, err := guard.ValidateWebhookURL(apiBase); err != nil {
+			threadID = *req.ThreadID
+		}
+		var apiBase string
+		if req.APIBaseURL != nil {
+			var err error
+			apiBase, err = validateTelegramAPIBaseURL(guard, *req.APIBaseURL)
+			if err != nil {
 				return Channel{}, err
 			}
 		}
 		ch.BotToken = tok
 		ch.ChatID = chatID
-		ch.ThreadID = req.ThreadID
+		ch.ThreadID = threadID
 		ch.APIBaseURL = apiBase
 	}
 
@@ -638,7 +692,7 @@ func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now t
 	switch old.Type {
 	case ChannelTypeFeishu, ChannelTypeDingTalk, ChannelTypeWebhook:
 		if rawURL := strings.TrimSpace(req.WebhookURL); rawURL != "" {
-			if old.WebhookURL != "" && rawURL == MaskWebhookURL(old.WebhookURL) {
+			if isMaskedPlaceholder(rawURL) || (old.WebhookURL != "" && rawURL == MaskWebhookURL(old.WebhookURL)) {
 				return Channel{}, fmt.Errorf("%w: masked webhook_url cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
 			}
 			if _, err := guard.ValidateWebhookURL(rawURL); err != nil {
@@ -657,7 +711,7 @@ func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now t
 				next.AuthMode = AuthModeNone
 			}
 		} else if rawSecret != "" {
-			if old.Secret != "" && rawSecret == MaskSecret(old.Secret) {
+			if isMaskedPlaceholder(rawSecret) || (old.Secret != "" && rawSecret == MaskSecret(old.Secret)) {
 				return Channel{}, fmt.Errorf("%w: masked secret cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
 			}
 			if len(rawSecret) > MaxSecretLength {
@@ -688,7 +742,7 @@ func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now t
 			return Channel{}, fmt.Errorf("%w: clear_secret is not supported for telegram channels", ErrInvalidArgument)
 		}
 		if rawTok := strings.TrimSpace(req.BotToken); rawTok != "" {
-			if old.BotToken != "" && rawTok == MaskBotToken(old.BotToken) {
+			if isMaskedPlaceholder(rawTok) || (old.BotToken != "" && rawTok == MaskBotToken(old.BotToken)) {
 				return Channel{}, fmt.Errorf("%w: masked bot_token cannot be sent back; leave empty to preserve existing value", ErrInvalidArgument)
 			}
 			if err := validateBotToken(rawTok); err != nil {
@@ -702,15 +756,15 @@ func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now t
 			}
 			next.ChatID = chatID
 		}
-		if req.ThreadID < 0 {
-			return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
-		}
-		next.ThreadID = req.ThreadID
-		if apiBase := strings.TrimRight(strings.TrimSpace(req.APIBaseURL), "/"); apiBase != "" {
-			if strings.Contains(strings.ToLower(apiBase), "/bot") {
-				return Channel{}, fmt.Errorf("%w: api_base_url must not contain /bot path", ErrInvalidArgument)
+		if req.ThreadID != nil {
+			if *req.ThreadID < 0 {
+				return Channel{}, fmt.Errorf("%w: thread_id must be non-negative", ErrInvalidArgument)
 			}
-			if _, err := guard.ValidateWebhookURL(apiBase); err != nil {
+			next.ThreadID = *req.ThreadID
+		}
+		if req.APIBaseURL != nil {
+			apiBase, err := validateTelegramAPIBaseURL(guard, *req.APIBaseURL)
+			if err != nil {
 				return Channel{}, err
 			}
 			next.APIBaseURL = apiBase
@@ -724,11 +778,14 @@ func validateBotToken(tok string) error {
 	if tok == "" {
 		return fmt.Errorf("%w: telegram bot_token is required", ErrInvalidArgument)
 	}
+	if isMaskedPlaceholder(tok) {
+		return fmt.Errorf("%w: telegram bot_token must not contain masked placeholder", ErrInvalidArgument)
+	}
 	if len(tok) > MaxBotTokenLength {
 		return fmt.Errorf("%w: telegram bot_token exceeds %d bytes", ErrInvalidArgument, MaxBotTokenLength)
 	}
-	if strings.ContainsAny(tok, " \t\r\n/?#") {
-		return fmt.Errorf("%w: telegram bot_token contains illegal characters", ErrInvalidArgument)
+	if !reTelegramBotTokenStrict.MatchString(tok) {
+		return fmt.Errorf("%w: telegram bot_token has invalid format", ErrInvalidArgument)
 	}
 	return nil
 }
@@ -800,6 +857,7 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 		now = e.nowFunc().UTC()
 	}
 
+	purgeGen := e.store.PurgeGen()
 	policy := e.policy.Clone()
 	channels := make([]Channel, 0, len(e.channels))
 	for _, c := range e.channels {
@@ -811,6 +869,7 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	stateDirty := false
 	silenced := policy.SilencedUntil != nil && now.Before(*policy.SilencedUntil)
 	cooldown := time.Duration(policy.CooldownMinutes) * time.Minute
+	isLiveAuto := strings.EqualFold(snap.Trigger, "auto") && strings.EqualFold(snap.Mode, "auto")
 
 	// Prune expired hourly timestamps in-memory first.
 	hourCutoff := now.Add(-time.Hour)
@@ -865,10 +924,10 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			continue
 		}
 
-		// Handle dry-run confirmation ticks for ttft_circuit_break.
+		// Handle dry-run / health_inspect confirmation ticks for ttft_circuit_break.
 		activeNow := cand.active
 		resolvedNow := cand.resolvedOK
-		if cand.eventType == EventTTFTCircuitBreak && snap.Mode != "auto" {
+		if cand.eventType == EventTTFTCircuitBreak && !isLiveAuto {
 			// Check if this is dry-run severe TTFT confirmation vs already circuit-broken by plugin.
 			if cb, _ := cand.details["circuit_broken_by_plugin"].(bool); !cb {
 				confirmNeeded := 3
@@ -876,11 +935,20 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 					confirmNeeded = v
 				}
 				if severe, _ := cand.details["severe_ttft"].(bool); severe {
-					next.PendingConfirmTicks++
-					next.ConsecutiveCleanTicks = 0
-					stateDirty = true
-					activeNow = next.PendingConfirmTicks >= confirmNeeded
-					resolvedNow = false
+					if prev.State == EntityStateFiring {
+						if next.ConsecutiveCleanTicks != 0 {
+							next.ConsecutiveCleanTicks = 0
+							stateDirty = true
+						}
+						activeNow = true
+						resolvedNow = false
+					} else {
+						next.PendingConfirmTicks++
+						next.ConsecutiveCleanTicks = 0
+						stateDirty = true
+						activeNow = next.PendingConfirmTicks >= confirmNeeded
+						resolvedNow = false
+					}
 				} else {
 					if next.PendingConfirmTicks != 0 {
 						next.PendingConfirmTicks = 0
@@ -1042,8 +1110,21 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 
 	// Route poolEvents to enabled channels respecting per-channel events/min_severity and hourly quota.
-	var jobsToEnqueue []DispatchJob
-	notifiedKeys := make(map[string]bool)
+	type pendingBatch struct {
+		batch  AlertBatch
+		events []AlertEventItem
+	}
+	type pendingDispatch struct {
+		job    DispatchJob
+		events []AlertEventItem
+	}
+	type prevNotifySnapshot struct {
+		lastNotifiedAt    *time.Time
+		notifiedInEpisode bool
+	}
+
+	var pendingJobs []pendingDispatch
+	optimisticKeys := make(map[string]bool)
 
 	if len(poolEvents) > 0 && len(channels) > 0 {
 		for _, ch := range channels {
@@ -1052,19 +1133,26 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 				continue
 			}
 
-			var batches []AlertBatch
+			var batches []pendingBatch
 			if policy.EffectiveBatchAggregate() {
-				batches = []AlertBatch{buildAlertBatch(chEvents, now)}
+				batches = []pendingBatch{{
+					batch:  buildAlertBatch(chEvents, now),
+					events: chEvents,
+				}}
 			} else {
-				batches = make([]AlertBatch, 0, len(chEvents))
+				batches = make([]pendingBatch, 0, len(chEvents))
 				for _, ev := range chEvents {
-					batches = append(batches, buildAlertBatch([]AlertEventItem{ev}, now))
+					single := []AlertEventItem{ev}
+					batches = append(batches, pendingBatch{
+						batch:  buildAlertBatch(single, now),
+						events: single,
+					})
 				}
 			}
 
-			for _, batch := range batches {
+			for _, pb := range batches {
 				if len(e.state.HourlySentTimestamps) >= policy.MaxAlertsPerHour {
-					entry := buildBaseHistoryEntry(ch, batch, now)
+					entry := buildBaseHistoryEntry(ch, pb.batch, now)
 					entry.Status = StatusSuppressedRateLimit
 					entry.ErrorCode = "RATE_LIMIT"
 					entry.ErrorMessage = fmt.Sprintf("suppressed by hourly quota (%d/%d)", len(e.state.HourlySentTimestamps), policy.MaxAlertsPerHour)
@@ -1074,22 +1162,37 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 
 				e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps, now)
 				stateDirty = true
-				jobsToEnqueue = append(jobsToEnqueue, DispatchJob{
-					Channel: ch,
-					Batch:   batch,
+				pendingJobs = append(pendingJobs, pendingDispatch{
+					job: DispatchJob{
+						Channel:  ch,
+						Batch:    pb.batch,
+						PurgeGen: purgeGen,
+					},
+					events: pb.events,
 				})
-				for _, ev := range chEvents {
+				for _, ev := range pb.events {
 					if ev.Action == ActionFiring {
-						notifiedKeys[ev.EventType+":"+ev.EntityKey] = true
+						optimisticKeys[ev.EventType+":"+ev.EntityKey] = true
 					}
 				}
 			}
 		}
 	}
 
-	// Mark notified firing entities' LastNotifiedAt & NotifiedInEpisode ONLY when actually queued (not rate-limited).
-	for stateKey := range notifiedKeys {
+	// Mark notified firing entities' LastNotifiedAt & NotifiedInEpisode ONLY for batches that passed quota.
+	// Save prior values so any Enqueue failure can roll back cleanly without phantom recovery or quota leak.
+	prevNotified := make(map[string]prevNotifySnapshot, len(optimisticKeys))
+	for stateKey := range optimisticKeys {
 		if st, ok := e.state.Entities[stateKey]; ok && st.State == EntityStateFiring {
+			var prevTs *time.Time
+			if st.LastNotifiedAt != nil {
+				tCopy := *st.LastNotifiedAt
+				prevTs = &tCopy
+			}
+			prevNotified[stateKey] = prevNotifySnapshot{
+				lastNotifiedAt:    prevTs,
+				notifiedInEpisode: st.NotifiedInEpisode,
+			}
 			t := now
 			st.LastNotifiedAt = &t
 			st.NotifiedInEpisode = true
@@ -1099,26 +1202,77 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 
 	var stateToSave *StateFile
+	var saveSeq uint64
 	if stateDirty {
+		e.stateSaveSeq++
+		saveSeq = e.stateSaveSeq
 		cp := e.state.Clone()
 		stateToSave = &cp
 	}
 	e.mu.Unlock()
 
-	// Persist state & suppressed entries OUTSIDE Engine.mu, then enqueue non-blocking async deliveries.
+	// Enqueue non-blocking async deliveries OUTSIDE Engine.mu, rolling back quota/notifiedKeys if any fail.
+	if len(pendingJobs) > 0 {
+		failedCount := 0
+		succeededKeys := make(map[string]bool)
+		for _, pj := range pendingJobs {
+			ok := false
+			if e.dispatcher != nil {
+				ok = e.dispatcher.Enqueue(pj.job)
+			}
+			if ok {
+				for _, ev := range pj.events {
+					if ev.Action == ActionFiring {
+						succeededKeys[ev.EventType+":"+ev.EntityKey] = true
+					}
+				}
+			} else {
+				failedCount++
+			}
+		}
+
+		if failedCount > 0 {
+			e.mu.Lock()
+			if e.store.PurgeGen() == purgeGen {
+				// Roll back failedCount reserved hourly quota timestamps matching now.
+				toRemove := failedCount
+				for i := len(e.state.HourlySentTimestamps) - 1; i >= 0 && toRemove > 0; i-- {
+					if e.state.HourlySentTimestamps[i].Equal(now) {
+						e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps[:i], e.state.HourlySentTimestamps[i+1:]...)
+						toRemove--
+					}
+				}
+				// Roll back notifiedKeys for firing entities that had ZERO successful enqueues in this tick.
+				for stateKey, prev := range prevNotified {
+					if succeededKeys[stateKey] {
+						continue
+					}
+					if st, ok := e.state.Entities[stateKey]; ok && st.State == EntityStateFiring && st.LastNotifiedAt != nil && st.LastNotifiedAt.Equal(now) {
+						st.LastNotifiedAt = prev.lastNotifiedAt
+						st.NotifiedInEpisode = prev.notifiedInEpisode
+						e.state.Entities[stateKey] = st
+					}
+				}
+				e.stateSaveSeq++
+				saveSeq = e.stateSaveSeq
+				cp := e.state.Clone()
+				stateToSave = &cp
+			} else {
+				stateToSave = nil
+			}
+			e.mu.Unlock()
+		}
+	}
+
+	// Persist state & suppressed entries OUTSIDE Engine.mu, guarded by purgeGen & saveSeq.
 	if stateToSave != nil {
-		if err := e.store.SaveState(*stateToSave, now); err != nil {
+		if err := e.store.SaveStateIfGenSeq(purgeGen, saveSeq, *stateToSave, now); err != nil {
 			e.logger.Warn("failed to persist alerts state.json", "error", err)
 		}
 	}
 	for _, entry := range suppressedEntries {
-		if err := e.store.AppendHistory(entry); err != nil {
+		if err := e.store.AppendHistoryIfGen(purgeGen, entry); err != nil {
 			e.logger.Warn("failed to append suppressed alert history", "error", err)
-		}
-	}
-	if e.dispatcher != nil {
-		for _, job := range jobsToEnqueue {
-			e.dispatcher.Enqueue(job)
 		}
 	}
 }
@@ -1195,7 +1349,8 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 
 			// 3) ttft_circuit_break
 			var ttftActive, ttftResolved bool
-			if snap.Mode == "auto" {
+			isLiveAuto := strings.EqualFold(snap.Trigger, "auto") && strings.EqualFold(snap.Mode, "auto")
+			if isLiveAuto {
 				ttftActive = !isDisabled && (acc.CircuitBrokenByPlugin ||
 					strings.EqualFold(acc.PriorityAction, "circuit_break") ||
 					strings.EqualFold(acc.HysteresisStatus, "circuit_broken"))

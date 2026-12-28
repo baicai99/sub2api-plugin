@@ -63,13 +63,18 @@ var blockedIPPrefixes = mustParsePrefixes([]string{
 	"203.0.113.0/24",  // TEST-NET-3
 	"224.0.0.0/4",     // Multicast
 	"240.0.0.0/4",     // Reserved / Broadcast
+	"::/8",            // Reserved by IETF (RFC 4291)
 	"::/128",          // Unspecified
 	"::1/128",         // Loopback
 	"::/96",           // Deprecated IPv4-compatible IPv6
+	"::ffff:0:0:0/96", // SIIT IPv4-translated prefix
 	"64:ff9b::/96",    // NAT64 well-known prefix
 	"64:ff9b:1::/48",  // NAT64 local-use prefix
 	"100::/64",        // Discard-Only
 	"2001::/32",       // Teredo
+	"2001:2::/48",     // Benchmarking (RFC 5180)
+	"2001:10::/28",    // ORCHID (RFC 4843)
+	"2001:20::/28",    // ORCHIDv2 (RFC 7343)
 	"2001:db8::/32",   // Documentation
 	"2002::/16",       // 6to4
 	"fc00::/7",        // Unique Local Addresses (ULA)
@@ -140,20 +145,24 @@ func NewSSRFGuard(cfg SSRFConfig) (*SSRFGuard, error) {
 		}
 		if strings.Contains(entry, "/") {
 			pfx, err := netip.ParsePrefix(entry)
-			if err != nil {
-				logger.Warn("ignoring invalid CIDR in ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS", "entry", raw)
+			if err != nil || pfx.Bits() == 0 {
+				logger.Warn("ignoring invalid or overly broad CIDR in ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS", "entry", raw)
 				continue
 			}
 			g.allowEntries = append(g.allowEntries, hostAllowEntry{kind: "cidr", prefix: pfx})
 			continue
 		}
 		if ip, err := netip.ParseAddr(strings.Trim(entry, "[]")); err == nil {
+			if ip.Zone() != "" {
+				logger.Warn("ignoring zone-scoped IP in ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS", "entry", raw)
+				continue
+			}
 			g.allowEntries = append(g.allowEntries, hostAllowEntry{kind: "ip", ip: ip.Unmap()})
 			continue
 		}
 		if strings.HasPrefix(entry, "*.") {
 			rest := strings.TrimRight(entry[1:], ".") // ".corp.local"
-			if len(rest) < 3 || strings.Contains(rest, "*") || strings.ContainsAny(rest, " \t\r\n/:@") {
+			if len(rest) < 3 || strings.Contains(rest, "*") || strings.Contains(rest, "..") || strings.ContainsAny(rest, " \t\r\n/:@%") {
 				logger.Warn("ignoring invalid suffix pattern in ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS", "entry", raw)
 				continue
 			}
@@ -161,7 +170,7 @@ func NewSSRFGuard(cfg SSRFConfig) (*SSRFGuard, error) {
 			continue
 		}
 		clean := strings.TrimRight(entry, ".")
-		if clean == "" || strings.Contains(clean, "*") || strings.ContainsAny(clean, " \t\r\n/:@") {
+		if clean == "" || strings.Contains(clean, "*") || strings.Contains(clean, "..") || strings.ContainsAny(clean, " \t\r\n/:@%") {
 			logger.Warn("ignoring invalid hostname in ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS", "entry", raw)
 			continue
 		}
@@ -233,17 +242,17 @@ func (g *SSRFGuard) ValidateWebhookURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: webhook URL missing host", ErrInvalidArgument)
 	}
 
-	// Reject IPv6 zone IDs unless allowlisted.
-	if strings.Contains(host, "%") {
-		if !g.isHostAllowlisted(host) {
-			return nil, fmt.Errorf("%w: zone-scoped IP address is blocked", ErrSSRFBlocked)
-		}
-		return u, nil
+	// Unconditionally reject IPv6 zone IDs; NEVER exempt zone-scoped hosts via allowlist.
+	if strings.Contains(rawHost, "%") || strings.Contains(host, "%") {
+		return nil, fmt.Errorf("%w: zone-scoped IP address is blocked", ErrSSRFBlocked)
 	}
 
 	if ip, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: zone-scoped IP address is blocked", ErrSSRFBlocked)
+		}
 		unmapped := ip.Unmap()
-		if !g.isHostAllowlisted(host) && !g.isIPAllowlisted(unmapped) && isBlockedIP(unmapped) {
+		if !g.isHostAllowlisted(host) && !g.isIPAllowlisted(unmapped) && isBlockedIP(ip) {
 			return nil, fmt.Errorf("%w: private or reserved target IP is forbidden", ErrSSRFBlocked)
 		}
 		return u, nil
@@ -270,14 +279,12 @@ func (g *SSRFGuard) SafeDialContext(ctx context.Context, network, addr string) (
 		return nil, fmt.Errorf("%w: empty dial host", ErrSSRFBlocked)
 	}
 
-	hostAllowed := g.isHostAllowlisted(hostClean)
-
-	// Reject zone-scoped IPv6 literals when not explicitly allowlisted.
-	if strings.Contains(hostClean, "%") {
-		if !hostAllowed {
-			return nil, fmt.Errorf("%w: zone-scoped IP is blocked", ErrSSRFBlocked)
-		}
+	// Unconditionally reject zone-scoped IPv6 literals; NEVER exempt via allowlist.
+	if strings.Contains(host, "%") || strings.Contains(hostClean, "%") {
+		return nil, fmt.Errorf("%w: zone-scoped IP is blocked", ErrSSRFBlocked)
 	}
+
+	hostAllowed := g.isHostAllowlisted(hostClean)
 
 	var addrs []netip.Addr
 	if ip, ipErr := netip.ParseAddr(hostClean); ipErr == nil {
@@ -301,8 +308,11 @@ func (g *SSRFGuard) SafeDialContext(ctx context.Context, network, addr string) (
 	// AND logic: EVERY resolved IP must pass verification before dialing any of them.
 	verified := make([]netip.Addr, 0, len(addrs))
 	for _, rawIP := range addrs {
+		if rawIP.Zone() != "" {
+			return nil, fmt.Errorf("%w: zone-scoped IP is blocked", ErrSSRFBlocked)
+		}
 		ip := rawIP.Unmap()
-		if !(hostAllowed || g.isIPAllowlisted(ip)) && isBlockedIP(ip) {
+		if !(hostAllowed || g.isIPAllowlisted(ip)) && isBlockedIP(rawIP) {
 			return nil, fmt.Errorf("%w: blocked target IP", ErrSSRFBlocked)
 		}
 		verified = append(verified, ip)
@@ -417,25 +427,31 @@ func looksLikeObfuscatedNumericIP(host string) bool {
 }
 
 func (g *SSRFGuard) isHostAllowlisted(host string) bool {
-	if g == nil || len(g.allowEntries) == 0 {
+	if g == nil || len(g.allowEntries) == 0 || strings.Contains(host, "%") {
 		return false
+	}
+	isPureDNSHost := !strings.ContainsAny(host, ":%") && !strings.Contains(host, "..")
+	if isPureDNSHost {
+		if _, err := netip.ParseAddr(host); err == nil {
+			isPureDNSHost = false
+		}
 	}
 	for _, e := range g.allowEntries {
 		switch e.kind {
 		case "host":
-			if host == e.exactHost {
+			if isPureDNSHost && host == e.exactHost {
 				return true
 			}
 		case "suffix":
-			if strings.HasSuffix(host, e.suffix) && len(host) > len(e.suffix) {
+			if isPureDNSHost && strings.HasSuffix(host, e.suffix) && len(host) > len(e.suffix) {
 				return true
 			}
 		case "ip":
-			if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap() == e.ip {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" && ip.Unmap() == e.ip {
 				return true
 			}
 		case "cidr":
-			if ip, err := netip.ParseAddr(host); err == nil && e.prefix.Contains(ip.Unmap()) {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" && e.prefix.Contains(ip.Unmap()) {
 				return true
 			}
 		}
@@ -444,7 +460,7 @@ func (g *SSRFGuard) isHostAllowlisted(host string) bool {
 }
 
 func (g *SSRFGuard) isIPAllowlisted(ip netip.Addr) bool {
-	if g == nil || len(g.allowEntries) == 0 {
+	if g == nil || len(g.allowEntries) == 0 || !ip.IsValid() || ip.Zone() != "" {
 		return false
 	}
 	u := ip.Unmap()
@@ -466,8 +482,11 @@ func (g *SSRFGuard) isIPAllowlisted(ip netip.Addr) bool {
 // isBlockedIP checks all private, loopback, link-local, IMDS, CGNAT, ULA, NAT64, transition,
 // reserved, multicast, and non-global-unicast IP ranges after Unmap().
 func isBlockedIP(rawIP netip.Addr) bool {
+	if !rawIP.IsValid() || rawIP.Zone() != "" {
+		return true
+	}
 	ip := rawIP.Unmap()
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||

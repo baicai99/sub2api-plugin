@@ -4834,11 +4834,11 @@ test('Scenario 26: Settings Card 5 alert CRUD, secret preservation & clear_secre
     silenced_until: null,
     rules: {
       account_auth_dead: { enabled: true, severity: 'critical' },
-      account_balance_exhausted: { enabled: true, severity: 'high' },
+      account_balance_exhausted: { enabled: true, severity: 'critical' },
       ttft_circuit_break: { enabled: true, severity: 'critical' },
       group_capacity_risk: { enabled: true, severity: 'critical' },
       burst_hard_error: { enabled: true, severity: 'high' },
-      auto_apply_failure: { enabled: true, severity: 'critical' }
+      auto_apply_failure: { enabled: true, severity: 'high' }
     }
   };
   let testMode = 'ok';
@@ -5156,5 +5156,416 @@ test('Scenario 27: 860px Drawer header pill priority, 4th Tab filtering, Top 5 e
     assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'unmount leaves 0 plugin DOM nodes');
   } finally {
     h.teardown();
+  }
+});
+
+test('Scenario 28: Alert QA & UIUX R1 hardening — Webhook clear_secret (no deadlock), Telegram toggle/edit payload, dynamic P0/P1 badges, Card 5 body wrapper, no 400 cooldown, save vs test error, 401 friendly msg, policy save re-entrancy', async () => {
+  const putChannelBodies = [];
+  const postChannelBodies = [];
+  const putConfigBodies = [];
+  let postChannelMode = 'ok';
+  let testMode = 'ssrf400';
+  let configPutMode = 'ok';
+  let resolveSlowPolicyPut = null;
+
+  let channels = [
+    {
+      id: 'ch_wh_1',
+      name: 'HMAC值班Webhook <img src=x onerror=alert(1)>',
+      type: 'webhook',
+      enabled: true,
+      auth_mode: 'hmac',
+      webhook_url_masked: 'https://ops.example.com/hook?k=<img src=x onerror=alert(1)>',
+      has_webhook_url: true,
+      secret_masked: 'sec1****99aa',
+      has_secret: true,
+      min_severity: 'high',
+      last_delivery: {
+        status: 'failed',
+        timestamp: new Date().toISOString(),
+        http_status: 500,
+        error_message: '<script>alert(2)</script> upstream failed'
+      }
+    },
+    {
+      id: 'ch_tg_1',
+      name: 'Telegram值班',
+      type: 'telegram',
+      enabled: true,
+      has_bot_token: true,
+      bot_token_masked: '1234****xyz',
+      chat_id: '-100192837465',
+      thread_id: 42,
+      api_base_url: 'https://tg-proxy.example.com',
+      min_severity: 'critical'
+    }
+  ];
+
+  let policy = {
+    schema_version: 1,
+    enabled: true,
+    cooldown_minutes: 30,
+    max_alerts_per_hour: 30,
+    send_recovery: true,
+    batch_aggregate: true,
+    silenced_until: new Date(Date.now() + 3600000).toISOString(),
+    rules: {
+      account_auth_dead: { enabled: true, severity: 'high' }, // dynamically overridden to P1
+      account_balance_exhausted: { enabled: true, severity: 'critical' },
+      ttft_circuit_break: { enabled: true, severity: 'critical' },
+      group_capacity_risk: { enabled: true, severity: 'critical' },
+      burst_hard_error: { enabled: true, severity: 'critical' }, // dynamically overridden to P0
+      auto_apply_failure: { enabled: true, severity: 'high' }
+    }
+  };
+
+  const buildConfigResp = () => ({
+    code: 0,
+    data: {
+      policy,
+      channels,
+      runtime: {
+        alerting_active: false,
+        silenced: !!policy.silenced_until,
+        active_channels: channels.filter(c => c.enabled).length,
+        failed_24h: 0
+      }
+    }
+  });
+
+  const h = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      const method = (opts && opts.method) || 'GET';
+      if (u.endsWith('/alerts/config') && method === 'GET') {
+        return jsonResponse(buildConfigResp());
+      }
+      if (u.endsWith('/alerts/config') && method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        putConfigBodies.push(body);
+        if (configPutMode === '401') {
+          return jsonResponse({ code: 401, message: 'unauthorized' }, 401);
+        }
+        if (configPutMode === 'slow') {
+          await new Promise((r) => { resolveSlowPolicyPut = r; });
+        }
+        if ('cooldown_minutes' in body) policy.cooldown_minutes = body.cooldown_minutes;
+        if ('silenced_until' in body) policy.silenced_until = body.silenced_until;
+        return jsonResponse(buildConfigResp());
+      }
+      if (u.includes('/alerts/channels/') && u.endsWith('/test') && method === 'POST') {
+        if (testMode === 'ssrf400') {
+          return jsonResponse({
+            code: 400,
+            reason: 'SSRF_BLOCKED',
+            message: 'blocked by ssrf',
+            data: { status: 'blocked_ssrf', error_code: 'SSRF_BLOCKED', error_message: 'blocked private IP' }
+          }, 400);
+        }
+        if (testMode === '401') {
+          return jsonResponse({ code: 401, message: 'expired' }, 401);
+        }
+        return jsonResponse({ code: 0, data: { status: 'sent', http_status: 200, latency_ms: 88 } });
+      }
+      if (u.endsWith('/alerts/channels') && method === 'POST') {
+        const body = JSON.parse(opts.body);
+        postChannelBodies.push(body);
+        if (postChannelMode === '500') {
+          return jsonResponse({ code: 500, message: 'database write failed' }, 500);
+        }
+        if (postChannelMode === '403') {
+          return jsonResponse({ code: 403, message: 'forbidden' }, 403);
+        }
+        return jsonResponse({ code: 0, data: Object.assign({ id: 'ch_new' }, body) });
+      }
+      if (u.includes('/alerts/channels/') && method === 'PUT') {
+        const body = JSON.parse(opts.body);
+        const id = u.split('/alerts/channels/')[1];
+        putChannelBodies.push({ id, body });
+        channels = channels.map(c => c.id === id ? Object.assign({}, c, body, {
+          has_secret: body.clear_secret ? false : c.has_secret,
+          secret_masked: body.clear_secret ? '' : c.secret_masked
+        }) : c);
+        return jsonResponse({ code: 0, data: channels.find(c => c.id === id) });
+      }
+      if (u.endsWith('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true, scheduling: { mode: 'dry_run' } } } });
+      if (u.endsWith('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.4.0' } });
+      if (u.endsWith('/metrics/batch')) return jsonResponse({ code: 0, data: { data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.endsWith('/scoring/overview')) return jsonResponse({ code: 0, data: { mode: 'dry_run', auto_apply_ready: false, accounts: [] } });
+      if (u.endsWith('/scoring/preview-curve')) return jsonResponse({ code: 0, data: { curve_points: [], distribution: [], impact_summary: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  const container = h.document.createElement('div');
+  const form = h.document.createElement('form');
+  const tabsShell = h.document.createElement('div');
+  tabsShell.className = 'settings-tabs-shell';
+  const tabsEl = h.document.createElement('div');
+  tabsEl.className = 'settings-tabs';
+  const nativeTab = h.document.createElement('button');
+  nativeTab.className = 'settings-tab settings-tab-active';
+  tabsEl.appendChild(nativeTab);
+  tabsShell.appendChild(tabsEl);
+  form.appendChild(tabsShell);
+  container.appendChild(form);
+  h.document.body.appendChild(container);
+
+  try {
+    h.boot();
+    await wait(160);
+
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel mounted');
+
+    // 1. UIUX P0-1: Card 5 wraps Zone A/B/D in .s2p-aq-sp-card-body
+    const card5Idx = panel.innerHTML.indexOf('id="s2p-alert-settings-card"');
+    assert.ok(card5Idx !== -1, 'Card 5 present');
+    const card5Html = panel.innerHTML.slice(card5Idx);
+    assert.match(card5Html, /<div class="s2p-aq-sp-card-body"><div class="s2p-aq-alert-top-zone">/, 'Card 5 wraps zones in .s2p-aq-sp-card-body');
+
+    // 2. UIUX P2-1: Mute banner sub-line has space before 自动恢复推送
+    assert.match(card5Html, / 自动恢复推送/, 'mute sub-line has leading space before 自动恢复推送');
+
+    // 3. XSS sanitization in Card 5 channel name, masked URL, and error_message
+    assert.ok(!card5Html.includes('<img src=x'), 'no raw <img in Card 5');
+    assert.ok(!card5Html.includes('<script>alert(2)</script>'), 'no raw <script> in Card 5');
+    assert.ok(card5Html.includes('&lt;img src=x onerror=alert(1)&gt;'), 'XSS payload escaped in Card 5');
+
+    // 4. QA P1-5: Dynamic P0/P1 badge rendering from policy.rules[key].severity
+    assert.match(card5Html, /s2p-aq-alert-sev-p1">P1<\/span>[\s\S]*?账号鉴权彻底失效/, 'account_auth_dead dynamically rendered as P1');
+    assert.match(card5Html, /s2p-aq-alert-sev-p0">P0<\/span>[\s\S]*?短窗硬错误突发/, 'burst_hard_error dynamically rendered as P0');
+    assert.match(card5Html, /s2p-aq-alert-sev-p0">P0<\/span>[\s\S]*?账号余额 \/ 额度耗尽/, 'account_balance_exhausted rendered as P0');
+    assert.match(card5Html, /s2p-aq-alert-sev-p1">P1<\/span>[\s\S]*?后台自动回填失败/, 'auto_apply_failure rendered as P1');
+    assert.match(card5Html, /s2p-aq-alert-sev-resolved">恢复<\/span>[\s\S]*?故障恢复通知/, 'recovery_notify keeps 恢复 badge');
+
+    // 5. QA P1-4: Webhook edit modal clear_secret MUST NOT deadlock Save button & sends clear_secret:true, auth_mode:'none', omits secret
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-ch-edit': 'ch_wh_1' }) });
+    await wait(50);
+    const whModal = h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+    assert.ok(whModal, 'webhook edit modal opened');
+    const clearCb = makeEl('input', { type: 'checkbox', 'data-s2p-alert-clear-secret': 'secret' });
+    clearCb.checked = true;
+    whModal.dispatchEvent({ type: 'change', target: clearCb });
+    await wait(30);
+    assert.doesNotMatch(whModal.innerHTML, /data-s2p-alert-m-save="1" disabled/, 'Save button MUST NOT be disabled when clear_secret is checked');
+    whModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-save': '1' }) });
+    await wait(80);
+    assert.equal(putChannelBodies.length, 1, 'Webhook PUT succeeded');
+    assert.equal(putChannelBodies[0].id, 'ch_wh_1');
+    assert.equal(putChannelBodies[0].body.clear_secret, true);
+    assert.equal(putChannelBodies[0].body.auth_mode, 'none');
+    assert.equal(putChannelBodies[0].body.secret, undefined);
+
+    // 6. QA P1-3: Toggle Telegram channel sends {type, enabled} WITHOUT thread_id; Edit Telegram sends explicit thread_id:0 & api_base_url
+    const tgToggle = makeEl('input', { type: 'checkbox', 'data-s2p-alert-ch-toggle': 'ch_tg_1' });
+    tgToggle.checked = false;
+    panel.dispatchEvent({ type: 'change', target: tgToggle });
+    await wait(80);
+    assert.equal(putChannelBodies.length, 2);
+    assert.deepEqual(putChannelBodies[1].body, { type: 'telegram', enabled: false }, 'toggle PUT omits thread_id');
+
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-ch-edit': 'ch_tg_1' }) });
+    await wait(50);
+    const tgModal = h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+    const tidIn = makeEl('input', { 'data-s2p-alert-m-field': 'thread_id' });
+    tidIn.value = '';
+    tgModal.dispatchEvent({ type: 'input', target: tidIn });
+    tgModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-save': '1' }) });
+    await wait(80);
+    assert.equal(putChannelBodies.length, 3);
+    assert.equal(putChannelBodies[2].body.thread_id, 0, 'Telegram edit sends explicit thread_id: 0 when cleared');
+    assert.equal(putChannelBodies[2].body.api_base_url, 'https://tg-proxy.example.com', 'Telegram edit includes explicit api_base_url');
+
+    // 7. QA P2: HTTP 400 SSRF_BLOCKED during test MUST NOT trigger 10s cooldown; non-SSRF save error shows 保存通道失败 (not 测试发送失败)
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-add-ch': 'webhook' }) });
+    await wait(40);
+    const createModal = h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+    const nameIn = makeEl('input', { 'data-s2p-alert-m-field': 'name' });
+    nameIn.value = 'SSRF不冷却测试';
+    createModal.dispatchEvent({ type: 'input', target: nameIn });
+    const urlIn = makeEl('input', { 'data-s2p-alert-m-field': 'webhook_url' });
+    urlIn.value = 'http://127.0.0.1:8080/hook';
+    createModal.dispatchEvent({ type: 'input', target: urlIn });
+    testMode = 'ssrf400';
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-test': '1' }) });
+    await wait(80);
+    assert.match(createModal.innerHTML, /s2p-aq-alert-test-ssrf/, 'SSRF shield banner rendered');
+    assert.doesNotMatch(createModal.innerHTML, /s2p-aq-alert-btn-cooldown/, 'HTTP 400 SSRF_BLOCKED MUST NOT trigger 10s test cooldown');
+    assert.doesNotMatch(createModal.innerHTML, /冷却 \d+s/, 'test button not in cooldown after HTTP 400');
+
+    // Save error with HTTP 500 -> shows 保存通道失败 (NOT 测试发送失败)
+    postChannelMode = '500';
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-save': '1' }) });
+    await wait(80);
+    assert.match(createModal.innerHTML, /✕ 保存通道失败/, 'save error displays 保存通道失败');
+    assert.doesNotMatch(createModal.innerHTML, /✕ 测试发送失败/, 'save error MUST NOT display 测试发送失败');
+
+    // Save error with 403 -> shows friendly Chinese auth expired message (NOT raw AUTH_REQUIRED)
+    postChannelMode = '403';
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-save': '1' }) });
+    await wait(80);
+    assert.match(createModal.innerHTML, /管理员会话已过期，请刷新页面重新登录/, '403 shows friendly Chinese message');
+    assert.doesNotMatch(createModal.innerHTML, /AUTH_REQUIRED/, 'never leaks raw AUTH_REQUIRED');
+    createModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-m-close': '1' }) });
+    await wait(30);
+
+    // 8. QA P2: saveAlertPolicy re-entrancy guard + 401 friendly message on policy save
+    const cdIn = makeEl('input', { 'data-s2p-alert-policy': 'cooldown_minutes' });
+    cdIn.value = '15';
+    panel.dispatchEvent({ type: 'input', target: cdIn });
+    configPutMode = 'slow';
+    const putCountBefore = putConfigBodies.length;
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-policy-save': '1' }) });
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-policy-save': '1' }) });
+    await wait(30);
+    assert.equal(putConfigBodies.length - putCountBefore, 1, 're-entrancy guard prevents duplicate concurrent policy PUTs');
+    resolveSlowPolicyPut();
+    await wait(80);
+
+    // Trigger 401 on mute action -> friendly Chinese error in policyStatusText
+    configPutMode = '401';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-unmute': '1' }) });
+    await wait(80);
+    assert.match(panel.innerHTML, /管理员会话已过期，请刷新页面重新登录/, '401 mute shows friendly Chinese error');
+    assert.doesNotMatch(panel.innerHTML, /AUTH_REQUIRED/, '401 mute never shows raw AUTH_REQUIRED');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 29: 4th Tab crisp SVG chevron, XSS sanitization in history/Top 5 entities, and closeSchedPanel stops 1s alert countdown timer', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/alerts/config')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            policy: { enabled: true, silenced_until: new Date(Date.now() + 3600000).toISOString() },
+            channels: [{ id: 'ch_1', name: 'Ops', type: 'feishu', enabled: true }],
+            runtime: { alerting_active: false, silenced: true, active_channels: 1, failed_24h: 1 }
+          }
+        });
+      }
+      if (u.includes('/alerts/history')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            limit: 30,
+            offset: 0,
+            total: 1,
+            total_returned: 1,
+            has_more: false,
+            entries: [
+              {
+                delivery_id: 'dlv-xss-01',
+                timestamp: '2026-12-28T07:10:00Z',
+                event_type: 'account_auth_dead',
+                action: 'firing',
+                severity: 'critical',
+                channel_id: 'ch_1',
+                channel_name: '值班群<img src=x onerror=alert(1)>',
+                channel_type: 'feishu',
+                channel_target_masked: 'https://open.feishu.cn/hook/<img src=x onerror=alert(1)>',
+                entity_count: 1,
+                entities: [
+                  {
+                    entity_key: 'account:201',
+                    entity_name: '<img src=x onerror=alert(1)>prod-key',
+                    group_label: '分组 #1',
+                    summary: '<script>alert(1)</script> 401 unauthorized'
+                  }
+                ],
+                title: 'auth dead',
+                status: 'failed',
+                attempts: 2,
+                http_status: 502,
+                latency_ms: 320,
+                error_message: 'bad gateway <img src=x onerror=alert(1)>'
+              }
+            ]
+          }
+        });
+      }
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-28', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  // Spy on window.setInterval / clearInterval before boot
+  const activeIntervals = new Map();
+  const count1sTimers = () => Array.from(activeIntervals.values()).filter((ms) => ms === 1000).length;
+  const origSetInterval = h.window.setInterval;
+  const origClearInterval = h.window.clearInterval;
+  h.window.setInterval = (fn, ms) => {
+    const id = origSetInterval(fn, ms);
+    activeIntervals.set(id, ms);
+    return id;
+  };
+  h.window.clearInterval = (id) => {
+    activeIntervals.delete(id);
+    return origClearInterval(id);
+  };
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+
+    h.setAccountRows([{ id: 201, name: 'prod-key' }]);
+    h.boot();
+    await wait(140);
+
+    assert.equal(count1sTimers(), 0, 'no 1s alert countdown timer before drawer opens');
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    // Active silenced_until started the 1s alert countdown interval
+    assert.equal(count1sTimers(), 1, 'alert 1s countdown timer started while drawer is open');
+
+    const schedDrawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-jump-tab': '1' }) });
+    await wait(120);
+
+    // Expand Top 5 entities on dlv-xss-01
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-h-toggle': 'dlv-xss-01' }) });
+    await wait(40);
+
+    // 1. UIUX P1-4: 12x12 crisp SVG chevron replaces ▸
+    assert.match(schedDrawer.innerHTML, /s2p-aq-alert-chev[^>]*><svg width="12" height="12"[\s\S]*?<polyline points="9 18 15 12 9 6"\/>/, 'SVG chevron present in 4th tab');
+    assert.ok(!schedDrawer.innerHTML.includes('>▸<'), 'legacy triangle glyph ▸ removed');
+
+    // 2. UIUX P2-2: Meta separator span class present
+    assert.match(schedDrawer.innerHTML, /class="s2p-aq-alert-meta-sep" aria-hidden="true">·<\/span>/, 'meta separator span present');
+
+    // 3. XSS payloads completely escaped across channel name, masked URL, error_message, and Top 5 entity name/summary
+    assert.ok(!schedDrawer.innerHTML.includes('<img src=x'), 'no raw <img in 4th tab HTML');
+    assert.ok(!schedDrawer.innerHTML.includes('<script>alert(1)</script>'), 'no raw <script> in 4th tab HTML');
+    assert.ok(schedDrawer.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'escaped <img present in 4th tab');
+    assert.ok(schedDrawer.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'escaped <script> present in 4th tab');
+
+    // 4. QA P2: closeSchedPanel() stops alert countdown timer when !settings.mounted (zero idle timer leak)
+    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-close': '1' }) });
+    await wait(40);
+    assert.equal(count1sTimers(), 0, 'closeSchedPanel stops 1s alert countdown timer cleanly');
+  } finally {
+    h.teardown();
+    for (const id of activeIntervals.keys()) origClearInterval(id);
   }
 });

@@ -143,11 +143,11 @@
     silenced_until: null,
     rules: {
       account_auth_dead: { enabled: true, severity: 'critical' },
-      account_balance_exhausted: { enabled: true, severity: 'high' },
+      account_balance_exhausted: { enabled: true, severity: 'critical' },
       ttft_circuit_break: { enabled: true, severity: 'critical' },
       group_capacity_risk: { enabled: true, severity: 'critical', min_available_accounts: 1, min_available_ratio: 0.30 },
       burst_hard_error: { enabled: true, severity: 'high', min_burst_errors: 3, min_burst_rate: 0.20 },
-      auto_apply_failure: { enabled: true, severity: 'critical' }
+      auto_apply_failure: { enabled: true, severity: 'high' }
     }
   };
   var WINDOWS = ['15m', '1h', '6h', '24h', '7d'];
@@ -5578,8 +5578,35 @@
       }
     }
 
+    function isAlertAuthError(err) {
+      return !!(err && (err.code === 401 || err.code === 403 || err.message === 'AUTH_REQUIRED'));
+    }
+
+    function formatAlertActionError(err, prefix, fallback) {
+      if (isAlertAuthError(err)) return '管理员会话已过期，请刷新页面重新登录';
+      var detail = (err && err.data && err.data.error_message) || (err && err.message) || fallback || '网络异常';
+      return prefix ? (prefix + detail) : detail;
+    }
+
+    function resetAlertTransientState() {
+      alerts.testBusy = Object.create(null);
+      alerts.testCooldownUntil = Object.create(null);
+      alerts.testResults = Object.create(null);
+      alerts.toggleBusy = Object.create(null);
+      alerts.confirmDeleteId = '';
+      alerts.deleteBusyId = '';
+      alerts.muteBusy = '';
+      alerts.policyDirty = false;
+      alerts.policySaving = false;
+      alerts.policyStatusText = '策略已同步';
+      alerts.policyStatusType = 'muted';
+      alerts.loaded = false;
+      alerts.loading = false;
+      alerts.error = null;
+    }
+
     function syncAlertTimers() {
-      if (!state.mounted && !settings.mounted) {
+      if (!settings.mounted && !sched.open) {
         stopAlertTimers();
         return;
       }
@@ -5690,9 +5717,7 @@
         alerts.loading = false;
         if (err && err.name === 'AbortError') return null;
         if (!silent) {
-          alerts.error = (err && (err.code === 401 || err.code === 403))
-            ? '管理员会话已过期，请刷新页面重新登录'
-            : ((err && err.message) || '加载主动告警配置失败');
+          alerts.error = formatAlertActionError(err, '', '加载主动告警配置失败');
           if (settings.mounted && settings.panelEl) renderSettingsPanel();
         }
         return null;
@@ -5713,6 +5738,7 @@
     }
 
     function saveAlertPolicy() {
+      if (alerts.policySaving) return Promise.resolve(false);
       var errMsg = validateAlertPolicyDraft(alerts.policyDraft);
       if (errMsg) {
         alerts.policyStatusText = '⚠ ' + errMsg;
@@ -5757,7 +5783,7 @@
         return true;
       }).catch(function (err) {
         alerts.policySaving = false;
-        alerts.policyStatusText = '保存告警策略失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusText = formatAlertActionError(err, '保存告警策略失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
         return false;
@@ -5782,7 +5808,7 @@
         if (sched.open) renderSchedPanel();
       }).catch(function (err) {
         alerts.muteBusy = '';
-        alerts.policyStatusText = (isUnmute ? '解除静默失败：' : '设置静默失败：') + ((err && err.message) || '网络异常');
+        alerts.policyStatusText = formatAlertActionError(err, isUnmute ? '解除静默失败：' : '设置静默失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       });
@@ -5813,7 +5839,7 @@
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       }).catch(function (err) {
         delete alerts.toggleBusy[channelId];
-        alerts.policyStatusText = '切换通道状态失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusText = formatAlertActionError(err, '切换通道状态失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       });
@@ -5837,7 +5863,7 @@
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       }).catch(function (err) {
         alerts.deleteBusyId = '';
-        alerts.policyStatusText = '删除通道失败：' + ((err && err.message) || '网络异常');
+        alerts.policyStatusText = formatAlertActionError(err, '删除通道失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       });
@@ -5866,16 +5892,19 @@
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       }).catch(function (err) {
         delete alerts.testBusy[channelId];
-        var retrySec = (err && err.code === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
-        setChannelTestCooldown(channelId, retrySec);
+        var errCode = err && err.code;
         var isSSRF = !!(err && (err.reason === 'SSRF_BLOCKED' || (err.data && err.data.error_code === 'SSRF_BLOCKED')));
+        if (!isSSRF && (errCode === 429 || errCode === 502)) {
+          var retrySec = (errCode === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
+          setChannelTestCooldown(channelId, retrySec);
+        }
         alerts.testResults[channelId] = {
           ok: false,
           ssrf: isSSRF,
           http_status: (err && err.data && err.data.http_status) || (err && err.code) || 0,
           latency_ms: (err && err.data && err.data.latency_ms) || 0,
           error_code: (err && err.reason) || (err && err.data && err.data.error_code) || '',
-          error_message: (err && err.data && err.data.error_message) || (err && err.message) || '发送失败'
+          error_message: formatAlertActionError(err, '', '发送失败')
         };
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
       });
@@ -6014,9 +6043,9 @@
         } else if (u && !/^https?:\/\/\S+$/i.test(u)) {
           errs.webhook_url = 'URL 须以 https:// 或 http:// 开头';
         }
-        if (d.type === 'webhook' && (d.auth_mode === 'hmac' || d.auth_mode === 'bearer')) {
+        if (d.type === 'webhook' && !(isEdit && d.clear_secret) && (d.auth_mode === 'hmac' || d.auth_mode === 'bearer')) {
           var sec = String(d.secret || '').trim();
-          var kept = isEdit && d.has_secret && !d.clear_secret;
+          var kept = isEdit && d.has_secret;
           if (!sec && !kept) {
             errs.secret = d.auth_mode === 'bearer' ? '请填写 Bearer Token' : '请填写 HMAC Signing Secret';
           }
@@ -6054,11 +6083,11 @@
         payload.chat_id = String(d.chat_id || '').trim();
         var tidStr = String(d.thread_id || '').trim();
         payload.thread_id = tidStr ? parseInt(tidStr, 10) : 0;
-        if (String(d.api_base_url || '').trim()) payload.api_base_url = String(d.api_base_url).trim();
+        payload.api_base_url = String(d.api_base_url || '').trim();
       } else {
         if (String(d.webhook_url || '').trim()) payload.webhook_url = String(d.webhook_url).trim();
         if (d.type === 'webhook') {
-          payload.auth_mode = d.clear_secret ? 'none' : (d.auth_mode || 'none');
+          payload.auth_mode = (isEdit && d.clear_secret) ? 'none' : (d.auth_mode || 'none');
         }
         if (isEdit && d.clear_secret) {
           payload.clear_secret = true;
@@ -6098,14 +6127,15 @@
         loadAlertConfig(true);
       }).catch(function (err) {
         m.saving = false;
-        var isSSRF = !!(err && err.reason === 'SSRF_BLOCKED');
+        var isSSRF = !!(err && (err.reason === 'SSRF_BLOCKED' || (err.data && err.data.error_code === 'SSRF_BLOCKED')));
         m.testResult = {
           ok: false,
+          isSaveError: true,
           ssrf: isSSRF,
           http_status: (err && err.code) || 400,
           latency_ms: 0,
-          error_code: (err && err.reason) || '',
-          error_message: (err && err.message) || '保存通道失败'
+          error_code: (err && err.reason) || (err && err.data && err.data.error_code) || '',
+          error_message: formatAlertActionError(err, '', '保存通道失败')
         };
         renderAlertChannelModal(false);
       });
@@ -6147,16 +6177,19 @@
         renderAlertChannelModal(false);
       }).catch(function (err) {
         m.testing = false;
-        var retrySec = (err && err.code === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
-        setChannelTestCooldown(cdKey, retrySec);
+        var errCode = err && err.code;
         var isSSRF = !!(err && (err.reason === 'SSRF_BLOCKED' || (err.data && err.data.error_code === 'SSRF_BLOCKED')));
+        if (!isSSRF && (errCode === 429 || errCode === 502)) {
+          var retrySec = (errCode === 429 && err.data && err.data.retry_after_seconds) ? err.data.retry_after_seconds : 10;
+          setChannelTestCooldown(cdKey, retrySec);
+        }
         m.testResult = {
           ok: false,
           ssrf: isSSRF,
           http_status: (err && err.data && err.data.http_status) || (err && err.code) || 0,
           latency_ms: (err && err.data && err.data.latency_ms) || 0,
           error_code: (err && err.reason) || (err && err.data && err.data.error_code) || '',
-          error_message: (err && err.data && err.data.error_message) || (err && err.message) || '发送失败'
+          error_message: formatAlertActionError(err, '', '发送失败')
         };
         renderAlertChannelModal(false);
       });
@@ -6212,10 +6245,11 @@
       }
       var excerpt = String(res.error_message || '未知错误');
       if (excerpt.length > 160) excerpt = excerpt.slice(0, 160) + '…';
+      var failTitle = res.isSaveError ? '✕ 保存通道失败' : '✕ 测试发送失败';
       return '<div class="s2p-aq-alert-test-card s2p-aq-alert-test-fail" role="alert">' +
         '<div class="s2p-aq-alert-test-body">' +
           '<div class="s2p-aq-alert-test-head">' +
-            '<span>✕ 测试发送失败</span>' +
+            '<span>' + failTitle + '</span>' +
             (res.http_status ? '<span>· HTTP ' + escapeHtml(res.http_status) + '</span>' : '') +
             (res.latency_ms ? '<span>· ' + escapeHtml(res.latency_ms) + 'ms</span>' : '') +
           '</div>' +
@@ -6568,7 +6602,7 @@
         ? '<div class="s2p-aq-alert-mute-bar s2p-aq-alert-mute-active">' +
             '<div class="s2p-aq-alert-mute-info">' +
               '<div class="s2p-aq-alert-mute-title"><span>🔕 维护静默生效中 · 剩余 </span><span class="s2p-aq-alert-mute-countdown" data-s2p-alert-mute-countdown="card">' + escapeHtml(formatAlertHMS(muteRem)) + '</span></div>' +
-              '<div class="s2p-aq-alert-mute-sub">将于' + escapeHtml(formatAlertUntilClock(alerts.policy.silenced_until)) + '自动恢复推送（静默期间触发的事件仅记录为「已抑制·静默」）</div>' +
+              '<div class="s2p-aq-alert-mute-sub">将于' + escapeHtml(formatAlertUntilClock(alerts.policy.silenced_until)) + ' 自动恢复推送（静默期间触发的事件仅记录为「已抑制·静默」）</div>' +
             '</div>' +
             '<div class="s2p-aq-alert-mute-actions">' +
               '<button type="button" class="s2p-aq-btn s2p-aq-alert-unmute-btn" data-s2p-alert-unmute="1"' + (alerts.muteBusy ? ' disabled' : '') + '>' + (alerts.muteBusy === 'unmute' ? '解除中...' : '立即解除') + '</button>' +
@@ -6684,9 +6718,21 @@
         var checked = def.isPolicyFlag
           ? !!pol.send_recovery
           : !!(pol.rules && pol.rules[def.key] && pol.rules[def.key].enabled);
+        var ruleBadgeText = def.badge;
+        var ruleBadgeCls = def.badgeCls;
+        if (!def.isPolicyFlag) {
+          var ruleSev = pol.rules && pol.rules[def.key] && pol.rules[def.key].severity;
+          if (ruleSev === 'critical') {
+            ruleBadgeText = 'P0';
+            ruleBadgeCls = 's2p-aq-alert-sev-p0';
+          } else if (ruleSev) {
+            ruleBadgeText = 'P1';
+            ruleBadgeCls = 's2p-aq-alert-sev-p1';
+          }
+        }
         return '<div class="s2p-aq-alert-rule-row">' +
           '<div class="s2p-aq-alert-rule-info">' +
-            '<span class="s2p-aq-alert-sev-badge ' + def.badgeCls + '">' + escapeHtml(def.badge) + '</span>' +
+            '<span class="s2p-aq-alert-sev-badge ' + ruleBadgeCls + '">' + escapeHtml(ruleBadgeText) + '</span>' +
             '<div class="s2p-aq-alert-rule-text">' +
               '<span class="s2p-aq-alert-rule-name">' + escapeHtml(def.label) + '</span>' +
               '<span class="s2p-aq-alert-rule-desc">' + escapeHtml(def.desc) + '</span>' +
@@ -6717,6 +6763,7 @@
           '<button type="button" class="s2p-aq-btn s2p-aq-alert-head-link" data-s2p-alert-open-history="1">查看投递记录 ↗</button>' +
         '</div>' +
 
+        '<div class="s2p-aq-sp-card-body">' +
         // Zone A
         '<div class="s2p-aq-alert-top-zone">' +
           '<div class="s2p-aq-sp-row">' +
@@ -6793,6 +6840,7 @@
             '<span class="' + polStCls + '" data-s2p-alert-policy-status="1">' + escapeHtml(polStTxt) + '</span>' +
             '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-policy-save="1"' + ((alerts.policySaving || !alerts.policyDirty || !!policyErr) ? ' disabled' : '') + '>' + (alerts.policySaving ? '保存中...' : '保存告警策略') + '</button>' +
           '</div>' +
+        '</div>' +
         '</div>' +
       '</section>';
     }
@@ -6887,9 +6935,7 @@
         alerts.histLoadingMore = false;
         if (!state.mounted || !sched.open) return;
         if (err && err.name === 'AbortError') return;
-        alerts.histError = (err && (err.code === 401 || err.code === 403))
-          ? '管理员会话已过期，请刷新页面重新登录'
-          : ((err && err.message) || '加载告警投递记录失败');
+        alerts.histError = formatAlertActionError(err, '', '加载告警投递记录失败');
         renderSchedPanel();
       });
     }
@@ -7061,7 +7107,7 @@
               '<button type="button" class="s2p-aq-alert-item-head" data-s2p-alert-h-toggle="' + escapeHtml(did) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '">' +
                 '<div class="s2p-aq-alert-item-top">' +
                   '<div class="s2p-aq-alert-item-top-left">' +
-                    '<span class="s2p-aq-alert-chev" aria-hidden="true">▸</span>' +
+                    '<span class="s2p-aq-alert-chev" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></span>' +
                     '<span class="s2p-aq-alert-ts" title="' + escapeHtml(formatAlertFullTs(entry.timestamp)) + '">' + escapeHtml(formatAlertShortTs(entry.timestamp)) + '</span>' +
                     sevBadgeHtml +
                     '<span class="s2p-aq-alert-ev-title">' + escapeHtml(ALERT_EVENT_LABELS[entry.event_type] || entry.event_type || '主动告警') + '</span>' +
@@ -7069,7 +7115,7 @@
                   '</div>' +
                   resPillHtml +
                 '</div>' +
-                '<div class="s2p-aq-alert-meta-row">' + chBadgeHtml + metaParts.join('<span>·</span>') + '</div>' +
+                '<div class="s2p-aq-alert-meta-row">' + chBadgeHtml + metaParts.join('<span class="s2p-aq-alert-meta-sep" aria-hidden="true">·</span>') + '</div>' +
               '</button>' +
               reasonStripHtml +
               entityExpandHtml +
@@ -7153,12 +7199,12 @@
       }
       alerts.histLoading = false;
       alerts.histLoadingMore = false;
+      sched.open = false;
       if (!settings.mounted) stopAlertTimers();
       clearAuditTimers();
       sched.auditCopiedRunId = '';
       sched.auditHighlightedRunId = '';
       clearSchedLoadingFlags();
-      sched.open = false;
       sched.confirmApplyLive = false;
       if (sched.el) {
         sched.el.remove();
@@ -12648,9 +12694,7 @@
         alerts.configAbortController = null;
       }
       stopAlertTimers();
-      alerts.confirmDeleteId = '';
-      alerts.deleteBusyId = '';
-      alerts.muteBusy = '';
+      resetAlertTransientState();
       window.removeEventListener('hashchange', onSettingsHashChange);
 
       if (settings.tabsEl) {
@@ -12740,6 +12784,7 @@
       unmountSettings();
       closeAlertChannelModal(true);
       stopAlertTimers();
+      resetAlertTransientState();
       alerts.histReqSeq += 1;
       if (alerts.histAbortController) {
         try { alerts.histAbortController.abort(); } catch (_) {}
