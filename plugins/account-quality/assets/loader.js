@@ -1462,8 +1462,11 @@
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
-      document.body.removeChild(ta);
-    } catch (_) {}
+    } catch (_) {
+      // Clipboard access may be blocked by the host.
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
   }
 
   function formatUptime(sec) {
@@ -3891,7 +3894,7 @@
       var probeHtml = m.probe_recommended
         ? '<span class="s2p-aq-probe-pill" title="低优长时间无流量或测速陈旧，建议复检"><span class="s2p-aq-probe-dot"></span>待复检</span>'
         : '';
-      if (rtTag) probeHtml += micro;
+      if (rtTag && micro) statusSubHtml = micro + '<span class="s2p-aq-sub-truncate">' + statusSubHtml + '</span>';
       if (m.hysteresis_status === 'insufficient_data') {
         var holdP = m.current_priority != null ? m.current_priority : m.projected_priority;
         dynLineHtml =
@@ -3916,8 +3919,6 @@
             projHtml +
             probeHtml +
           '</div>';
-      } else if (rtTag && micro) {
-        dynLineHtml = '<div class="s2p-aq-dyn-line">' + micro + '</div>';
       }
       cellMap.status.innerHTML =
         '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
@@ -5218,6 +5219,12 @@
       return String(text || '').match(/[\ud800-\udbff][\udc00-\udfff]|[\s\S]/g) || [];
     }
 
+    function itvPinIcon(badge) {
+      var attrs = badge ? 'class="s2p-aq-itv-pin-ico" width="11" height="11"' : 'class="s2p-aq-grp-pin-ico"';
+      return '<svg ' + attrs + ' viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="' + (badge ? '1.6' : '1.4') +
+        '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 7 8.8 9.6 9.3 11.4 8.2 12.5 5.8 10.1 2.4 13.6 5.9 10.2 3.5 7.8 4.6 6.7 6.4 7.2 9 4.6 8.6 3.4 9.8 2.2Z"/></svg>';
+    }
+
     function itvBadges(a, mode) {
       var tags = [], tips = [], col = '';
       function badge(tone, label, short, sub, tip, micro) {
@@ -5228,7 +5235,7 @@
           if (tone !== 'pin') tags.push(itvTag(tone, short, 's2p-aq-chip', tip));
         } else {
           tags.push('<span class="s2p-aq-itv-badge s2p-aq-itv-chip-' + tone + '" title="' + escapeHtml(tip) + '">' +
-            (tone === 'pin' ? '📌' : '<i class="s2p-aq-itv-dot"></i>') + escapeHtml(label) +
+            (tone === 'pin' ? itvPinIcon(true) : '<i class="s2p-aq-itv-dot"></i>') + escapeHtml(label) +
             (sub ? '<span class="s2p-aq-itv-badge-sub">' + escapeHtml(sub) + '</span>' : '') + '</span>');
         }
       }
@@ -5347,7 +5354,7 @@
 
     function loadDrawerAudit() {
       var audit = state.drawerAudit;
-      if (!audit) return;
+      if (!audit || !state.drawerEl) return;
       var seq = nextItvRequest(audit);
       audit.loading = true;
       audit.error = '';
@@ -5356,19 +5363,19 @@
         signal: audit.abortCtrl && audit.abortCtrl.signal, ignore404: true
       }).then(function (data) {
         if (state.drawerAudit !== audit || seq !== audit.reqSeq) return;
-        audit.entries = (data && data.entries || []).slice(0, 5);
+        audit.entries = data && Array.isArray(data.entries) ? data.entries.filter(Boolean).slice(0, 5) : [];
         audit.loading = false;
         renderDrawerAuditSlot();
       }).catch(function (err) {
         if (state.drawerAudit !== audit || seq !== audit.reqSeq) return;
-        audit.error = err.message || '审计加载失败';
+        audit.error = (err && err.message) || '审计加载失败';
         audit.loading = false;
         renderDrawerAuditSlot();
       });
     }
 
     function itvToast(id, text, warning) {
-      if (state.drawerAccountId === String(id)) {
+      if (state.drawerEl && state.drawerAudit && state.drawerAccountId === String(id)) {
         var audit = state.drawerAudit;
         var host = state.drawerEl.querySelector('[data-s2p-itv-slot="drawer-toast"]');
         if (!host) return;
@@ -5423,15 +5430,16 @@
       }
     }
 
-    function itvRisk(data) {
-      return !!data.blackout_risk || (data.group_impacts || []).some(function (g) { return g.blackout_risk; });
+    function itvRisk(s, data) {
+      return s.action === 'manual_drain' && (!!data.blackout_risk ||
+        (data.group_impacts || []).some(function (g) { return g.blackout_risk; }));
     }
 
     function itvImpact(s, data) {
       var groups = data.group_impacts || [], warn = [], blocked = [], min = Infinity;
       var rows = groups.map(function (g) {
         var name = g.group_name || g.group_key || ('#' + g.group_id);
-        var risk = g.blackout_risk, drop = g.concurrency_known && g.concurrency_drop_pct >= 50;
+        var risk = s.action === 'manual_drain' && g.blackout_risk, drop = g.concurrency_known && g.concurrency_drop_pct >= 50;
         var pct = Number(g.concurrency_drop_pct).toFixed(1) + '%';
         min = Math.min(min, g.available_after);
         if (risk) blocked.push(name);
@@ -5447,8 +5455,8 @@
       var matrix = rows ? '<div class="s2p-aq-itv-impact-table-wrap"><table><thead><tr><th>受影响分组</th><th>可用账号</th><th>可用并发</th><th>风险判定</th></tr></thead><tbody>' +
         rows + '</tbody></table></div>' : '<small>该账号当前未绑定任何业务分组</small>';
       var guard = '';
-      if (itvRisk(data)) {
-        guard = '<div class="s2p-aq-itv-guard-blackout s2p-aq-itv-chip-blackout" role="alert"><strong>⛔ 触发跨分组防全灭硬阻断（剩余真可用账号 = 0）</strong>' +
+      if (itvRisk(s, data)) {
+        guard = '<div class="s2p-aq-itv-guard-blackout s2p-aq-itv-chip-blackout" role="alert"><strong><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M3.5 3.5 12.5 12.5"/></svg>触发跨分组防全灭硬阻断（剩余真可用账号 = 0）</strong>' +
           '<div>' + escapeHtml(blocked.join('、')) + ' · 默认已禁止执行本次摘流，防止线上业务立即中断。</div>' +
           '<button type="button" data-s2p-itv-toggle-bypass="1" aria-expanded="' + s.expanded + '">' + (s.expanded ? '▾' : '▸') + ' 应急强行绕过（极高风险）</button>' +
           (s.expanded ? '<div class="s2p-aq-itv-bypass-panel"><label><input type="checkbox" data-s2p-itv-bypass-check="1"' + (s.ack ? ' checked' : '') +
@@ -5502,9 +5510,9 @@
       });
       return '<section class="s2p-aq-itv-section"><div class="s2p-aq-itv-line"><strong>A · 目标状态变更预览</strong><small>仅单账号写入 · 复用官方 Admin API</small></div>' +
         '<div class="s2p-aq-itv-diff-grid"><div><small>Priority（数值越小优先级越高）</small><div class="s2p-aq-itv-diff">P' +
-        escapeHtml(before.priority) + ' ' + escapeHtml(before.assigned_tier) + ' → <input type="number" min="1" max="1000" step="1" aria-label="目标优先级" class="s2p-aq-itv-prio-input" data-s2p-itv-prio-input="1" value="' +
+        escapeHtml(before.priority) + ' ' + (before.assigned_tier ? itvTag('neutral', before.assigned_tier) : '') + ' → <input type="number" min="1" max="1000" step="1" aria-label="目标优先级" class="s2p-aq-itv-prio-input" data-s2p-itv-prio-input="1" value="' +
         escapeHtml(s.priority) + '"></div><div data-s2p-itv-invalid="1" hidden>请输入 1–1000 的整数</div><div class="s2p-aq-itv-line">' + chips +
-        '</div></div><div><small>Schedulable（调度放行状态）</small><div class="s2p-aq-itv-diff">' + itvSched(before.schedulable) +
+        '</div></div><div><small>Schedulable（调度放行状态）</small><div class="s2p-aq-itv-diff">' + itvTag('neutral', itvSched(before.schedulable)) +
         ' → ' + itvTag(after.schedulable ? 'ok' : 'drain', itvSched(after.schedulable)) + '</div>' + opts + '</div></div>' +
         (tags ? '<div class="s2p-aq-itv-line s2p-aq-itv-mutations">' + tags + '</div>' : '') +
         (before.schedulable !== after.schedulable ? '<small data-s2p-itv-order="1">安全写序：先调整 Priority → 成功后再切换 Schedulable（Step 2 失败自动补偿回滚）</small>' : '') +
@@ -5538,16 +5546,40 @@
       return '<div role="alert" class="s2p-aq-itv-err-card ' + (d.status === 'partial_failed' ? 's2p-aq-itv-partial-card ' : '') +
         (d.status === 'applied' ? 's2p-aq-itv-chip-warn' : 's2p-aq-itv-chip-blackout') + '"><strong>' + escapeHtml(title) + '</strong><div>' +
         escapeHtml([err.code, err.reason, err.message, d.error_code, d.error_message].filter(Boolean).join(' · ')) + '</div>' +
-        escapeHtml((d.persistence_warnings || []).join(' · ')) + extra + (d.run_id ? itvButton('copy', d.run_id) : '') + '</div>';
+        escapeHtml((d.persistence_warnings || []).join(' · ')) + extra + (d.run_id ?
+          '<div class="s2p-aq-itv-line s2p-aq-itv-run"><span>批次号：</span><button type="button" class="s2p-aq-itv-chip" data-s2p-itv-copy="1" title="点击复制批次号">' +
+          escapeHtml(d.run_id) + ' · 复制</button></div>' : '') + '</div>';
     }
 
+    // Keep pasted credentials separated from the preceding word before redaction.
+    var itvSecrets = /\bbearer\s+[^\s&;,"']+|[a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd)["']?\s*[:=]\s*["']?[^\s&;,"']+|\bsk-[a-z0-9_-]{8,}|(?:\/bot|\b(?:bot)?)\d{6,}:[a-z0-9_-]{16,}|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+/gi;
+    var itvInvisible = /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+    var itvGraphic = /[^\s]/;
+    try {
+      itvInvisible = new RegExp('[\\p{Cc}\\p{Cf}]', 'gu');
+      itvGraphic = new RegExp('[\\p{L}\\p{M}\\p{N}\\p{P}\\p{S}]', 'u');
+    } catch (_) { /* Older engines use the ES5 ranges above. */ }
+
     function itvCleanReason(s) {
-      return s.reason.replace(/[\x00-\x1f\x7f]/g, '').replace(/\s+/g, ' ').trim();
+      var clean = s.reason.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(itvInvisible, '').replace(/\s+/g, ' ').trim()
+        .replace(itvSecrets, '***REDACTED***');
+      // Redaction may expand short secrets. Keep whole markers within the wire limit.
+      var chars = itvChars(clean);
+      if (chars.length <= 200) return clean;
+      var cut = chars.slice(0, 200).join('');
+      var marker = clean.lastIndexOf('***REDACTED***', cut.length);
+      return marker >= 0 && marker + 14 > cut.length ? clean.slice(0, marker).trim() : cut;
+    }
+
+    function itvReasonLength(s) {
+      return itvChars(itvCleanReason(s).replace(/\*\*\*REDACTED\*\*\*/g, '')).filter(function (c) {
+        return itvGraphic.test(c);
+      }).length;
     }
 
     function itvReady(s) {
       return (s.stage === 'preview' || s.stage === 'retry') && !state.authPaused && itvValidPriority(s.priority) &&
-        itvChars(s.reason).length <= 200 && (!s.risk || (s.action === 'manual_drain' && s.expanded && s.ack && itvChars(itvCleanReason(s)).length >= 4));
+        itvChars(s.reason).length <= 200 && (!s.risk || (s.action === 'manual_drain' && s.expanded && s.ack && itvReasonLength(s) >= 4));
     }
 
     function updateItvInputs(s) {
@@ -5555,7 +5587,7 @@
       if (!submit || s.stage === 'submitting') return;
       var valid = itvValidPriority(s.priority);
       var count = s.el.querySelector('[data-s2p-itv-reason-count]');
-      var need = s.risk ? 4 - itvChars(itvCleanReason(s)).length : 0;
+      var need = s.risk ? 4 - itvReasonLength(s) : 0;
       if (count) {
         count.textContent = (need > 0 ? '还需 ' + need + ' 字 · ' : '') + itvChars(s.reason).length + ' / 200';
         count.classList.toggle('s2p-aq-itv-invalid', need > 0);
@@ -5599,7 +5631,7 @@
         '<div class="s2p-aq-itv-modal-head"><div><div class="s2p-aq-itv-line">' + itvTag(meta[2], meta[0]) + ' 单账号应急处置确认</div><div class="s2p-aq-itv-ellipsis">' +
         escapeHtml((d.account_name || s.account.name || '') + ' #' + s.accountId + ' · ' + (d.platform || s.account.platform || '—') + ' · ' + (d.runtime_status || s.account.status || '—')) +
         '</div></div>' + itvButton('close', '×', 's2p-aq-close-btn', 1, busy) + '</div><div class="s2p-aq-itv-modal-body">' + body +
-        '</div><div class="s2p-aq-itv-modal-foot"><small>' + (loading ? '仅预演' : '幂等保护已开启') + '</small>' + foot + '</div></div>';
+        '</div><div class="s2p-aq-itv-modal-foot"><small>' + (loading ? '仅预演' : s.stage === 'terminal' ? '已保留现场 · 请核对上游状态' : '幂等保护已开启') + '</small>' + foot + '</div></div>';
       if (busy) {
         var controls = s.el.querySelectorAll('button,input,textarea');
         for (var i = 0; i < controls.length; i++) controls[i].disabled = true;
@@ -5670,14 +5702,22 @@
       function current() {
         return state.mounted && state.intervention === s && s.reqSeq === seq;
       }
+      function invalidResponse() {
+        s.errorData = { message: '处置响应与请求不符，请重新核对账号状态' };
+        s.stage = 'preview_error';
+        renderIntervention(s);
+      }
+      function validLists(d) {
+        return (!d.group_impacts || (Array.isArray(d.group_impacts) && d.group_impacts.every(function (g) { return g && typeof g === 'object'; }))) &&
+          (!d.after || !d.after.cleared_fields || Array.isArray(d.after.cleared_fields)) &&
+          (!d.warnings || Array.isArray(d.warnings)) && (!d.persistence_warnings || Array.isArray(d.persistence_warnings));
+      }
       function failed(err) {
         if (!current()) return;
+        err = err || { message: '网络异常' };
         var d = err.data || {};
-        if ((d.account_id != null && Number(d.account_id) !== s.accountId) || (d.action && d.action !== s.action)) {
-          s.errorData = { message: '处置响应与请求不符，请重新核对账号状态' };
-          s.stage = 'preview_error';
-          return renderIntervention(s);
-        }
+        if (!validLists(d) || (d.account_id != null && Number(d.account_id) !== s.accountId) ||
+            (d.action && d.action !== s.action)) return invalidResponse();
         s.errorData = err;
         if (!preview && err.code !== 409 && (d.status === 'partial_failed' || d.status === 'applied' || d.status === 'noop')) {
           s.stage = 'terminal';
@@ -5700,12 +5740,11 @@
         method: 'POST', body: payload, signal: s.abortCtrl && s.abortCtrl.signal, ignore404: true
       }).then(function (d) {
         if (!current()) return;
-        if (!d || Number(d.account_id) !== s.accountId || d.action !== s.action || d.dry_run !== preview) {
-          failed({ message: '处置响应与请求不符，请重新核对账号状态' });
-          return;
-        }
-        if (preview && (d.status === 'preview' || d.status === 'noop') && d.before && d.after &&
-            typeof d.before.schedulable === 'boolean' && typeof d.after.schedulable === 'boolean' && !itvBlocked(d)) {
+        if (!d || Number(d.account_id) !== s.accountId || d.action !== s.action || d.dry_run !== preview ||
+            !validLists(d) || !d.before || !d.after || typeof d.before.schedulable !== 'boolean' ||
+            typeof d.after.schedulable !== 'boolean' || !itvValidPriority(d.before.priority) || !itvValidPriority(d.after.priority) ||
+            (!preview && ['applied', 'noop', 'partial_failed', 'failed'].indexOf(d.status) < 0)) return invalidResponse();
+        if (preview && (d.status === 'preview' || d.status === 'noop') && !itvBlocked(d)) {
           // The server snapshot may disagree with a cached drawer. Preview again with the exact live option.
           var show = s.action === 'clear_auth_lock' && d.before.schedulable === false;
           if (show !== s.showEnable) {
@@ -5719,7 +5758,7 @@
           s.reconciled = false;
           s.previewData = d;
           s.priority = String(d.after.priority == null ? '' : d.after.priority);
-          s.risk = itvRisk(d);
+          s.risk = itvRisk(s, d);
           s.stage = 'preview';
           renderIntervention(s);
         } else if (!preview && (d.status === 'applied' || d.status === 'noop') && !(d.persistence_warnings && d.persistence_warnings.length)) {
@@ -13184,7 +13223,7 @@
         '</button>';
       }
 
-      var pinOutlineSvg = '<svg class="s2p-aq-grp-pin-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.8 2.2 13.8 6.2 12.6 7.4 11.4 7 8.8 9.6 9.3 11.4 8.2 12.5 5.8 10.1 2.4 13.6 5.9 10.2 3.5 7.8 4.6 6.7 6.4 7.2 9 4.6 8.6 3.4 9.8 2.2Z"/></svg>';
+      var pinOutlineSvg = itvPinIcon(false);
       var pinFilledSvg = '<svg class="s2p-aq-grp-pin-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.8 1.9a.7.7 0 0 1 1 0l3.3 3.3a.7.7 0 0 1 0 1l-1.1 1.1a.7.7 0 0 1-.7.17l-.84-.28-2.2 2.2.4 1.44a.7.7 0 0 1-.18.68l-.9.9a.7.7 0 0 1-1 0L5.6 10.42l-2.76 2.77a.65.65 0 0 1-.92-.92L4.68 9.5 2.7 7.52a.7.7 0 0 1 0-1l.9-.9a.7.7 0 0 1 .68-.18l1.44.4 2.2-2.2-.28-.84a.7.7 0 0 1 .17-.7L8.8 1.9Z"/></svg>';
 
       if (ovIsDeleted && !isPinned) {
@@ -13403,7 +13442,9 @@
             }
             schedBadgeHtml += itvBadges(a, 'overview');
             var action = itvAction(a);
-            var accent = action && action !== 'manual_drain' ? ' s2p-aq-itv-chip-' + itvActions[action][2] : '';
+            var verb = { clear_auth_lock: '解锁', force_unbreak_cb: '解熔', manual_undrain: '恢复' }[action] || '处置';
+            var accent = action && action !== 'manual_drain' ? ' s2p-aq-itv-chip-' +
+              (action === 'manual_undrain' ? 'drain' : itvActions[action][2]) : '';
 
             var ovIsDeleted = !!(a.is_deleted || a.status === 'deleted');
             var ovAccNameHtml = ovIsDeleted
@@ -13437,7 +13478,7 @@
               '</td>' +
               '<td class="s2p-aq-grp-td-op">' +
                 '<div class="s2p-aq-itv-op-stack">' + renderAccountPinButtonHtml(a, ovIsDeleted) +
-                (ovIsDeleted ? '' : itvButton('overview', '处置', 's2p-aq-itv-t2-btn' + accent, a.account_id, !action || itvBlocked(a) || state.authPaused)) + '</div>' +
+                (ovIsDeleted ? '' : itvButton('overview', verb, 's2p-aq-itv-t2-btn' + accent, a.account_id, !action || itvBlocked(a) || state.authPaused)) + '</div>' +
               '</td>' +
             '</tr>';
           }).join('');

@@ -716,6 +716,7 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
   function boot() {
     const sandbox = {
       window: windowObj,
+      navigator: windowObj.navigator || (windowObj.navigator = {}),
       document,
       console: {
         warn: (...args) => warnings.push(args),
@@ -8424,6 +8425,7 @@ test('Scenario 48 (R6): four badges, context actions, XSS, column precedence, Pi
     auth_lock_remaining_sec: 3900, circuit_broken_by_plugin: true, circuit_break_fail_count: 2, schedulable: false }, undefined, entries);
   const dock = h.slot('control'), audit = h.slot('audit');
   assert.match(dock.innerHTML, /认证锁死 · 剩余 1h 5m.*TTFT 熔断隔离.*#2.*手动 Drain 摘流中.*已 Pin 固定/);
+  assert.match(dock.innerHTML, /<svg class="s2p-aq-itv-pin-ico"[^>]*stroke="currentColor".*已 Pin 固定/);
   assert.match(dock.innerHTML, /清认证锁并放行.*强解熔断/);
   assert.doesNotMatch(dock.innerHTML + audit.innerHTML, /<img/);
   assert.match(dock.innerHTML, /&lt;img/);
@@ -8434,7 +8436,7 @@ test('Scenario 48 (R6): four badges, context actions, XSS, column precedence, Pi
   assert.doesNotMatch(audit.innerHTML, /P950/);
   const status = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
   assert.equal(status.innerHTML.match(/s2p-aq-itv-col5-tag/g).length, 1);
-  assert.match(status.innerHTML, /锁死/);
+  assert.match(status.innerHTML, /s2p-aq-cell-main.*锁死.*s2p-aq-cell-sub/);
   h.click('grp-pin-id');
   await wait(15);
   assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, pinned: false });
@@ -8525,10 +8527,20 @@ test('Scenario 51 (R6): live 409 refreshes full blackout matrix and requires fre
   assert.equal(h.control('itv-toggle-bypass').getAttribute('aria-expanded'), 'false');
   h.click('itv-toggle-bypass');
   h.edit('itv-bypass-check', true);
-  for (const short of ['  abc ', '😃😃😃', 'a\nbc', '   ']) {
+  assert.match(h.modal().innerHTML, /<svg width="13"[^>]*stroke="currentColor".*触发跨分组/);
+  for (const short of ['  abc ', '😃😃😃', 'a\nbc', '   ', 'a b c', '\u200b'.repeat(4), '\u0080\u0081\u0082\u0083',
+    '\u00ad\u202a\u2060\ufeff', '***REDACTED***', 'token=x', 'bearer a', 'Bearer user:secret', 'admin_api_key=x',
+    'sub2api_admin_api_key=x', 'bot_token=x', 'refresh_token=x', 'client_secret=x', 'db_password=x',
+    '123456789:abcdefghijklmnop', '/bot123456789:abcdefghijklmnop', 'abc\rsk-proj-1234567890abcdef',
+    'abc\u0081Bearer user:secret', 'abc\u000bsk-proj-1234567890abcdef', 'abc\tBearer user:secret', 'abc\u0085api_key=example', 'abc\neyJheader.payload.sig', 'ab\u200bctoken=x',
+    'token=x '.repeat(20) + '四字在末尾']) {
     h.edit('itv-reason-input', short);
-    assert.equal(h.control('itv-submit').disabled, true);
+    assert.equal(h.control('itv-submit').disabled, true, short);
+    h.click('itv-submit');
+    assert.equal(h.live.length, 1);
   }
+  h.edit('itv-reason-input', '维 护\u200b 排 查 token=x');
+  assert.equal(h.control('itv-submit').disabled, false);
   h.edit('itv-reason-input', '临时紧急维护');
   assert.equal(h.control('itv-submit').disabled, false);
   assert.match(h.control('itv-submit').textContent, /强行绕过/);
@@ -8585,6 +8597,13 @@ test('Scenario 53 (R6): HTTP 502 partial failure retains real state, escaped dia
   await wait(20);
   assert.match(h.modal().innerHTML, /部分失败.*INTERVENTION_PARTIAL_FAILED.*P150.*仍为启用.*回滚此批次.*刷新抽屉真实状态/);
   assert.doesNotMatch(h.modal().innerHTML, /<img|data-s2p-itv-submit/);
+  assert.match(h.modal().innerHTML, /批次号：.*title="点击复制批次号".*itv-.*&lt;img.* · 复制.*已保留现场 · 请核对上游状态/);
+  assert.doesNotMatch(h.modal().innerHTML, /幂等保护已开启/);
+  let copied;
+  h.window.navigator.clipboard = { writeText: async value => { copied = value; } };
+  h.click('itv-copy');
+  await wait(10);
+  assert.equal(copied, 'itv-' + itvAttack);
   h.click('itv-rollback');
   assert.deepEqual(h.calls.find(c => c.url.endsWith('/rollback')).body, { run_id: 'itv-' + itvAttack, account_ids: [42], dry_run: true });
 });
@@ -8617,7 +8636,7 @@ test('Scenario 54 (R6): account and trigger filtering, exact audit marks, real r
   await wait(12);
   h.click('sched-tab', 'overview');
   await wait(20);
-  assert.match(h.drawer().innerHTML, /认证锁.*手动 Drain.*itv-op-stack.*处置/);
+  assert.match(h.drawer().innerHTML, /认证锁.*手动 Drain.*itv-op-stack.*data-s2p-itv-overview="42">解锁</);
   h.click('itv-overview');
   await wait(12);
   assert.equal(h.requests[0].action, 'clear_auth_lock');
@@ -8698,5 +8717,91 @@ test('Scenario 56 (R6): whole-loader ES5 scan, namespaced dark alpha limits, mob
   assert.match(section, /max-height: 92vh/);
   assert.doesNotMatch(section, /backdrop-filter|prefers-color-scheme|data-theme|rgba\(/);
   assert.doesNotMatch(LOADER_SOURCE.replace(/^\s*\/\/.*$/gm, ''), /\b(?:const|let|class)\s+\w+|=>|`|\.finally\s*\(|document\.getElementById|\?\.|\?\?/);
-  assert.doesNotMatch(LOADER_SOURCE.slice(LOADER_SOURCE.indexOf('R6 Single-account interventions'), LOADER_SOURCE.indexOf('560px Account Quality Diagnostic Drawer')), /\son[a-z]+\s*=/i);
+  assert.doesNotMatch(LOADER_SOURCE, /📌|⛔/);
+  for (const [start, end] of [
+    ['R6 Single-account interventions', '560px Account Quality Diagnostic Drawer'],
+    ['function renderAccountPinButtonHtml', 'function renderSchedOverviewTabHtml'],
+    ['function renderAuditSchedBadgeHtml', 'function openRollbackModal']
+  ]) {
+    const from = LOADER_SOURCE.indexOf(start), to = LOADER_SOURCE.indexOf(end, from);
+    assert.ok(from >= 0 && to > from);
+    assert.doesNotMatch(LOADER_SOURCE.slice(from, to), /\son[a-z]+\s*=|javascript\s*:/i);
+  }
+});
+
+test('Scenario 57 (R6): runtime micro badge preserves the third row and multiline secrets are redacted before POST', async t => {
+  const h = await interventionHarness(t, { is_rate_limited_now: true, pinned: true, assigned_tier: 'T6',
+    dynamic_score: 78, projected_priority: 50, probe_recommended: true });
+  const status = h.tbody.children[0].querySelector('td[data-s2p-col="status"]').innerHTML;
+  assert.match(status, /限流中.*s2p-aq-cell-sub.*itv-col5-tag.*Pin.*s2p-aq-dyn-line.*T6.*动态 78.*P950→P50 ↑.*待复检/);
+  assert.doesNotMatch(status.split('s2p-aq-dyn-line')[1], /itv-col5-tag/);
+  await h.preview('manual_drain');
+  h.edit('itv-reason-input', 'error\nsk-proj-1234567890abcdef auth\rBearer user:secret cfg\tapi_key=example note\u0085eyJheader.payload.sig  排\u0081查\u200b\u0081Bearer user:secret');
+  h.click('itv-submit');
+  assert.equal(h.live[0].reason, 'error ***REDACTED*** auth ***REDACTED*** cfg ***REDACTED*** note ***REDACTED*** 排 查 ***REDACTED***');
+});
+
+test('Scenario 58 (R6): Tab 2 four verbs and recovery previews ignore stale blackout flags', async t => {
+  for (const [account, label, action, tone] of [
+    [{ auth_locked: true }, '解锁', 'clear_auth_lock', 'auth'],
+    [{ circuit_broken_by_plugin: true }, '解熔', 'force_unbreak_cb', 'cb'],
+    [{ manual_drained: true }, '恢复', 'manual_undrain', 'drain'],
+    [{ schedulable: true }, '处置', 'manual_drain', '']
+  ]) {
+    const h = await interventionHarness(t, { schedulable: false, ...account }, (_, d) => {
+      if (d) return itvOk({ ...d, blackout_risk: true, group_impacts: [{ group_name: itvAttack,
+        available_before: 1, available_after: 3, blackout_risk: true }] });
+    });
+    h.click('itv-open-audit');
+    await wait(15);
+    h.click('sched-tab', 'overview');
+    await wait(15);
+    assert.match(h.drawer().innerHTML, new RegExp('itv-t2-btn' + (tone ? ' s2p-aq-itv-chip-' + tone : '') + '" data-s2p-itv-overview="42">' + label + '<'));
+    h.click('itv-overview');
+    await wait(12);
+    assert.equal(h.requests[0].action, action);
+    assert.equal(h.control('itv-submit').disabled, action === 'manual_drain');
+    if (action !== 'manual_drain') {
+      assert.doesNotMatch(h.modal().innerHTML, /全灭阻断|禁止执行本次摘流|toggle-bypass|<img/);
+      assert.match(h.modal().innerHTML, /chip-neutral[^>]*>T6.*chip-neutral[^>]*>停用.*已通过跨全分组/);
+      h.click('itv-submit');
+      assert.ok(!('acknowledge_blackout_risk' in h.live[0]));
+    }
+    h.teardown();
+  }
+});
+
+test('Scenario 59 (R6): malformed live replies require fresh preview, HTML gateway failures retry, auth and precondition failures stop', async t => {
+  for (const status of [200, 502, 412, 401]) {
+    const replies = [() => null, d => ({ ...d, account_id: 99 }), d => ({ ...d, action: 'manual_undrain' }),
+      d => ({ ...d, dry_run: true }), d => ({ ...d, group_impacts: [null] }), d => ({ ...d, status: 'unknown' }), d => ({ ...d, after: null }),
+      d => ({ ...d, before: { schedulable: true } }), d => ({ ...d, persistence_warnings: 'invalid' })];
+    const h = await interventionHarness(t, {}, (url, d) => {
+      if (url.includes('/audit')) return Promise.reject(null);
+      if (!d || d.dry_run) return;
+      if (status === 200) return itvOk(replies.shift()(d));
+      return { status, ok: false, text: async () => '<html>' + itvAttack + '</html>' };
+    });
+    assert.match(h.slot('audit').innerHTML, /审计加载失败/);
+    await h.preview('manual_drain');
+    do {
+      h.click('itv-submit');
+      await wait(12);
+      assert.doesNotMatch(h.modal().innerHTML, /<html|<img/);
+      if (status === 502) {
+        assert.match(h.modal().innerHTML, /HTTP 502/);
+        assert.match(h.control('itv-submit').textContent, /原幂等键重试/);
+        h.click('itv-submit');
+        assert.equal(h.live[0].idempotency_key, h.live[1].idempotency_key);
+        break;
+      }
+      assert.match(h.modal().innerHTML, status === 200 ? /响应与请求不符/ : status === 401 ? /AUTH_REQUIRED/ : /HTTP 412/);
+      assert.match(h.modal().innerHTML, /重新预演刷新状态/);
+      assert.doesNotMatch(h.modal().innerHTML, /data-s2p-itv-submit|原幂等键重试/);
+      if (status !== 200 || !replies.length) break;
+      h.click('itv-preview');
+      await wait(12);
+    } while (replies.length);
+    h.teardown();
+  }
 });
