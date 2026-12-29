@@ -106,6 +106,9 @@ func newR6(t *testing.T) *r6Harness {
 	s.nowFunc = func() time.Time { return h.now }
 	c := cfg.Get()
 	sc := c.EffectiveScoring()
+	// R6 exercises legacy 50 -> 2 drain behavior. R7 tests enable the new floor separately.
+	zero := 0.0
+	sc.V2.DefaultMinAvailableConcurrencyRatioPct = &zero
 	sc.Enabled = true
 	sc.Scheduling.Mode = "auto"
 	sc.Scheduling.OnlySchedulable = false

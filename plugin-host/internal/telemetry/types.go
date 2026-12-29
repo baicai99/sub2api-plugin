@@ -407,20 +407,23 @@ type V2TierPrioritiesCfg struct {
 
 // ScoringV2Cfg holds streamlined Engine v2 scheduling control parameters.
 type ScoringV2Cfg struct {
-	Tiers                    V2TierPrioritiesCfg `json:"tiers"`
-	HeadGapPoints            float64             `json:"head_gap_points"`
-	HeadMinScore             float64             `json:"head_min_score"`
-	MinProvenSamples         float64             `json:"min_proven_samples"`
-	TierHysteresisMargin     float64             `json:"tier_hysteresis_margin"`
-	DemoteConfirmTicks       int                 `json:"demote_confirm_ticks"`
-	PromoteConfirmTicks      int                 `json:"promote_confirm_ticks"`
-	MinHoldSeconds           int                 `json:"min_hold_seconds"`
-	CanaryEnabled            *bool               `json:"canary_enabled,omitempty"`
-	QuarantineWaitMinutes    int                 `json:"quarantine_wait_minutes"`
-	CanaryDurationMinutes    int                 `json:"canary_duration_minutes"`
-	CanaryBackoffBaseMinutes int                 `json:"canary_backoff_base_minutes"`
-	MaxCanariesPerGroup      int                 `json:"max_canaries_per_group"`
-	AuthLockMinutes          int                 `json:"auth_lock_minutes"`
+	DefaultMinAvailableAccountsFloor       *int                `json:"default_min_available_accounts_floor,omitempty"`
+	DefaultMinAvailableConcurrencyFloor    *int                `json:"default_min_available_concurrency_floor,omitempty"`
+	DefaultMinAvailableConcurrencyRatioPct *float64            `json:"default_min_available_concurrency_ratio_pct,omitempty"`
+	Tiers                                  V2TierPrioritiesCfg `json:"tiers"`
+	HeadGapPoints                          float64             `json:"head_gap_points"`
+	HeadMinScore                           float64             `json:"head_min_score"`
+	MinProvenSamples                       float64             `json:"min_proven_samples"`
+	TierHysteresisMargin                   float64             `json:"tier_hysteresis_margin"`
+	DemoteConfirmTicks                     int                 `json:"demote_confirm_ticks"`
+	PromoteConfirmTicks                    int                 `json:"promote_confirm_ticks"`
+	MinHoldSeconds                         int                 `json:"min_hold_seconds"`
+	CanaryEnabled                          *bool               `json:"canary_enabled,omitempty"`
+	QuarantineWaitMinutes                  int                 `json:"quarantine_wait_minutes"`
+	CanaryDurationMinutes                  int                 `json:"canary_duration_minutes"`
+	CanaryBackoffBaseMinutes               int                 `json:"canary_backoff_base_minutes"`
+	MaxCanariesPerGroup                    int                 `json:"max_canaries_per_group"`
+	AuthLockMinutes                        int                 `json:"auth_lock_minutes"`
 	// Severe TTFT Avg hard circuit breaker (Engine v2):
 	// Sustained 15m multi-wave protection against single-request outliers & transient jitter:
 	// requires >= TTFTCircuitBreakMinSamples (default 5), 15m Avg >= TTFTCircuitBreakAvgMs (15s),
@@ -448,6 +451,7 @@ type ScoringV2Cfg struct {
 // DefaultScoringV2Cfg returns the production-calibrated Engine v2 defaults.
 func DefaultScoringV2Cfg() ScoringV2Cfg {
 	return ScoringV2Cfg{
+		DefaultMinAvailableAccountsFloor: ptrSLA(1), DefaultMinAvailableConcurrencyFloor: ptrSLA(0), DefaultMinAvailableConcurrencyRatioPct: ptrSLA(25.0),
 		Tiers: V2TierPrioritiesCfg{
 			Primary:    1,
 			Secondary:  10,
@@ -519,30 +523,32 @@ func (v ScoringV2Cfg) EffectiveColdStartExploreEnabled() bool {
 
 // ScoringConfig holds all incremental dynamic scoring, priority curve, and daily report settings.
 type ScoringConfig struct {
-	Enabled          bool                  `json:"enabled"`
-	AlgorithmVersion string                `json:"algorithm_version,omitempty"` // "v2" (default) | "v1" (rollback)
-	Preset           string                `json:"preset"`                      // "balanced" | "aggressive" | "conservative" | "custom"
-	Dimensions       *ScoringDimensionsCfg `json:"dimensions,omitempty"`
-	Weights          ScoringWeightsCfg     `json:"weights"`
-	Windows          ScoringWindowsCfg     `json:"windows"`
-	Latency          ScoringLatencyCfg     `json:"latency"`
-	Reliability      ScoringReliabilityCfg `json:"reliability"`
-	CacheRate        ScoringCacheRateCfg   `json:"cache_rate"`
-	TPS              ScoringTPSCfg         `json:"tps"`
-	TTFTPenalty      ScoringTTFTPenaltyCfg `json:"ttft_penalty"`
-	EMA              ScoringEMACfg         `json:"ema"`
-	Curve            PriorityCurveCfg      `json:"curve"`
-	Hysteresis       HysteresisCfg         `json:"hysteresis"`
-	AntiStarvation   AntiStarvationCfg     `json:"anti_starvation"`
-	V2               *ScoringV2Cfg         `json:"v2,omitempty"`
-	Scheduling       SchedulingSyncCfg     `json:"scheduling"`
-	Daily            DailyReportCfg        `json:"daily"`
+	GroupPolicies    map[string]GroupSLAPolicyOverride `json:"group_policies"`
+	Enabled          bool                              `json:"enabled"`
+	AlgorithmVersion string                            `json:"algorithm_version,omitempty"` // "v2" (default) | "v1" (rollback)
+	Preset           string                            `json:"preset"`                      // "balanced" | "aggressive" | "conservative" | "custom"
+	Dimensions       *ScoringDimensionsCfg             `json:"dimensions,omitempty"`
+	Weights          ScoringWeightsCfg                 `json:"weights"`
+	Windows          ScoringWindowsCfg                 `json:"windows"`
+	Latency          ScoringLatencyCfg                 `json:"latency"`
+	Reliability      ScoringReliabilityCfg             `json:"reliability"`
+	CacheRate        ScoringCacheRateCfg               `json:"cache_rate"`
+	TPS              ScoringTPSCfg                     `json:"tps"`
+	TTFTPenalty      ScoringTTFTPenaltyCfg             `json:"ttft_penalty"`
+	EMA              ScoringEMACfg                     `json:"ema"`
+	Curve            PriorityCurveCfg                  `json:"curve"`
+	Hysteresis       HysteresisCfg                     `json:"hysteresis"`
+	AntiStarvation   AntiStarvationCfg                 `json:"anti_starvation"`
+	V2               *ScoringV2Cfg                     `json:"v2,omitempty"`
+	Scheduling       SchedulingSyncCfg                 `json:"scheduling"`
+	Daily            DailyReportCfg                    `json:"daily"`
 }
 
 // DefaultScoringConfig returns the signed-off balanced scoring configuration.
 func DefaultScoringConfig() ScoringConfig {
 	v2 := DefaultScoringV2Cfg()
 	return ScoringConfig{
+		GroupPolicies:    map[string]GroupSLAPolicyOverride{},
 		Enabled:          true,
 		AlgorithmVersion: AlgorithmVersionV2,
 		Preset:           "balanced",
@@ -676,6 +682,24 @@ func DefaultScoringConfig() ScoringConfig {
 // Clone returns a deep copy of ScoringConfig so slices and pointers cannot alias across callers.
 func (sc ScoringConfig) Clone() ScoringConfig {
 	cp := sc
+	cp.GroupPolicies = make(map[string]GroupSLAPolicyOverride, len(sc.GroupPolicies))
+	for k, p := range sc.GroupPolicies {
+		p.TTFTCircuitBreakEnabled = copySLA(p.TTFTCircuitBreakEnabled)
+		p.TTFTCircuitBreakAvgMs = copySLA(p.TTFTCircuitBreakAvgMs)
+		p.TTFTCircuitBreakDisableSchedulable = copySLA(p.TTFTCircuitBreakDisableSchedulable)
+		p.TTFTCircuitBreakMaxGroupDisablePct = copySLA(p.TTFTCircuitBreakMaxGroupDisablePct)
+		p.MinAvailableAccountsFloor = copySLA(p.MinAvailableAccountsFloor)
+		p.MinAvailableConcurrencyFloor = copySLA(p.MinAvailableConcurrencyFloor)
+		p.MinAvailableConcurrencyRatioPct = copySLA(p.MinAvailableConcurrencyRatioPct)
+		p.AlertMinAvailableAccounts = copySLA(p.AlertMinAvailableAccounts)
+		p.AlertMinAvailableRatioPct = copySLA(p.AlertMinAvailableRatioPct)
+		p.AlertMinAvailableConcurrency = copySLA(p.AlertMinAvailableConcurrency)
+		p.AlertMinAvailableConcurrencyRatioPct = copySLA(p.AlertMinAvailableConcurrencyRatioPct)
+		p.HeadMinScore = copySLA(p.HeadMinScore)
+		p.HeadGapPoints = copySLA(p.HeadGapPoints)
+		p.MaxCanariesPerGroup = copySLA(p.MaxCanariesPerGroup)
+		cp.GroupPolicies[k] = p
+	}
 	if sc.Dimensions != nil {
 		cp.Dimensions = &ScoringDimensionsCfg{
 			Reliability: cloneBoolPtr(sc.Dimensions.Reliability),
@@ -694,6 +718,9 @@ func (sc ScoringConfig) Clone() ScoringConfig {
 	}
 	if sc.V2 != nil {
 		v2Copy := *sc.V2
+		v2Copy.DefaultMinAvailableAccountsFloor = copySLA(sc.V2.DefaultMinAvailableAccountsFloor)
+		v2Copy.DefaultMinAvailableConcurrencyFloor = copySLA(sc.V2.DefaultMinAvailableConcurrencyFloor)
+		v2Copy.DefaultMinAvailableConcurrencyRatioPct = copySLA(sc.V2.DefaultMinAvailableConcurrencyRatioPct)
 		v2Copy.CanaryEnabled = cloneBoolPtr(sc.V2.CanaryEnabled)
 		v2Copy.TTFTCircuitBreakEnabled = cloneBoolPtr(sc.V2.TTFTCircuitBreakEnabled)
 		v2Copy.TTFTCircuitBreakDisableSchedulable = cloneBoolPtr(sc.V2.TTFTCircuitBreakDisableSchedulable)
@@ -734,6 +761,18 @@ func (sc ScoringConfig) EffectiveV2() ScoringV2Cfg {
 		return out
 	}
 	out := *sc.V2
+	out.DefaultMinAvailableAccountsFloor = copySLA(sc.V2.DefaultMinAvailableAccountsFloor)
+	if out.DefaultMinAvailableAccountsFloor == nil {
+		out.DefaultMinAvailableAccountsFloor = def.DefaultMinAvailableAccountsFloor
+	}
+	out.DefaultMinAvailableConcurrencyFloor = copySLA(sc.V2.DefaultMinAvailableConcurrencyFloor)
+	if out.DefaultMinAvailableConcurrencyFloor == nil {
+		out.DefaultMinAvailableConcurrencyFloor = def.DefaultMinAvailableConcurrencyFloor
+	}
+	out.DefaultMinAvailableConcurrencyRatioPct = copySLA(sc.V2.DefaultMinAvailableConcurrencyRatioPct)
+	if out.DefaultMinAvailableConcurrencyRatioPct == nil {
+		out.DefaultMinAvailableConcurrencyRatioPct = def.DefaultMinAvailableConcurrencyRatioPct
+	}
 	out.CanaryEnabled = cloneBoolPtr(sc.V2.CanaryEnabled)
 	if out.CanaryEnabled == nil {
 		out.CanaryEnabled = BoolPtr(true)
@@ -1122,6 +1161,7 @@ func (sc ScoringConfig) ScoringProfileHash() string {
 
 // AccountQualityConfig is the persisted plugin configuration (GET/PUT /config).
 type AccountQualityConfig struct {
+	ConfigVersion               int64          `json:"config_version"`
 	DefaultWindow               string         `json:"default_window"`
 	AutoRefreshSeconds          int            `json:"auto_refresh_seconds"`
 	IncludeRecoveredFailovers   bool           `json:"include_recovered_failovers"`
@@ -1136,6 +1176,7 @@ type AccountQualityConfig struct {
 func DefaultConfig() AccountQualityConfig {
 	sc := DefaultScoringConfig()
 	return AccountQualityConfig{
+		ConfigVersion:               1,
 		DefaultWindow:               "1h",
 		AutoRefreshSeconds:          30,
 		IncludeRecoveredFailovers:   true,
@@ -1171,24 +1212,24 @@ func (c AccountQualityConfig) Clone() AccountQualityConfig {
 
 // ScoreBreakdownLite carries compact per-dimension dynamic score breakdown inside AccountQualityMetric.
 type ScoreBreakdownLite struct {
-	Reliability        float64  `json:"reliability"`
-	TTFT               float64  `json:"ttft"`
-	Latency            float64  `json:"latency"`
-	Stability          float64  `json:"stability"`
+	Reliability            float64  `json:"reliability"`
+	TTFT                   float64  `json:"ttft"`
+	Latency                float64  `json:"latency"`
+	Stability              float64  `json:"stability"`
 	CacheRate              float64  `json:"cache_rate"`
 	ScoringCacheHitRatePct *float64 `json:"scoring_cache_hit_rate_pct,omitempty"`
 	RawScore               float64  `json:"raw_score"`
-	EMAScore           float64  `json:"ema_score"`
-	Confidence         float64  `json:"confidence"`
-	Penalty            float64  `json:"penalty"`
-	TPSValue           *float64 `json:"tps_value,omitempty"`
-	TPSPenalty         float64  `json:"tps_penalty,omitempty"`
-	TTFTPenalty        float64  `json:"ttft_penalty,omitempty"`
-	TTFTPenaltyAvgMs   *int     `json:"ttft_penalty_avg_ms,omitempty"`
-	HealthState        string   `json:"health_state,omitempty"`
-	AssignedTier       string   `json:"assigned_tier,omitempty"`
-	ActiveDimensions   []string `json:"active_dimensions,omitempty"`
-	DisabledDimensions []string `json:"disabled_dimensions,omitempty"`
+	EMAScore               float64  `json:"ema_score"`
+	Confidence             float64  `json:"confidence"`
+	Penalty                float64  `json:"penalty"`
+	TPSValue               *float64 `json:"tps_value,omitempty"`
+	TPSPenalty             float64  `json:"tps_penalty,omitempty"`
+	TTFTPenalty            float64  `json:"ttft_penalty,omitempty"`
+	TTFTPenaltyAvgMs       *int     `json:"ttft_penalty_avg_ms,omitempty"`
+	HealthState            string   `json:"health_state,omitempty"`
+	AssignedTier           string   `json:"assigned_tier,omitempty"`
+	ActiveDimensions       []string `json:"active_dimensions,omitempty"`
+	DisabledDimensions     []string `json:"disabled_dimensions,omitempty"`
 }
 
 // ScoreEnricher optionally enriches batch metrics with live dynamic scores and projected priorities.

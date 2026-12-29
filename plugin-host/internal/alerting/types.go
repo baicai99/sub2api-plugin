@@ -239,12 +239,13 @@ func EventDisplayName(eventType string) string {
 // -----------------------------------------------------------------------------
 
 type RuleConfig struct {
-	Enabled              bool    `json:"enabled"`
-	Severity             string  `json:"severity"`
-	MinAvailableAccounts int     `json:"min_available_accounts,omitempty"`
-	MinAvailableRatio    float64 `json:"min_available_ratio,omitempty"`
-	MinBurstErrors       int     `json:"min_burst_errors,omitempty"`
-	MinBurstRate         float64 `json:"min_burst_rate,omitempty"`
+	MinAvailableConcurrencyRatio *float64 `json:"min_available_concurrency_ratio,omitempty"`
+	Enabled                      bool     `json:"enabled"`
+	Severity                     string   `json:"severity"`
+	MinAvailableAccounts         int      `json:"min_available_accounts,omitempty"`
+	MinAvailableRatio            float64  `json:"min_available_ratio,omitempty"`
+	MinBurstErrors               int      `json:"min_burst_errors,omitempty"`
+	MinBurstRate                 float64  `json:"min_burst_rate,omitempty"`
 }
 
 type RulesConfig struct {
@@ -313,6 +314,10 @@ func DefaultPolicy() PolicyConfig {
 
 func (p PolicyConfig) Clone() PolicyConfig {
 	cp := p
+	if x := p.Rules.GroupCapacityRisk.MinAvailableConcurrencyRatio; x != nil {
+		v := *x
+		cp.Rules.GroupCapacityRisk.MinAvailableConcurrencyRatio = &v
+	}
 	if p.SilencedUntil != nil {
 		t := p.SilencedUntil.UTC()
 		cp.SilencedUntil = &t
@@ -396,6 +401,9 @@ func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 	if g.MinAvailableAccounts < 0 || g.MinAvailableAccounts > 100 {
 		return fmt.Errorf("%w: group_capacity_risk.min_available_accounts must be in [0, 100]", ErrInvalidAlertConfig)
 	}
+	if x := g.MinAvailableConcurrencyRatio; x != nil && (*x < 0 || *x > 0.95 || *x != *x) {
+		return fmt.Errorf("%w: invalid min_available_concurrency_ratio", ErrInvalidAlertConfig)
+	}
 	if g.MinAvailableRatio < 0.05 || g.MinAvailableRatio > 0.95 {
 		return fmt.Errorf("%w: group_capacity_risk.min_available_ratio must be in [0.05, 0.95]", ErrInvalidAlertConfig)
 	}
@@ -425,12 +433,13 @@ type PolicyUpdateRequest struct {
 }
 
 type RulePatchInput struct {
-	Enabled              *bool    `json:"enabled,omitempty"`
-	Severity             *string  `json:"severity,omitempty"`
-	MinAvailableAccounts *int     `json:"min_available_accounts,omitempty"`
-	MinAvailableRatio    *float64 `json:"min_available_ratio,omitempty"`
-	MinBurstErrors       *int     `json:"min_burst_errors,omitempty"`
-	MinBurstRate         *float64 `json:"min_burst_rate,omitempty"`
+	MinAvailableConcurrencyRatio *float64 `json:"min_available_concurrency_ratio,omitempty"`
+	Enabled                      *bool    `json:"enabled,omitempty"`
+	Severity                     *string  `json:"severity,omitempty"`
+	MinAvailableAccounts         *int     `json:"min_available_accounts,omitempty"`
+	MinAvailableRatio            *float64 `json:"min_available_ratio,omitempty"`
+	MinBurstErrors               *int     `json:"min_burst_errors,omitempty"`
+	MinBurstRate                 *float64 `json:"min_burst_rate,omitempty"`
 }
 
 // -----------------------------------------------------------------------------
@@ -521,16 +530,16 @@ type ChannelUpsertRequest struct {
 
 // RuntimeStatus reports live alert engine metrics in GET/PUT /alerts/config.
 type RuntimeStatus struct {
-	AlertingActive                 bool `json:"alerting_active"`
-	Silenced                       bool `json:"silenced"`
-	FiringCount                    int  `json:"firing_count"`
-	ActiveChannels                 int  `json:"active_channels"`
-	Failed24h                      int  `json:"failed_24h"`
-	QueueDepth                     int  `json:"queue_depth"`
-	QueueCapacity                  int  `json:"queue_capacity"`
-	HourlySentCount                int  `json:"hourly_sent_count"`
-	HourlyLimit                    int  `json:"hourly_limit"`
-	AllowInsecureHTTP              bool `json:"allow_insecure_http"`
+	AlertingActive                  bool `json:"alerting_active"`
+	Silenced                        bool `json:"silenced"`
+	FiringCount                     int  `json:"firing_count"`
+	ActiveChannels                  int  `json:"active_channels"`
+	Failed24h                       int  `json:"failed_24h"`
+	QueueDepth                      int  `json:"queue_depth"`
+	QueueCapacity                   int  `json:"queue_capacity"`
+	HourlySentCount                 int  `json:"hourly_sent_count"`
+	HourlyLimit                     int  `json:"hourly_limit"`
+	AllowInsecureHTTP               bool `json:"allow_insecure_http"`
 	PrivateHostsAllowlistConfigured bool `json:"private_hosts_allowlist_configured"`
 }
 
@@ -788,6 +797,17 @@ type AccountSignal struct {
 }
 
 type GroupSignal struct {
+	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount int
+	ConcurrencyCoverage, SLATier                                  string
+	EffectiveMinAvailAccounts                                     *int
+	EffectiveMinAvailRatio                                        *float64
+	EffectiveMinAvailConcurrency                                  int
+	EffectiveMinAvailConcurrencyRatio                             *float64
+	PolicyCustomized, HasCustomConcurrencyFloor                   bool
+	HardConcurrencyFloor                                          int
+	HardConcurrencyRatioPct                                       float64
+	TopUnavailableConcurrencyAccounts                             []string
+
 	GroupKey              string
 	GroupID               *int64
 	DisplayName           string
@@ -817,6 +837,9 @@ type HealthSnapshot struct {
 }
 
 type BlackoutOverrideGroupSignal struct {
+	FloorBreachRisk    bool     `json:"floor_breach_risk"`
+	FloorBreachReasons []string `json:"floor_breach_reasons,omitempty"`
+
 	GroupKey                   string  `json:"group_key"`
 	GroupID                    *int64  `json:"group_id,omitempty"`
 	DisplayName                string  `json:"display_name"`

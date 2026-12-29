@@ -121,6 +121,8 @@ func main() {
 		return alertEngine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply")
 	})
 
+	telemetrySvc.SetConfigRiskGateEvaluator(scoringSvc)
+	telemetrySvc.SetConfigChangeAuditor(scoringSvc)
 	telemetrySvc.SetScoreEnricher(scoringSvc)
 	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
 	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
@@ -167,7 +169,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
+		Handler:           scoringHandler.GuardGroupPolicyPaths(mux, verifier.RequireAdmin),
 		ReadHeaderTimeout: 15 * time.Second,
 		// Do not set WriteTimeout so SSE/streaming LLM calls never get cut off.
 		IdleTimeout: 120 * time.Second,
@@ -284,17 +286,7 @@ func (b *alertTickBridge) ObserveTick(snap scoring.TickSnapshot) {
 	if snap.Groups != nil {
 		groups = make([]alerting.GroupSignal, len(snap.Groups))
 		for i, g := range snap.Groups {
-			groups[i] = alerting.GroupSignal{
-				GroupKey:              g.GroupKey,
-				GroupID:               g.GroupID,
-				DisplayName:           g.DisplayName,
-				TotalActiveAccounts:   g.TotalActiveAccounts,
-				AvailableAccounts:     g.AvailableAccounts,
-				DeadAccounts:          g.DeadAccounts,
-				QuarantinedAccounts:   g.QuarantinedAccounts,
-				CircuitBrokenAccounts: g.CircuitBrokenAccounts,
-				UnavailableAccountIDs: g.UnavailableAccountIDs,
-			}
+			groups[i] = alerting.GroupSignal(g)
 		}
 	}
 	b.engine.EvaluateSnapshot(alerting.HealthSnapshot{

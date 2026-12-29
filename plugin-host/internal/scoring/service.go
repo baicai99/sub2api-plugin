@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -34,13 +35,13 @@ const (
 	periodSingleflightTimeout      = 30 * time.Second
 	autoApplyRecoveryProbeInterval = 2 * time.Minute
 	overviewCacheKeyFull           = "full"
-	maxApplyAccountIDs     = 200
-	maxManualSampleBatch   = 200
-	defaultCurveStep       = 2
-	overviewCurveStep      = 2
-	maxManualLatencyMs     = 300000
-	testLookbackDays       = 7
-	minTestWindowHours     = 24
+	maxApplyAccountIDs             = 200
+	maxManualSampleBatch           = 200
+	defaultCurveStep               = 2
+	overviewCurveStep              = 2
+	maxManualLatencyMs             = 300000
+	testLookbackDays               = 7
+	minTestWindowHours             = 24
 )
 
 // Compile-time assertions for cross-package interfaces.
@@ -116,23 +117,25 @@ type Service struct {
 	periodCache    *telemetry.TTLCache[*PeriodReport]
 	sfGroup        singleflight.Group
 	previewSFGroup singleflight.Group
+	whatIfSFGroup  singleflight.Group
+	whatIfCache    *telemetry.TTLCache[*WhatIfResponse]
 	dailySFGroup   singleflight.Group
 	periodSFGroup  singleflight.Group
 	nowFunc        func() time.Time
 
 	persistHealth *persistenceHealthTracker
 
-	applyMu                sync.Mutex
+	applyMu                  sync.Mutex
 	stateMutationSeq         atomic.Uint64
 	recentMutations          []stateMutationRecord
 	blackoutOverrideObserver BlackoutOverrideObserver
 	replayCache              []PriorityAuditRecord // guarded by applyMu
-	hookMu                 sync.RWMutex
-	onPriorityApplied      func()
-	tickObserver           TickObserver
-	pluginEnabled          func() bool
-	autoApplyFailureFiring func() bool
-	lastAutoApplyFailed    atomic.Bool
+	hookMu                   sync.RWMutex
+	onPriorityApplied        func()
+	tickObserver             TickObserver
+	pluginEnabled            func() bool
+	autoApplyFailureFiring   func() bool
+	lastAutoApplyFailed      atomic.Bool
 
 	probeMu           sync.Mutex
 	lastAutoProbeAt   time.Time
@@ -151,13 +154,13 @@ func NewService(
 		logger = slog.Default()
 	}
 	svc := &Service{
-		repo:              repo,
-		store:             store,
-		cfgStore:          cfgStore,
-		syncClient:        syncClient,
-		logger:            logger,
-		overviewCache:     telemetry.NewTTLCache[*ScoringOverviewResponse](16),
-		previewCache:      telemetry.NewTTLCache[[]AccountScoringOverviewItem](32),
+		repo:          repo,
+		store:         store,
+		cfgStore:      cfgStore,
+		syncClient:    syncClient,
+		logger:        logger,
+		overviewCache: telemetry.NewTTLCache[*ScoringOverviewResponse](16),
+		whatIfCache:   telemetry.NewTTLCache[*WhatIfResponse](64), previewCache: telemetry.NewTTLCache[[]AccountScoringOverviewItem](32),
 		periodCache:       telemetry.NewTTLCache[*PeriodReport](32),
 		nowFunc:           func() time.Time { return time.Now().UTC() },
 		persistHealth:     newPersistenceHealthTracker(),
@@ -277,6 +280,9 @@ func (s *Service) notifyPriorityApplied() {
 // under lock so in-flight evaluations cannot write stale snapshots back via SetIfGen.
 func (s *Service) InvalidateCache() {
 	s.overviewCache.Clear()
+	if s.whatIfCache != nil {
+		s.whatIfCache.Clear()
+	}
 	if s.previewCache != nil {
 		s.previewCache.Clear()
 	}
@@ -1578,7 +1584,10 @@ func (s *Service) RollbackScheduling(
 				for i := range pool.groups {
 					if pool.groups[i].GroupKey == impact.GroupKey {
 						pool.groups[i].AvailableAccounts = impact.AvailableAfter
-						pool.groups[i].AvailableConcurrency = impact.AvailableConcurrencyAfter
+						if impact.AvailableConcurrencyAfter != nil {
+							pool.groups[i].AvailableConcurrency = impact.AvailableConcurrencyAfter
+							pool.groups[i].AvailableConcurrencyRatioPct = impact.AvailableConcurrencyRatioAfter
+						}
 					}
 				}
 			}
@@ -1867,7 +1876,7 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 	wantPinned := *req.Pinned
 	var changed bool
 	var noopCfg telemetry.AccountQualityConfig
-	updatedCfg, err := s.cfgStore.UpdateE(func(cfg *telemetry.AccountQualityConfig) error {
+	_, updatedCfg, err := s.cfgStore.UpdateVersioned(req.ExpectedConfigVersion, func(cfg *telemetry.AccountQualityConfig) error {
 		sc := cfg.EffectiveScoring()
 		// HARD INVARIANT: mutate ONLY sc.Scheduling.PinnedAccountIDs; NEVER touch sc.Scheduling.Mode!
 		cur := append([]int64(nil), sc.Scheduling.PinnedAccountIDs...)
@@ -1927,7 +1936,7 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 		"reason", reason,
 	)
 
-	resp := &SchedulingPinResponse{
+	resp := &SchedulingPinResponse{ConfigVersion: updatedCfg.ConfigVersion,
 		AccountID:        req.AccountID,
 		Pinned:           wantPinned,
 		Changed:          changed,
@@ -3229,8 +3238,49 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	targetFilter map[int64]bool,
 	persistState bool,
 ) (*poolEvalResult, error) {
+	snap, err := s.fetchPoolSnapshot(ctx, aqCfg, nil, now)
+	if err != nil {
+		return nil, err
+	}
+	res, err := evaluatePoolFromSnapshot(snap, snap.UsageMap, aqCfg, poolEvalOpts{ForceIgnoreCooldown: forceIgnoreCooldown, BypassDwell: bypassDwell, TargetFilter: targetFilter})
+	if err == nil && persistState && !snap.StateLoadDegraded && s.store != nil {
+		if e := s.store.SaveStateIfGen(snap.StateGen, res.stateFile); e != nil && !errors.Is(e, ErrStorePurged) {
+			s.logger.Warn("failed to persist scoring state", "error", e)
+		}
+	}
+	return res, err
+}
+
+type poolDataSnapshot struct {
+	Now, TestWindowStart, TestLookback time.Time
+	Accounts                           []telemetry.AccountRuntimeRow
+	OpsEnabled                         bool
+	UsageMap                           map[int64]MultiWindowUsageRow
+	CandUsageMap                       map[int64]MultiWindowUsageRow // What-If 双阈值单扫复用；nil 时回退 UsageMap
+	ErrorMap                           map[int64]MultiWindowErrorRow
+	SchedTestMap                       map[int64]ScheduledTestAggRow
+	GroupMap                           map[int64][]int64
+	GroupsByID                         map[int64]GroupMeta
+	TopoDegraded                       bool
+	TopoWarning                        string
+	ModelStatsRows                     []AccountModelStatsRow
+	ManualFile                         LatencySamplesFile
+	StateFile                          ScoringStateFile // 每次评估前深拷贝，绝不原地修改
+	StateLoadDegraded                  bool
+	StateLoadErr                       error
+	StateGen                           uint64
+}
+
+type poolEvalOpts struct {
+	ForceIgnoreCooldown bool
+	BypassDwell         bool
+	TargetFilter        map[int64]bool
+	WhatIfSteadyState   bool // true 时对称跳过多 tick CB 确认，产出稳态预期供 Baseline vs Candidate 公平对比
+}
+
+func (s *Service) fetchPoolSnapshot(ctx context.Context, aqCfg telemetry.AccountQualityConfig, cand *telemetry.AccountQualityConfig, now time.Time) (*poolDataSnapshot, error) {
 	scCfg := aqCfg.EffectiveScoring()
-	curProfileHash := scCfg.ScoringProfileHash()
+	var candUsageMap map[int64]MultiWindowUsageRow
 	isV2 := scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2
 
 	accounts, err := s.repo.QueryAllActiveAccounts(ctx)
@@ -3297,7 +3347,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			}
 			stateLoadDegraded = true
 			stateLoadErr = cause
-			s.persistHealth.RecordStateLoadDegraded(cause, now)
+			if cand == nil {
+				s.persistHealth.RecordStateLoadDegraded(cause, now)
+			}
 			s.logger.Warn("failed to load scoring state; continuing read-only in degraded mode without clobbering disk", "error", cause)
 			stateFile = emptyScoringState()
 			return
@@ -3309,7 +3361,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 				"primary_error", res.PrimaryErr,
 			)
 		}
-		s.persistHealth.RecordStateLoadHealthy()
+		if cand == nil {
+			s.persistHealth.RecordStateLoadHealthy()
+		}
 		stateFile = res.State
 		return
 	}()
@@ -3331,26 +3385,13 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	marked, _ := s.repo.(WatermarkedFeatureRepository)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
+	groupsReady := make(chan struct{})
 	g.Go(func() error {
 		v, err := s.repo.IsOpsMonitoringEnabled(gctx)
 		if err != nil {
 			return err
 		}
 		opsEnabled = v
-		return nil
-	})
-	g.Go(func() error {
-		var v map[int64]MultiWindowUsageRow
-		var err error
-		if marked != nil && len(ttftWM) > 0 {
-			v, err = marked.QueryUsageMultiWindowBatchWithWatermarks(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs, ttftWM)
-		} else {
-			v, err = s.repo.QueryUsageMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs)
-		}
-		if err != nil {
-			return err
-		}
-		usageMap = v
 		return nil
 	})
 	g.Go(func() error {
@@ -3382,6 +3423,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil
 	})
 	g.Go(func() error {
+		defer close(groupsReady)
 		if mp, ok := s.repo.(accountGroupsMetaProvider); ok {
 			res, grpErr := mp.QueryAccountGroupsMeta(gctx, accountIDs)
 			if grpErr != nil {
@@ -3431,7 +3473,39 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		}
 		return nil
 	})
-	if isV2 {
+	g.Go(func() error {
+		var v map[int64]MultiWindowUsageRow
+		var err error
+		if dual, ok := s.repo.(GroupAwareUsageRepository); ok {
+			select {
+			case <-groupsReady:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+			thresholds := func(sc telemetry.ScoringConfig) map[int64]int {
+				m := make(map[int64]int, len(accounts))
+				for _, acc := range accounts {
+					m[acc.ID] = ResolveAccountEffectivePolicy(resolveAccountGroupKeys(groupMap[acc.ID], acc.Platform), sc).TTFTCircuitBreakAvgMs
+				}
+				return m
+			}
+			var cm map[int64]int
+			if cand != nil {
+				cm = thresholds(cand.EffectiveScoring())
+			}
+			v, candUsageMap, err = dual.QueryUsageMultiWindowBatchDualThresholds(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs, thresholds(scCfg), cm, ttftWM)
+		} else if marked != nil && len(ttftWM) > 0 {
+			v, err = marked.QueryUsageMultiWindowBatchWithWatermarks(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs, ttftWM)
+		} else {
+			v, err = s.repo.QueryUsageMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs)
+		}
+		if err != nil {
+			return err
+		}
+		usageMap = v
+		return nil
+	})
+	if isV2 || cand != nil {
 		g.Go(func() error {
 			mp, ok := s.repo.(modelStatsProvider)
 			if !ok {
@@ -3469,18 +3543,44 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil, err
 	}
 
+	return &poolDataSnapshot{Now: now, TestWindowStart: testWindowStart, TestLookback: testLookback, Accounts: accounts, OpsEnabled: opsEnabled, UsageMap: usageMap, CandUsageMap: candUsageMap, ErrorMap: errorMap, SchedTestMap: schedTestMap, GroupMap: groupMap, GroupsByID: groupsByID, TopoDegraded: topoDegraded, TopoWarning: topoWarning, ModelStatsRows: modelStatsRows, ManualFile: manualFile, StateFile: stateFile, StateLoadDegraded: stateLoadDegraded, StateLoadErr: stateLoadErr, StateGen: stateGen}, nil
+}
+func evaluatePoolFromSnapshot(snap *poolDataSnapshot, usageMap map[int64]MultiWindowUsageRow, aqCfg telemetry.AccountQualityConfig, opts poolEvalOpts) (*poolEvalResult, error) {
+	forceIgnoreCooldown, bypassDwell, targetFilter := opts.ForceIgnoreCooldown, opts.BypassDwell, opts.TargetFilter
+	now := snap.Now
+	testWindowStart := snap.TestWindowStart
+	testLookback := snap.TestLookback
+	accounts := snap.Accounts
+	opsEnabled := snap.OpsEnabled
+	errorMap := snap.ErrorMap
+	schedTestMap := snap.SchedTestMap
+	groupMap := snap.GroupMap
+	groupsByID := snap.GroupsByID
+	topoDegraded := snap.TopoDegraded
+	topoWarning := snap.TopoWarning
+	modelStatsRows := snap.ModelStatsRows
+	manualFile := snap.ManualFile
+	stateFile := snap.StateFile
+	stateLoadDegraded := snap.StateLoadDegraded
+	stateLoadErr := snap.StateLoadErr
+	stateFile.Accounts = maps.Clone(stateFile.Accounts)
+	scCfg := aqCfg.EffectiveScoring()
+	curProfileHash := scCfg.ScoringProfileHash()
+	isV2 := scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2
+
+	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 	if stateFile.Accounts == nil {
 		stateFile.Accounts = make(map[string]AccountScoringState)
 	}
 	profileChanged := stateFile.ScoringProfileHash != "" && stateFile.ScoringProfileHash != curProfileHash
 
 	if isV2 {
-		return s.finalizeEvaluatePoolV2(
+		return evaluatePoolFromSnapshotV2(
 			accounts, usageMap, errorMap, schedTestMap, groupMap, groupsByID, topoDegraded, topoWarning, modelStatsRows,
 			manualFile, stateFile, opsEnabled, aqCfg, scCfg, curProfileHash,
 			profileChanged, testWindowStart, testLookback, now,
-			forceIgnoreCooldown, bypassDwell, targetFilter, persistState,
-			stateLoadDegraded, stateLoadErr, stateGen,
+			forceIgnoreCooldown, bypassDwell, targetFilter, opts.WhatIfSteadyState,
+			stateLoadDegraded, stateLoadErr,
 		)
 	}
 
@@ -3695,23 +3795,23 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		}
 
 		v1Item := AccountScoringOverviewItem{
-			AccountID:                acc.ID,
-			Name:                     acc.Name,
-			Platform:                 acc.Platform,
-			Type:                     acc.Type,
-			Status:                   acc.Status,
-			Schedulable:              acc.Schedulable,
-			CurrentPriority:          acc.Priority,
-			GroupIDs:                 accGroupIDs,
-			GroupKeys:                append([]string(nil), gKeys...),
-			GroupNames:               accGroupNames,
-			Concurrency:              concPtr,
-			ConcurrencyKnown:         acc.ConcurrencyKnown,
-			DynamicScore:             evalOut.DynamicScore,
-			RawScore:                 evalOut.RawScore,
-			EMAScore:                 evalOut.EMAScore,
-			Confidence:               evalOut.ConfidenceLabel,
-			ScoreBreakdown:           evalOut.Breakdown,
+			AccountID:        acc.ID,
+			Name:             acc.Name,
+			Platform:         acc.Platform,
+			Type:             acc.Type,
+			Status:           acc.Status,
+			Schedulable:      acc.Schedulable,
+			CurrentPriority:  acc.Priority,
+			GroupIDs:         accGroupIDs,
+			GroupKeys:        append([]string(nil), gKeys...),
+			GroupNames:       accGroupNames,
+			Concurrency:      concPtr,
+			ConcurrencyKnown: acc.ConcurrencyKnown,
+			DynamicScore:     evalOut.DynamicScore,
+			RawScore:         evalOut.RawScore,
+			EMAScore:         evalOut.EMAScore,
+			Confidence:       evalOut.ConfidenceLabel,
+			ScoreBreakdown:   evalOut.Breakdown,
 			WindowSamples: WindowSampleSummary{
 				ShortRequests:  shortWin.TotalRequests(),
 				MediumRequests: medWin.TotalRequests(),
@@ -3739,22 +3839,22 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			TPSSource:                     tpsSrc,
 			TPSOutputTokens:               tpsOutTok,
 			TPSDecodeMs:                   tpsEffMs,
-			TPSPenalty:               evalOut.Breakdown.TPSPenalty,
-			TTFTPenalty:              evalOut.Breakdown.TTFTPenalty,
-			ProbeRecommended:         probeRec,
-			ProbeReason:              probeReason,
-			TargetPriorityRaw:        targetRaw,
-			ProjectedPriority:        hystOut.ProjectedPriority,
-			PriorityDelta:            hystOut.PriorityDelta,
-			PriorityDirection:        hystOut.PriorityDirection,
-			PriorityAction:           hystOut.PriorityAction,
-			HysteresisStatus:         hystOut.HysteresisStatus,
-			CooldownRemainingSec:     hystOut.CooldownRemainingSec,
-			Pinned:                   pinnedSet[acc.ID],
-			DemotedSince:             formatTimeOpt(finalState.DemotedSince),
-			LastAppliedAt:            formatTimeOpt(finalState.LastAppliedAt),
-			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
-			Reasons:                  mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
+			TPSPenalty:                    evalOut.Breakdown.TPSPenalty,
+			TTFTPenalty:                   evalOut.Breakdown.TTFTPenalty,
+			ProbeRecommended:              probeRec,
+			ProbeReason:                   probeReason,
+			TargetPriorityRaw:             targetRaw,
+			ProjectedPriority:             hystOut.ProjectedPriority,
+			PriorityDelta:                 hystOut.PriorityDelta,
+			PriorityDirection:             hystOut.PriorityDirection,
+			PriorityAction:                hystOut.PriorityAction,
+			HysteresisStatus:              hystOut.HysteresisStatus,
+			CooldownRemainingSec:          hystOut.CooldownRemainingSec,
+			Pinned:                        pinnedSet[acc.ID],
+			DemotedSince:                  formatTimeOpt(finalState.DemotedSince),
+			LastAppliedAt:                 formatTimeOpt(finalState.LastAppliedAt),
+			LastAppliedPriority:           copyIntPtr(finalState.LastAppliedPriority),
+			Reasons:                       mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
 		}
 
 		v1AuthDead := evalOut.IsFatal && (sliceContainsString(evalOut.Reasons, "auth_error_detected") || sliceContainsString(evalOut.Reasons, "probe_auth_failed"))
@@ -3827,12 +3927,6 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	if !hasPartialTarget || stateFile.ScoringProfileHash == "" {
 		stateFile.ScoringProfileHash = curProfileHash
 	}
-	if persistState && !stateLoadDegraded && s.store != nil {
-		if saveErr := s.store.SaveStateIfGen(stateGen, stateFile); saveErr != nil && !errors.Is(saveErr, ErrStorePurged) {
-			s.logger.Warn("failed to persist scoring state", "error", saveErr)
-		}
-	}
-
 	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
 
 	return &poolEvalResult{
@@ -3852,7 +3946,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		aqCfg:                 aqCfg,
 		scCfg:                 scCfg,
 		alertAccounts:         alertAccounts,
-		alertGroups:           buildGroupCapacitySignals(alertAccounts, groupsByID),
+		alertGroups:           topologySignals(topoGroups, topoInputs),
 	}, nil
 }
 
@@ -4052,7 +4146,17 @@ func buildAutoTickSnapshot(now time.Time, evalRes *poolEvalResult, rec *Priority
 			}
 		}
 		if groupsMutated {
-			snap.Groups = buildGroupCapacitySignals(snap.Accounts, evalRes.groupsByID)
+			inputs := append([]GroupTopologyAccountInput(nil), evalRes.topoInputs...)
+			for i := range inputs {
+				a := snap.Accounts[i]
+				inputs[i].Schedulable = a.Schedulable
+				inputs[i].PrevCBByPlugin = a.CircuitBrokenByPlugin
+			}
+			groups, _ := BuildGroupSLATopology(inputs, evalRes.groupsByID, evalRes.scCfg, snap.ObservedAt)
+			snap.Groups = topologySignals(groups, inputs)
+			if len(inputs) == 0 {
+				snap.Groups = buildGroupCapacitySignals(snap.Accounts, evalRes.groupsByID)
+			}
 		}
 	}
 	if execErr != nil {
@@ -4105,6 +4209,10 @@ func cloneGroupCapacitySignals(src []GroupCapacitySignal) []GroupCapacitySignal 
 	out := make([]GroupCapacitySignal, len(src))
 	for i, g := range src {
 		cp := g
+		cp.TopUnavailableConcurrencyAccounts = append([]string(nil), g.TopUnavailableConcurrencyAccounts...)
+		cp.EffectiveMinAvailAccounts = copyIntPtr(g.EffectiveMinAvailAccounts)
+		cp.EffectiveMinAvailRatio = copyFloat64Ptr(g.EffectiveMinAvailRatio)
+		cp.EffectiveMinAvailConcurrencyRatio = copyFloat64Ptr(g.EffectiveMinAvailConcurrencyRatio)
 		if g.GroupID != nil {
 			v := *g.GroupID
 			cp.GroupID = &v
@@ -4133,7 +4241,7 @@ func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *Sco
 	if groups == nil {
 		groups = []GroupSLATopologyItem{}
 	}
-	return &ScoringOverviewResponse{
+	return &ScoringOverviewResponse{ConfigVersion: res.aqCfg.ConfigVersion,
 		GeneratedAt:              now.Format(time.RFC3339),
 		AlgorithmVersion:         res.scCfg.EffectiveAlgorithmVersion(),
 		Mode:                     res.scCfg.Scheduling.Mode,
@@ -4171,7 +4279,7 @@ func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter
 	if full.CurvePreview != nil {
 		curvePreview = append([]CurvePoint(nil), full.CurvePreview...)
 	}
-	return &ScoringOverviewResponse{
+	return &ScoringOverviewResponse{ConfigVersion: full.ConfigVersion,
 		GeneratedAt:              full.GeneratedAt,
 		AlgorithmVersion:         full.AlgorithmVersion,
 		Mode:                     full.Mode,
@@ -4457,20 +4565,20 @@ func summarizeApplyChanges(plans []PriorityChangePlan, changes []PriorityApplyCh
 
 func combineWindowTelemetry(u WindowUsageStats, e WindowErrorStats) WindowTelemetry {
 	return WindowTelemetry{
-		SuccessCount:            u.SuccessCount,
-		ErrorCount:              e.ErrorCount,
-		ExemptErrorCount:        e.ExemptErrorCount,
-		RecoveredFailoverCount:  e.RecoveredFailoverCount,
-		ClientVisibleErrorCount: e.ClientVisibleErrorCount,
-		ErrorAuthCount:          e.ErrorAuthCount,
-		ErrorAuthRecovered:      e.ErrorAuthRecovered,
-		ErrorHardAuthCount:      e.ErrorHardAuthCount,
-		ErrorTimeoutCount:       e.ErrorTimeoutCount,
-		ErrorTimeoutRecovered:   e.ErrorTimeoutRecovered,
-		Error5xxCount:           e.Error5xxCount,
-		Error5xxRecovered:       e.Error5xxRecovered,
-		Error429Count:           e.Error429Count,
-		Error429Recovered:       e.Error429Recovered,
+		SuccessCount:             u.SuccessCount,
+		ErrorCount:               e.ErrorCount,
+		ExemptErrorCount:         e.ExemptErrorCount,
+		RecoveredFailoverCount:   e.RecoveredFailoverCount,
+		ClientVisibleErrorCount:  e.ClientVisibleErrorCount,
+		ErrorAuthCount:           e.ErrorAuthCount,
+		ErrorAuthRecovered:       e.ErrorAuthRecovered,
+		ErrorHardAuthCount:       e.ErrorHardAuthCount,
+		ErrorTimeoutCount:        e.ErrorTimeoutCount,
+		ErrorTimeoutRecovered:    e.ErrorTimeoutRecovered,
+		Error5xxCount:            e.Error5xxCount,
+		Error5xxRecovered:        e.Error5xxRecovered,
+		Error429Count:            e.Error429Count,
+		Error429Recovered:        e.Error429Recovered,
 		ErrorOther4xxCount:       e.ErrorOther4xxCount,
 		ErrorOther4xxRecovered:   e.ErrorOther4xxRecovered,
 		ErrorOtherCount:          e.ErrorOtherCount,

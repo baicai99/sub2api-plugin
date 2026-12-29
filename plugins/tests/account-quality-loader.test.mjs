@@ -6217,6 +6217,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
                 data: {
                   account_id: body.account_id,
                   pinned: !!body.pinned,
+                  config_version: 2,
                   changed: true,
                   pinned_account_ids: currentPinnedIds.slice(),
                   pinned_count: currentPinnedIds.length,
@@ -6269,7 +6270,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
     schedDrawer.dispatchEvent({ type: 'click', target: pin501Btn });
     await wait(25);
     assert.equal(pinCalls.length, 1, 'loading dedupe lock prevents duplicate concurrent POST /scheduling/pin');
-    assert.deepEqual(pinCalls[0], { account_id: 501, pinned: true }, 'sends exact atomic payload {account_id, pinned}');
+    assert.deepEqual(pinCalls[0], { account_id: 501, expected_config_version: 1, pinned: true }, 'sends exact atomic payload {account_id, expected_config_version, pinned}');
     assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config for Pin');
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-loading[^>]*data-s2p-grp-pin-id="501"[\s\S]*处理中/, 'loading state renders spinner + 处理中');
 
@@ -6287,7 +6288,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
     schedDrawer.dispatchEvent({ type: 'click', target: unpin501Btn });
     await wait(80);
     assert.equal(pinCalls.length, 2, 'second atomic POST /scheduling/pin issued');
-    assert.deepEqual(pinCalls[1], { account_id: 501, pinned: false }, 'unpin sends pinned:false');
+    assert.deepEqual(pinCalls[1], { account_id: 501, expected_config_version: 2, pinned: false }, 'unpin sends pinned:false');
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, 'failed 500 unpin strictly rolled back to pinned=1');
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*Pin 操作失败：磁盘写入失败 &lt;img src=x onerror=alert\(9\)&gt;/, '500 error toast shown with XSS-escaped message');
     assert.ok(!schedDrawer.innerHTML.includes('<img src=x onerror=alert(9)>'), 'error toast message XSS escaped');
@@ -6705,7 +6706,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.6\.0/, 'drawer header shows v1.6.0');
+    assert.match(drawer.innerHTML, /v1\.7\.0/, 'drawer header shows v1.7.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -7239,15 +7240,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.6.0 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.7.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.6.0', 'plugin.json version is 1.6.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.6\.0';/, 'loader.js PLUGIN_VERSION is 1.6.0');
+  assert.equal(manifest.version, '1.7.0', 'plugin.json version is 1.7.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.7\.0';/, 'loader.js PLUGIN_VERSION is 1.7.0');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
@@ -8099,7 +8100,7 @@ test('Scenario 47 (R5 Fixes): UIUX P0-1/P2-1/P2-3/P2-4 + QA P1-10/P2-9 regressio
           }
         });
       }
-      if (u.includes('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.6.0', uptime_sec: 100, database: 'disabled', enabled_plugins: ['account-quality'] } });
+      if (u.includes('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.7.0', uptime_sec: 100, database: 'disabled', enabled_plugins: ['account-quality'] } });
       if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true } } });
       if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
       if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
@@ -8439,7 +8440,7 @@ test('Scenario 48 (R6): four badges, context actions, XSS, column precedence, Pi
   assert.match(status.innerHTML, /s2p-aq-cell-main.*锁死.*s2p-aq-cell-sub/);
   h.click('grp-pin-id');
   await wait(15);
-  assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, pinned: false });
+  assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, expected_config_version: 1, pinned: false });
   assert.equal(dock, h.slot('control'));
   assert.doesNotMatch(dock.innerHTML, /已 Pin 固定/);
   assert.match(h.slot('toast').innerHTML, /已取消/);
@@ -8842,4 +8843,70 @@ test('Scenario 61 (R6): a replayed partial failure is terminal and keeps its rol
   assert.doesNotMatch(h.modal().innerHTML, /原幂等键重试|data-s2p-itv-submit/);
   h.click('itv-rollback');
   assert.equal(h.calls.find(c => c.url.endsWith('/rollback')).body.run_id, 'itv-replayed');
+});
+
+test('R7 versioned settings debounce, mode and empty replacement map', async () => {
+  const calls = [];
+  const h = createHarness({
+    pathname: '/admin/settings', hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      calls.push({url, method: opts.method, body});
+      if (url.endsWith('/scoring/what-if')) {
+        return jsonResponse({code: 0, data: {
+          baseline_config_version: 12, account_diff_summary: {net_changed_count: 0},
+          group_sla_diffs: [], account_diffs: [], risk_gate: {requires_confirmation: false}
+        }});
+      }
+      if (url.endsWith('/config')) return jsonResponse({code: 0, data: {
+        config_version: 12, scoring: {group_policies: {'group:9': {sla_tier: 'vip'}}}
+      }});
+      return jsonResponse({code: 0, data: {groups: [], accounts: []}});
+    }
+  });
+  h.mountSettingsHostDOM();
+  try {
+    h.boot();
+    await wait(220);
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.match(panel.innerHTML, /孤儿策略/);
+    const click = (key, value) => {
+      const target = h.document.createElement('button');
+      target.setAttribute(key, value);
+      panel.dispatchEvent({type: 'click', target});
+    };
+    click('data-s2p-wi', 'clean');
+    click('data-s2p-sp-sched-mode', 'auto');
+    const previews = () => calls.filter(c => c.url.endsWith('/scoring/what-if'));
+    const count = previews().length;
+    await wait(250);
+    assert.equal(previews().length, count);
+    await wait(260);
+    assert.equal(previews().length, count + 1);
+    assert.deepEqual(previews().at(-1).body.group_policies, {});
+    assert.equal(previews().at(-1).body.scheduling_mode, 'auto');
+    click('data-s2p-sp-save', '1');
+    await wait(150);
+    const put = calls.find(c => c.method === 'PUT' && c.url.endsWith('/config'));
+    assert.equal(put.body.expected_config_version, 12);
+    assert.equal(put.body.enforce_what_if_gate, true);
+    assert.equal(put.body.high_risk_ack, false);
+    assert.deepEqual(put.body.scoring.group_policies, {});
+  } finally {
+    h.teardown();
+  }
+});
+
+test('R7 gate reasons, atomic endpoint encoding and modal layers', () => {
+  for (const code of ['blast_radius_high','group_risk_worsened_critical','group_risk_worsened_spof',
+    'newly_circuit_break_planned','algorithm_version_changed','auto_mode_blast_radius_elevated',
+    'concurrency_floor_tightened_breach','what_if_olap_unavailable','GROUP_SLA_FLOOR_GUARD']) {
+    assert.ok(LOADER_SOURCE.includes(code),code);
+  }
+  assert.match(LOADER_SOURCE,/encodeURIComponent\(groupKey\)/);
+  assert.match(LOADER_SOURCE,/data-s2p-grp-open-sla/);
+  assert.match(LOADER_SOURCE,/div role="button" tabindex="0" class="s2p-aq-grp-card/);
+  const css = fs.readFileSync(path.join(path.dirname(LOADER_PATH),'loader.css'),'utf8');
+  assert.match(css,/\.s2p-aq-gate-modal-backdrop\s*\{[^}]*z-index:\s*10015/);
+  assert.match(css,/\.s2p-aq-sla-drawer-backdrop[^{}]*\{[^}]*z-index:\s*10005/);
 });

@@ -18,11 +18,11 @@ const (
 
 // Hysteresis & priority action identifiers.
 const (
-	HysteresisStable          = "stable"
-	HysteresisDeadband        = "deadband"
-	HysteresisCooldown        = "cooldown"
-	HysteresisPendingChange   = "pending_change"
-	HysteresisEmergencyBypass = "emergency_bypass"
+	HysteresisStable           = "stable"
+	HysteresisDeadband         = "deadband"
+	HysteresisCooldown         = "cooldown"
+	HysteresisPendingChange    = "pending_change"
+	HysteresisEmergencyBypass  = "emergency_bypass"
 	HysteresisPinned           = "pinned"
 	HysteresisStarvationProbe  = "starvation_probe"
 	HysteresisInsufficientData = "insufficient_data"
@@ -93,13 +93,13 @@ type ScheduledTestSample struct {
 
 // ScheduledTestAggRow holds per-account scheduled_test_plans + scheduled_test_results telemetry.
 type ScheduledTestAggRow struct {
-	AccountID          int64
-	PlanCount          int64
-	HasEnabledPlan     bool
-	LatestLatencyMs    *int64
-	LatestStatus       string
-	LatestErrorMessage string
-	LatestCreatedAt    *time.Time
+	AccountID              int64
+	PlanCount              int64
+	HasEnabledPlan         bool
+	LatestLatencyMs        *int64
+	LatestStatus           string
+	LatestErrorMessage     string
+	LatestCreatedAt        *time.Time
 	WindowTotalCount       int64
 	WindowSuccessCount     int64
 	WindowFailCount        int64
@@ -423,20 +423,20 @@ type FeatureRepository interface {
 
 // WindowTelemetry combines usage and MECE error stats for one rolling window.
 type WindowTelemetry struct {
-	SuccessCount            int64
-	ErrorCount              int64
-	ExemptErrorCount        int64
-	RecoveredFailoverCount  int64
-	ClientVisibleErrorCount int64
-	ErrorAuthCount          int64
-	ErrorAuthRecovered      int64
-	ErrorHardAuthCount      int64
-	ErrorTimeoutCount       int64
-	ErrorTimeoutRecovered   int64
-	Error5xxCount           int64
-	Error5xxRecovered       int64
-	Error429Count           int64
-	Error429Recovered       int64
+	SuccessCount             int64
+	ErrorCount               int64
+	ExemptErrorCount         int64
+	RecoveredFailoverCount   int64
+	ClientVisibleErrorCount  int64
+	ErrorAuthCount           int64
+	ErrorAuthRecovered       int64
+	ErrorHardAuthCount       int64
+	ErrorTimeoutCount        int64
+	ErrorTimeoutRecovered    int64
+	Error5xxCount            int64
+	Error5xxRecovered        int64
+	Error429Count            int64
+	Error429Recovered        int64
 	ErrorOther4xxCount       int64
 	ErrorOther4xxRecovered   int64
 	ErrorOtherCount          int64
@@ -472,18 +472,18 @@ func (w WindowTelemetry) TotalRequests() int64 {
 
 // LatencySignal represents the merged scheduled-test + manual-sample latency signal for an account.
 type LatencySignal struct {
-	LatestLatencyMs       *int64
-	LatestStatus          string // "success" | "failed" | "error" | "timeout" | ""
-	LatestErrorMessage    string
-	LatestTestedAt        *time.Time
-	Source                string // LatencySource*
+	LatestLatencyMs        *int64
+	LatestStatus           string // "success" | "failed" | "error" | "timeout" | ""
+	LatestErrorMessage     string
+	LatestTestedAt         *time.Time
+	Source                 string // LatencySource*
 	WindowTotalCount       int64
 	WindowSuccessCount     int64
 	WindowFailCount        int64
 	WindowBalanceFailCount int64
 	AvgLatencyMs           *int64
-	P50LatencyMs          *int64
-	P95LatencyMs          *int64
+	P50LatencyMs           *int64
+	P95LatencyMs           *int64
 	RecentSamples          []ScheduledTestSample
 	OnlineSuccessPostTest  int64 // online successes after LatestTestedAt (clears fail cap when >= OnlineRecoverySuccesses)
 	RecentBalanceFailCount int64
@@ -505,61 +505,61 @@ type AccountEvalInput struct {
 
 // ScoreBreakdown holds detailed explainable sub-scores and effective weights.
 type ScoreBreakdown struct {
-	ReliabilityScore       float64  `json:"reliability_score"`
-	ReliabilityAvailable   bool     `json:"reliability_available"`
-	ReliabilityEnabled     bool     `json:"reliability_enabled"`
-	ReliabilityWeightEff   float64  `json:"reliability_weight_eff"`
-	TTFTScore              float64  `json:"ttft_score"`
-	TTFTAvailable          bool     `json:"ttft_available"`
-	TTFTEnabled            bool     `json:"ttft_enabled"`
-	TTFTWeightEff          float64  `json:"ttft_weight_eff"`
-	ProbeLatencyScore      float64  `json:"probe_latency_score"`
-	ProbeAvailable         bool     `json:"probe_available"`
-	ProbeWeightEff         float64  `json:"probe_weight_eff"`
-	DurationScore          float64  `json:"duration_score"`
-	DurationAvailable      bool     `json:"duration_available"`
-	DurationWeightEff      float64  `json:"duration_weight_eff"`
-	LatencyEnabled         bool     `json:"latency_enabled"`
-	LatencyCombinedScore   float64  `json:"latency_combined_score"`
-	StabilityScore         float64  `json:"stability_score"`
-	StabilityAvailable     bool     `json:"stability_available"`
-	StabilityEnabled       bool     `json:"stability_enabled"`
-	StabilityWeightEff     float64  `json:"stability_weight_eff"`
-	CacheRateScore         float64  `json:"cache_rate_score"`
-	CacheRateAvailable     bool     `json:"cache_rate_available"`
-	CacheRateEnabled       bool     `json:"cache_rate_enabled"`
-	CacheRateWeightEff     float64  `json:"cache_rate_weight_eff"`
-	CacheHitRatePct        *float64 `json:"cache_hit_rate_pct,omitempty"`
-	TPSEnabled             bool     `json:"tps_enabled"`
-	TPSAvailable           bool     `json:"tps_available"`
-	TPSValue               *float64 `json:"tps_value,omitempty"`
-	TPSP50                 *float64 `json:"tps_p50,omitempty"`
-	TPSAvg                 *float64 `json:"tps_avg,omitempty"`
-	TPSSampleCount         int64    `json:"tps_sample_count,omitempty"`
-	TPSSource              string   `json:"tps_source,omitempty"`
-	TPSConfidence          float64  `json:"tps_confidence,omitempty"`
-	TPSPenalty             float64  `json:"tps_penalty"`
-	TTFTPenalty            float64  `json:"ttft_penalty"`
-	TTFTPenaltyAvgMs       *int     `json:"ttft_penalty_avg_ms,omitempty"`
-	HasActiveEvidence      bool     `json:"has_active_evidence"`
-	ActiveDimensions       []string `json:"active_dimensions,omitempty"`
-	DisabledDimensions     []string `json:"disabled_dimensions,omitempty"`
-	LatencyFreshness       float64  `json:"latency_freshness"`
-	EffectiveSamples       float64  `json:"effective_samples"`
-	Confidence             float64  `json:"confidence"`
-	ObservedScore          float64  `json:"observed_score"`
-	BayesScore             float64  `json:"bayes_score"`
-	RuntimePenalty         float64  `json:"runtime_penalty"`
-	HardCap                *float64 `json:"hard_cap,omitempty"`
-	SeverityPenaltyRate    float64  `json:"severity_penalty_rate"`
-	JitterRatio            *float64 `json:"jitter_ratio,omitempty"`
-	ModelTTFTRatio         *float64 `json:"model_ttft_ratio,omitempty"`
-	GroupProbeRatio        *float64 `json:"group_probe_ratio,omitempty"`
-	HealthState            string   `json:"health_state,omitempty"`
-	AssignedTier           string   `json:"assigned_tier,omitempty"`
-	RawScore               float64  `json:"raw_score"`
-	EMAScore               float64  `json:"ema_score"`
-	EMAAlphaUsed           float64  `json:"ema_alpha_used"`
+	ReliabilityScore     float64  `json:"reliability_score"`
+	ReliabilityAvailable bool     `json:"reliability_available"`
+	ReliabilityEnabled   bool     `json:"reliability_enabled"`
+	ReliabilityWeightEff float64  `json:"reliability_weight_eff"`
+	TTFTScore            float64  `json:"ttft_score"`
+	TTFTAvailable        bool     `json:"ttft_available"`
+	TTFTEnabled          bool     `json:"ttft_enabled"`
+	TTFTWeightEff        float64  `json:"ttft_weight_eff"`
+	ProbeLatencyScore    float64  `json:"probe_latency_score"`
+	ProbeAvailable       bool     `json:"probe_available"`
+	ProbeWeightEff       float64  `json:"probe_weight_eff"`
+	DurationScore        float64  `json:"duration_score"`
+	DurationAvailable    bool     `json:"duration_available"`
+	DurationWeightEff    float64  `json:"duration_weight_eff"`
+	LatencyEnabled       bool     `json:"latency_enabled"`
+	LatencyCombinedScore float64  `json:"latency_combined_score"`
+	StabilityScore       float64  `json:"stability_score"`
+	StabilityAvailable   bool     `json:"stability_available"`
+	StabilityEnabled     bool     `json:"stability_enabled"`
+	StabilityWeightEff   float64  `json:"stability_weight_eff"`
+	CacheRateScore       float64  `json:"cache_rate_score"`
+	CacheRateAvailable   bool     `json:"cache_rate_available"`
+	CacheRateEnabled     bool     `json:"cache_rate_enabled"`
+	CacheRateWeightEff   float64  `json:"cache_rate_weight_eff"`
+	CacheHitRatePct      *float64 `json:"cache_hit_rate_pct,omitempty"`
+	TPSEnabled           bool     `json:"tps_enabled"`
+	TPSAvailable         bool     `json:"tps_available"`
+	TPSValue             *float64 `json:"tps_value,omitempty"`
+	TPSP50               *float64 `json:"tps_p50,omitempty"`
+	TPSAvg               *float64 `json:"tps_avg,omitempty"`
+	TPSSampleCount       int64    `json:"tps_sample_count,omitempty"`
+	TPSSource            string   `json:"tps_source,omitempty"`
+	TPSConfidence        float64  `json:"tps_confidence,omitempty"`
+	TPSPenalty           float64  `json:"tps_penalty"`
+	TTFTPenalty          float64  `json:"ttft_penalty"`
+	TTFTPenaltyAvgMs     *int     `json:"ttft_penalty_avg_ms,omitempty"`
+	HasActiveEvidence    bool     `json:"has_active_evidence"`
+	ActiveDimensions     []string `json:"active_dimensions,omitempty"`
+	DisabledDimensions   []string `json:"disabled_dimensions,omitempty"`
+	LatencyFreshness     float64  `json:"latency_freshness"`
+	EffectiveSamples     float64  `json:"effective_samples"`
+	Confidence           float64  `json:"confidence"`
+	ObservedScore        float64  `json:"observed_score"`
+	BayesScore           float64  `json:"bayes_score"`
+	RuntimePenalty       float64  `json:"runtime_penalty"`
+	HardCap              *float64 `json:"hard_cap,omitempty"`
+	SeverityPenaltyRate  float64  `json:"severity_penalty_rate"`
+	JitterRatio          *float64 `json:"jitter_ratio,omitempty"`
+	ModelTTFTRatio       *float64 `json:"model_ttft_ratio,omitempty"`
+	GroupProbeRatio      *float64 `json:"group_probe_ratio,omitempty"`
+	HealthState          string   `json:"health_state,omitempty"`
+	AssignedTier         string   `json:"assigned_tier,omitempty"`
+	RawScore             float64  `json:"raw_score"`
+	EMAScore             float64  `json:"ema_score"`
+	EMAAlphaUsed         float64  `json:"ema_alpha_used"`
 }
 
 // ToLite converts the detailed ScoreBreakdown into the compact AccountQualityMetric representation.
@@ -582,24 +582,24 @@ func (b ScoreBreakdown) ToLite() *telemetry.ScoreBreakdownLite {
 		ttftPenAvg = &v
 	}
 	return &telemetry.ScoreBreakdownLite{
-		Reliability:        b.ReliabilityScore,
-		TTFT:               b.TTFTScore,
-		Latency:            b.LatencyCombinedScore,
+		Reliability:            b.ReliabilityScore,
+		TTFT:                   b.TTFTScore,
+		Latency:                b.LatencyCombinedScore,
 		Stability:              b.StabilityScore,
 		CacheRate:              b.CacheRateScore,
 		ScoringCacheHitRatePct: copyFloat64Ptr(b.CacheHitRatePct),
 		RawScore:               b.RawScore,
-		EMAScore:           b.EMAScore,
-		Confidence:         b.Confidence,
-		Penalty:            b.RuntimePenalty,
-		TPSValue:           tpsVal,
-		TPSPenalty:         b.TPSPenalty,
-		TTFTPenalty:        b.TTFTPenalty,
-		TTFTPenaltyAvgMs:   ttftPenAvg,
-		HealthState:        b.HealthState,
-		AssignedTier:       b.AssignedTier,
-		ActiveDimensions:   active,
-		DisabledDimensions: disabled,
+		EMAScore:               b.EMAScore,
+		Confidence:             b.Confidence,
+		Penalty:                b.RuntimePenalty,
+		TPSValue:               tpsVal,
+		TPSPenalty:             b.TPSPenalty,
+		TTFTPenalty:            b.TTFTPenalty,
+		TTFTPenaltyAvgMs:       ttftPenAvg,
+		HealthState:            b.HealthState,
+		AssignedTier:           b.AssignedTier,
+		ActiveDimensions:       active,
+		DisabledDimensions:     disabled,
 	}
 }
 
@@ -653,11 +653,11 @@ type AccountScoringState struct {
 	LastAuthErrorAt       *time.Time `json:"last_auth_error_at,omitempty"`
 	LastSeenActiveAt      *time.Time `json:"last_seen_active_at,omitempty"`
 	// Engine v2 dwell & bounded canary state (strictly additive & backward-compatible)
-	AssignedTier        string     `json:"assigned_tier,omitempty"`
-	HealthState         string     `json:"health_state,omitempty"`
-	PendingTargetTier   string     `json:"pending_target_tier,omitempty"`
-	PendingTargetPrio   int        `json:"pending_target_prio,omitempty"`
-	PendingDwellTicks   int        `json:"pending_dwell_ticks,omitempty"`
+	AssignedTier           string     `json:"assigned_tier,omitempty"`
+	HealthState            string     `json:"health_state,omitempty"`
+	PendingTargetTier      string     `json:"pending_target_tier,omitempty"`
+	PendingTargetPrio      int        `json:"pending_target_prio,omitempty"`
+	PendingDwellTicks      int        `json:"pending_dwell_ticks,omitempty"`
 	CanaryStartedAt        *time.Time `json:"canary_started_at,omitempty"`
 	CanaryCooldownUntil    *time.Time `json:"canary_cooldown_until,omitempty"`
 	CanaryFailCount        int        `json:"canary_fail_count,omitempty"`
@@ -667,11 +667,11 @@ type AccountScoringState struct {
 	// Only accounts with CircuitBrokenByPlugin=true may be auto re-enabled (schedulable=true) after hold.
 	PendingTTFTCircuitBreakTicks int        `json:"pending_ttft_circuit_break_ticks,omitempty"`
 	CircuitBrokenByPlugin        bool       `json:"circuit_broken_by_plugin,omitempty"`
-	CircuitBrokenAt        *time.Time `json:"circuit_broken_at,omitempty"`
-	CircuitBreakResumeAt   *time.Time `json:"circuit_break_resume_at,omitempty"`
-	CircuitBreakReason     string     `json:"circuit_break_reason,omitempty"`
-	CircuitBreakFailCount  int        `json:"circuit_break_fail_count,omitempty"`
-	CanaryFromCircuitBreak bool       `json:"canary_from_circuit_break,omitempty"`
+	CircuitBrokenAt              *time.Time `json:"circuit_broken_at,omitempty"`
+	CircuitBreakResumeAt         *time.Time `json:"circuit_break_resume_at,omitempty"`
+	CircuitBreakReason           string     `json:"circuit_break_reason,omitempty"`
+	CircuitBreakFailCount        int        `json:"circuit_break_fail_count,omitempty"`
+	CanaryFromCircuitBreak       bool       `json:"canary_from_circuit_break,omitempty"`
 	// Bounded cold-start exploration state for accounts without scheduled latency_ms tests.
 	ExploreStartedAt        *time.Time `json:"explore_started_at,omitempty"`
 	ExploreCooldownUntil    *time.Time `json:"explore_cooldown_until,omitempty"`
@@ -786,18 +786,18 @@ type CurvePreviewImpactSummary struct {
 
 // CurvePreviewRequest is the POST body for /api/plugins/account-quality/scoring/preview-curve.
 type CurvePreviewRequest struct {
-	AlgorithmVersion        string                          `json:"algorithm_version,omitempty"`
-	V2                      *telemetry.ScoringV2Cfg         `json:"v2,omitempty"`
-	Curve                   telemetry.PriorityCurveCfg      `json:"curve"`
-	Step                    int                             `json:"step,omitempty"`
-	IncludeAccounts         *bool                           `json:"include_accounts,omitempty"`
-	Dimensions              *telemetry.ScoringDimensionsCfg `json:"dimensions,omitempty"`
-	Weights                 *telemetry.ScoringWeightsCfg    `json:"weights,omitempty"`
+	AlgorithmVersion        string                           `json:"algorithm_version,omitempty"`
+	V2                      *telemetry.ScoringV2Cfg          `json:"v2,omitempty"`
+	Curve                   telemetry.PriorityCurveCfg       `json:"curve"`
+	Step                    int                              `json:"step,omitempty"`
+	IncludeAccounts         *bool                            `json:"include_accounts,omitempty"`
+	Dimensions              *telemetry.ScoringDimensionsCfg  `json:"dimensions,omitempty"`
+	Weights                 *telemetry.ScoringWeightsCfg     `json:"weights,omitempty"`
 	CacheRate               *telemetry.ScoringCacheRateCfg   `json:"cache_rate,omitempty"`
 	TPS                     *telemetry.ScoringTPSCfg         `json:"tps,omitempty"`
 	TTFTPenalty             *telemetry.ScoringTTFTPenaltyCfg `json:"ttft_penalty,omitempty"`
 	AllowDurationFallback   *bool                            `json:"allow_duration_fallback,omitempty"`
-	MissingActiveDataPolicy string                          `json:"missing_active_data_policy,omitempty"`
+	MissingActiveDataPolicy string                           `json:"missing_active_data_policy,omitempty"`
 }
 
 // CurvePreviewResponse is the response data for /scoring/preview-curve.
@@ -823,19 +823,21 @@ type WindowSampleSummary struct {
 
 // AccountScoringOverviewItem is one row in GET /api/plugins/account-quality/scoring/overview.
 type AccountScoringOverviewItem struct {
-	AuthLocked             bool    `json:"auth_locked,omitempty"`
-	AuthLockRemainingSec   int64   `json:"auth_lock_remaining_sec,omitempty"`
-	AuthLockUntil          *string `json:"auth_lock_until,omitempty"`
-	LastAuthErrorAt        *string `json:"last_auth_error_at,omitempty"`
-	AuthResetAt            *string `json:"auth_reset_at,omitempty"`
-	CircuitBreakFailCount  int     `json:"circuit_break_fail_count,omitempty"`
-	TTFTCBResetAt          *string `json:"ttft_cb_reset_at,omitempty"`
-	ManualDrained          bool    `json:"manual_drained,omitempty"`
-	ManualDrainedAt        *string `json:"manual_drained_at,omitempty"`
-	ManualDrainReason      string  `json:"manual_drain_reason,omitempty"`
-	PreDrainPriority       *int    `json:"pre_drain_priority,omitempty"`
-	LastInterventionAction string  `json:"last_intervention_action,omitempty"`
-	LastInterventionAt     *string `json:"last_intervention_at,omitempty"`
+	MatchedPolicyGroupKey          string  `json:"matched_policy_group_key,omitempty"`
+	EffectiveTTFTCircuitBreakAvgMs *int    `json:"effective_ttft_circuit_break_avg_ms,omitempty"`
+	AuthLocked                     bool    `json:"auth_locked,omitempty"`
+	AuthLockRemainingSec           int64   `json:"auth_lock_remaining_sec,omitempty"`
+	AuthLockUntil                  *string `json:"auth_lock_until,omitempty"`
+	LastAuthErrorAt                *string `json:"last_auth_error_at,omitempty"`
+	AuthResetAt                    *string `json:"auth_reset_at,omitempty"`
+	CircuitBreakFailCount          int     `json:"circuit_break_fail_count,omitempty"`
+	TTFTCBResetAt                  *string `json:"ttft_cb_reset_at,omitempty"`
+	ManualDrained                  bool    `json:"manual_drained,omitempty"`
+	ManualDrainedAt                *string `json:"manual_drained_at,omitempty"`
+	ManualDrainReason              string  `json:"manual_drain_reason,omitempty"`
+	PreDrainPriority               *int    `json:"pre_drain_priority,omitempty"`
+	LastInterventionAction         string  `json:"last_intervention_action,omitempty"`
+	LastInterventionAt             *string `json:"last_intervention_at,omitempty"`
 
 	AccountID                     int64               `json:"account_id"`
 	Name                          string              `json:"name"`
@@ -850,17 +852,17 @@ type AccountScoringOverviewItem struct {
 	Concurrency                   *int                `json:"concurrency,omitempty"`
 	ConcurrencyKnown              bool                `json:"concurrency_known"`
 	DynamicScore                  float64             `json:"dynamic_score"`
-	RawScore                 float64             `json:"raw_score"`
-	EMAScore                 float64             `json:"ema_score"`
-	Confidence               string              `json:"confidence"`
-	ScoreBreakdown           ScoreBreakdown      `json:"score_breakdown"`
-	WindowSamples            WindowSampleSummary `json:"window_samples"`
-	LatencyMsLatest          *int64              `json:"latency_ms_latest"`
-	LatencyMsAvg             *int64              `json:"latency_ms_avg"`
-	LatencyMsP50             *int64              `json:"latency_ms_p50"`
-	LatencyMsP95             *int64              `json:"latency_ms_p95"`
-	LatencyMsAgeSec          *int64              `json:"latency_ms_age_sec"`
-	LatencySource            string              `json:"latency_source"`
+	RawScore                      float64             `json:"raw_score"`
+	EMAScore                      float64             `json:"ema_score"`
+	Confidence                    string              `json:"confidence"`
+	ScoreBreakdown                ScoreBreakdown      `json:"score_breakdown"`
+	WindowSamples                 WindowSampleSummary `json:"window_samples"`
+	LatencyMsLatest               *int64              `json:"latency_ms_latest"`
+	LatencyMsAvg                  *int64              `json:"latency_ms_avg"`
+	LatencyMsP50                  *int64              `json:"latency_ms_p50"`
+	LatencyMsP95                  *int64              `json:"latency_ms_p95"`
+	LatencyMsAgeSec               *int64              `json:"latency_ms_age_sec"`
+	LatencySource                 string              `json:"latency_source"`
 	ScheduledTestPassRatePct      *float64            `json:"scheduled_test_pass_rate_pct"`
 	ScheduledTestBalanceFailCount int64               `json:"scheduled_test_balance_fail_count,omitempty"`
 	CacheHitRatePct               *float64            `json:"cache_hit_rate_pct"`
@@ -877,36 +879,36 @@ type AccountScoringOverviewItem struct {
 	TPSSource                     string              `json:"tps_source,omitempty"`
 	TPSOutputTokens               int64               `json:"tps_output_tokens,omitempty"`
 	TPSDecodeMs                   int64               `json:"tps_decode_ms,omitempty"`
-	TPSPenalty               float64             `json:"tps_penalty,omitempty"`
-	TTFTPenalty              float64             `json:"ttft_penalty,omitempty"`
-	ProbeRecommended         bool                `json:"probe_recommended"`
-	ProbeReason              string              `json:"probe_reason"`
-	TargetPriorityRaw        int                 `json:"target_priority_raw"`
-	ProjectedPriority        int                 `json:"projected_priority"`
-	PriorityDelta            int                 `json:"priority_delta"`
-	PriorityDirection        string              `json:"priority_direction"`
-	PriorityAction           string              `json:"priority_action"`
-	HysteresisStatus         string              `json:"hysteresis_status"`
-	CooldownRemainingSec     int64               `json:"cooldown_remaining_sec"`
-	Pinned                   bool                `json:"pinned"`
-	DemotedSince             *string             `json:"demoted_since"`
-	LastAppliedAt            *string             `json:"last_applied_at"`
-	LastAppliedPriority      *int                `json:"last_applied_priority"`
-	HealthState              string              `json:"health_state,omitempty"`
-	AssignedTier             string              `json:"assigned_tier,omitempty"`
-	GroupLeaderScore         *float64            `json:"group_leader_score,omitempty"`
-	GroupRank                int                 `json:"group_rank,omitempty"`
-	GroupPoolSize            int                 `json:"group_pool_size,omitempty"`
-	GroupPercentile          float64             `json:"group_percentile,omitempty"`
-	ModelTTFTRatio           *float64            `json:"model_ttft_ratio,omitempty"`
-	DwellProgress            string              `json:"dwell_progress,omitempty"`
-	CanaryState              string              `json:"canary_state,omitempty"`
-	CircuitBrokenByPlugin    bool                `json:"circuit_broken_by_plugin,omitempty"`
-	CircuitBreakResumeAt     *string             `json:"circuit_break_resume_at,omitempty"`
-	CircuitBreakReason       string              `json:"circuit_break_reason,omitempty"`
-	TargetSchedulable        *bool               `json:"target_schedulable,omitempty"`
-	ShortTTFTAvgMs           *int                `json:"short_ttft_avg_ms,omitempty"`
-	Reasons                  []string            `json:"reasons"`
+	TPSPenalty                    float64             `json:"tps_penalty,omitempty"`
+	TTFTPenalty                   float64             `json:"ttft_penalty,omitempty"`
+	ProbeRecommended              bool                `json:"probe_recommended"`
+	ProbeReason                   string              `json:"probe_reason"`
+	TargetPriorityRaw             int                 `json:"target_priority_raw"`
+	ProjectedPriority             int                 `json:"projected_priority"`
+	PriorityDelta                 int                 `json:"priority_delta"`
+	PriorityDirection             string              `json:"priority_direction"`
+	PriorityAction                string              `json:"priority_action"`
+	HysteresisStatus              string              `json:"hysteresis_status"`
+	CooldownRemainingSec          int64               `json:"cooldown_remaining_sec"`
+	Pinned                        bool                `json:"pinned"`
+	DemotedSince                  *string             `json:"demoted_since"`
+	LastAppliedAt                 *string             `json:"last_applied_at"`
+	LastAppliedPriority           *int                `json:"last_applied_priority"`
+	HealthState                   string              `json:"health_state,omitempty"`
+	AssignedTier                  string              `json:"assigned_tier,omitempty"`
+	GroupLeaderScore              *float64            `json:"group_leader_score,omitempty"`
+	GroupRank                     int                 `json:"group_rank,omitempty"`
+	GroupPoolSize                 int                 `json:"group_pool_size,omitempty"`
+	GroupPercentile               float64             `json:"group_percentile,omitempty"`
+	ModelTTFTRatio                *float64            `json:"model_ttft_ratio,omitempty"`
+	DwellProgress                 string              `json:"dwell_progress,omitempty"`
+	CanaryState                   string              `json:"canary_state,omitempty"`
+	CircuitBrokenByPlugin         bool                `json:"circuit_broken_by_plugin,omitempty"`
+	CircuitBreakResumeAt          *string             `json:"circuit_break_resume_at,omitempty"`
+	CircuitBreakReason            string              `json:"circuit_break_reason,omitempty"`
+	TargetSchedulable             *bool               `json:"target_schedulable,omitempty"`
+	ShortTTFTAvgMs                *int                `json:"short_ttft_avg_ms,omitempty"`
+	Reasons                       []string            `json:"reasons"`
 }
 
 // ScoringOverviewSummary holds pool-level KPIs for /scoring/overview.
@@ -930,6 +932,7 @@ type ScoringOverviewSummary struct {
 
 // ScoringOverviewResponse is the response data for GET /api/plugins/account-quality/scoring/overview.
 type ScoringOverviewResponse struct {
+	ConfigVersion            int64                        `json:"config_version"`
 	GeneratedAt              string                       `json:"generated_at"`
 	AlgorithmVersion         string                       `json:"algorithm_version,omitempty"`
 	Mode                     string                       `json:"mode"`
@@ -993,6 +996,15 @@ type GroupCBCapacity struct {
 
 // GroupSLATopologyItem represents one scheduling group's real-time SLA capacity & circuit-breaker headroom.
 type GroupSLATopologyItem struct {
+	ConcurrencyCoverage          string                  `json:"concurrency_coverage"`
+	AvailableConcurrencyRatioPct *float64                `json:"available_concurrency_ratio_pct,omitempty"`
+	PolicyCustomized             bool                    `json:"policy_customized"`
+	SLATier                      string                  `json:"sla_tier"`
+	PolicyNote                   string                  `json:"policy_note,omitempty"`
+	EffectivePolicy              EffectiveGroupSLAPolicy `json:"effective_policy"`
+	AccountFloorProtected        *bool                   `json:"account_floor_protected,omitempty"`
+	ConcurrencyFloorProtected    *bool                   `json:"concurrency_floor_protected,omitempty"`
+
 	// 1. Group identity & PG metadata
 	GroupKey           string   `json:"group_key"`                 // "group:<id>" | "platform:<plat>"
 	GroupID            *int64   `json:"group_id,omitempty"`        // nil for platform fallback bucket
@@ -1071,13 +1083,15 @@ type GroupTopologySummary struct {
 
 // SchedulingPinRequest is the strict JSON payload for POST /api/plugins/account-quality/scheduling/pin.
 type SchedulingPinRequest struct {
-	AccountID int64  `json:"account_id"`
-	Pinned    *bool  `json:"pinned"`
-	Reason    string `json:"reason,omitempty"`
+	ExpectedConfigVersion *int64 `json:"expected_config_version,omitempty"`
+	AccountID             int64  `json:"account_id"`
+	Pinned                *bool  `json:"pinned"`
+	Reason                string `json:"reason,omitempty"`
 }
 
 // SchedulingPinResponse is returned in Envelope.Data on HTTP 200.
 type SchedulingPinResponse struct {
+	ConfigVersion       int64    `json:"config_version"`
 	RunID               string   `json:"run_id,omitempty"`
 	PersistenceWarnings []string `json:"persistence_warnings,omitempty"`
 
@@ -1169,44 +1183,44 @@ type RechargeRecommendation struct {
 
 // DailyAccountTotals summarizes full-day throughput, error rates, latency, and scheduled tests.
 type DailyAccountTotals struct {
-	TotalRequests           int64    `json:"total_requests"`
-	SuccessCount            int64    `json:"success_count"`
-	ErrorCount              int64    `json:"error_count"`
-	ExemptErrorCount        int64    `json:"exempt_error_count"`
-	ClientVisibleErrorCount int64    `json:"client_visible_error_count"`
-	RecoveredFailoverCount  int64    `json:"recovered_failover_count"`
-	AvailabilityPct         *float64 `json:"availability_pct"`
-	ErrorRatePct            *float64 `json:"error_rate_pct"`
-	HardErrorRatePct        *float64 `json:"hard_error_rate_pct"`
-	FailoverBleedRatePct    *float64 `json:"failover_bleed_rate_pct"`
-	TTFTAvgMs               *int     `json:"ttft_avg_ms"`
-	TTFTP50Ms               *int     `json:"ttft_p50_ms"`
-	TTFTP95Ms               *int     `json:"ttft_p95_ms"`
-	DurationP50Ms           *int     `json:"duration_p50_ms"`
-	DurationP95Ms           *int     `json:"duration_p95_ms"`
-	TestTotalCount           int64    `json:"test_total_count"`
-	TestPassCount            int64    `json:"test_pass_count"`
-	TestFailCount            int64    `json:"test_fail_count"`
-	TestBalanceFailCount     int64    `json:"test_balance_fail_count,omitempty"`
-	TestPassRatePct          *float64 `json:"test_pass_rate_pct"`
-	LatencyMsAvg             *int64   `json:"latency_ms_avg"`
-	LatencyMsP95             *int64   `json:"latency_ms_p95"`
-	CacheHitRatePct          *float64 `json:"cache_hit_rate_pct,omitempty"`
-	CacheEligibleHitRatePct  *float64 `json:"cache_eligible_hit_rate_pct,omitempty"`
-	InputTokens              int64    `json:"input_tokens,omitempty"`
-	CacheReadTokens          int64    `json:"cache_read_tokens,omitempty"`
-	CacheCreationTokens      int64    `json:"cache_creation_tokens,omitempty"`
-	CacheTotalInputTokens    int64    `json:"cache_total_input_tokens,omitempty"`
-	CacheEligibleRequests    int64    `json:"cache_eligible_requests,omitempty"`
-	CacheEligibleInputTokens int64    `json:"cache_eligible_input_tokens,omitempty"`
-	OutputTokens             int64    `json:"output_tokens,omitempty"`
-	TPSSampleCount           int64    `json:"tps_sample_count,omitempty"`
-	TPSAvg                   *float64 `json:"tps_avg,omitempty"`
-	TPSP50                   *float64 `json:"tps_p50,omitempty"`
-	TPSEffective             *float64 `json:"tps_effective,omitempty"`
-	TPSSource                string   `json:"tps_source,omitempty"`
-	TPSOutputTokens          int64    `json:"tps_output_tokens,omitempty"`
-	TPSDecodeMs              int64    `json:"tps_decode_ms,omitempty"`
+	TotalRequests            int64     `json:"total_requests"`
+	SuccessCount             int64     `json:"success_count"`
+	ErrorCount               int64     `json:"error_count"`
+	ExemptErrorCount         int64     `json:"exempt_error_count"`
+	ClientVisibleErrorCount  int64     `json:"client_visible_error_count"`
+	RecoveredFailoverCount   int64     `json:"recovered_failover_count"`
+	AvailabilityPct          *float64  `json:"availability_pct"`
+	ErrorRatePct             *float64  `json:"error_rate_pct"`
+	HardErrorRatePct         *float64  `json:"hard_error_rate_pct"`
+	FailoverBleedRatePct     *float64  `json:"failover_bleed_rate_pct"`
+	TTFTAvgMs                *int      `json:"ttft_avg_ms"`
+	TTFTP50Ms                *int      `json:"ttft_p50_ms"`
+	TTFTP95Ms                *int      `json:"ttft_p95_ms"`
+	DurationP50Ms            *int      `json:"duration_p50_ms"`
+	DurationP95Ms            *int      `json:"duration_p95_ms"`
+	TestTotalCount           int64     `json:"test_total_count"`
+	TestPassCount            int64     `json:"test_pass_count"`
+	TestFailCount            int64     `json:"test_fail_count"`
+	TestBalanceFailCount     int64     `json:"test_balance_fail_count,omitempty"`
+	TestPassRatePct          *float64  `json:"test_pass_rate_pct"`
+	LatencyMsAvg             *int64    `json:"latency_ms_avg"`
+	LatencyMsP95             *int64    `json:"latency_ms_p95"`
+	CacheHitRatePct          *float64  `json:"cache_hit_rate_pct,omitempty"`
+	CacheEligibleHitRatePct  *float64  `json:"cache_eligible_hit_rate_pct,omitempty"`
+	InputTokens              int64     `json:"input_tokens,omitempty"`
+	CacheReadTokens          int64     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens      int64     `json:"cache_creation_tokens,omitempty"`
+	CacheTotalInputTokens    int64     `json:"cache_total_input_tokens,omitempty"`
+	CacheEligibleRequests    int64     `json:"cache_eligible_requests,omitempty"`
+	CacheEligibleInputTokens int64     `json:"cache_eligible_input_tokens,omitempty"`
+	OutputTokens             int64     `json:"output_tokens,omitempty"`
+	TPSSampleCount           int64     `json:"tps_sample_count,omitempty"`
+	TPSAvg                   *float64  `json:"tps_avg,omitempty"`
+	TPSP50                   *float64  `json:"tps_p50,omitempty"`
+	TPSEffective             *float64  `json:"tps_effective,omitempty"`
+	TPSSource                string    `json:"tps_source,omitempty"`
+	TPSOutputTokens          int64     `json:"tps_output_tokens,omitempty"`
+	TPSDecodeMs              int64     `json:"tps_decode_ms,omitempty"`
 	TPSPenalty               float64   `json:"tps_penalty,omitempty"`
 	TTFTPenalty              float64   `json:"ttft_penalty,omitempty"`
 	ModelTTFTRatio           *float64  `json:"model_ttft_ratio,omitempty"`
@@ -1303,29 +1317,29 @@ type DailyPoolSummary struct {
 
 // DailyReport is persisted in PLUGIN_DATA_DIR/scoring/daily/YYYY-MM-DD.json and returned by GET /daily.
 type DailyReport struct {
-	SchemaVersion       int                        `json:"schema_version"`
-	Date                string                     `json:"date"`
-	Timezone            string                     `json:"timezone"`
-	DayStartUTC         string                     `json:"day_start_utc"`
-	DayEndUTC           string                     `json:"day_end_utc"`
-	GeneratedAt         string                     `json:"generated_at"`
-	IsPartialDay        bool                       `json:"is_partial_day"`
-	IsFinalized         bool                       `json:"is_finalized"`
-	CacheHit            bool                       `json:"cache_hit"`
-	ScoringScope        string                     `json:"scoring_scope,omitempty"`
-	ActiveDimensions    []string                   `json:"active_dimensions,omitempty"`
-	RealtimeProfileHash string                     `json:"realtime_profile_hash,omitempty"`
-	DailyPolicyHash     string                     `json:"daily_policy_hash,omitempty"`
-	FinOpsCapability    string                     `json:"finops_capability"`
-	FinOps              FinOpsMetadata             `json:"finops"`
+	SchemaVersion          int                        `json:"schema_version"`
+	Date                   string                     `json:"date"`
+	Timezone               string                     `json:"timezone"`
+	DayStartUTC            string                     `json:"day_start_utc"`
+	DayEndUTC              string                     `json:"day_end_utc"`
+	GeneratedAt            string                     `json:"generated_at"`
+	IsPartialDay           bool                       `json:"is_partial_day"`
+	IsFinalized            bool                       `json:"is_finalized"`
+	CacheHit               bool                       `json:"cache_hit"`
+	ScoringScope           string                     `json:"scoring_scope,omitempty"`
+	ActiveDimensions       []string                   `json:"active_dimensions,omitempty"`
+	RealtimeProfileHash    string                     `json:"realtime_profile_hash,omitempty"`
+	DailyPolicyHash        string                     `json:"daily_policy_hash,omitempty"`
+	FinOpsCapability       string                     `json:"finops_capability"`
+	FinOps                 FinOpsMetadata             `json:"finops"`
 	DataCompleteness       telemetry.DataCompleteness `json:"data_completeness"`
 	ExactQuantilesDegraded bool                       `json:"exact_quantiles_degraded,omitempty"`
 	ExactQuantilesWarning  string                     `json:"exact_quantiles_warning,omitempty"`
 	PoolSummary            DailyPoolSummary           `json:"pool_summary"`
-	PeriodSummary       []PeriodStats              `json:"period_summary"`
-	ByGroup             []FinOpsGroupBreakdown     `json:"by_group"`
-	ByModel             []FinOpsModelBreakdown     `json:"by_model"`
-	Accounts            []DailyAccountReport       `json:"accounts"`
+	PeriodSummary          []PeriodStats              `json:"period_summary"`
+	ByGroup                []FinOpsGroupBreakdown     `json:"by_group"`
+	ByModel                []FinOpsModelBreakdown     `json:"by_model"`
+	Accounts               []DailyAccountReport       `json:"accounts"`
 }
 
 // DailyDateIndexItem summarizes one cached daily snapshot for GET /daily/dates.
@@ -1380,19 +1394,19 @@ const (
 
 // PeriodPoolDayBucket summarizes pool-wide performance for one calendar day in a period.
 type PeriodPoolDayBucket struct {
-	Date              string   `json:"date"`
-	IsPartialDay      bool     `json:"is_partial_day"`
-	IsFinalized       bool     `json:"is_finalized"`
-	TotalRequests     int64    `json:"total_requests"`
-	SuccessCount      int64    `json:"success_count"`
-	ErrorCount        int64    `json:"error_count"`
-	ExemptErrorCount  int64    `json:"exempt_error_count"`
-	ErrorRatePct      *float64 `json:"error_rate_pct"`
-	AvailabilityPct   *float64 `json:"availability_pct"`
-	TTFTP95Ms         *int     `json:"ttft_p95_ms"`
-	CacheHitRatePct   *float64 `json:"cache_hit_rate_pct,omitempty"`
-	TPSAvg            *float64 `json:"tps_avg,omitempty"`
-	AvgDailyScore     *float64 `json:"avg_daily_score"`
+	Date              string    `json:"date"`
+	IsPartialDay      bool      `json:"is_partial_day"`
+	IsFinalized       bool      `json:"is_finalized"`
+	TotalRequests     int64     `json:"total_requests"`
+	SuccessCount      int64     `json:"success_count"`
+	ErrorCount        int64     `json:"error_count"`
+	ExemptErrorCount  int64     `json:"exempt_error_count"`
+	ErrorRatePct      *float64  `json:"error_rate_pct"`
+	AvailabilityPct   *float64  `json:"availability_pct"`
+	TTFTP95Ms         *int      `json:"ttft_p95_ms"`
+	CacheHitRatePct   *float64  `json:"cache_hit_rate_pct,omitempty"`
+	TPSAvg            *float64  `json:"tps_avg,omitempty"`
+	AvgDailyScore     *float64  `json:"avg_daily_score"`
 	ActiveAccounts    int       `json:"active_accounts"`
 	HealthyAccounts   int       `json:"healthy_accounts"`
 	DegradedAccounts  int       `json:"degraded_accounts"`
@@ -1406,45 +1420,45 @@ type PeriodPoolDayBucket struct {
 
 // PeriodAccountTotals holds period re-aggregated metrics across all calendar days in range.
 type PeriodAccountTotals struct {
-	TotalRequests           int64    `json:"total_requests"`
-	SuccessCount            int64    `json:"success_count"`
-	ErrorCount              int64    `json:"error_count"`
-	ExemptErrorCount        int64    `json:"exempt_error_count"`
-	ClientVisibleErrorCount int64    `json:"client_visible_error_count"`
-	RecoveredFailoverCount  int64    `json:"recovered_failover_count"`
-	AvailabilityPct         *float64 `json:"availability_pct"`
-	ErrorRatePct            *float64 `json:"error_rate_pct"`
-	HardErrorRatePct        *float64 `json:"hard_error_rate_pct"`
-	Rate429Pct              *float64 `json:"rate_429_pct"`
-	FailoverBleedRatePct    *float64 `json:"failover_bleed_rate_pct"`
-	TTFTAvgMs               *int     `json:"ttft_avg_ms"`
-	TTFTP50Ms               *int     `json:"ttft_p50_ms"`
-	TTFTP95Ms               *int     `json:"ttft_p95_ms"`
-	DurationP50Ms           *int     `json:"duration_p50_ms"`
-	DurationP95Ms           *int     `json:"duration_p95_ms"`
-	TestTotalCount           int64    `json:"test_total_count"`
-	TestPassCount            int64    `json:"test_pass_count"`
-	TestFailCount            int64    `json:"test_fail_count"`
-	TestBalanceFailCount     int64    `json:"test_balance_fail_count,omitempty"`
-	TestPassRatePct          *float64 `json:"test_pass_rate_pct"`
-	LatencyMsAvg             *int64   `json:"latency_ms_avg"`
-	LatencyMsP95             *int64   `json:"latency_ms_p95"`
-	CacheHitRatePct          *float64 `json:"cache_hit_rate_pct,omitempty"`
-	CacheEligibleHitRatePct  *float64 `json:"cache_eligible_hit_rate_pct,omitempty"`
-	InputTokens              int64    `json:"input_tokens,omitempty"`
-	CacheReadTokens          int64    `json:"cache_read_tokens,omitempty"`
-	CacheCreationTokens      int64    `json:"cache_creation_tokens,omitempty"`
-	CacheTotalInputTokens    int64    `json:"cache_total_input_tokens,omitempty"`
-	CacheEligibleRequests    int64    `json:"cache_eligible_requests,omitempty"`
-	CacheEligibleInputTokens int64    `json:"cache_eligible_input_tokens,omitempty"`
-	OutputTokens             int64    `json:"output_tokens,omitempty"`
-	TPSSampleCount           int64    `json:"tps_sample_count,omitempty"`
-	TPSAvg                   *float64 `json:"tps_avg,omitempty"`
-	TPSP50                   *float64 `json:"tps_p50,omitempty"`
-	TPSEffective             *float64 `json:"tps_effective,omitempty"`
-	TPSSource                string   `json:"tps_source,omitempty"`
-	TPSOutputTokens          int64    `json:"tps_output_tokens,omitempty"`
-	TPSDecodeMs              int64    `json:"tps_decode_ms,omitempty"`
+	TotalRequests            int64     `json:"total_requests"`
+	SuccessCount             int64     `json:"success_count"`
+	ErrorCount               int64     `json:"error_count"`
+	ExemptErrorCount         int64     `json:"exempt_error_count"`
+	ClientVisibleErrorCount  int64     `json:"client_visible_error_count"`
+	RecoveredFailoverCount   int64     `json:"recovered_failover_count"`
+	AvailabilityPct          *float64  `json:"availability_pct"`
+	ErrorRatePct             *float64  `json:"error_rate_pct"`
+	HardErrorRatePct         *float64  `json:"hard_error_rate_pct"`
+	Rate429Pct               *float64  `json:"rate_429_pct"`
+	FailoverBleedRatePct     *float64  `json:"failover_bleed_rate_pct"`
+	TTFTAvgMs                *int      `json:"ttft_avg_ms"`
+	TTFTP50Ms                *int      `json:"ttft_p50_ms"`
+	TTFTP95Ms                *int      `json:"ttft_p95_ms"`
+	DurationP50Ms            *int      `json:"duration_p50_ms"`
+	DurationP95Ms            *int      `json:"duration_p95_ms"`
+	TestTotalCount           int64     `json:"test_total_count"`
+	TestPassCount            int64     `json:"test_pass_count"`
+	TestFailCount            int64     `json:"test_fail_count"`
+	TestBalanceFailCount     int64     `json:"test_balance_fail_count,omitempty"`
+	TestPassRatePct          *float64  `json:"test_pass_rate_pct"`
+	LatencyMsAvg             *int64    `json:"latency_ms_avg"`
+	LatencyMsP95             *int64    `json:"latency_ms_p95"`
+	CacheHitRatePct          *float64  `json:"cache_hit_rate_pct,omitempty"`
+	CacheEligibleHitRatePct  *float64  `json:"cache_eligible_hit_rate_pct,omitempty"`
+	InputTokens              int64     `json:"input_tokens,omitempty"`
+	CacheReadTokens          int64     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens      int64     `json:"cache_creation_tokens,omitempty"`
+	CacheTotalInputTokens    int64     `json:"cache_total_input_tokens,omitempty"`
+	CacheEligibleRequests    int64     `json:"cache_eligible_requests,omitempty"`
+	CacheEligibleInputTokens int64     `json:"cache_eligible_input_tokens,omitempty"`
+	OutputTokens             int64     `json:"output_tokens,omitempty"`
+	TPSSampleCount           int64     `json:"tps_sample_count,omitempty"`
+	TPSAvg                   *float64  `json:"tps_avg,omitempty"`
+	TPSP50                   *float64  `json:"tps_p50,omitempty"`
+	TPSEffective             *float64  `json:"tps_effective,omitempty"`
+	TPSSource                string    `json:"tps_source,omitempty"`
+	TPSOutputTokens          int64     `json:"tps_output_tokens,omitempty"`
+	TPSDecodeMs              int64     `json:"tps_decode_ms,omitempty"`
 	TPSPenalty               float64   `json:"tps_penalty,omitempty"`
 	TTFTPenalty              float64   `json:"ttft_penalty,omitempty"`
 	ModelTTFTRatio           *float64  `json:"model_ttft_ratio,omitempty"`
@@ -1478,18 +1492,18 @@ type CrossDayStability struct {
 
 // PeriodAccountDayPoint represents one calendar day in an account's daily series.
 type PeriodAccountDayPoint struct {
-	Date             string   `json:"date"`
-	TotalRequests    int64    `json:"total_requests"`
-	SuccessCount     int64    `json:"success_count"`
-	ErrorCount       int64    `json:"error_count"`
-	ExemptErrorCount int64    `json:"exempt_error_count"`
-	ErrorRatePct     *float64 `json:"error_rate_pct"`
-	HardErrorRatePct *float64 `json:"hard_error_rate_pct"`
-	Error429Count    int64    `json:"error_429_count"`
-	AvailabilityPct  *float64 `json:"availability_pct"`
-	TTFTP95Ms        *int     `json:"ttft_p95_ms"`
-	CacheHitRatePct  *float64 `json:"cache_hit_rate_pct,omitempty"`
-	TPSAvg           *float64 `json:"tps_avg,omitempty"`
+	Date             string    `json:"date"`
+	TotalRequests    int64     `json:"total_requests"`
+	SuccessCount     int64     `json:"success_count"`
+	ErrorCount       int64     `json:"error_count"`
+	ExemptErrorCount int64     `json:"exempt_error_count"`
+	ErrorRatePct     *float64  `json:"error_rate_pct"`
+	HardErrorRatePct *float64  `json:"hard_error_rate_pct"`
+	Error429Count    int64     `json:"error_429_count"`
+	AvailabilityPct  *float64  `json:"availability_pct"`
+	TTFTP95Ms        *int      `json:"ttft_p95_ms"`
+	CacheHitRatePct  *float64  `json:"cache_hit_rate_pct,omitempty"`
+	TPSAvg           *float64  `json:"tps_avg,omitempty"`
 	DailyScore       *float64  `json:"daily_score"`
 	DailyGrade       string    `json:"daily_grade"`
 	Tier             string    `json:"tier"`
@@ -1555,38 +1569,38 @@ type PeriodPoolSummary struct {
 
 // PeriodReport is returned by GET /api/plugins/account-quality/period.
 type PeriodReport struct {
-	SchemaVersion        int                        `json:"schema_version"`
-	Preset               string                     `json:"preset"`
-	StartDate            string                     `json:"start_date"`
-	EndDate              string                     `json:"end_date"`
-	DaysCount            int                        `json:"days_count"`
-	Timezone             string                     `json:"timezone"`
-	GeneratedAt          string                     `json:"generated_at"`
-	IncludesPartialToday bool                       `json:"includes_partial_today"`
-	CacheHit             bool                       `json:"cache_hit"`
-	ScoringScope         string                     `json:"scoring_scope,omitempty"`
-	ActiveDimensions     []string                   `json:"active_dimensions,omitempty"`
-	FinOpsCapability     string                     `json:"finops_capability"`
-	FinOps               FinOpsMetadata             `json:"finops"`
+	SchemaVersion          int                        `json:"schema_version"`
+	Preset                 string                     `json:"preset"`
+	StartDate              string                     `json:"start_date"`
+	EndDate                string                     `json:"end_date"`
+	DaysCount              int                        `json:"days_count"`
+	Timezone               string                     `json:"timezone"`
+	GeneratedAt            string                     `json:"generated_at"`
+	IncludesPartialToday   bool                       `json:"includes_partial_today"`
+	CacheHit               bool                       `json:"cache_hit"`
+	ScoringScope           string                     `json:"scoring_scope,omitempty"`
+	ActiveDimensions       []string                   `json:"active_dimensions,omitempty"`
+	FinOpsCapability       string                     `json:"finops_capability"`
+	FinOps                 FinOpsMetadata             `json:"finops"`
 	DataCompleteness       telemetry.DataCompleteness `json:"data_completeness"`
 	ExactQuantilesDegraded bool                       `json:"exact_quantiles_degraded,omitempty"`
 	ExactQuantilesWarning  string                     `json:"exact_quantiles_warning,omitempty"`
 	PoolSummary            PeriodPoolSummary          `json:"pool_summary"`
-	DailyTrend           []PeriodPoolDayBucket      `json:"daily_trend"`
-	ByGroup              []FinOpsGroupBreakdown     `json:"by_group"`
-	ByModel              []FinOpsModelBreakdown     `json:"by_model"`
-	Accounts             []PeriodAccountReport      `json:"accounts"`
+	DailyTrend             []PeriodPoolDayBucket      `json:"daily_trend"`
+	ByGroup                []FinOpsGroupBreakdown     `json:"by_group"`
+	ByModel                []FinOpsModelBreakdown     `json:"by_model"`
+	Accounts               []PeriodAccountReport      `json:"accounts"`
 }
 
 // PeriodBuildInput supplies all inputs needed by BuildPeriodReport (pure Go).
 type PeriodBuildInput struct {
-	Preset       string
-	StartDate    string
-	EndDate      string
-	Dates        []string
-	Timezone     string
-	Now          time.Time
-	Config       telemetry.AccountQualityConfig
+	Preset         string
+	StartDate      string
+	EndDate        string
+	Dates          []string
+	Timezone       string
+	Now            time.Time
+	Config         telemetry.AccountQualityConfig
 	Accounts       []telemetry.AccountRuntimeRow
 	DailyReports   []*DailyReport
 	ExactQuantiles []ExactUsageQuantileRow
@@ -1657,6 +1671,13 @@ type PriorityAuditSummary struct {
 
 // PriorityAuditRecord is returned by POST /scheduling/apply and appended to priority-audit.jsonl.
 type PriorityAuditRecord struct {
+	ForcedFloorOverride bool     `json:"forced_floor_override,omitempty"`
+	ConfigVersionBefore *int64   `json:"config_version_before,omitempty"`
+	ConfigVersionAfter  *int64   `json:"config_version_after,omitempty"`
+	ChangedSections     []string `json:"changed_sections,omitempty"`   // e.g. ["scoring.v2", "scoring.group_policies"]
+	ChangedGroupKeys    []string `json:"changed_group_keys,omitempty"` // e.g. ["group:12"]
+	HighRiskAck         bool     `json:"high_risk_ack,omitempty"`
+
 	InterventionAction      string                       `json:"intervention_action,omitempty"`
 	ForcedBlackoutOverride  bool                         `json:"forced_blackout_override,omitempty"`
 	IdempotencyKey          string                       `json:"idempotency_key,omitempty"`
@@ -1696,9 +1717,9 @@ type AuditRollbackState struct {
 // AuditListOptions filters and paginates GET /api/plugins/account-quality/scheduling/audit.
 type AuditListOptions struct {
 	AccountID *int64
-	Limit   int
-	Offset  int
-	Trigger string // "" | "all" | "auto" | "manual" | "rollback"
+	Limit     int
+	Offset    int
+	Trigger   string // "" | "all" | "auto" | "manual" | "rollback"
 }
 
 // AuditListResult holds paginated audit entries along with total match count and pagination metadata.
@@ -1831,46 +1852,57 @@ type SchedulerRunner interface {
 // AccountAlertSignal carries read-only per-account health & burst signals from an existing pool evaluation.
 type AccountAlertSignal struct {
 	ManualDrained, IsRateLimitedNow, IsOverloadedNow bool
-	AccountID                    int64
-	Name                         string
-	Platform                     string
-	Status                       string
-	Schedulable                  bool
-	Priority                     int
-	GroupIDs                     []int64
-	GroupKeys                    []string
-	GroupNames                   []string
-	HealthState                  string
-	RawHealthState               string
-	AssignedTier                 string
-	DynamicScore                 float64
-	ConfirmedAuthDead            bool
-	IsBalanceExhausted           bool
-	SevereTTFTCircuitBreak       bool
-	CircuitBrokenByPlugin        bool
-	CircuitBreakReason           string
-	CircuitBreakResumeAt         *time.Time
-	PriorityAction               string
-	HysteresisStatus             string
-	BurstFastDemote              bool
-	BurstSuccesses               int64
-	BurstHardErrors              int64
-	BurstVisibleHardErrors       int64
-	ShortVisibleHardErrors       int64
-	ShortTotalRequests           int64
-	ShortSuccesses               int64
-	ShortAuthErrors              int64
-	LatestProbeStatus            string
-	ShortTTFTAvgMs               *int
-	TTFTCircuitBreakAvgMs        int
-	TTFTCircuitBreakConfirmTicks int
-	IsTempUnschedNow             bool
-	ErrorMessage                 string
-	Reasons                      []string
+	AccountID                                        int64
+	Name                                             string
+	Platform                                         string
+	Status                                           string
+	Schedulable                                      bool
+	Priority                                         int
+	GroupIDs                                         []int64
+	GroupKeys                                        []string
+	GroupNames                                       []string
+	HealthState                                      string
+	RawHealthState                                   string
+	AssignedTier                                     string
+	DynamicScore                                     float64
+	ConfirmedAuthDead                                bool
+	IsBalanceExhausted                               bool
+	SevereTTFTCircuitBreak                           bool
+	CircuitBrokenByPlugin                            bool
+	CircuitBreakReason                               string
+	CircuitBreakResumeAt                             *time.Time
+	PriorityAction                                   string
+	HysteresisStatus                                 string
+	BurstFastDemote                                  bool
+	BurstSuccesses                                   int64
+	BurstHardErrors                                  int64
+	BurstVisibleHardErrors                           int64
+	ShortVisibleHardErrors                           int64
+	ShortTotalRequests                               int64
+	ShortSuccesses                                   int64
+	ShortAuthErrors                                  int64
+	LatestProbeStatus                                string
+	ShortTTFTAvgMs                                   *int
+	TTFTCircuitBreakAvgMs                            int
+	TTFTCircuitBreakConfirmTicks                     int
+	IsTempUnschedNow                                 bool
+	ErrorMessage                                     string
+	Reasons                                          []string
 }
 
 // GroupCapacitySignal aggregates available vs active account counts per scheduling group or platform.
 type GroupCapacitySignal struct {
+	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount int
+	ConcurrencyCoverage, SLATier                                  string
+	EffectiveMinAvailAccounts                                     *int
+	EffectiveMinAvailRatio                                        *float64
+	EffectiveMinAvailConcurrency                                  int
+	EffectiveMinAvailConcurrencyRatio                             *float64
+	PolicyCustomized, HasCustomConcurrencyFloor                   bool
+	HardConcurrencyFloor                                          int
+	HardConcurrencyRatioPct                                       float64
+	TopUnavailableConcurrencyAccounts                             []string
+
 	GroupKey              string
 	GroupID               *int64
 	DisplayName           string
@@ -1884,16 +1916,16 @@ type GroupCapacitySignal struct {
 
 // TickSnapshot is an immutable deep-copied snapshot pushed to TickObserver AFTER releasing applyMu/hookMu.
 type TickSnapshot struct {
-	ObservedAt          time.Time
-	Trigger             string // "auto" | "health_inspect"
-	Mode                string // "auto" | "dry_run"
-	OpsEnabled          bool
-	Accounts            []AccountAlertSignal
-	Groups              []GroupCapacitySignal
-	AutoApplyRunID      string
-	AutoApplyError      string
-	AutoApplyHTTPStatus int
-	AutoApplyEligible   int
+	ObservedAt              time.Time
+	Trigger                 string // "auto" | "health_inspect"
+	Mode                    string // "auto" | "dry_run"
+	OpsEnabled              bool
+	Accounts                []AccountAlertSignal
+	Groups                  []GroupCapacitySignal
+	AutoApplyRunID          string
+	AutoApplyError          string
+	AutoApplyHTTPStatus     int
+	AutoApplyEligible       int
 	AutoApplyApplied        int
 	AutoApplyFailed         int
 	AutoApplyFailedIDs      []int64
@@ -1963,6 +1995,9 @@ type WatermarkedFeatureRepository interface {
 
 // BlackoutOverrideGroupSignal 描述 manual_drain 强绕过防全灭时单个归零分组的实时快照。
 type BlackoutOverrideGroupSignal struct {
+	FloorBreachRisk    bool     `json:"floor_breach_risk"`
+	FloorBreachReasons []string `json:"floor_breach_reasons,omitempty"`
+
 	GroupKey                   string  `json:"group_key"`
 	GroupID                    *int64  `json:"group_id,omitempty"`
 	DisplayName                string  `json:"display_name"`
@@ -2009,6 +2044,9 @@ type AccountInterventionRequest struct {
 }
 
 type AccountInterventionResponse struct {
+	FloorBreachRisk     bool `json:"floor_breach_risk"`
+	ForcedFloorOverride bool `json:"forced_floor_override,omitempty"`
+
 	RunID                  string                      `json:"run_id"`
 	DryRun                 bool                        `json:"dry_run"`
 	Action                 string                      `json:"action"`
@@ -2065,6 +2103,15 @@ type AccountInterventionAfter struct {
 }
 
 type AccountInterventionImpact struct {
+	FloorBreachRisk                          bool     `json:"floor_breach_risk"`
+	FloorBreachReasons                       []string `json:"floor_breach_reasons,omitempty"`
+	ConcurrencyCoverage                      string   `json:"concurrency_coverage"`
+	AvailableConcurrencyRatioBefore          *float64 `json:"available_concurrency_ratio_before,omitempty"`
+	AvailableConcurrencyRatioAfter           *float64 `json:"available_concurrency_ratio_after,omitempty"`
+	EffectiveMinAvailableAccountsFloor       int      `json:"effective_min_available_accounts_floor"`
+	EffectiveMinAvailableConcurrencyFloor    int      `json:"effective_min_available_concurrency_floor"`
+	EffectiveMinAvailableConcurrencyRatioPct float64  `json:"effective_min_available_concurrency_ratio_pct"`
+
 	GroupKey                   string  `json:"group_key"`
 	GroupID                    *int64  `json:"group_id"`
 	GroupName                  string  `json:"group_name"`

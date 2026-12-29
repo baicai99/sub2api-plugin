@@ -74,6 +74,13 @@ type v2GroupPoolInfo struct {
 //   - Multi-group accounts receive their best (lowest priority int) tier across groups.
 func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfig) map[int64]V2TierAssignment {
 	v2 := cfg.EffectiveV2()
+	groupCfg := func(k string) telemetry.ScoringV2Cfg {
+		p := ResolveEffectiveGroupPolicy(k, cfg)
+		v := v2
+		v.HeadMinScore = p.HeadMinScore
+		v.HeadGapPoints = p.HeadGapPoints
+		return v
+	}
 	tiers := v2.Tiers
 	hMargin := v2.TierHysteresisMargin
 	if hMargin < 0 {
@@ -141,7 +148,7 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 	// Compute per-group empirical medians, short-board eligibility, and quantile tier cutoffs.
 	groupPools := make(map[string]*v2GroupPoolInfo, len(rawPools))
 	for k, members := range rawPools {
-		groupPools[k] = v2BuildGroupPoolInfo(members, v2, pureProbeMode)
+		groupPools[k] = v2BuildGroupPoolInfo(members, groupCfg(k), pureProbeMode)
 	}
 
 	// Pass 2: Assign discrete tier slot per account.
@@ -238,7 +245,7 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 			if !inPool {
 				continue
 			}
-			tierK, prioK, reasonsK := v2ResolvePoolTierInGroup(c, gp, rank, prevTier, v2, hMargin)
+			tierK, prioK, reasonsK := v2ResolvePoolTierInGroup(c, gp, rank, prevTier, groupCfg(k), hMargin)
 			poolSizeK := len(gp.Members)
 
 			better := !bestSet ||

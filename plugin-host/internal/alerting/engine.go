@@ -639,6 +639,10 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 		if patch.MinAvailableAccounts != nil {
 			dst.MinAvailableAccounts = *patch.MinAvailableAccounts
 		}
+		if patch.MinAvailableConcurrencyRatio != nil {
+			v := *patch.MinAvailableConcurrencyRatio
+			dst.MinAvailableConcurrencyRatio = &v
+		}
 		if patch.MinAvailableRatio != nil {
 			dst.MinAvailableRatio = *patch.MinAvailableRatio
 		}
@@ -1278,7 +1282,7 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 			return
 		}
 		for _, g := range override.Groups {
-			if g.AvailableAccountsAfter >= 1 {
+			if g.AvailableAccountsAfter >= 1 && !g.FloorBreachRisk {
 				continue
 			}
 			var ids []int64
@@ -1288,8 +1292,8 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 			candidates = append(candidates, evaluatedCandidate{
 				eventType: EventGroupCapacityRisk, entityKey: g.GroupKey, entityName: SanitizeText(g.DisplayName), groupLabel: SanitizeText(g.DisplayName), groupIDs: ids,
 				active: true, severity: SeverityCritical,
-				summary: fmt.Sprintf("[应急绕过摘流] 账号 #%d(%s) 手动 Drain 后分组可用 0/%d", override.AccountID, SanitizeText(override.AccountName), g.TotalActiveAccounts),
-				details: map[string]any{"available": 0, "total": g.TotalActiveAccounts, "ratio": 0.0, "forced_blackout_override": true, "run_id": override.RunID, "account_id": override.AccountID, "reason": SanitizeText(override.Reason)},
+				summary: fmt.Sprintf("[应急绕过摘流] 账号 #%d(%s) 手动 Drain 后分组可用 %d/%d %s", override.AccountID, SanitizeText(override.AccountName), g.AvailableAccountsAfter, g.TotalActiveAccounts, strings.Join(g.FloorBreachReasons, ",")),
+				details: map[string]any{"available": g.AvailableAccountsAfter, "total": g.TotalActiveAccounts, "ratio": float64(g.AvailableAccountsAfter) / float64(max(1, g.TotalActiveAccounts)), "floor_breach_risk": g.FloorBreachRisk, "concurrency_before": g.AvailableConcurrencyBefore, "concurrency_after": g.AvailableConcurrencyAfter, "forced_blackout_override": true, "run_id": override.RunID, "account_id": override.AccountID, "reason": SanitizeText(override.Reason)},
 			})
 		}
 	}
@@ -1930,22 +1934,46 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 			}
 
 			ratio := float64(grp.AvailableAccounts) / float64(grp.TotalActiveAccounts)
-			var grpActive, grpResolved bool
+			minAcc, minRatio := gRule.MinAvailableAccounts, gRule.MinAvailableRatio
+			if grp.EffectiveMinAvailAccounts != nil {
+				minAcc = *grp.EffectiveMinAvailAccounts
+			}
+			if grp.EffectiveMinAvailRatio != nil {
+				minRatio = *grp.EffectiveMinAvailRatio
+			}
+			minConcRatio := min(gRule.MinAvailableRatio, 0.25)
+			if gRule.MinAvailableConcurrencyRatio != nil {
+				minConcRatio = *gRule.MinAvailableConcurrencyRatio
+			}
+			if grp.EffectiveMinAvailConcurrencyRatio != nil {
+				minConcRatio = *grp.EffectiveMinAvailConcurrencyRatio
+			}
+			grpActive := grp.AvailableAccounts <= minAcc || ratio < minRatio
+			grpResolved := grp.AvailableAccounts > minAcc && ratio+1e-9 >= minRatio+0.05
 			if grp.TotalActiveAccounts == 1 {
 				grpActive = grp.AvailableAccounts == 0
-				grpResolved = grp.AvailableAccounts >= 1
-			} else {
-				grpActive = grp.AvailableAccounts <= gRule.MinAvailableAccounts || ratio < gRule.MinAvailableRatio
-				grpResolved = grp.AvailableAccounts > gRule.MinAvailableAccounts && ratio >= gRule.MinAvailableRatio+0.05
+				grpResolved = !grpActive
 			}
-
 			grpSev := gRule.Severity
-			if grp.AvailableAccounts == 0 {
-				grpSev = SeverityCritical
-			} else if grpSev == SeverityCritical && grp.AvailableAccounts > 0 {
+			if grpSev == SeverityCritical {
 				grpSev = SeverityHigh
 			}
-
+			if grp.AvailableAccounts == 0 {
+				grpSev = SeverityCritical
+			}
+			concSummary := ""
+			if grp.TotalConcurrency > 0 && grp.ConcurrencyCoverage != "unknown" {
+				n := grp.AvailableConcurrency
+				cr := float64(n) / float64(grp.TotalConcurrency)
+				hard := grp.HasCustomConcurrencyFloor && (n < grp.HardConcurrencyFloor || cr*100+1e-9 < grp.HardConcurrencyRatioPct)
+				if hard || n == 0 && (minConcRatio > 0 || grp.EffectiveMinAvailConcurrency > 0) {
+					grpSev = SeverityCritical
+					grpActive = true
+				}
+				grpActive = grpActive || n < grp.EffectiveMinAvailConcurrency || cr+1e-9 < minConcRatio
+				grpResolved = grpResolved && !hard && n >= grp.EffectiveMinAvailConcurrency && (minConcRatio == 0 || cr+1e-9 >= minConcRatio+0.05)
+				concSummary = fmt.Sprintf(" [%s] 可用并发 %d/%d (%.1f%%，阈值 %.1f%% / %d)，缺失主力 %s", grp.SLATier, n, grp.TotalConcurrency, cr*100, minConcRatio*100, grp.EffectiveMinAvailConcurrency, SanitizeText(strings.Join(grp.TopUnavailableConcurrencyAccounts, "、")))
+			}
 			var gids []int64
 			if grp.GroupID != nil {
 				gids = []int64{*grp.GroupID}
@@ -1963,7 +1991,7 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				active:     grpActive,
 				resolvedOK: grpResolved,
 				severity:   grpSev,
-				summary:    grpSummary,
+				summary:    grpSummary + concSummary,
 				details: map[string]any{
 					"available": grp.AvailableAccounts,
 					"total":     grp.TotalActiveAccounts,

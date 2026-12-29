@@ -135,6 +135,9 @@ func ValidatePriorityCurve(c PriorityCurveCfg) error {
 
 // ValidateScoringConfig enforces strict mathematical and operational safety bounds for ScoringConfig.
 func ValidateScoringConfig(sc ScoringConfig) error {
+	if err := ValidateGroupPolicies(sc.GroupPolicies); err != nil {
+		return err
+	}
 	switch strings.ToLower(strings.TrimSpace(sc.AlgorithmVersion)) {
 	case "", AlgorithmVersionV1, AlgorithmVersionV2:
 	default:
@@ -444,6 +447,9 @@ func ValidateScoringConfig(sc ScoringConfig) error {
 
 // ValidateScoringV2Config enforces strict bounds for Engine v2 discrete tiers, dwell control, and canary probing.
 func ValidateScoringV2Config(v ScoringV2Cfg) error {
+	if outside(v.DefaultMinAvailableAccountsFloor, 1, 100) || outside(v.DefaultMinAvailableConcurrencyFloor, 0, 100000) || outside(v.DefaultMinAvailableConcurrencyRatioPct, 0, 95) {
+		return fmt.Errorf("invalid global SLA floors")
+	}
 	t := v.Tiers
 	if t.Primary < 1 || t.Dead > 1000 {
 		return fmt.Errorf("scoring.v2.tiers priorities must lie within [1, 1000]")
@@ -667,6 +673,7 @@ func normalizeScoringConfig(sc *ScoringConfig) {
 	// Seamless auto-migration for legacy configs lacking the v2 section.
 	v2Eff := sc.EffectiveV2()
 	sc.V2 = &v2Eff
+	NormalizeGroupPolicies(sc)
 	policy := strings.ToLower(strings.TrimSpace(sc.Scheduling.MissingActiveDataPolicy))
 	if policy == "" {
 		sc.Scheduling.MissingActiveDataPolicy = MissingPolicyHoldPriority
@@ -800,30 +807,8 @@ func (s *ConfigStore) Reload() error {
 
 // Save validates and atomically writes the configuration to disk.
 func (s *ConfigStore) Save(cfg AccountQualityConfig) error {
-	cfg = cfg.Clone()
-	if cfg.Scoring == nil {
-		sc := DefaultScoringConfig()
-		cfg.Scoring = &sc
-	} else {
-		normalizeScoringConfig(cfg.Scoring)
-	}
-	if err := ValidateConfig(cfg); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := atomicWriteFileMode(s.path, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("commit config: %w", err)
-	}
-	s.cfg = cfg.Clone()
-	return nil
+	_, _, err := s.UpdateVersioned(nil, func(dst *AccountQualityConfig) error { *dst = cfg.Clone(); return nil })
+	return err
 }
 
 // Update atomically applies mutate to a deep copy of the current configuration under the
@@ -840,17 +825,25 @@ func (s *ConfigStore) Update(mutate func(*AccountQualityConfig)) (AccountQuality
 // UpdateE atomically applies a fallible mutate to a deep copy of the current configuration
 // under the store write lock, validates, persists atomically with fsync, and commits in memory.
 func (s *ConfigStore) UpdateE(mutate func(*AccountQualityConfig) error) (AccountQualityConfig, error) {
+	_, saved, err := s.UpdateVersioned(nil, mutate)
+	return saved, err
+}
+func (s *ConfigStore) UpdateVersioned(expected *int64, mutate func(*AccountQualityConfig) error) (AccountQualityConfig, AccountQualityConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cfg := s.cfg.Clone()
+	before := s.cfg.Clone()
+	if expected != nil && *expected != before.ConfigVersion {
+		return before, before, &ConfigVersionConflictError{*expected, before.ConfigVersion}
+	}
+	cfg := before.Clone()
 	if cfg.Scoring == nil {
 		sc := DefaultScoringConfig()
 		cfg.Scoring = &sc
 	}
 	if mutate != nil {
 		if err := mutate(&cfg); err != nil {
-			return AccountQualityConfig{}, err
+			return before, before, err
 		}
 	}
 	if cfg.Scoring == nil {
@@ -860,19 +853,20 @@ func (s *ConfigStore) UpdateE(mutate func(*AccountQualityConfig) error) (Account
 		normalizeScoringConfig(cfg.Scoring)
 	}
 	if err := ValidateConfig(cfg); err != nil {
-		return AccountQualityConfig{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		return before, before, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 
+	cfg.ConfigVersion = before.ConfigVersion + 1
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return AccountQualityConfig{}, err
+		return before, before, err
 	}
 
 	if err := atomicWriteFileMode(s.path, append(data, '\n'), 0o644); err != nil {
-		return AccountQualityConfig{}, fmt.Errorf("commit config: %w", err)
+		return before, before, fmt.Errorf("commit config: %w", err)
 	}
 	s.cfg = cfg.Clone()
-	return s.cfg.Clone(), nil
+	return before, s.cfg.Clone(), nil
 }
 
 func atomicWriteFileMode(target string, data []byte, perm os.FileMode) error {

@@ -1,14 +1,11 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +31,8 @@ const (
 
 // Service orchestrates read-only telemetry aggregation, caching, singleflight, and config.
 type Service struct {
+	gate            ConfigRiskGateEvaluator
+	auditor         ConfigChangeAuditor
 	repo            Repository
 	configStore     *ConfigStore
 	batchCache      *TTLCache[*BatchMetricsResponse]
@@ -143,30 +142,7 @@ func (s *Service) UpdateConfig(cfg AccountQualityConfig) (AccountQualityConfig, 
 // UpdateConfigJSON atomically merges raw JSON config updates onto the latest committed config
 // strictly inside ConfigStore.mu, eliminating lock-free RMW races with RollbackScheduling or Pin.
 func (s *Service) UpdateConfigJSON(rawBody []byte) (AccountQualityConfig, error) {
-	trimmed := bytes.TrimSpace(rawBody)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return AccountQualityConfig{}, fmt.Errorf("%w: empty or null JSON body", ErrInvalidJSON)
-	}
-	saved, err := s.configStore.UpdateE(func(cfg *AccountQualityConfig) error {
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		if err := dec.Decode(cfg); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
-		}
-		if dec.More() {
-			return fmt.Errorf("%w: unexpected trailing JSON data", ErrInvalidJSON)
-		}
-		var extra any
-		if err := dec.Decode(&extra); err != io.EOF {
-			return fmt.Errorf("%w: unexpected trailing JSON token", ErrInvalidJSON)
-		}
-		return nil
-	})
-	if err != nil {
-		return AccountQualityConfig{}, err
-	}
-	s.clearCaches()
-	s.notifyConfigChanged()
-	return saved, nil
+	return s.UpdateConfigJSONWithOptions(context.Background(), rawBody, UpdateConfigOptions{})
 }
 
 // ReloadConfig reloads persisted config (called when plugin config is purged on uninstall).

@@ -201,8 +201,6 @@ func BuildGroupSLATopology(
 	now time.Time,
 ) ([]GroupSLATopologyItem, GroupTopologySummary) {
 	isV2 := scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2
-	v2Cfg := scCfg.EffectiveV2()
-	maxDisablePct := NormalizeCBMaxDisablePct(v2Cfg.TTFTCircuitBreakMaxGroupDisablePct)
 
 	type memberEntry struct {
 		accID       int64
@@ -212,12 +210,13 @@ func BuildGroupSLATopology(
 	}
 
 	type groupBucket struct {
-		key                string
-		groupID            *int64
-		displayName        string
-		platform           string
-		isPlatformFallback bool
-		rateMultiplier     *float64
+		accBlocked, concBlocked bool
+		key                     string
+		groupID                 *int64
+		displayName             string
+		platform                string
+		isPlatformFallback      bool
+		rateMultiplier          *float64
 
 		totalAccounts       int
 		disabledAccounts    int
@@ -370,7 +369,15 @@ func BuildGroupSLATopology(
 			if acc.IsTempUnschedNow {
 				b.tempUnschedAccounts++
 			}
-			if acc.ConcurrencyKnown {
+			for _, code := range acc.Item.Reasons {
+				switch code {
+				case "group_account_floor_protected":
+					b.accBlocked = true
+				case "group_concurrency_floor_protected", "group_concurrency_ratio_protected":
+					b.concBlocked = true
+				}
+			}
+			if acc.ConcurrencyKnown && acc.Concurrency > 0 {
 				b.concKnownCount++
 				b.totalConc += acc.Concurrency
 				if isAvail {
@@ -493,7 +500,15 @@ func BuildGroupSLATopology(
 			AccountIDs:            accIDs,
 			UnavailableIDs:        unavailIDs,
 		}
-		if b.concKnownCount > 0 {
+		p := ResolveEffectiveGroupPolicy(b.key, scCfg)
+		item.PolicyCustomized = p.Customized
+		item.SLATier = p.SLATier
+		item.PolicyNote = p.Note
+		item.EffectivePolicy = p
+		item.ConcurrencyCoverage = ComputeConcurrencyCoverage(b.totalAccounts, b.concKnownCount, b.totalConc)
+		if b.totalConc > 0 {
+			ratio := round2(float64(b.availConc) * 100 / float64(b.totalConc))
+			item.AvailableConcurrencyRatioPct = &ratio
 			tc := b.totalConc
 			ac := b.availConc
 			item.TotalConcurrency = &tc
@@ -502,10 +517,17 @@ func BuildGroupSLATopology(
 
 		var cbCap GroupCBCapacity
 		if isV2 {
-			cbCap = ComputeGroupCBCapacity(b.usableNonDead, b.schedNonDead, b.pluginDisabledCnt, maxDisablePct)
+			cbCap = ComputeGroupCBCapacity(b.usableNonDead, b.schedNonDead, b.pluginDisabledCnt, p.TTFTCircuitBreakMaxGroupDisablePct)
+			guard := CanCircuitBreakDisableInGroupV2(GroupCapacityState{UsableNonDead: b.usableNonDead, RemainingAvailAccs: b.schedNonDead, PluginDisabledCount: b.pluginDisabledCnt}, p, false, 0, false)
+			cbCap.MaxDisablePct = p.TTFTCircuitBreakMaxGroupDisablePct
+			cbCap.CBMaxAllowed = guard.CBMaxAllowed
+			cbCap.CBRemainingSlots = max(0, min(guard.CBMaxAllowed-b.pluginDisabledCnt, b.schedNonDead-guard.EffectiveAccountFloor))
+			cbCap.CBCapReached = b.usableNonDead > 0 && cbCap.CBRemainingSlots == 0
+			item.AccountFloorProtected = boolPtr(b.accBlocked)
+			item.ConcurrencyFloorProtected = boolPtr(b.concBlocked)
 			idle := b.idleAccounts
-			cbEn := v2Cfg.EffectiveTTFTCircuitBreakEnabled()
-			cbDis := v2Cfg.EffectiveTTFTCircuitBreakDisableSchedulable()
+			cbEn := p.TTFTCircuitBreakEnabled
+			cbDis := p.TTFTCircuitBreakDisableSchedulable
 			pct := cbCap.MaxDisablePct
 			usable := cbCap.UsableNonDead
 			sched := cbCap.SchedulableNonDead
@@ -518,7 +540,7 @@ func BuildGroupSLATopology(
 			bProt := cbCap.BlackoutProtected
 			capHit := cbCap.CBCapReached
 			canAct := b.canaryActiveCount
-			canMax := v2Cfg.MaxCanariesPerGroup
+			canMax := p.MaxCanariesPerGroup
 
 			item.IdleAccounts = &idle
 			item.TierDistribution = b.tierDist
@@ -573,11 +595,50 @@ func evaluateGroupRiskState(item GroupSLATopologyItem, isV2 bool, cbCap GroupCBC
 		return GroupRiskCritical, reasons
 	}
 
+	p := item.EffectivePolicy
+	if item.TotalConcurrency != nil && *item.TotalConcurrency > 0 && item.AvailableConcurrency != nil {
+		n := *item.AvailableConcurrency
+		r := 100 * float64(n) / float64(*item.TotalConcurrency)
+		severity := GroupRiskWarning
+		code := "concurrency_ratio_below_default_floor"
+		if p.HasCustomConcurrencyFloor {
+			severity = GroupRiskCritical
+			code = "concurrency_ratio_critical"
+		}
+		if n == 0 {
+			elevate(GroupRiskCritical)
+			reasons = append(reasons, "zero_available_concurrency")
+		}
+		if n < p.MinAvailableConcurrencyFloor {
+			elevate(severity)
+			reasons = append(reasons, "concurrency_floor_breached")
+		}
+		if r+1e-9 < p.MinAvailableConcurrencyRatioPct {
+			elevate(severity)
+			reasons = append(reasons, code)
+		}
+		if n < inherited(p.AlertMinAvailableConcurrency, 0) {
+			elevate(GroupRiskWarning)
+			reasons = append(reasons, "concurrency_alert_threshold_breached")
+		}
+		if r+1e-9 < inherited(p.AlertMinAvailableConcurrencyRatioPct, 25) {
+			elevate(GroupRiskWarning)
+			reasons = append(reasons, "concurrency_ratio_warning")
+		}
+	}
+	if inherited(item.ConcurrencyFloorProtected, false) || inherited(item.AccountFloorProtected, false) {
+		elevate(GroupRiskWarning)
+		reasons = append(reasons, "concurrency_floor_protected")
+	}
+	if p.MinAvailableAccountsFloor >= 2 && item.AvailableAccounts <= p.MinAvailableAccountsFloor {
+		elevate(GroupRiskSPOF)
+		reasons = append(reasons, "account_floor_reached")
+	}
 	// 1. Critical conditions
 	if item.AvailableAccounts == 0 {
 		reasons = append(reasons, "zero_available_accounts")
 		elevate(GroupRiskCritical)
-	} else if item.TotalAccounts >= 2 && item.AvailableRatioPct < 50.0 {
+	} else if item.TotalAccounts >= 2 && item.AvailableRatioPct < inherited(p.AlertMinAvailableRatioPct, 50) {
 		reasons = append(reasons, "available_ratio_below_50pct")
 		elevate(GroupRiskCritical)
 	}
@@ -697,6 +758,13 @@ func cloneGroupSLATopologyItem(g GroupSLATopologyItem) GroupSLATopologyItem {
 		cp.RiskReasons = []string{}
 	}
 	cp.IdleAccounts = copyIntPtr(g.IdleAccounts)
+	cp.AvailableConcurrencyRatioPct = copyFloat64Ptr(g.AvailableConcurrencyRatioPct)
+	cp.ConcurrencyFloorProtected = copyBoolPtr(g.ConcurrencyFloorProtected)
+	cp.AccountFloorProtected = copyBoolPtr(g.AccountFloorProtected)
+	cp.EffectivePolicy.AlertMinAvailableAccounts = copyIntPtr(g.EffectivePolicy.AlertMinAvailableAccounts)
+	cp.EffectivePolicy.AlertMinAvailableRatioPct = copyFloat64Ptr(g.EffectivePolicy.AlertMinAvailableRatioPct)
+	cp.EffectivePolicy.AlertMinAvailableConcurrency = copyIntPtr(g.EffectivePolicy.AlertMinAvailableConcurrency)
+	cp.EffectivePolicy.AlertMinAvailableConcurrencyRatioPct = copyFloat64Ptr(g.EffectivePolicy.AlertMinAvailableConcurrencyRatioPct)
 	cp.TotalConcurrency = copyIntPtr(g.TotalConcurrency)
 	cp.AvailableConcurrency = copyIntPtr(g.AvailableConcurrency)
 	cp.BestPriority = copyIntPtr(g.BestPriority)
@@ -790,6 +858,7 @@ func cloneAccountOverviewItem(a AccountScoringOverviewItem) AccountScoringOvervi
 	} else {
 		cp.GroupNames = []string{}
 	}
+	cp.EffectiveTTFTCircuitBreakAvgMs = copyIntPtr(a.EffectiveTTFTCircuitBreakAvgMs)
 	cp.Concurrency = copyIntPtr(a.Concurrency)
 	cp.ScoreBreakdown = cloneScoreBreakdown(a.ScoreBreakdown)
 	cp.LatencyMsLatest = copyInt64Ptr(a.LatencyMsLatest)

@@ -743,18 +743,65 @@ func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatchWithWatermarks(
 	ttftSlowThresholdMs int,
 	wm map[int64]time.Time,
 ) (map[int64]MultiWindowUsageRow, error) {
+	out, _, err := r.QueryUsageMultiWindowBatchDualThresholds(ctx, accountIDs, longStart, medStart, shortStart, end, ttftSlowThresholdMs, nil, nil, wm)
+	return out, err
+}
+func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatchDualThresholds(ctx context.Context, accountIDs []int64, longStart, medStart, shortStart, end time.Time, ttftSlowThresholdMs int, base, cand map[int64]int, wm map[int64]time.Time) (map[int64]MultiWindowUsageRow, map[int64]MultiWindowUsageRow, error) {
+	var alt map[int64]MultiWindowUsageRow
+	if cand != nil {
+		alt = make(map[int64]MultiWindowUsageRow, len(accountIDs))
+	}
 	out := make(map[int64]MultiWindowUsageRow, len(accountIDs))
 	qer := r.activeQueryer()
 	if len(accountIDs) == 0 || qer == nil {
-		return out, nil
+		return out, alt, nil
 	}
 	if ttftSlowThresholdMs <= 0 {
 		ttftSlowThresholdMs = 15000
 	}
 
 	args := []any{accountIDs, longStart, end, medStart, shortStart, ttftSlowThresholdMs}
-	var join, fresh string
-	if len(wm) > 0 {
+	var join, fresh, extra string
+	if base != nil || cand != nil {
+		ids := make([]int64, 0, len(accountIDs))
+		ts := make([]*time.Time, 0, len(accountIDs))
+		bs, cs := []int{}, []int{}
+		seen := map[int64]bool{}
+		for _, id := range accountIDs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+			var reset *time.Time
+			if t, ok := wm[id]; ok {
+				reset = &t
+			}
+			ts = append(ts, reset)
+			b, c := base[id], cand[id]
+			if b <= 0 {
+				b = ttftSlowThresholdMs
+			}
+			if c <= 0 {
+				c = ttftSlowThresholdMs
+			}
+			bs = append(bs, b)
+			cs = append(cs, c)
+		}
+		args = append(args, ids, ts, bs, cs)
+		join = ` u LEFT JOIN UNNEST($7::BIGINT[], $8::TIMESTAMPTZ[], $9::INT[], $10::INT[]) AS cfg(id,reset_at,base_ms,cand_ms) ON cfg.id=u.account_id`
+		fresh = `(cfg.reset_at IS NULL OR u.created_at >= cfg.reset_at) AND `
+		if cand != nil {
+			args = append(args, ttftSlowThresholdMs)
+			extra = `,
+  COUNT(*) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= COALESCE(cfg.cand_ms, $11)) AS cand_s_ttft_slow_n,
+  COALESCE(ROUND(EXTRACT(EPOCH FROM (
+    MAX(created_at) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= COALESCE(cfg.cand_ms, $11))
+    - MIN(created_at) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= COALESCE(cfg.cand_ms, $11))
+  )))::BIGINT, 0) AS cand_s_ttft_slow_span_s,
+  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= COALESCE(cfg.cand_ms, $11)) AS cand_b_ttft_slow_n`
+		}
+	} else if len(wm) > 0 {
 		ids, ts := marshalWatermarks(wm)
 		args = append(args, ids, ts)
 		join = ` u
@@ -836,21 +883,24 @@ SELECT
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes')) AS b_success,
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS b_ttft_n,
   ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS b_ttft_avg,
-  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6) AS b_ttft_slow_n
+  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6) AS b_ttft_slow_n` + extra + `
 FROM usage_logs` + join + `
 WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id`
 
+	if base != nil || cand != nil {
+		q = strings.ReplaceAll(q, "first_token_ms >= $6", "first_token_ms >= COALESCE(cfg.base_ms, $6)")
+	}
 	rows, err := qer.Query(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
 		var row MultiWindowUsageRow
-		if err := rows.Scan(
+		dest := []any{
 			&row.AccountID,
 			&row.Short.SuccessCount,
 			&row.Short.TTFTSampleCount,
@@ -918,12 +968,23 @@ GROUP BY account_id`
 			&row.BurstTTFTSampleCount,
 			&row.BurstTTFTAvgMs,
 			&row.BurstTTFTSlowCount,
-		); err != nil {
-			return nil, err
+		}
+		var other MultiWindowUsageRow
+		if cand != nil {
+			dest = append(dest, &other.Short.TTFTSlowCount, &other.Short.TTFTSlowSpanSec, &other.BurstTTFTSlowCount)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, nil, err
 		}
 		out[row.AccountID] = row
+		if cand != nil {
+			row.Short.TTFTSlowCount = other.Short.TTFTSlowCount
+			row.Short.TTFTSlowSpanSec = other.Short.TTFTSlowSpanSec
+			row.BurstTTFTSlowCount = other.BurstTTFTSlowCount
+			alt[row.AccountID] = row
+		}
 	}
-	return out, rows.Err()
+	return out, alt, rows.Err()
 }
 
 // QueryErrorsMultiWindowBatch reuses telemetry.ClassifiedEventsCTE to extract short/medium/long

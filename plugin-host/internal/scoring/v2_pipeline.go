@@ -1,7 +1,6 @@
 package scoring
 
 import (
-	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"sub2api-plugin-host/internal/telemetry"
 )
 
-func (s *Service) finalizeEvaluatePoolV2(
+func evaluatePoolFromSnapshotV2(
 	accounts []telemetry.AccountRuntimeRow,
 	usageMap map[int64]MultiWindowUsageRow,
 	errorMap map[int64]MultiWindowErrorRow,
@@ -30,10 +29,10 @@ func (s *Service) finalizeEvaluatePoolV2(
 	testWindowStart, testLookback, now time.Time,
 	forceIgnoreCooldown, bypassDwell bool,
 	targetFilter map[int64]bool,
-	persistState bool,
+	steady bool,
 	stateLoadDegraded bool,
 	stateLoadErr error,
-	stateGen uint64,
+
 ) (*poolEvalResult, error) {
 	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
@@ -163,6 +162,12 @@ func (s *Service) finalizeEvaluatePoolV2(
 			prevState.PendingTTFTCircuitBreakTicks = 0
 		}
 
+		ap := ResolveAccountEffectivePolicy(gKeys, scCfg)
+		accountCfg := scCfg
+		av := v2Cfg
+		av.TTFTCircuitBreakEnabled = &ap.TTFTCircuitBreakEnabled
+		av.TTFTCircuitBreakAvgMs = ap.TTFTCircuitBreakAvgMs
+		accountCfg.V2 = &av
 		v2Out, afterEvalState := EvaluateAccountV2(V2EvalInput{
 			Base: AccountEvalInput{
 				Account:                  acc,
@@ -183,7 +188,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			BurstTTFTAvgMs:         uRow.BurstTTFTAvgMs,
 			BurstHardErrors:        eRow.BurstHardErrorCount,
 			BurstVisibleHardErrors: eRow.BurstVisibleHardErrorCount,
-		}, prevState, scCfg, now)
+		}, prevState, accountCfg, now)
 
 		// Maintain AuthLock timestamp ONLY on confirmed auth failures (never isolated blips).
 		if v2Out.Health.ConfirmedAuthDead {
@@ -230,10 +235,8 @@ func (s *Service) finalizeEvaluatePoolV2(
 	// Pre-count per-group active schedulable, usable non-DEAD, and already plugin-disabled counts
 	// via shared SSOT ClassifyCBUsableMember to enforce BOTH last-in-group blackout protection
 	// AND max-group-disable-pct blast-radius cap.
-	remainingSchedByGroup := make(map[string]int)
-	usableNonDeadByGroup := make(map[string]int)
+	caps := map[string]*GroupCapacityState{}
 	available := map[int64]bool{}
-	pluginDisabledByGroup := make(map[string]int)
 	for i := range prepared {
 		p := &prepared[i]
 		a := p.acc
@@ -247,20 +250,35 @@ func (s *Service) finalizeEvaluatePoolV2(
 		})
 		usable, sched, pluginDis := class.UsableNonDead, class.TrulyAvailableSched, class.PluginDisabled
 		available[a.ID] = sched
-		if !usable {
+		if strings.EqualFold(a.Status, "disabled") {
 			continue
 		}
 		for _, gk := range p.groupKeys {
-			usableNonDeadByGroup[gk]++
+			st := caps[gk]
+			if st == nil {
+				st = &GroupCapacityState{GroupKey: gk}
+				caps[gk] = st
+			}
+			st.TotalActiveAccounts++
+			if usable {
+				st.UsableNonDead++
+			}
 			if sched {
-				remainingSchedByGroup[gk]++
+				st.RemainingAvailAccs++
 			}
 			if pluginDis {
-				pluginDisabledByGroup[gk]++
+				st.PluginDisabledCount++
 			}
+			if a.ConcurrencyKnown && a.Concurrency > 0 {
+				st.ConcurrencyKnownCnt++
+				st.TotalConcurrency += a.Concurrency
+				if sched {
+					st.RemainingAvailConc += a.Concurrency
+				}
+			}
+			st.ConcurrencyCoverage = ComputeConcurrencyCoverage(st.TotalActiveAccounts, st.ConcurrencyKnownCnt, st.TotalConcurrency)
 		}
 	}
-
 	// Evaluate worst-stalled accounts first when claiming limited group circuit-break slots,
 	// then active probes/explorers, then fair LRU order for cold-start exploration candidates
 	// (never-explored first -> oldest LastExploredAt -> highest historical EMA -> AccountID ASC),
@@ -311,8 +329,6 @@ func (s *Service) finalizeEvaluatePoolV2(
 		return pa.acc.ID < pb.acc.ID
 	})
 
-	maxGroupDisablePct := NormalizeCBMaxDisablePct(v2Cfg.TTFTCircuitBreakMaxGroupDisablePct)
-
 	ttftEnabled := dimsEff.TTFT
 	pureProbeMode := dimsEff.Latency && !dimsEff.Reliability && !dimsEff.TTFT && !dimsEff.Stability && !dimsEff.CacheRate && !scCfg.EffectiveAllowDurationFallback()
 	allowColdStartExplore := !pureProbeMode && v2Cfg.EffectiveColdStartExploreEnabled()
@@ -338,39 +354,45 @@ func (s *Service) finalizeEvaluatePoolV2(
 		longHardErrs := p.longWin.ErrorAuthCount + p.longWin.ErrorTimeoutCount + p.longWin.Error5xxCount
 
 		// Check max active canaries/explorations across all groups this account belongs to (excluding self if already probing).
+		ap := ResolveAccountEffectivePolicy(p.groupKeys, scCfg)
+		hasSlot := true
 		maxGrpCanaries := 0
 		for _, gk := range p.groupKeys {
 			cnt := activeCanariesByGroup[gk]
 			if (p.prevState.CanaryStartedAt != nil || p.prevState.ExploreStartedAt != nil) && cnt > 0 {
 				cnt--
 			}
+			if cnt >= ResolveEffectiveGroupPolicy(gk, scCfg).MaxCanariesPerGroup {
+				hasSlot = false
+			}
 			if cnt > maxGrpCanaries {
 				maxGrpCanaries = cnt
 			}
 		}
 
-		// Group blackout protection + blast-radius cap (SSOT with topology.go):
-		// 1) Disabling this account must leave >= 1 active schedulable non-DEAD peer in EVERY group.
-		// 2) Total plugin-disabled accounts in EVERY group must remain <= floor(usable * maxGroupDisablePct / 100).
-		groupHasOtherSched := len(p.groupKeys) > 0
+		groupHasOtherSched := len(p.groupKeys) > 0 && !(topoDegraded && groupMap == nil)
 		groupCapExceeded := false
+		var blocked []string
 		for _, gk := range p.groupKeys {
-			hasOther, capHit := CanCircuitBreakDisableInGroup(
-				usableNonDeadByGroup[gk],
-				remainingSchedByGroup[gk],
-				pluginDisabledByGroup[gk],
-				maxGroupDisablePct,
-				available[acc.ID],
-			)
-			if !hasOther {
+			st := caps[gk]
+			if st == nil {
+				groupHasOtherSched = false
+				continue
+			}
+			guard := CanCircuitBreakDisableInGroupV2(*st, ResolveEffectiveGroupPolicy(gk, scCfg), available[acc.ID], acc.Concurrency, acc.ConcurrencyKnown)
+			if guard.BlockedByAccountFloor {
 				groupHasOtherSched = false
 			}
-			if capHit {
+			if !guard.Allowed {
 				groupCapExceeded = true
+				blocked = mergeStringSlices(blocked, guard.BlockingReasons)
 			}
 		}
-
+		if steady && p.evalOut.Health.SevereTTFTCircuitBreak {
+			p.afterEvalState.PendingTTFTCircuitBreakTicks = max(3, v2Cfg.TTFTCircuitBreakConfirmTicks)
+		}
 		ctrlOut, finalState := ApplyV2Control(V2ControlInput{
+			EffectiveTTFTCBEnabled: &ap.TTFTCircuitBreakEnabled, EffectiveTTFTCBAvgMs: ap.TTFTCircuitBreakAvgMs, EffectiveTTFTCBDisableSched: &ap.TTFTCircuitBreakDisableSchedulable, GroupHasCanarySlot: &hasSlot, GroupCBBlockingReasons: blocked,
 			AccountID:                    acc.ID,
 			CurrentPriority:              acc.Priority,
 			Assignment:                   assign,
@@ -414,10 +436,17 @@ func (s *Service) finalizeEvaluatePoolV2(
 			}
 			if ctrlOut.DisabledSchedulable && acc.Schedulable {
 				for _, gk := range p.groupKeys {
-					if available[acc.ID] && remainingSchedByGroup[gk] > 0 {
-						remainingSchedByGroup[gk]--
+					st := caps[gk]
+					if st == nil {
+						continue
 					}
-					pluginDisabledByGroup[gk]++
+					if available[acc.ID] {
+						st.RemainingAvailAccs--
+						if acc.ConcurrencyKnown && acc.Concurrency > 0 {
+							st.RemainingAvailConc -= acc.Concurrency
+						}
+					}
+					st.PluginDisabledCount++
 				}
 			}
 		}
@@ -572,24 +601,24 @@ func (s *Service) finalizeEvaluatePoolV2(
 			concPtr = &c
 		}
 
-		items[i] = AccountScoringOverviewItem{
-			AccountID:                acc.ID,
-			Name:                     acc.Name,
-			Platform:                 acc.Platform,
-			Type:                     acc.Type,
-			Status:                   acc.Status,
-			Schedulable:              acc.Schedulable,
-			CurrentPriority:          acc.Priority,
-			GroupIDs:                 accGroupIDs,
-			GroupKeys:                append([]string(nil), p.groupKeys...),
-			GroupNames:               accGroupNames,
-			Concurrency:              concPtr,
-			ConcurrencyKnown:         acc.ConcurrencyKnown,
-			DynamicScore:             p.evalOut.Eval.DynamicScore,
-			RawScore:                 p.evalOut.Eval.RawScore,
-			EMAScore:                 p.evalOut.Eval.EMAScore,
-			Confidence:               p.evalOut.Eval.ConfidenceLabel,
-			ScoreBreakdown:           p.evalOut.Eval.Breakdown,
+		items[i] = AccountScoringOverviewItem{MatchedPolicyGroupKey: ap.MatchedPolicyGroupKey, EffectiveTTFTCircuitBreakAvgMs: &ap.TTFTCircuitBreakAvgMs,
+			AccountID:        acc.ID,
+			Name:             acc.Name,
+			Platform:         acc.Platform,
+			Type:             acc.Type,
+			Status:           acc.Status,
+			Schedulable:      acc.Schedulable,
+			CurrentPriority:  acc.Priority,
+			GroupIDs:         accGroupIDs,
+			GroupKeys:        append([]string(nil), p.groupKeys...),
+			GroupNames:       accGroupNames,
+			Concurrency:      concPtr,
+			ConcurrencyKnown: acc.ConcurrencyKnown,
+			DynamicScore:     p.evalOut.Eval.DynamicScore,
+			RawScore:         p.evalOut.Eval.RawScore,
+			EMAScore:         p.evalOut.Eval.EMAScore,
+			Confidence:       p.evalOut.Eval.ConfidenceLabel,
+			ScoreBreakdown:   p.evalOut.Eval.Breakdown,
 			WindowSamples: WindowSampleSummary{
 				ShortRequests:  p.shortWin.TotalRequests(),
 				MediumRequests: p.medWin.TotalRequests(),
@@ -617,36 +646,36 @@ func (s *Service) finalizeEvaluatePoolV2(
 			TPSSource:                     tpsSrc,
 			TPSOutputTokens:               tpsOutTok,
 			TPSDecodeMs:                   tpsEffMs,
-			TPSPenalty:               p.evalOut.Eval.Breakdown.TPSPenalty,
-			TTFTPenalty:              p.evalOut.Eval.Breakdown.TTFTPenalty,
-			ProbeRecommended:         probeRec,
-			ProbeReason:              probeReason,
-			TargetPriorityRaw:        ctrlOut.Hysteresis.TargetPriorityRaw,
-			ProjectedPriority:        ctrlOut.Hysteresis.ProjectedPriority,
-			PriorityDelta:            ctrlOut.Hysteresis.PriorityDelta,
-			PriorityDirection:        ctrlOut.Hysteresis.PriorityDirection,
-			PriorityAction:           ctrlOut.Hysteresis.PriorityAction,
-			HysteresisStatus:         ctrlOut.Hysteresis.HysteresisStatus,
-			CooldownRemainingSec:     ctrlOut.Hysteresis.CooldownRemainingSec,
-			Pinned:                   pinnedSet[acc.ID],
-			DemotedSince:             formatTimeOpt(finalState.DemotedSince),
-			LastAppliedAt:            formatTimeOpt(finalState.LastAppliedAt),
-			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
-			HealthState:              displayHealthState,
-			AssignedTier:             displayTier,
-			GroupLeaderScore:         copyFloat64Ptr(assign.GroupLeaderScore),
-			GroupRank:                assign.GroupRank,
-			GroupPoolSize:            assign.GroupPoolSize,
-			GroupPercentile:          assign.GroupPercentile,
-			ModelTTFTRatio:           copyFloat64Ptr(p.evalOut.Eval.Breakdown.ModelTTFTRatio),
-			DwellProgress:            ctrlOut.DwellProgress,
-			CanaryState:              ctrlOut.CanaryState,
-			CircuitBrokenByPlugin:    p.evalOut.Health.State != HealthStateDead && (finalState.CircuitBrokenByPlugin || livePrevCB),
-			CircuitBreakResumeAt:     formatTimeOpt(finalState.CircuitBreakResumeAt),
-			CircuitBreakReason:       finalState.CircuitBreakReason,
-			TargetSchedulable:        copyBoolPtr(ctrlOut.Hysteresis.TargetSchedulable),
-			ShortTTFTAvgMs:           copyIntPtr(p.shortWin.TTFTAvgMs),
-			Reasons:                  mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
+			TPSPenalty:                    p.evalOut.Eval.Breakdown.TPSPenalty,
+			TTFTPenalty:                   p.evalOut.Eval.Breakdown.TTFTPenalty,
+			ProbeRecommended:              probeRec,
+			ProbeReason:                   probeReason,
+			TargetPriorityRaw:             ctrlOut.Hysteresis.TargetPriorityRaw,
+			ProjectedPriority:             ctrlOut.Hysteresis.ProjectedPriority,
+			PriorityDelta:                 ctrlOut.Hysteresis.PriorityDelta,
+			PriorityDirection:             ctrlOut.Hysteresis.PriorityDirection,
+			PriorityAction:                ctrlOut.Hysteresis.PriorityAction,
+			HysteresisStatus:              ctrlOut.Hysteresis.HysteresisStatus,
+			CooldownRemainingSec:          ctrlOut.Hysteresis.CooldownRemainingSec,
+			Pinned:                        pinnedSet[acc.ID],
+			DemotedSince:                  formatTimeOpt(finalState.DemotedSince),
+			LastAppliedAt:                 formatTimeOpt(finalState.LastAppliedAt),
+			LastAppliedPriority:           copyIntPtr(finalState.LastAppliedPriority),
+			HealthState:                   displayHealthState,
+			AssignedTier:                  displayTier,
+			GroupLeaderScore:              copyFloat64Ptr(assign.GroupLeaderScore),
+			GroupRank:                     assign.GroupRank,
+			GroupPoolSize:                 assign.GroupPoolSize,
+			GroupPercentile:               assign.GroupPercentile,
+			ModelTTFTRatio:                copyFloat64Ptr(p.evalOut.Eval.Breakdown.ModelTTFTRatio),
+			DwellProgress:                 ctrlOut.DwellProgress,
+			CanaryState:                   ctrlOut.CanaryState,
+			CircuitBrokenByPlugin:         p.evalOut.Health.State != HealthStateDead && (finalState.CircuitBrokenByPlugin || livePrevCB),
+			CircuitBreakResumeAt:          formatTimeOpt(finalState.CircuitBreakResumeAt),
+			CircuitBreakReason:            finalState.CircuitBreakReason,
+			TargetSchedulable:             copyBoolPtr(ctrlOut.Hysteresis.TargetSchedulable),
+			ShortTTFTAvgMs:                copyIntPtr(p.shortWin.TTFTAvgMs),
+			Reasons:                       mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
 		}
 
 		setControls(&items[i], p.afterEvalState, p.evalOut.Health.ConfirmedAuthDead, scCfg, now)
@@ -691,7 +720,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ShortAuthErrors:              p.shortWin.ErrorAuthCount,
 			LatestProbeStatus:            p.latSig.LatestStatus,
 			ShortTTFTAvgMs:               copyIntPtr(p.shortWin.TTFTAvgMs),
-			TTFTCircuitBreakAvgMs:        v2Cfg.TTFTCircuitBreakAvgMs,
+			TTFTCircuitBreakAvgMs:        ap.TTFTCircuitBreakAvgMs,
 			TTFTCircuitBreakConfirmTicks: confirmTicks,
 			IsRateLimitedNow:             isRateLimited,
 			IsOverloadedNow:              isOverloaded,
@@ -711,7 +740,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 				liveCBResumeAt = &t
 			}
 		}
-		isCBPlanned := p.evalOut.Health.State != HealthStateDead && acc.Schedulable && ctrlOut.Hysteresis.PriorityAction == PriorityActionCircuitBreak
+		isCBPlanned := p.evalOut.Health.State != HealthStateDead && acc.Schedulable && ctrlOut.DisabledSchedulable
 		isCBConfirming := p.evalOut.Health.State != HealthStateDead && !livePrevCB && !isCBPlanned && finalState.PendingTTFTCircuitBreakTicks > 0
 		topoInputs[i] = GroupTopologyAccountInput{
 			Item:             items[i],
@@ -738,12 +767,6 @@ func (s *Service) finalizeEvaluatePoolV2(
 	if !hasPartialTarget || stateFile.ScoringProfileHash == "" {
 		stateFile.ScoringProfileHash = curProfileHash
 	}
-	if persistState && !stateLoadDegraded && s.store != nil {
-		if saveErr := s.store.SaveStateIfGen(stateGen, stateFile); saveErr != nil && !errors.Is(saveErr, ErrStorePurged) {
-			s.logger.Warn("failed to persist scoring state", "error", saveErr)
-		}
-	}
-
 	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
 
 	return &poolEvalResult{
@@ -763,7 +786,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 		aqCfg:                 aqCfg,
 		scCfg:                 scCfg,
 		alertAccounts:         alertAccounts,
-		alertGroups:           buildGroupCapacitySignals(alertAccounts, groupsByID),
+		alertGroups:           topologySignals(topoGroups, topoInputs),
 	}, nil
 }
 

@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.6.0';
+  var PLUGIN_VERSION = '1.7.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
   var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
@@ -985,6 +985,7 @@
   function cloneScoringConfig(raw) {
     var base = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG));
     if (!raw || typeof raw !== 'object') return base;
+    base.group_policies=JSON.parse(JSON.stringify(raw.group_policies||{}));
     if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
     if (typeof raw.algorithm_version === 'string') {
       var av = raw.algorithm_version.trim().toLowerCase();
@@ -1097,6 +1098,7 @@
   function mergeConfig(raw) {
     var cfg = cloneDefaultConfig();
     if (!raw || typeof raw !== 'object') return cfg;
+    if (raw.config_version) cfg.config_version=raw.config_version;
     if (WINDOWS.indexOf(raw.default_window) !== -1) cfg.default_window = raw.default_window;
     if (typeof raw.auto_refresh_seconds === 'number' && isFinite(raw.auto_refresh_seconds)) {
       cfg.auto_refresh_seconds = Math.max(0, Math.round(raw.auto_refresh_seconds));
@@ -5431,36 +5433,37 @@
     }
 
     function itvRisk(s, data) {
-      return s.action === 'manual_drain' && (!!data.blackout_risk ||
-        (data.group_impacts || []).some(function (g) { return g.blackout_risk; }));
+      return s.action === 'manual_drain' && (!!data.blackout_risk || !!data.floor_breach_risk ||
+        (data.group_impacts || []).some(function (g) { return g.blackout_risk || g.floor_breach_risk; }));
     }
 
     function itvImpact(s, data) {
       var groups = data.group_impacts || [], warn = [], blocked = [], min = Infinity;
       var rows = groups.map(function (g) {
         var name = g.group_name || g.group_key || ('#' + g.group_id);
-        var risk = s.action === 'manual_drain' && g.blackout_risk, drop = g.concurrency_known && g.concurrency_drop_pct >= 50;
+        var risk = s.action === 'manual_drain' && (g.blackout_risk || g.floor_breach_risk), drop = g.concurrency_known && g.concurrency_drop_pct >= 50;
         var pct = Number(g.concurrency_drop_pct).toFixed(1) + '%';
         min = Math.min(min, g.available_after);
-        if (risk) blocked.push(name);
+        var floor = g.floor_breach_risk ? '跌穿护底 · 账号 ≥ '+g.effective_min_available_accounts_floor+' · 并发 ≥ '+g.effective_min_available_concurrency_floor+' / '+g.effective_min_available_concurrency_ratio_pct+'%' : '';
+        if (risk) blocked.push(name+(floor?' '+(g.concurrency_known?g.available_concurrency_before+' → '+g.available_concurrency_after+' ('+g.available_concurrency_ratio_after+'%) ':'')+floor:''));
         else if (drop) warn.push('分组 ' + name + ' 可用并发将由 ' + g.available_concurrency_before + ' 降至 ' + g.available_concurrency_after + '（骤降 ' + pct + '）');
         var concurrency = g.concurrency_known ? escapeHtml(g.available_concurrency_before + ' → ' + g.available_concurrency_after) +
           (drop ? itvTag(risk ? 'auth' : 'warn', '-' + pct) : '') : '—';
         return '<tr class="' + (risk ? 's2p-aq-itv-critical' : drop ? 's2p-aq-itv-warning' : '') + '">' +
           '<td><div class="s2p-aq-itv-ellipsis" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</div><small>' + escapeHtml(g.platform) + '</small></td>' +
           '<td>' + escapeHtml(g.available_before) + ' → ' + (g.available_after < 1 ? itvTag('auth', '0 归零') :
-            g.available_after > g.available_before ? itvTag('ok', g.available_after) : escapeHtml(g.available_after)) + '</td><td>' + concurrency + '</td><td>' +
-          (risk ? itvTag('auth', '全灭阻断') : drop ? itvTag('warn', '并发骤降') : itvTag('ok', '安全')) + '</td></tr>';
+            g.available_after > g.available_before ? itvTag('ok', g.available_after) : escapeHtml(g.available_after)) + '</td><td>' + concurrency + (floor?'<small>'+escapeHtml(floor)+'</small>':'') + '</td><td>' +
+          (risk ? itvTag('auth', g.blackout_risk?'全灭阻断':'护底阻断') : drop ? itvTag('warn', '并发骤降') : itvTag('ok', '安全')) + '</td></tr>';
       }).join('');
       var matrix = rows ? '<div class="s2p-aq-itv-impact-table-wrap"><table><thead><tr><th>受影响分组</th><th>可用账号</th><th>可用并发</th><th>风险判定</th></tr></thead><tbody>' +
         rows + '</tbody></table></div>' : '<small>该账号当前未绑定任何业务分组</small>';
       var guard = '';
       if (itvRisk(s, data)) {
-        guard = '<div class="s2p-aq-itv-guard-blackout s2p-aq-itv-chip-blackout" role="alert"><strong><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M3.5 3.5 12.5 12.5"/></svg>触发跨分组防全灭硬阻断（剩余真可用账号 = 0）</strong>' +
+        guard = '<div class="s2p-aq-itv-guard-blackout s2p-aq-itv-chip-blackout" role="alert"><strong><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M3.5 3.5 12.5 12.5"/></svg>' + (data.floor_breach_risk&&!data.blackout_risk?'触发分组 SLA 护底硬阻断（跌穿分组并发 / 账号底线）':'触发跨分组防全灭硬阻断（剩余真可用账号 = 0）') + '</strong>' +
           '<div>' + escapeHtml(blocked.join('、')) + ' · 默认已禁止执行本次摘流，防止线上业务立即中断。</div>' +
           '<button type="button" data-s2p-itv-toggle-bypass="1" aria-expanded="' + s.expanded + '">' + (s.expanded ? '▾' : '▸') + ' 应急强行绕过（极高风险）</button>' +
           (s.expanded ? '<div class="s2p-aq-itv-bypass-panel"><label><input type="checkbox" data-s2p-itv-bypass-check="1"' + (s.ack ? ' checked' : '') +
-            '> 我确认上述分组将无可用账号，知晓会导致业务中断，同意强制放行并写入高危审计与告警</label><div>勾选后须在下方填写至少 4 字应急原因方可解锁确认按钮</div></div>' : '') + '</div>';
+            '> 我确认上述分组将跌穿 SLA 护底或无可用账号，知晓会导致业务降级或中断，同意强制放行并写入高危审计与告警</label><div>勾选后须在下方填写至少 4 字应急原因方可解锁确认按钮</div></div>' : '') + '</div>';
       } else if (warn.length) {
         guard = '<div class="s2p-aq-itv-guard-warn s2p-aq-itv-chip-warn"><strong>⚠ 高并发容量骤降预警</strong><div>' +
           escapeHtml(warn.join('；')) + '，剩余账号可能无法承载当前峰值流量，请确认后继续。</div></div>';
@@ -5733,10 +5736,11 @@
           s.previewData = d;
           syncIntervention(s.accountId, d);
           if (d.persistence_warnings && d.persistence_warnings.length) itvToast(s.accountId, '持久层降级 · ' + d.persistence_warnings.join(' · '), true);
-        } else if (!preview && err.code === 409 && err.reason === 'GROUP_BLACKOUT_GUARD' && s.action === 'manual_drain' && d.before && d.after) {
+        } else if (!preview && err.code === 409 && (err.reason === 'GROUP_BLACKOUT_GUARD'||err.reason === 'GROUP_SLA_FLOOR_GUARD') && s.action === 'manual_drain' && d.before && d.after) {
           s.stage = 'preview';
           s.previewData = d;
-          s.previewData.blackout_risk = true;
+          if(err.reason==='GROUP_SLA_FLOOR_GUARD') s.previewData.floor_breach_risk=true;
+          else s.previewData.blackout_risk = true;
           s.risk = true;
           s.expanded = s.ack = false;
           s.idempotencyKey = '';
@@ -8904,6 +8908,14 @@
       { key: 'T6', label: 'T6 死号', cls: 's2p-aq-grp-tier-seg-t6', varName: 'var(--s2p-grp-seg-t6)' }
     ];
     var GRP_RISK_REASON_LABELS = {
+      concurrency_floor_breached: '可用并发低于绝对护底',
+      concurrency_ratio_critical: '可用并发占比跌穿本组护底',
+      concurrency_ratio_below_default_floor: '可用并发占比低于全局护底',
+      concurrency_alert_threshold_breached: '可用并发不足',
+      concurrency_ratio_warning: '可用并发占比低于预警线',
+      account_floor_reached: '可用账号数已触底',
+      concurrency_floor_protected: '已阻断自动禁调',
+      zero_available_concurrency: '已知可用并发归零',
       no_active_accounts: '组内无活跃账号',
       zero_available_accounts: '组内无可用账号（黑洞）',
       available_ratio_below_50pct: '可用账号占比低于 50%',
@@ -9018,7 +9030,7 @@
       var cbRemainingSlots = (item.cb_remaining_slots != null && isFinite(Number(item.cb_remaining_slots)))
         ? Number(item.cb_remaining_slots)
         : (hasCBData ? Math.max(0, cbMaxAllowed - cbUsed) : null);
-      var cbCapPct = (item.cb_max_disable_pct != null && isFinite(Number(item.cb_max_disable_pct)) && Number(item.cb_max_disable_pct) > 0)
+      var cbCapPct = (item.cb_max_disable_pct != null && isFinite(Number(item.cb_max_disable_pct)) && Number(item.cb_max_disable_pct) >= 0)
         ? Number(item.cb_max_disable_pct)
         : ((item.cb_cap_pct != null && isFinite(Number(item.cb_cap_pct)) && Number(item.cb_cap_pct) > 0)
           ? Number(item.cb_cap_pct)
@@ -9038,6 +9050,7 @@
         : [];
 
       return {
+        raw: item,
         groupKey: groupKey,
         canonicalKey: canonicalKey,
         groupId: item.group_id != null ? item.group_id : null,
@@ -9415,12 +9428,14 @@
         ignore404: true,
         body: {
           account_id: idNum,
+          expected_config_version: state.config.config_version || 1,
           pinned: Boolean(nextPinned)
         }
       }).then(function (res) {
         if (sched.pinPendingIds[idKey] !== pending) return;
         delete sched.pinPendingIds[idKey];
         if (!state.mounted) return;
+        if (res && res.config_version) state.config.config_version=res.config_version;
         var finalPinned = (res && typeof res.pinned === 'boolean') ? res.pinned : Boolean(nextPinned);
 
         if (state.config && state.config.scoring) {
@@ -10159,6 +10174,7 @@
         { key: 'auto', label: '自动' },
         { key: 'manual', label: '手动' },
         { key: 'intervention', label: '应急处置' },
+        { key: 'config_change', label: '策略变更' },
         { key: 'pin', label: 'Pin' },
         { key: 'rollback', label: '回滚' }
       ];
@@ -10243,7 +10259,8 @@
             triggerCls = 's2p-aq-audit-trigger-' + trigger;
           }
           if (entry.forced_blackout_override) toneCls = 's2p-aq-audit-tone-err';
-          var hideRollback = trigger === 'pin' || entry.status === 'noop' || (trigger === 'intervention' && (entry.dry_run || !stats.rollbackable));
+          if (trigger === 'config_change') triggerLabel = '策略变更';
+          var hideRollback = trigger === 'config_change' || trigger === 'pin' || entry.status === 'noop' || (trigger === 'intervention' && (entry.dry_run || !stats.rollbackable));
           var linkHtml = '';
           if (linkedBy) {
             var rbBadgeLabel = entry.rollback_status === 'partial'
@@ -12850,7 +12867,7 @@
 
     function renderGroupTopologyCardHtml(g, isV1, selectedCan) {
       var isSelected = !!(selectedCan && g.canonicalKey === selectedCan);
-      var riskLabel = GRP_RISK_LABELS[g.riskLevel] || '健康';
+      var riskLabel = g.riskLevel==='critical' && g.availableAccounts>0 ? '高危' : GRP_RISK_LABELS[g.riskLevel] || '健康';
       var rateLabel = g.rateMultiplier != null ? formatGroupRateMultiplier(g.rateMultiplier) : '';
 
       var metaBadgesHtml = '';
@@ -13019,7 +13036,11 @@
           '</div>';
       }
 
-      return '<button type="button" class="s2p-aq-grp-card s2p-aq-grp-risk-' + escapeHtml(g.riskLevel) + (isSelected ? ' s2p-aq-grp-card-selected' : '') + '" data-s2p-grp-select="' + escapeHtml(g.groupKey) + '" aria-pressed="' + (isSelected ? 'true' : 'false') + '" aria-label="' + escapeHtml('分组 ' + g.displayName + '，状态 ' + riskLabel + (isSelected ? '，已筛选' : '，点击筛选')) + '">' +
+      if (g.raw.effective_policy) {
+        capRowHtml=slaCapacity(g);
+        metaBadgesHtml+=slaBadge(g.raw.sla_tier,g.raw.policy_note);
+      }
+      return '<div role="button" tabindex="0" class="s2p-aq-grp-card s2p-aq-grp-risk-' + escapeHtml(g.riskLevel) + (isSelected ? ' s2p-aq-grp-card-selected' : '') + '" data-s2p-grp-select="' + escapeHtml(g.groupKey) + '" aria-pressed="' + (isSelected ? 'true' : 'false') + '" aria-label="' + escapeHtml('分组 ' + g.displayName + '，状态 ' + riskLabel + (isSelected ? '，已筛选' : '，点击筛选')) + '">' +
         '<div class="s2p-aq-grp-card-head">' +
           '<div class="s2p-aq-grp-card-title-wrap">' +
             '<span class="s2p-aq-grp-card-name" title="' + escapeHtml(g.displayName) + '">' + escapeHtml(g.displayName) + '</span>' +
@@ -13027,6 +13048,7 @@
           '</div>' +
           '<div class="s2p-aq-grp-card-badges">' +
             '<span class="s2p-aq-grp-risk-badge s2p-aq-grp-risk-badge-' + escapeHtml(g.riskLevel) + '">' + escapeHtml(riskLabel) + '</span>' +
+            (g.raw.effective_policy?'<button type="button" class="s2p-aq-grp-sla-btn" data-s2p-grp-open-sla="'+escapeHtml(g.groupKey)+'">⚙ SLA<span> 策略</span></button>':'') +
             (isSelected ? '<span class="s2p-aq-grp-selected-tag">✓ 已筛选</span>' : '') +
           '</div>' +
         '</div>' +
@@ -13034,7 +13056,7 @@
         capRowHtml +
         cbZoneHtml +
         riskStripHtml +
-      '</button>';
+      '</div>';
     }
 
     function renderGroupTopologyBandHtml(ov, filterCtx) {
@@ -13647,6 +13669,9 @@
     }
 
     function onSchedPanelKeyDown(e) {
+      if ((e.key==='Enter'||e.key===' ') && e.target && e.target.tagName==='DIV' && e.target.hasAttribute('data-s2p-grp-select')) {
+        e.preventDefault(); e.target.click(); return;
+      }
       if (e.key === 'Enter' && e.target && e.target.hasAttribute && e.target.hasAttribute('data-s2p-audit-account')) {
         setAuditAccount(e.target.value);
         return loadAuditList(true, false);
@@ -13827,6 +13852,17 @@
         sched.overviewGroupFilter = null;
         sched.overviewSearch = '';
         renderSchedPanel();
+        return;
+      }
+      var openSla=target.closest('[data-s2p-grp-open-sla]');
+      if(openSla){
+        e.stopPropagation();
+        var key=openSla.getAttribute('data-s2p-grp-open-sla');
+        Promise.all([apiFetch('/config'),apiFetch('/alerts/config',{ignore404:true}).catch(function(){return null;})]).then(function(res){
+          if(!state.mounted||!sched.open)return;
+          if(res[1])applyAlertConfigResponse(res[1]);
+          slaOpen(key,'atomic',res[0],openSla);
+        }).catch(function(err){showGroupPinToast('err',err.message);});
         return;
       }
       var grpSelectBtn = target.closest('[data-s2p-grp-select]');
@@ -14383,13 +14419,18 @@
       return { payload: payload };
     }
 
-    function submitConfigModal() {
+    function submitConfigModal(ack,reason) {
       var res = readAndValidateModalForm();
       if (res.error) {
         renderConfigModal(mergeConfig(res.payload || state.config), res.error, false);
         return;
       }
       var payload = res.payload;
+      payload.expected_config_version=state.config.config_version||1;
+      payload.enforce_what_if_gate=true;
+      payload.high_risk_ack=ack===true;
+      payload.change_reason=reason||'';
+      payload.scoring.group_policies=payload.scoring.group_policies||{};
       renderConfigModal(payload, null, true);
 
       apiFetch('/config', {
@@ -14411,6 +14452,11 @@
       }).catch(function (err) {
         if (!state.mounted) return;
         if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
+        if(err.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'){
+          renderConfigModal(payload,null,false);
+          gateOpen(state,{risk_gate:err.data.risk_gate,scheduling_mode:payload.scoring.scheduling.mode},submitConfigModal,function(){});
+          return;
+        }
         renderConfigModal(payload, (err && err.message) ? err.message : '保存配置失败', false);
       });
     }
@@ -14900,6 +14946,7 @@
 
         state.config = mergeConfig(cfgData);
         applyThresholdsFromConfig(state.config);
+        settings.slaOverview=ovData;
         settings.draft = mergeConfig(cfgData);
         settings.pinnedInputText = formatPinnedIds(settings.draft.scoring && settings.draft.scoring.scheduling && settings.draft.scoring.scheduling.pinned_account_ids);
         settings.health = healthData;
@@ -15048,7 +15095,437 @@
         '</div>';
     }
 
+
+    // R7. Keep atomic edits isolated from the settings draft.
+    var sla = null, gate = null, wiTab = 0, wiGroup = '', wiOnly = true, wiShowAll = false;
+    var slaFields = [
+      ['ttft_circuit_break_avg_ms','15m 持续慢首字阈值 (ms)',3000,120000],
+      ['ttft_circuit_break_max_group_disable_pct','最大自动禁调占比 (%)',0,80],
+      ['min_available_accounts_floor','最小可用账号护底',1,100],
+      ['min_available_concurrency_ratio_pct','最小可用并发占比护底 (%)',0,95,true],
+      ['min_available_concurrency_floor','最小可用并发绝对值护底',0,100000],
+      ['alert_min_available_accounts','账号告警阈值',0,100],
+      ['alert_min_available_ratio_pct','账号告警占比 (%)',5,95,true],
+      ['alert_min_available_concurrency','并发告警绝对值',0,100000],
+      ['alert_min_available_concurrency_ratio_pct','并发告警占比 (%)',5,95,true],
+      ['head_min_score','主峰分门槛',40,95,true],
+      ['head_gap_points','平顶分差',1,15,true],
+      ['max_canaries_per_group','最大金丝雀恢复槽位',1,10]
+    ];
+    var slaPresets = {
+      vip:{sla_tier:'vip',ttft_circuit_break_avg_ms:8000,ttft_circuit_break_max_group_disable_pct:30,min_available_accounts_floor:2,min_available_concurrency_ratio_pct:40,alert_min_available_concurrency_ratio_pct:55,head_min_score:80,max_canaries_per_group:1},
+      standard:{sla_tier:'standard',ttft_circuit_break_avg_ms:15000,ttft_circuit_break_max_group_disable_pct:50,min_available_accounts_floor:1,min_available_concurrency_ratio_pct:25,alert_min_available_concurrency_ratio_pct:40},
+      batch:{sla_tier:'batch',ttft_circuit_break_avg_ms:30000,ttft_circuit_break_disable_schedulable:false,ttft_circuit_break_max_group_disable_pct:40,min_available_accounts_floor:1,min_available_concurrency_ratio_pct:20,head_min_score:70}
+    };
+    function slaDefaults(sc, policy) {
+      var r = (alerts.policy && alerts.policy.rules && alerts.policy.rules.group_capacity_risk) || {};
+      var v = sc.v2 || {};
+      var floor = v.default_min_available_concurrency_floor || 0;
+      return Object.assign({}, v, {
+        min_available_accounts_floor:v.default_min_available_accounts_floor || 1,
+        min_available_concurrency_floor:floor,
+        min_available_concurrency_ratio_pct:v.default_min_available_concurrency_ratio_pct == null ? 25 : v.default_min_available_concurrency_ratio_pct,
+        alert_min_available_accounts:r.min_available_accounts == null ? 1 : r.min_available_accounts,
+        alert_min_available_ratio_pct:(r.min_available_ratio || 0.3)*100,
+        alert_min_available_concurrency:policy.min_available_concurrency_floor == null ? floor : policy.min_available_concurrency_floor,
+        alert_min_available_concurrency_ratio_pct:100*(r.min_available_concurrency_ratio == null ? Math.min(0.25,r.min_available_ratio || 0.3) : r.min_available_concurrency_ratio)
+      });
+    }
+    function slaBadge(t,n) {
+      var labels={vip:'VIP 定制',batch:'慢思考',custom:'自定义 SLA',standard:'标准定制',global:'全局继承'};
+      return '<span class="s2p-aq-sla-badge s2p-aq-sla-'+escapeHtml(t)+'" title="'+escapeHtml((labels[t]||'自定义 SLA')+' · '+(n||''))+'">'+(labels[t]||'自定义 SLA')+'</span>';
+    }
+    function slaCapacity(g) {
+      var a=g.raw, p=a.effective_policy||{}, t=a.total_concurrency, c=a.available_concurrency;
+      var f=Math.max(p.min_available_concurrency_ratio_pct||0,t?100*(p.min_available_concurrency_floor||0)/t:0);
+      var pct=t?100*c/t:0, partial=a.concurrency_coverage==='partial';
+      var warn=p.alert_min_available_concurrency_ratio_pct;
+      var color=pct<f?'critical':(pct<(warn==null?25:warn)||c<p.alert_min_available_concurrency?'warning':'healthy');
+      var bar=!t||a.concurrency_coverage==='unknown'?'<div class="s2p-aq-grp-conc-unknown">未上报并发 · 仅按账号护底</div>':
+        '<b style="color:var(--s2p-grp-'+color+'-fg)">'+c+' / '+t+' · '+pct.toFixed(1)+'%</b>'+
+        '<div class="s2p-aq-grp-conc-track" title="可用并发 '+c+'/'+t+' · 本组护底红线 ≥ '+f.toFixed(1)+'%"><div class="s2p-aq-grp-conc-rail"><div class="s2p-aq-grp-conc-fill'+(partial?' s2p-aq-sla-partial':'')+'" style="width:'+Math.min(100,pct)+'%;background-color:var(--s2p-grp-'+color+'-bar)"></div></div>'+
+        (f?'<i class="s2p-aq-grp-conc-floor-tick" style="left:'+Math.min(99,Math.max(2,f))+'%"></i>':'')+'</div>'+
+        (partial?'<small>部分号未报并发（已知 '+a.concurrency_known_count+'/'+g.totalAccounts+'），按已知下界护底</small>':'')+
+        (f>100?'<small class="s2p-aq-wi-red">护底 '+p.min_available_concurrency_floor+' 高于当前总并发</small>':'');
+      return '<div class="s2p-aq-grp-cap-row s2p-aq-sla-cap"><div>可用账号<br><b>'+g.availableAccounts+' / '+g.totalAccounts+'</b>'+(p.min_available_accounts_floor>1?' 护底 ≥'+p.min_available_accounts_floor:'')+'</div><div>可用并发 '+bar+'</div></div>'+
+        (a.concurrency_floor_protected||a.account_floor_protected?'<small>已触发分组护底保护</small>':'');
+    }
+    function wiButton(action,label,key,cls) {
+      return '<button type="button" class="s2p-aq-btn '+(cls||'')+'" data-s2p-wi="'+action+'" data-key="'+escapeHtml(key||'')+'">'+label+'</button>';
+    }
+    function wiName(name) {
+      return '<strong class="s2p-aq-wi-name" title="'+escapeHtml(name)+'">'+escapeHtml(name)+'</strong>';
+    }
+    function wiTable(head,rows) {
+      return '<div class="s2p-aq-sla-table-wrap"><table class="s2p-aq-sla-table"><thead><tr><th>'+head.join('</th><th>')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+    }
+    function slaActive() {
+      var ov=settings.slaOverview;
+      return ov&&!ov.group_topology_degraded?(ov.groups||[]).filter(function(g){return g.total_accounts>0;}):[];
+    }
+    function slaMatrix() {
+      var sc=settings.draft.scoring, m=sc.group_policies||{}, rows=slaActive(), count=rows.length;
+      var degraded=!settings.slaOverview||settings.slaOverview.group_topology_degraded;
+      var rank={critical:4,spof:3,warning:2,healthy:1};
+      rows.sort(function(a,b){return Number(!!m[b.group_key])-Number(!!m[a.group_key])||rank[b.risk_level]-rank[a.risk_level];});
+      Object.keys(m).forEach(function(k){if(!rows.some(function(g){return g.group_key===k;}))rows.push({group_key:k,display_name:k});});
+      var orphan=degraded?0:rows.length-count;
+      return '<div class="s2p-aq-sla-matrix-block"><b>分组差异化 SLA 策略矩阵</b>　已定制 '+(Object.keys(m).length-orphan)+' / '+count+' 组 '+
+        (orphan?wiButton('clean','一键清理孤儿策略 ('+orphan+')'):'')+
+        '<p>未自定义的字段动态继承全局设置，修改后在下方 What-If 沙箱联合预演。</p>'+
+        (degraded?'<p class="s2p-aq-conflict-banner">分组拓扑暂不可用，仅展示已配置策略，暂停孤儿清理。</p>':'')+
+        (!rows.length?'当前暂无活跃分组数据':wiTable(['分组','活跃规模','SLA 等级','生效核心阈值','操作'],rows.map(function(g){
+          var k=g.group_key, p=m[k]||{}, v=Object.assign(slaDefaults(sc,p),p), dead=!g.total_accounts&&!degraded;
+          var dirty=JSON.stringify((state.config.scoring.group_policies||{})[k])!==JSON.stringify(m[k]);
+          function chip(key,text){return '<span class="s2p-aq-sla-chip'+(p[key]!=null?' s2p-aq-sla-custom':'')+'">'+text+'</span>';}
+          return '<tr class="'+(dead?'s2p-aq-sla-row-orphan':'')+'"><td>'+wiName((dirty?'● ':'')+g.display_name)+'<small>'+escapeHtml(dead?'无活跃账号 · 孤儿策略':(g.platform||'')+' '+formatGroupRateMultiplier(g.rate_multiplier))+'</small>'+wiName(p.note||'')+'</td><td>'+
+            (g.total_accounts?'可用 '+g.available_accounts+'/'+g.total_accounts+' 账号<small>'+(g.total_concurrency?(g.concurrency_coverage==='partial'?'~':'')+'并发 '+g.available_concurrency+'/'+g.total_concurrency+' ('+g.available_concurrency_ratio_pct+'%)':'并发未上报')+'</small>':'—')+
+            '</td><td>'+slaBadge(m[k]?p.sla_tier||'custom':'global',p.note)+'</td><td>'+chip('ttft_circuit_break_avg_ms','TTFT '+(v.ttft_circuit_break_enabled?v.ttft_circuit_break_avg_ms/1000+'s':'关'))+chip('min_available_accounts_floor','账号≥'+v.min_available_accounts_floor)+chip('min_available_concurrency_ratio_pct','并发≥'+v.min_available_concurrency_ratio_pct+'%')+(v.min_available_concurrency_floor?chip('min_available_concurrency_floor','≥'+v.min_available_concurrency_floor):'')+
+            '</td><td>'+(dead?'':wiButton('edit','编辑策略',k))+(m[k]?wiButton('reset',dead?'清理':'恢复继承',k):'')+'</td></tr>';
+        }).join('')) )+'</div>';
+    }
+    function wiPayload(sc,key) {
+      return {algorithm_version:sc.algorithm_version,v2:sc.v2,curve:sc.curve,dimensions:sc.dimensions,weights:sc.weights,cache_rate:sc.cache_rate,tps:sc.tps,ttft_penalty:sc.ttft_penalty,
+        allow_duration_fallback:sc.latency.allow_duration_fallback,missing_active_data_policy:sc.scheduling.missing_active_data_policy,scheduling_mode:sc.scheduling.mode,
+        group_policies:sc.group_policies||{},group_key_filter:key||'',include_accounts:!key,step:2};
+    }
+    function wiStop(ctx) {
+      ctx.wiSeq=(ctx.wiSeq||0)+1;
+      if(ctx.wiTimer)window.clearTimeout(ctx.wiTimer);
+      if(ctx.wiAbort)ctx.wiAbort.abort();
+    }
+    function wiPreview(ctx,now) {
+      wiStop(ctx);
+      var seq=ctx.wiSeq;
+      ctx.wiPending=true;
+      wiPaint(ctx);
+      ctx.wiTimer=window.setTimeout(function(){
+        var sc=ctx.draft.scoring;
+        ctx.wiAbort=typeof AbortController!=='undefined'?new AbortController():null;
+        apiFetch('/scoring/what-if',{method:'POST',body:wiPayload(sc,ctx.key),signal:ctx.wiAbort&&ctx.wiAbort.signal,ignore404:true}).then(function(data){
+          if(seq!==ctx.wiSeq)return;
+          ctx.wiData=data;ctx.wiError='';ctx.wiPending=false;wiPaint(ctx);
+        }).catch(function(e){
+          if(seq!==ctx.wiSeq)return;
+          ctx.wiPending=false;ctx.wiError=e.code===429?'429 限流繁忙':e.code===503?'503 查询超时':e.message||'暂不可用';wiPaint(ctx);
+        });
+      },now?0:400);
+    }
+    function wiPaint(ctx) {
+      var root=ctx.panelEl||ctx.el;
+      if(!root)return;
+      var el=root.querySelector('[data-s2p-wi-slot]');
+      if(el)el.innerHTML=ctx===settings?wiSandbox(ctx):slaStrip(ctx);
+      if(ctx===settings){
+        el=root.querySelector('[data-s2p-sp-group-sla-matrix]');
+        if(el)el.innerHTML=slaMatrix();
+      }
+    }
+    function wiCard(label,num,hint,cls) {
+      return '<div class="s2p-aq-wi-card '+(cls||'')+'">'+label+'<b>'+num+'</b><small>'+hint+'</small></div>';
+    }
+    function wiWarning(ctx) {
+      return ctx.wiError?'<div class="s2p-aq-conflict-banner">预览暂不可用（'+escapeHtml(ctx.wiError)+'），上次快照仅供参考 '+wiButton('retry','立即重试')+'</div>':
+        ctx.wiData&&ctx.wiData.group_topology_degraded?'<div class="s2p-aq-conflict-banner">分组拓扑只读降级，无法核实归属时暂停新增禁调。'+wiButton('retry','重试')+'</div>':'';
+    }
+    function wiRisk(r){return ({critical:'高危',spof:'单点',healthy:'健康',warning:'预警'})[r]||'—';}
+    function wiDelta(a,b) {return escapeHtml(a)+' → '+escapeHtml(b);}
+    function wiConc(g) {
+      return g.concurrency_coverage==='unknown'?'未上报':(g.concurrency_coverage==='partial'?'~':'')+wiDelta(g.avail_concurrency_before,g.avail_concurrency_after)+' <small>'+wiDelta(g.avail_concurrency_ratio_before+'%',g.avail_concurrency_ratio_after+'%')+'</small>';
+    }
+    function slaStrip(ctx) {
+      if(ctx.invalid)return '<span class="s2p-aq-wi-red">请先修正下方标红参数，再生成即时影响预演</span>';
+      if(ctx.wiPending)return '<div class="s2p-aq-wi-loading">测算中...</div>';
+      var d=ctx.wiData,g=d&&d.group_sla_diffs[0];
+      if(wiWarning(ctx))return wiWarning(ctx);
+      if(!g)return '暂无活跃账号';
+      if(!g.policy_changed&&!g.net_account_changes_in_group&&!g.risk_worsened&&!g.risk_improved)return '✓ 本组零净影响';
+      return 'What-If · 本组预演 '+(d.risk_gate.requires_confirmation?' · 保存需高危确认':'')+'<div class="s2p-aq-sla-preview-grid">'+
+        wiCard('分组风险',wiDelta(wiRisk(g.risk_before),wiRisk(g.risk_after)),'',g.risk_worsened?'s2p-aq-wi-red':'')+
+        wiCard('并发余量',wiConc(g),'')+wiCard('计划熔断',wiDelta(g.cb_planned_before,g.cb_planned_after),'护底拦截 '+g.cb_blocked_by_floor_after)+wiCard('受影响账号',g.net_account_changes_in_group+' 个','')+'</div>';
+    }
+
+
+    function wiChart(d) {
+      var p=d.curve_preview, total=Math.max(1,d.account_diff_summary.total_accounts);
+      function xy(score,priority){return [36+score*4.4,12+priority*0.185];}
+      function line(points,base){
+        return '<polyline fill="none" '+(base?'stroke="var(--s2p-wi-baseline-line)" stroke-width="1.75" stroke-dasharray="5 3"':'stroke="var(--s2p-accent)" stroke-width="2.25"')+' points="'+points.map(function(a){return xy(a.score,a.priority).join(',');}).join(' ')+'"/>';
+      }
+      return '<div class="s2p-aq-curve-grid"><div><svg viewBox="0 0 500 225" width="100%" role="img" aria-label="分数与优先级"><rect x="36" y="12" width="440" height="186" fill="var(--s2p-bg-subtle)"/><rect x="388" y="12" width="88" height="186" fill="var(--s2p-accent-bg)"/><path d="M36 12V198H476" fill="none" stroke="currentColor"/><g font-size="11" fill="currentColor"><text x="7" y="18">P1</text><text x="0" y="198">1000</text><text x="36" y="216">0</text><text x="235" y="216">评分</text><text x="458" y="216">100</text></g>'+
+        line(p.candidate_curve_points,false)+line(p.baseline_curve_points,true)+d.account_diffs.map(function(a){
+          var pos=xy(a.candidate_score,a.candidate_priority);
+          return '<circle cx="'+pos[0]+'" cy="'+pos[1]+'" r="3" fill="var(--s2p-grp-'+(a.net_priority_delta>0?'critical-bar':a.net_priority_delta<0?'healthy-bar':'track-bg')+')"><title>'+escapeHtml(a.name)+'</title></circle>';
+        }).join('')+'</svg>虚线 基线曲线 · 实线 新草稿曲线 · 绿点 净提权 · 红点 净降权 · 灰点 不变/免疫</div><div>'+
+        p.distribution.map(function(v){return '<div class="s2p-aq-wi-bucket">P'+escapeHtml(v.range)+'　现 '+v.current_count+' · 基 '+v.baseline_count+' → <b>候 '+v.candidate_count+'</b>'+
+          ['current','baseline','candidate'].map(function(k){return '<div style="height:4px;margin:2px 0;background:var(--s2p-'+(k==='candidate'?'accent':'wi-bar-'+k)+');width:'+100*v[k+'_count']/total+'%"></div>';}).join('')+'</div>';}).join('')+'</div></div>';
+    }
+    function wiAccounts(d) {
+      var rows=d.account_diffs.filter(function(a){return (!wiOnly||a.changed_fields.length)&&(!wiGroup||a.group_keys.indexOf(wiGroup)!==-1);});
+      return '<label><input type="checkbox" data-wi-filter="accounts" '+(wiOnly?'checked':'')+'> 仅看净变动账号</label> <select class="s2p-aq-select" data-wi-filter="group"><option value="">全部分组</option>'+
+        d.group_sla_diffs.map(function(g){return '<option value="'+escapeHtml(g.group_key)+'" '+(wiGroup===g.group_key?'selected':'')+'>'+escapeHtml(g.display_name)+' ('+g.net_account_changes_in_group+')</option>';}).join('')+'</select>　显示 '+rows.length+' / 共 '+d.account_diff_summary.total_accounts+' 个账号'+
+        (d.accounts_truncated?'<p>明细按影响严重度展示前 500 条账号，KPI、分组与门控均基于全池计算。</p>':'')+
+        (!rows.length?'<p>当前筛选下无净变动账号 '+wiButton('all','切换查看全部基线账号')+'</p>':wiTable(['账号','归属分组','优先级 · 基线 → 草稿','分数与 Tier 跃迁','熔断与原因'],rows.map(function(a){
+          var reasons=a.candidate_reasons||[],delta=a.net_priority_delta;
+          return '<tr><td>'+wiName(a.name)+'<small>#'+a.account_id+' · '+escapeHtml(a.platform)+' · 并发 '+(a.concurrency_known?a.concurrency:'—')+(a.pinned?' Pin 免疫':a.manual_drained?' 人工 Drain':'')+'</small></td><td>'+wiName((a.group_names||a.group_keys).join(' / '))+'<small>'+escapeHtml(a.matched_policy_group_key||'')+'</small></td><td>'+wiDelta('P'+a.baseline_priority,'P'+a.candidate_priority)+' <b class="'+(delta>0?'s2p-aq-wi-red':'s2p-aq-wi-green')+'">'+(delta?(delta>0?'↓':'↑')+Math.abs(delta):'不变')+'</b><small>线上现状 P'+a.current_priority+'</small></td><td>'+wiDelta(a.baseline_score,a.candidate_score)+' ('+a.net_score_delta+')<small>'+wiDelta(a.baseline_tier,a.candidate_tier)+'</small></td><td>'+(a.cb_status_changed?(a.candidate_cb_planned?'新增熔断':'解除熔断'):a.cb_blocked_by_floor?'护底拦截':'')+'<small title="'+escapeHtml(reasons.join(', '))+'">'+escapeHtml(reasons.slice(0,2).join(' · '))+'</small></td></tr>';
+        }).join('')));
+    }
+    function wiSandbox(ctx) {
+      var d=ctx.wiData, header='<div class="s2p-aq-wi-head"><b>What-If 双态沙箱对比（基线 → 新草稿）</b> '+(ctx.draft.scoring.scheduling.mode==='auto'?'自动生效模式':'预演模式')+' '+wiButton('retry','重新测算')+'</div>';
+      if(ctx.wiPending)return header+'<div class="s2p-aq-wi-loading">测算中...</div>';
+      if(!d)return header+wiWarning(ctx);
+      var s=d.account_diff_summary,gs=d.group_sla_diffs, changed=gs.filter(function(g){return g.policy_changed||g.net_account_changes_in_group||g.risk_worsened||g.risk_improved;});
+      var worsened=gs.filter(function(g){return g.risk_worsened;}).length,only=changed.length&&!wiShowAll;
+      var tab=wiTab===2?wiChart(d):wiTab===1?wiAccounts(d):
+        '<p><label><input type="checkbox" data-wi-filter="groups" '+(only?'checked':'')+'> 仅看有变动分组 ('+changed.length+'/'+gs.length+')</label>　红边=风险恶化 · 绿边=风险改善</p>'+
+        wiTable(['分组','风险状态','可用账号','可用并发','熔断与护底','T1 主力变化'],(only?changed:gs).map(function(g){
+          return '<tr class="'+(g.risk_worsened?'s2p-aq-wi-worse':g.risk_improved?'s2p-aq-wi-better':'')+'"><td>'+wiName(g.display_name)+'<small>'+escapeHtml(g.platform)+' '+(g.policy_changed?'策略已改 ':'')+wiDelta(g.sla_tier_before,g.sla_tier_after)+'</small></td><td>'+wiDelta(wiRisk(g.risk_before),wiRisk(g.risk_after))+'</td><td>'+wiDelta(g.avail_accounts_before,g.avail_accounts_after)+' / '+g.total_accounts+'</td><td>'+wiConc(g)+'</td><td>计划熔断 '+wiDelta(g.cb_planned_before,g.cb_planned_after)+(g.cb_blocked_by_floor_after?'<small class="s2p-aq-wi-green">护底拦截 '+g.cb_blocked_by_floor_after+'</small>':'')+'</td><td>'+wiDelta(g.t1_primary_count_before,g.t1_primary_count_after)+'</td></tr>';
+        }).join(''));
+      return header+'基线 v'+d.baseline_config_version+' · 快照 '+escapeHtml(new Date(d.snapshot_at).toLocaleTimeString())+
+        (wiWarning(ctx)||(!changed.length&&!s.net_changed_count?'<p class="s2p-aq-wi-green">✓ 当前草稿零净影响，可切换查看基线曲线与号池分布。</p>':''))+
+        '<div style="opacity:'+(ctx.wiError?'0.6':'1')+'"><div class="s2p-aq-wi-kpi-strip">'+
+        wiCard('净变动账号',s.net_changed_count,'爆炸半径 '+s.blast_radius_pct+'%',s.blast_radius_pct>=30&&s.net_changed_count>=3?'s2p-aq-wi-red':'')+
+        wiCard('净提权 / 净降权','↑'+s.net_promoted_count+' / ↓'+s.net_demoted_count,'Tier 跃迁 '+s.tier_changed_count+' 个')+
+        wiCard('净新增熔断',s.newly_circuit_broken_count,'解除熔断 '+s.circuit_break_released_count+' 个',s.newly_circuit_broken_count?'s2p-aq-wi-red':'')+
+        wiCard('护底拦截保护',s.cb_blocked_by_floor_count,'避免击穿并发/账号护底','s2p-aq-wi-green')+
+        wiCard('风险恶化分组',worsened+' 组','改善 '+gs.filter(function(g){return g.risk_improved;}).length+' · 策略变更 '+gs.filter(function(g){return g.policy_changed;}).length,worsened?'s2p-aq-wi-red':'')+
+        '</div><div class="s2p-aq-wi-tabs">'+['分组 SLA 影响对比 '+changed.length,'账号净 Diff 明细 '+s.net_changed_count,'曲线与分布叠加'].map(function(label,i){return wiButton('tab',label,String(i),wiTab===i?'s2p-aq-btn-primary':'');}).join('')+'</div>'+tab+'</div>';
+    }
+    function wiConflict(ctx) {
+      if(!ctx.conflict)return '';
+      return '<div class="s2p-aq-conflict-banner" role="alert"><div><b>保存已中止，配置版本已更新（本地 v'+ctx.draft.config_version+' → 线上最新 v'+ctx.conflict+'）</b><br>配置已被其他操作（如一键 Pin 或其他标签页）更新。为防止覆盖线上保护，已拦截本次提交。</div>'+
+        (ctx===settings?wiButton('fresh','拉取最新配置')+wiButton('retain','暂留当前草稿'):wiButton('rebase','拉取最新版本并保留本组编辑')+wiButton('discard','放弃修改并刷新本组'))+'</div>';
+    }
+    function wiClick(b) {
+      var act=b.getAttribute('data-s2p-wi'), k=b.getAttribute('data-key'), m=settings.draft&&settings.draft.scoring.group_policies;
+      if(act==='retry'){wiPreview(settings,true);return;}
+      if(act==='fresh'){settings.conflict=null;loadSettingsPanelData();return;}
+      if(act==='retain'){settings.conflict=null;renderSettingsPanel();return;}
+      if(act==='edit'){slaOpen(k,'draft',settings.draft,b);return;}
+      if(act==='reset'||act==='clean'){
+        if(act==='reset')delete m[k];
+        else Object.keys(m).forEach(function(id){if(!slaActive().some(function(g){return id===g.group_key;}))delete m[id];});
+        settings.dirty=true;scheduleCurvePreview();updateSettingsLiveFeedbackInPlace();return;
+      }
+      if(act==='all'){wiOnly=false;wiGroup='';}
+      if(act==='tab')wiTab=Number(k);
+      wiPaint(settings);
+    }
+
+
+    function slaClose() {
+      if(!sla)return;
+      var ctx=sla;sla=null;wiStop(ctx);ctx.el.remove();
+      if(ctx.focus&&ctx.focus.focus)ctx.focus.focus();
+    }
+    function slaOpen(key,mode,cfg,focus) {
+      slaClose();
+      var el=document.createElement('div'),draft=mergeConfig(cfg);
+      var list=mode==='atomic'?(sched.overviewData||{}).groups:slaActive();
+      var group=(list||[]).filter(function(g){return g.group_key===key;})[0]||{display_name:key};
+      var ctx=sla={key:key,mode:mode,el:el,draft:draft,group:group,focus:focus,original:draft.scoring.group_policies[key]};
+      ctx.policy=Object.assign({},ctx.original||{});
+      ctx.reset=!ctx.original;
+      el.className='s2p-aq-sla-drawer-backdrop';
+      document.body.appendChild(el);
+      el.addEventListener('input',function(e){
+        var input=e.target,field=input.getAttribute('data-sla-field');
+        if(!field)return;
+        ctx.reset=false;
+        if(input.validity&&input.validity.badInput)ctx.policy[field]=NaN;
+        else if(input.value==='')delete ctx.policy[field];
+        else ctx.policy[field]=field==='note'?input.value:Number(input.value);
+        slaSync(ctx);
+      });
+      el.addEventListener('click',function(e){
+        if(ctx.busy||gate)return;
+        var b=e.target.closest('[data-s2p-wi]');
+        if(!b)return;
+        var act=b.getAttribute('data-s2p-wi'),k=b.getAttribute('data-key');
+        if(act==='cancel'){slaClose();return;}
+        if(act==='retry'){wiPreview(ctx,true);return;}
+        if(act==='rebase'||act==='discard'){
+          apiFetch('/config').then(function(raw){
+            if(sla!==ctx)return;
+            if(act==='discard'){slaOpen(key,mode,raw,focus);return;}
+            ctx.draft=mergeConfig(raw);
+            var remote=ctx.draft.scoring.group_policies[key];
+            ctx.message=JSON.stringify(remote)!==JSON.stringify(ctx.original)?'远端已修改本组策略，请核对后再保存或放弃修改。':'已同步最新版本，请重新核对。';
+            ctx.original=remote;ctx.conflict=null;slaRender(ctx);
+          }).catch(function(err){if(sla===ctx){ctx.message=err.message;slaRender(ctx);}});
+          return;
+        }
+        if(act==='apply'){
+          if(ctx.invalid)return;
+          if(mode==='draft'){
+            settings.draft.scoring.group_policies=ctx.draft.scoring.group_policies;
+            settings.dirty=true;slaClose();updateSettingsLiveFeedbackInPlace();scheduleCurvePreview();return;
+          }
+          wiSubmit(ctx);return;
+        }
+        if(act==='preset'){ctx.reset=k==='global';ctx.policy=Object.assign({},slaPresets[k]||{});}
+        if(act==='inherit'){delete ctx.policy[k];}
+        if(act==='on'||act==='off'){ctx.reset=false;ctx.policy[k]=act==='on';}
+        slaRender(ctx);
+      });
+      slaRender(ctx);
+      el.querySelector('button').focus();
+    }
+    function slaRender(ctx) {
+      var p=ctx.policy, g=ctx.group, v=slaDefaults(ctx.draft.scoring,p),fields=slaFields,el=ctx.el;
+      var top=el.querySelector('.s2p-aq-sla-body'),scroll=top?top.scrollTop:0;
+      function tri(k,label,yes,no){
+        return '<div class="s2p-aq-sla-wide '+(k==='ttft_circuit_break_enabled'?'':'s2p-aq-sla-dep')+'">'+label+'<div class="s2p-aq-sla-tristate">'+['inherit','on','off'].map(function(a,i){
+          return wiButton(a,['继承全局 ('+(v[k]?yes:no)+')',yes,no][i],k,(i===0?p[k]==null:p[k]===(i===1))?'s2p-aq-btn-primary':'');
+        }).join('')+'</div></div>';
+      }
+      function field(f){
+        var k=f[0];
+        return '<div class="'+(fields.indexOf(f)<2?'s2p-aq-sla-dep':'')+'"><div class="s2p-aq-sla-label">'+f[1]+'<span data-sla-state="'+k+'"></span></div><input type="number" aria-label="'+f[1]+'" min="'+f[2]+'" max="'+f[3]+'" step="'+(f[4]?'any':'1')+'" data-sla-field="'+k+'" value="'+(p[k]==null?'':p[k])+'"><small data-sla-hint="'+k+'"></small></div>';
+      }
+      var advanced=fields.slice(5).filter(function(f){return p[f[0]]!=null;}).length;
+      ctx.el.innerHTML='<section class="s2p-aq-sla-drawer" role="dialog" aria-modal="true" aria-label="分组 SLA 策略"><div class="s2p-aq-sla-head"><div class="s2p-aq-wi-head">'+wiName(g.display_name)+' '+escapeHtml(g.platform||'')+' '+escapeHtml(formatGroupRateMultiplier(g.rate_multiplier))+slaBadge(ctx.reset?'global':p.sla_tier||'custom',p.note)+wiButton('cancel','关闭')+'</div>'+
+        wiRisk(g.risk_level)+' · 可用账号 '+(g.available_accounts||0)+'/'+(g.total_accounts||0)+' · '+(g.total_concurrency?'可用并发 '+g.available_concurrency+'/'+g.total_concurrency:'并发未上报')+' · TTFT '+((g.effective_policy||v).ttft_circuit_break_avg_ms/1000)+'s'+
+        '<div class="s2p-aq-sla-preset-seg">'+['vip','standard','batch','global'].map(function(k,i){return wiButton('preset',['VIP 极速','标准均衡','慢思考宽容','恢复全局继承'][i],k,(ctx.reset?k==='global':p.sla_tier===k)?'s2p-aq-btn-primary':'');}).join('')+'</div></div>'+
+        '<div class="s2p-aq-sla-body"><div class="s2p-aq-sla-preview-strip" data-s2p-wi-slot></div><h3>熔断与并发护底</h3><div class="s2p-aq-sla-form">'+
+        tri('ttft_circuit_break_enabled','TTFT 熔断开关','开启','关闭')+fields.slice(0,2).map(field).join('')+tri('ttft_circuit_break_disable_schedulable','熔断时执行动作','允许禁调','仅降权 T5')+
+        fields.slice(2,5).map(field).join('')+'<p>账号、并发绝对值与占比同时生效，触发任一即阻断禁调。</p></div>'+
+        '<details '+(advanced||p.note?'open':'')+'><summary>容量告警与分层微调 · 已自定义 '+advanced+'/7 项</summary><div class="s2p-aq-sla-form">'+fields.slice(5).map(field).join('')+
+        '<label class="s2p-aq-sla-wide">运营备注 <span data-sla-count></span><input maxlength="120" data-sla-field="note" value="'+escapeHtml(p.note||'')+'"></label></div></details></div>'+
+        '<div class="s2p-aq-sla-foot">'+wiConflict(ctx)+(ctx.message?'<p class="s2p-aq-conflict-banner">'+escapeHtml(ctx.message)+wiButton('discard','放弃修改并刷新本组')+'</p>':'')+
+        (ctx.mode==='draft'?'<small>将在下方 What-If 联合预演，点击「保存插件配置」后统一生效</small>':'')+
+        '<div class="s2p-aq-wi-head"><span data-sla-version></span>'+wiButton('cancel','取消')+wiButton('apply','保存本组策略','','s2p-aq-btn-primary')+'</div></div></section>';
+      slaSync(ctx);
+      el.querySelector('.s2p-aq-sla-body').scrollTop=scroll;
+    }
+    function slaSync(ctx) {
+      var p=ctx.policy,sc=ctx.draft.scoring,v=slaDefaults(sc,p),el=ctx.el,changes=0;
+      ctx.invalid=false;
+      slaFields.forEach(function(f,i){
+        var k=f[0],n=p[k],input=el.querySelector('[data-sla-field="'+k+'"]');
+        var invalid=n!=null&&!(i===8&&n===0)&&(!isFinite(n)||n<f[2]||n>f[3]||(!f[4]&&n!==Math.floor(n)));
+        ctx.invalid=ctx.invalid||invalid;
+        input.placeholder='继承全局：'+v[k];
+        input.className=invalid?'s2p-aq-sla-invalid':n==null?'s2p-aq-sla-inherit':'s2p-aq-sla-set';
+        el.querySelector('[data-sla-state="'+k+'"]').innerHTML=n==null?input.placeholder:'已覆盖 '+wiButton('inherit','↺ 继承',k);
+        var hint=el.querySelector('[data-sla-hint="'+k+'"]');
+        hint.className=invalid?'s2p-aq-wi-red':'';
+        hint.textContent=invalid?'有效范围 '+(i===8?'0 或 ':'')+f[2]+' – '+f[3]:n===0?'已显式设为 0，'+(i===1?'本组禁止插件自动禁调':i===5?'仅在账号归零时触发数量告警':'关闭本项阈值')+'，留空继承全局':i===4&&n>ctx.group.total_concurrency&&ctx.group.total_concurrency>0?'高于当前组总并发，保存后将进入高危并阻断自动禁调':'';
+      });
+      var disabled=!(p.ttft_circuit_break_enabled==null?v.ttft_circuit_break_enabled:p.ttft_circuit_break_enabled);
+      Array.prototype.forEach.call(el.querySelectorAll('.s2p-aq-sla-dep'),function(d){d.style.opacity=disabled?'0.55':'1';d.title=disabled?'TTFT 熔断已关闭，此项暂不生效':'';});
+      el.querySelector('[data-sla-count]').textContent=(p.note||'').length+' / 120';
+      if(ctx.reset)delete sc.group_policies[ctx.key];else sc.group_policies[ctx.key]=Object.assign({sla_tier:'custom'},p);
+      Object.keys(Object.assign({},ctx.original,p)).forEach(function(k){if((ctx.original||{})[k]!==p[k])changes++;});
+      el.querySelector('[data-sla-version]').textContent='配置 v'+ctx.draft.config_version+' · '+(ctx.reset?'将恢复全局继承':changes?'已改 '+changes+' 项':'无未保存修改');
+      var submit=el.querySelector('[data-s2p-wi="apply"]');
+      submit.textContent=ctx.mode==='draft'?'应用到设置草稿':ctx.reset?'确认恢复全局继承':'保存本组策略';
+      submit.disabled=ctx.invalid||ctx.busy;
+      if(ctx.invalid){wiStop(ctx);wiPaint(ctx);}else wiPreview(ctx,false);
+    }
+
+
+    var wiReasons={
+      blast_radius_high:'爆炸半径达到高位，影响账号比例较高',
+      group_risk_worsened_critical:'分组风险恶化至高危（Critical）',
+      group_risk_worsened_spof:'分组风险恶化至单点（SPOF）',
+      newly_circuit_break_planned:'新策略将触发新增账号自动熔断',
+      algorithm_version_changed:'切换了核心评分引擎版本（v1 ↔ v2）',
+      auto_mode_blast_radius_elevated:'自动调度下影响账号比例达到 15%',
+      concurrency_floor_tightened_breach:'收紧并发护底后将低于安全余量',
+      what_if_olap_unavailable:'OLAP 暂不可用，无法核实本次发布影响'
+    };
+    function gateClose() {
+      if(!gate)return;
+      var old=gate;gate=null;old.el.remove();
+      if(old.focus&&old.focus.focus)old.focus.focus();
+    }
+    function gateOpen(ctx,d,commit,cancel) {
+      var g=d.risk_gate, s=d.account_diff_summary, el=document.createElement('div');
+      var auto=d.scheduling_mode==='auto', critical=g.level==='critical', required=critical||auto||g.degraded_olap;
+      var worse=(d.group_sla_diffs||[]).filter(function(a){return a.risk_worsened;});
+      function row(a){return '<div class="'+(a.risk_after==='warning'?'':'s2p-aq-wi-red')+'">'+wiName(a.display_name)+' '+wiDelta(wiRisk(a.risk_before),wiRisk(a.risk_after))+' · 并发 '+wiConc(a)+' · 新增熔断 +'+Math.max(0,a.cb_planned_after-a.cb_planned_before)+'</div>';}
+      gate={el:el,focus:document.activeElement,cancel:function(){gateClose();cancel();}};
+      el.className='s2p-aq-gate-modal-backdrop';
+      el.innerHTML='<section class="s2p-aq-gate-modal '+(critical?'s2p-aq-gate-critical':'')+'" role="dialog" aria-modal="true" aria-label="高危策略变更确认"><div class="s2p-aq-gate-head"><b>⚠ '+(critical?'高危策略变更确认 · 存在分组降级或熔断风险':'策略影响面较大 · 请核验后确认保存')+'</b><p>'+escapeHtml(g.summary)+'</p></div><div class="s2p-aq-gate-body">'+
+        (g.degraded_olap?'<div class="s2p-aq-conflict-banner">OLAP 预演不可用，当前影响未知。仅在确认风险后应急提交。</div>':'')+
+        (auto?'<div class="s2p-aq-conflict-banner">自动调度模式已开启（auto），新策略将在下一调度周期自动写入上游路由并生效。</div>':'<p>安全预演模式（dry_run），保存后不会立即改写上游路由。</p>')+
+        (s?'<p>爆炸半径 '+s.blast_radius_pct+'%（'+s.net_changed_count+' 账号） · 净新增熔断 '+s.newly_circuit_broken_count+' 个 · 恶化至高危/单点 '+worse.filter(function(x){return x.risk_after!=='warning';}).length+' 组</p>':'')+
+        '<ul>'+g.reasons.map(function(r){return '<li>'+escapeHtml(wiReasons[r]||r)+'</li>';}).join('')+'</ul>'+worse.slice(0,5).map(row).join('')+
+        (worse.length>5?'<details><summary>展开其余 '+(worse.length-5)+' 个分组</summary>'+worse.slice(5).map(row).join('')+'</details>':'')+
+        '<label>变更原因（可选，将记录至审计日志） <span>0 / 200</span><textarea rows="2" maxlength="200" placeholder="例如 VIP 专线收紧 TTFT 熔断至 8s"></textarea></label>'+
+        (required?'<label class="s2p-aq-gate-ack-row"><input type="checkbox"> 我已核对上述风险影响，确认提交本次策略保存</label>':'')+
+        '</div><div class="s2p-aq-gate-foot">'+wiButton('back','返回修改')+wiButton('confirm',g.degraded_olap?'确认应急提交':auto?'确认保存并生效':'确认保存策略','',critical||auto?'s2p-aq-btn-danger-solid':'s2p-aq-gate-btn-warn')+'</div></section>';
+      document.body.appendChild(el);
+      var ok=el.querySelector('[data-s2p-wi="confirm"]'),back=el.querySelector('button'),reason=el.querySelector('textarea'),ack=el.querySelector('input');
+      ok.disabled=!!required;
+      if(ack)ack.onchange=function(){ok.disabled=!ack.checked;};
+      reason.oninput=function(){reason.parentNode.querySelector('span').textContent=reason.value.length+' / 200';};
+      back.onclick=gate.cancel;back.focus();
+      ok.onclick=function(){if(required&&!ack.checked)return;gateClose();commit(true,reason.value);};
+    }
+    function wiSubmit(ctx) {
+      if(ctx.busy)return;
+      var atomic=ctx!==settings, cfg=mergeConfig(ctx.draft), groupKey=ctx.key;
+      var root=atomic?ctx.el:ctx.panelEl;
+      var button=root.querySelector(atomic?'[data-s2p-wi="apply"]':'[data-s2p-sp-save]');
+      ctx.busy=true;
+      var label=button?button.textContent:'';
+      if(!button)button={};
+      button.disabled=true;button.textContent='风险评估中...';
+      function active(){return atomic?sla===ctx:settings.mounted&&ctx===settings&&settings.panelEl===root;}
+      function cancel(){ctx.busy=false;button.disabled=false;button.textContent=label;}
+      function problem(e){
+        if(!active())return;
+        if(e.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'&&e.data){
+          gateOpen(ctx,{risk_gate:e.data.risk_gate,scheduling_mode:cfg.scoring.scheduling.mode},commit,cancel);return;
+        }
+        cancel();
+        if(e.reason==='CONFIG_VERSION_CONFLICT')ctx.conflict=e.data.current_config_version;
+        if(atomic){ctx.message=ctx.conflict?'':e.message;slaRender(ctx);}
+        else{settings.saving=false;settings.statusText=e.message||'保存失败';settings.statusType='err';renderSettingsPanel();}
+      }
+      function commit(ack,reason) {
+        if(!active())return;
+        if(JSON.stringify(mergeConfig(ctx.draft))!==JSON.stringify(cfg)){problem({message:'草稿已更改，请重新预演后提交'});return;}
+        var version=cfg.config_version, policy=cfg.scoring.group_policies[groupKey];
+        if(!atomic){saveSettingsPanelConfig(true,ack,reason,problem,cancel);return;}
+        var url='/scoring/group-policies/'+encodeURIComponent(groupKey);
+        var opts={method:'PUT',body:{policy:policy,expected_config_version:version,enforce_what_if_gate:true,high_risk_ack:ack,reason:reason}};
+        if(!policy){
+          url+='?expected_config_version='+version+'&enforce_what_if_gate=true&high_risk_ack='+ack+'&reason='+encodeURIComponent(reason);
+          opts={method:'DELETE'};
+        }
+        apiFetch(url,opts).then(function(res){
+          if(!active())return;
+          cfg.config_version=res.config_version;
+          if(res.policy)cfg.scoring.group_policies[groupKey]=res.policy;
+          state.config=cfg;slaClose();invalidateSchedCachesAndRefresh();showGroupPinToast('ok','分组策略已保存');
+        }).catch(problem);
+      }
+      wiStop(ctx);ctx.wiPending=false;
+      apiFetch('/scoring/what-if',{method:'POST',body:wiPayload(cfg.scoring),ignore404:true}).then(function(d){
+        if(!active())return;
+        if(d.baseline_config_version!==cfg.config_version){problem({reason:'CONFIG_VERSION_CONFLICT',data:{current_config_version:d.baseline_config_version}});return;}
+        if(d.risk_gate.requires_confirmation)gateOpen(ctx,d,commit,cancel);else commit(false,'');
+      },function(e){
+        if(e.code===429||e.code===503||e.code>=500)commit(false,'');
+        else problem(e);
+      });
+    }
+    function wiKey(e) {
+      if(!gate&&!sla)return;
+      if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(gate)gate.cancel();else if(!sla.busy)slaClose();}
+      if(e.key==='Tab'){
+        var fields=(gate||sla).el.querySelectorAll('input:enabled,textarea:enabled,button:enabled,summary');
+        var end=e.shiftKey?0:fields.length-1;
+        if(fields.length&&document.activeElement===fields[end]){e.preventDefault();fields[fields.length-1-end].focus();}
+      }
+    }
+
+
     function scheduleCurvePreview() {
+      if(settings.mounted && settings.draft.config_version){wiPreview(settings,false);return;}
       if (!settings.mounted) return;
       if (settings.curveTimer) window.clearTimeout(settings.curveTimer);
       settings.curveTimer = window.setTimeout(function () {
@@ -15122,6 +15599,7 @@
     }
 
     function fetchCurvePreviewNow() {
+      if(settings.mounted && settings.draft.config_version){wiPreview(settings,true);return;}
       if (!settings.mounted || !settings.active) return;
       var sc = settings.draft.scoring;
       if (!sc || validateScoringConfig(sc)) {
@@ -16096,8 +16574,9 @@
           renderSettingsTPSBlockHtml(sc) +
           renderSettingsTTFTPenaltyBlockHtml(sc) +
           renderSettingsPresetsBlockHtml(sc) +
-          '<div data-s2p-sp-curve-preview="1">' + renderCurvePreviewSectionHtml() + '</div>' +
           strategyParamsHtml +
+          (settings.draft.config_version ? '<div data-s2p-sp-group-sla-matrix="1">'+slaMatrix()+'</div><div class="s2p-aq-wi-sandbox" data-s2p-wi-slot>'+wiSandbox(settings)+'</div>' :
+            '<div data-s2p-sp-curve-preview="1">' + renderCurvePreviewSectionHtml() + '</div>') +
         '</div>' +
       '</section>';
     }
@@ -16539,7 +17018,7 @@
         renderSettingsCard5AlertsHtml(cfg.scoring) +
 
         // ---- Independent Action Bar (Strictly Outside Native <form>) ----
-        '<div class="s2p-aq-sp-action-bar">' +
+        '<div class="s2p-aq-sp-action-bar">' + wiConflict(settings) +
           '<span class="' + statusCls + '" data-s2p-sp-status="1">' + escapeHtml(statusLabel) + '</span>' +
           '<div class="s2p-aq-sp-action-btns">' +
             '<button type="button" class="s2p-aq-btn s2p-aq-btn-lg" data-s2p-sp-reset="1">恢复默认</button>' +
@@ -16613,6 +17092,14 @@
     }
 
     function onSettingsPanelInput(e) {
+      var filter=e.target&&e.target.getAttribute&&e.target.getAttribute('data-wi-filter');
+      if(filter){
+        if(e.type==='input')return;
+        if(filter==='accounts')wiOnly=e.target.checked;
+        if(filter==='groups')wiShowAll=!e.target.checked;
+        if(filter==='group')wiGroup=e.target.value;
+        wiPaint(settings);return;
+      }
       var target = e.target;
       if (!target || typeof target.getAttribute !== 'function') return;
       if (target.getAttribute('data-s2p-sp-admin-key-input') === '1') {
@@ -16921,6 +17408,8 @@
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
 
+      var wi=target.closest('[data-s2p-wi]');
+      if(wi){wiClick(wi);return;}
       var winBtn = target.closest('[data-s2p-sp-win]');
       if (winBtn) {
         var w = winBtn.getAttribute('data-s2p-sp-win');
@@ -16999,6 +17488,7 @@
         var sm = modeBtn.getAttribute('data-s2p-sp-sched-mode');
         if (sm === 'dry_run' || sm === 'auto') {
           settings.draft.scoring.scheduling.mode = sm;
+          scheduleCurvePreview();
           settings.dirty = true;
           renderSettingsPanel();
         }
@@ -17076,7 +17566,8 @@
       }
 
       if (target.closest('[data-s2p-sp-reset]')) {
-        settings.draft = cloneDefaultConfig();
+        var version=settings.draft.config_version;
+        settings.draft = cloneDefaultConfig(); settings.draft.config_version=version;settings.draft.scoring.group_policies={};
         settings.pinnedInputText = '';
         settings.dirty = true;
         settings.statusText = '已填充默认值，点击「保存插件配置」生效';
@@ -17272,13 +17763,19 @@
       });
     }
 
-    function saveSettingsPanelConfig() {
+    function saveSettingsPanelConfig(reviewed,ack,reason,problem,finish) {
       var err = validateConfigPayload(settings.draft);
       if (err) {
         updateSettingsLiveFeedbackInPlace();
         return;
       }
+      if(!reviewed&&settings.draft.config_version){wiSubmit(settings);return;}
       var payload = mergeConfig(settings.draft);
+      payload.expected_config_version=settings.draft.config_version||1;
+      payload.enforce_what_if_gate=true;
+      payload.high_risk_ack=!!ack;
+      payload.change_reason=reason||'';
+      payload.scoring.group_policies=payload.scoring.group_policies||{};
       settings.saving = true;
       settings.statusText = '正在保存配置...';
       settings.statusType = 'muted';
@@ -17289,6 +17786,7 @@
         body: payload
       }).then(function (saved) {
         if (!settings.mounted) return;
+        if(finish)finish();settings.conflict=null;
         settings.saving = false;
         state.config = mergeConfig(saved || payload);
         applyThresholdsFromConfig(state.config);
@@ -17313,6 +17811,13 @@
         fetchCurvePreviewNow();
       }).catch(function (saveErr) {
         if (!settings.mounted) return;
+        if (problem) {
+          settings.saving = false;
+          settings.statusText = '';
+          renderSettingsPanel();
+          problem(saveErr);
+          return;
+        }
         if (saveErr && saveErr.code === 404) return;
         settings.saving = false;
         settings.statusText = '保存失败：' + ((saveErr && saveErr.message) || '网络异常');
@@ -17505,6 +18010,7 @@
     }
 
     function mount(ctx) {
+      document.addEventListener('keydown',wiKey,true);
       var route = (ctx && ctx.route) ? ctx.route : window.location.pathname;
       if (matchRouteKey(route, [HOST_DOM.routes.settings])) {
         mountSettings();
@@ -17514,6 +18020,8 @@
     }
 
     function unmount(opts) {
+      document.removeEventListener('keydown',wiKey,true);
+      gateClose();slaClose();wiStop(settings);settings.busy=false;settings.conflict=null;settings.wiData=null;settings.wiPending=false;settings.wiError='';
       var preserveSettingsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.settings);
       var preserveAccountsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.accounts);
       if (!preserveSettingsNav && !preserveAccountsNav) {

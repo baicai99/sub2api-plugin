@@ -118,7 +118,19 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 		return
 	}
-	saved, err := h.service.UpdateConfigJSON(rawBody)
+	actor := "unknown"
+	switch {
+	case r.Header.Get("X-Plugin-Ctl-Token") != "":
+		actor = "ctl_token"
+	case r.Header.Get("Authorization") != "":
+		actor = "bearer"
+	case r.Header.Get("X-Api-Key") != "":
+		actor = "api_key"
+	}
+	saved, err := h.service.UpdateConfigJSONWithOptions(r.Context(), rawBody, UpdateConfigOptions{IfMatch: r.Header.Get("If-Match"), ActorAuthType: actor})
+	if WriteConflict(w, err) {
+		return
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidJSON):

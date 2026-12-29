@@ -11,36 +11,39 @@ import (
 
 // V2ControlInput supplies inputs to ApplyV2Control for one account.
 type V2ControlInput struct {
-	AccountID                    int64
-	CurrentPriority              int
-	Assignment                   V2TierAssignment
-	Eval                         V2EvalOutput
-	IsPinned                     bool
-	AccountRuntimeStatus         string
-	Schedulable                  bool
-	IsRateLimitedNow             bool
-	IsOverloadedNow              bool
-	IsTempUnschedNow             bool
-	ShortWindowRequests          int64
-	ShortWindowSuccesses         int64
-	ShortWindowHardErrors        int64
-	ShortWindowTTFTSamples       int64
-	ShortWindowTTFTAvgMs         *int
-	ShortWindowTTFTSlowCount     int64
-	BurstHardErrors              int64
-	BurstTTFTSamples             int64
-	BurstTTFTAvgMs               *int
-	BurstTTFTSlowCount           int64
-	LongWindowSuccesses          int64
-	LongWindowHardErrors         int64
-	TTFTEnabled                  bool
-	AllowColdStartExplore        bool
-	GroupHasOtherSchedulablePeer bool
-	GroupCircuitBreakCapExceeded bool
-	ForceIgnoreCooldown          bool
-	BypassDwell                  bool // true on explicit manual operator apply
-	GroupCanariesActive          int
-	ProbeBudgetRemaining         int
+	EffectiveTTFTCBEnabled, EffectiveTTFTCBDisableSched, GroupHasCanarySlot *bool
+	EffectiveTTFTCBAvgMs                                                    int
+	GroupCBBlockingReasons                                                  []string
+	AccountID                                                               int64
+	CurrentPriority                                                         int
+	Assignment                                                              V2TierAssignment
+	Eval                                                                    V2EvalOutput
+	IsPinned                                                                bool
+	AccountRuntimeStatus                                                    string
+	Schedulable                                                             bool
+	IsRateLimitedNow                                                        bool
+	IsOverloadedNow                                                         bool
+	IsTempUnschedNow                                                        bool
+	ShortWindowRequests                                                     int64
+	ShortWindowSuccesses                                                    int64
+	ShortWindowHardErrors                                                   int64
+	ShortWindowTTFTSamples                                                  int64
+	ShortWindowTTFTAvgMs                                                    *int
+	ShortWindowTTFTSlowCount                                                int64
+	BurstHardErrors                                                         int64
+	BurstTTFTSamples                                                        int64
+	BurstTTFTAvgMs                                                          *int
+	BurstTTFTSlowCount                                                      int64
+	LongWindowSuccesses                                                     int64
+	LongWindowHardErrors                                                    int64
+	TTFTEnabled                                                             bool
+	AllowColdStartExplore                                                   bool
+	GroupHasOtherSchedulablePeer                                            bool
+	GroupCircuitBreakCapExceeded                                            bool
+	ForceIgnoreCooldown                                                     bool
+	BypassDwell                                                             bool // true on explicit manual operator apply
+	GroupCanariesActive                                                     int
+	ProbeBudgetRemaining                                                    int
 }
 
 // V2ControlOutput extends HysteresisOutput with v2 dwell progress and canary state diagnostics.
@@ -176,6 +179,15 @@ func newV2ControlCtx(
 ) v2ControlCtx {
 	nowUTC := now.UTC()
 	v2 := cfg.EffectiveV2()
+	if in.EffectiveTTFTCBEnabled != nil {
+		v2.TTFTCircuitBreakEnabled = in.EffectiveTTFTCBEnabled
+	}
+	if in.EffectiveTTFTCBDisableSched != nil {
+		v2.TTFTCircuitBreakDisableSchedulable = in.EffectiveTTFTCBDisableSched
+	}
+	if in.EffectiveTTFTCBAvgMs > 0 {
+		v2.TTFTCircuitBreakAvgMs = in.EffectiveTTFTCBAvgMs
+	}
 	tiers := v2.Tiers
 
 	targetP := clampInt(in.Assignment.TargetPriority, 1, 1000)
@@ -512,7 +524,7 @@ func (c *v2ControlCtx) applyCircuitBreakHoldOrRecovery(next AccountScoringState,
 		}, next
 	}
 
-	groupHasSlot := c.in.GroupCanariesActive < c.v2.MaxCanariesPerGroup
+	groupHasSlot := inherited(c.in.GroupHasCanarySlot, c.in.GroupCanariesActive < c.v2.MaxCanariesPerGroup)
 	hasBudget := c.in.ProbeBudgetRemaining > 0
 	if groupHasSlot && hasBudget {
 		reEnable := true
@@ -960,6 +972,9 @@ func (c *v2ControlCtx) evalTTFTCircuitBreak(
 		next.CircuitBreakReason = "severe_ttft_avg_circuit_break"
 		*reasons = append(*reasons, "v2_ttft_circuit_break_disable_and_t5")
 	} else {
+		if wantDisable {
+			*reasons = append(*reasons, in.GroupCBBlockingReasons...)
+		}
 		if wantDisable && !in.GroupHasOtherSchedulablePeer {
 			*reasons = append(*reasons, "v2_ttft_circuit_break_keep_schedulable_last_in_group")
 		} else if wantDisable && in.GroupCircuitBreakCapExceeded {
@@ -1015,7 +1030,7 @@ func (c *v2ControlCtx) tryStartCanary(next AccountScoringState, reasons []string
 
 	waitedEnough := next.DemotedSince != nil && c.nowUTC.Sub(next.DemotedSince.UTC()) >= c.quarantineWait
 	cooldownDone := c.prev.CanaryCooldownUntil == nil || !c.nowUTC.Before(c.prev.CanaryCooldownUntil.UTC())
-	groupHasSlot := in.GroupCanariesActive < c.v2.MaxCanariesPerGroup
+	groupHasSlot := inherited(in.GroupHasCanarySlot, in.GroupCanariesActive < c.v2.MaxCanariesPerGroup)
 	hasBudget := in.ProbeBudgetRemaining > 0
 
 	if !waitedEnough || !cooldownDone || !groupHasSlot || !hasBudget || c.canaryP >= c.currP {
@@ -1069,7 +1084,7 @@ func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []strin
 	}
 
 	cooldownDone := c.prev.ExploreCooldownUntil == nil || !c.nowUTC.Before(c.prev.ExploreCooldownUntil.UTC())
-	groupHasSlot := in.GroupCanariesActive < c.v2.MaxCanariesPerGroup
+	groupHasSlot := inherited(in.GroupHasCanarySlot, in.GroupCanariesActive < c.v2.MaxCanariesPerGroup)
 	hasBudget := in.ProbeBudgetRemaining > 0
 	exploreP := clampInt(in.Assignment.GroupBestHealthyPri, 1, 1000)
 

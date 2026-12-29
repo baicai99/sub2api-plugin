@@ -19,31 +19,56 @@ const maxPinRequestBodyBytes = 16 << 10 // 16 KiB
 // Handler exposes all dynamic scoring, curve preview, priority sync, daily evaluation,
 // audit, and manual latency sample HTTP endpoints under /api/plugins/account-quality/*.
 type Handler struct {
-	service *Service
-	plugins telemetry.EnabledChecker
+	whatIfSlots       chan struct{}
+	service           *Service
+	plugins           telemetry.EnabledChecker
 	interventionSlots chan struct{}
 }
 
 // NewHandler creates the HTTP handler for the scoring extension endpoints.
 func NewHandler(svc *Service, plugins telemetry.EnabledChecker) *Handler {
-	return &Handler{
+	return &Handler{whatIfSlots: make(chan struct{}, 4),
 		service: svc,
 		plugins: plugins, interventionSlots: make(chan struct{}, 8),
 	}
 }
 
+const groupPolicyPrefix = "/api/plugins/account-quality/scoring/group-policies/"
+
+// GuardGroupPolicyPaths rejects malformed keys before ServeMux can redirect
+// a literal dot segment to a different endpoint. Preserve auth and plugin checks.
+func (h *Handler) GuardGroupPolicyPaths(next http.Handler, adminWrap func(http.Handler) http.Handler) http.Handler {
+	invalid := adminWrap(h.enabled(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid group key")
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if key, ok := strings.CutPrefix(r.URL.Path, groupPolicyPrefix); ok && (r.Method == http.MethodPut || r.Method == http.MethodDelete) && !telemetry.ReCanonicalGroupKey.MatchString(key) {
+			invalid.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) enabled(fn http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
+			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
+			return
+		}
+		fn(w, r)
+	})
+}
+
 // RegisterRoutes mounts all scoring endpoints behind both adminWrap and strict fail-closed enabled guard.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
 	guard := func(fn http.HandlerFunc) http.Handler {
-		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
-				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
-				return
-			}
-			fn(w, r)
-		}))
+		return adminWrap(h.enabled(fn))
 	}
 
+	mux.Handle("POST /api/plugins/account-quality/scoring/what-if", guard(h.handleWhatIf))
+	mux.Handle("PUT "+groupPolicyPrefix+"{groupKey...}", guard(h.handleGroupPolicy))
+	mux.Handle("DELETE "+groupPolicyPrefix+"{groupKey...}", guard(h.handleGroupPolicy))
 	mux.Handle("GET /api/plugins/account-quality/scoring/overview", guard(h.handleOverview))
 	mux.Handle("POST /api/plugins/account-quality/scoring/preview-curve", guard(h.handlePreviewCurve))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/apply", guard(h.handleApplyScheduling))
@@ -224,7 +249,15 @@ func (h *Handler) handlePinAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	forwarded := extractForwardedAuth(r)
+	req.ExpectedConfigVersion, err = telemetry.ResolveExpectedConfigVersion(req.ExpectedConfigVersion, "", r.Header.Get("If-Match"))
+	if err != nil {
+		httpx.WriteError(w, 400, "INVALID_ARGUMENT", err.Error())
+		return
+	}
 	resp, err := h.service.SetAccountPinned(r.Context(), req, forwarded)
+	if telemetry.WriteConflict(w, err) {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, telemetry.ErrInvalidArgument) {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
@@ -351,9 +384,9 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 
 	trigger := strings.ToLower(strings.TrimSpace(q.Get("trigger")))
 	switch trigger {
-	case "", "all", "auto", "manual", "rollback", "pin", "intervention":
+	case "", "all", "auto", "manual", "rollback", "pin", "intervention", "config_change":
 	default:
-		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "trigger must be one of all, auto, manual, rollback, pin, intervention")
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "trigger must be one of all, auto, manual, rollback, pin, intervention, config_change")
 		return
 	}
 

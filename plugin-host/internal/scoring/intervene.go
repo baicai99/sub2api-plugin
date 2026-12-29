@@ -367,6 +367,7 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 	ch, execErr := s.executeIntervention(ctx, r, auth, noop, gen)
 	if r.Status != "applied" {
 		r.ForcedBlackoutOverride = false
+		r.ForcedFloorOverride = false
 	}
 	if r.Status == "partial_failed" {
 		next = prev
@@ -380,9 +381,9 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		Reason:                 q.Reason,
 		InterventionAction:     q.Action,
 		IdempotencyKey:         q.IdempotencyKey,
-		ForcedBlackoutOverride: r.ForcedBlackoutOverride,
-		ClearedFields:          r.After.ClearedFields,
-		Changes:                []PriorityApplyChange{ch},
+		ForcedBlackoutOverride: r.ForcedBlackoutOverride, ForcedFloorOverride: r.ForcedFloorOverride,
+		ClearedFields: r.After.ClearedFields,
+		Changes:       []PriorityApplyChange{ch},
 	}
 	rec.Summary = summarizeApplyChanges([]PriorityChangePlan{{AccountID: q.AccountID}}, rec.Changes)
 	if !isRollbackableChange(ch) {
@@ -615,10 +616,13 @@ func previewIntervention(q AccountInterventionRequest, pool *poolEvalResult, st 
 		return r, st, false, reject(503, "TOPOLOGY_UNAVAILABLE", "无法核实分组余量")
 	case !dry && r.BlackoutRisk && (!q.AcknowledgeBlackoutRisk || meaningfulReasonRunes(q.Reason) < 4):
 		return r, st, false, reject(409, "GROUP_BLACKOUT_GUARD", "摘流将导致分组无可用账号，请确认风险并填写至少 4 字原因")
+	case !dry && r.FloorBreachRisk && (!q.AcknowledgeBlackoutRisk || meaningfulReasonRunes(q.Reason) < 4):
+		return r, st, false, reject(409, "GROUP_SLA_FLOOR_GUARD", "摘流将跌穿分组 SLA 护底，请确认风险并填写至少 4 字原因")
 	case !dry && q.AcknowledgeBlackoutRisk && meaningfulReasonRunes(q.Reason) < 4:
 		return r, st, false, reject(400, "INVALID_ARGUMENT", "请填写至少 4 字原因")
 	}
-	r.ForcedBlackoutOverride = !dry && r.BlackoutRisk && q.AcknowledgeBlackoutRisk
+	r.ForcedFloorOverride = !dry && r.FloorBreachRisk && q.AcknowledgeBlackoutRisk
+	r.ForcedBlackoutOverride = !dry && (r.BlackoutRisk || r.FloorBreachRisk) && q.AcknowledgeBlackoutRisk
 	return r, next, noop, nil
 }
 
@@ -659,12 +663,34 @@ func (r *AccountInterventionResponse) computeImpacts(pool *poolEvalResult, targe
 		}
 		impact.BlackoutRisk = r.Action == "manual_drain" && was && impact.AvailableAfter < 1
 		r.BlackoutRisk = r.BlackoutRisk || impact.BlackoutRisk
-		if g.TotalConcurrency != nil && g.AvailableConcurrency != nil && g.ConcurrencyKnownCount == g.TotalAccounts && target.ConcurrencyKnown {
+		p := ResolveEffectiveGroupPolicy(g.GroupKey, pool.scCfg)
+		impact.ConcurrencyCoverage = g.ConcurrencyCoverage
+		impact.EffectiveMinAvailableAccountsFloor = max(1, min(p.MinAvailableAccountsFloor, g.TotalAccounts))
+		impact.EffectiveMinAvailableConcurrencyFloor = p.MinAvailableConcurrencyFloor
+		impact.EffectiveMinAvailableConcurrencyRatioPct = p.MinAvailableConcurrencyRatioPct
+		if r.Action == "manual_drain" && was {
+			guard := CanCircuitBreakDisableInGroupV2(GroupCapacityState{UsableNonDead: g.TotalAccounts, RemainingAvailAccs: g.AvailableAccounts, TotalConcurrency: inherited(g.TotalConcurrency, 0), RemainingAvailConc: inherited(g.AvailableConcurrency, 0), ConcurrencyCoverage: g.ConcurrencyCoverage}, p, true, target.Concurrency, target.ConcurrencyKnown)
+			if guard.BlockedByAccountFloor && impact.AvailableAfter >= 1 {
+				impact.FloorBreachReasons = append(impact.FloorBreachReasons, "group_account_floor_breach")
+			}
+			if guard.BlockedByConcurrencyFloor {
+				impact.FloorBreachReasons = append(impact.FloorBreachReasons, "group_concurrency_floor_breach")
+			}
+			if guard.BlockedByConcurrencyRatio {
+				impact.FloorBreachReasons = append(impact.FloorBreachReasons, "group_concurrency_ratio_breach")
+			}
+			impact.FloorBreachRisk = len(impact.FloorBreachReasons) > 0
+			r.FloorBreachRisk = r.FloorBreachRisk || impact.FloorBreachRisk
+		}
+		if g.TotalConcurrency != nil && *g.TotalConcurrency > 0 && g.AvailableConcurrency != nil && target.ConcurrencyKnown && target.Concurrency > 0 {
 			impact.ConcurrencyKnown = true
 			impact.TotalConcurrency = g.TotalConcurrency
 			impact.AvailableConcurrencyBefore = g.AvailableConcurrency
 			v := *g.AvailableConcurrency + delta*target.Concurrency
 			impact.AvailableConcurrencyAfter = &v
+			impact.AvailableConcurrencyRatioBefore = g.AvailableConcurrencyRatioPct
+			ratio := round2(100 * float64(v) / float64(*g.TotalConcurrency))
+			impact.AvailableConcurrencyRatioAfter = &ratio
 			if *g.AvailableConcurrency > 0 && delta < 0 {
 				impact.ConcurrencyDropPct = math.Round(1000*float64(target.Concurrency)/float64(*g.AvailableConcurrency)) / 10
 				if impact.ConcurrencyDropPct >= 50 && !impact.BlackoutRisk {
@@ -689,10 +715,10 @@ func overrideEvent(r *AccountInterventionResponse, pool *poolEvalResult, reason,
 		ActorAuthType: actor,
 	}
 	for _, g := range r.GroupImpacts {
-		if !g.BlackoutRisk {
+		if !g.BlackoutRisk && !g.FloorBreachRisk {
 			continue
 		}
-		sig := BlackoutOverrideGroupSignal{
+		sig := BlackoutOverrideGroupSignal{FloorBreachRisk: g.FloorBreachRisk, FloorBreachReasons: g.FloorBreachReasons,
 			GroupKey:                   g.GroupKey,
 			GroupID:                    g.GroupID,
 			DisplayName:                g.GroupName,
