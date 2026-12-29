@@ -193,6 +193,19 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
       this.children = [];
       this._innerHTML = String(html || '');
       this._textContent = this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      // Materialize actual R6 controls for delegated events and in-place slot updates.
+      if (/data-s2p-(itv-|audit-account|audit-trigger|audit-search|audit-clear-account)/.test(this._innerHTML)) {
+        for (const [, tag, attrs] of this._innerHTML.matchAll(/<(button|input|textarea|span|div)\b([^>]* data-s2p-(?:itv-|grp-pin-id|audit-|sched-tab)[^>]*)>/g)) {
+          const el = new MiniNode(tag);
+          for (const [, name, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) el.setAttribute(name, value);
+          el.disabled = /\sdisabled\b/.test(attrs);
+          el.checked = /\schecked\b/.test(attrs);
+          el.value = el.getAttribute('value') || '';
+          el.focus = () => { document.activeElement = el; };
+          el.parentElement = this;
+          this.children.push(el);
+        }
+      }
       // Parse key nested elements that loader.js queries inside toolbar / cells
       if (this._innerHTML.includes('data-s2p-summary-group="1"')) {
         const summaryEl = new MiniNode('div');
@@ -774,6 +787,7 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     mountSettingsHostDOM,
     boot,
     teardown,
+    docListeners, winListeners,
     getRafCount: () => syncCallsCount,
     blobDownloads,
     createdBlobUrls,
@@ -6690,7 +6704,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.5\.0/, 'drawer header shows v1.5.0');
+    assert.match(drawer.innerHTML, /v1\.6\.0/, 'drawer header shows v1.6.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -7224,15 +7238,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.5.0 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.6.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.5.0', 'plugin.json version is 1.5.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.5\.0';/, 'loader.js PLUGIN_VERSION is 1.5.0');
+  assert.equal(manifest.version, '1.6.0', 'plugin.json version is 1.6.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.6\.0';/, 'loader.js PLUGIN_VERSION is 1.6.0');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
@@ -8084,7 +8098,7 @@ test('Scenario 47 (R5 Fixes): UIUX P0-1/P2-1/P2-3/P2-4 + QA P1-10/P2-9 regressio
           }
         });
       }
-      if (u.includes('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.5.0', uptime_sec: 100, database: 'disabled', enabled_plugins: ['account-quality'] } });
+      if (u.includes('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.6.0', uptime_sec: 100, database: 'disabled', enabled_plugins: ['account-quality'] } });
       if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true } } });
       if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
       if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
@@ -8329,4 +8343,360 @@ test('Scenario 47 (R5 Fixes): UIUX P0-1/P2-1/P2-3/P2-4 + QA P1-10/P2-9 regressio
   } finally {
     hP29.teardown();
   }
+});
+
+// R6 exercises the real loader through its injected account cells, slots and delegated controls.
+const itvAttack = '"><img src=x onerror=alert(1)>';
+const itvOk = data => jsonResponse({ code: 0, data });
+const itvError = (code, reason, data) => jsonResponse({ code, reason, data, message: 'server ' + itvAttack }, code);
+
+async function interventionHarness(t, account = {}, intercept = () => null, entries = []) {
+  const calls = [], live = [], requests = [], timers = new Set();
+  const a = { account_id: 42, name: 'test-account', platform: 'openai', current_priority: 950,
+    status: 'active', schedulable: true, total_requests: 12, health_grade: 'healthy', ...account };
+  const h = createHarness({ fetchImpl: async (url, opts) => {
+    const body = opts.body && JSON.parse(opts.body);
+    calls.push({ url, body, signal: opts.signal });
+    if (url.endsWith('/intervene')) {
+      requests.push(body);
+      if (!body.dry_run) live.push(body);
+      const result = {
+        ...body, account_name: a.name, status: body.dry_run ? 'preview' : 'applied', recommended_priority: 150,
+        before: { priority: 950, schedulable: a.schedulable, assigned_tier: 'T6' },
+        after: { priority: body.target_priority || 150, schedulable: body.action === 'clear_auth_lock' ?
+          !!body.enable_schedulable || a.schedulable : body.action !== 'manual_drain', cleared_fields: ['last_auth_error_at', itvAttack] },
+        group_impacts: [{ group_name: itvAttack, available_before: 2, available_after: 1, concurrency_known: true,
+          available_concurrency_before: 54, available_concurrency_after: 4, concurrency_drop_pct: 92.6 }]
+      };
+      return intercept(url, result, opts) || itvOk(result);
+    }
+    const mock = intercept(url, null, opts);
+    if (mock) return mock;
+    if (url.includes('/metrics/batch')) return itvOk({ items: { 42: a } });
+    if (url.includes('/config')) return itvOk({ default_window: '1h', auto_refresh_seconds: 0 });
+    if (url.includes('/detail')) return itvOk({ account_meta: a, summary: a });
+    if (url.includes('/overview')) return itvOk({ accounts: [a], summary: {} });
+    if (url.includes('/audit')) return itvOk({ entries });
+    if (url.endsWith('/pin')) return itvOk({ pinned: body.pinned, pinned_account_ids: body.pinned ? [42] : [] });
+    return itvOk({});
+  } });
+  t.after(() => h.teardown());
+  h.window.setTimeout = (fn, delay) => {
+    const timer = setTimeout(() => { timers.delete(timer); fn(); }, delay);
+    timers.add(timer);
+    return timer;
+  };
+  h.window.clearTimeout = timer => { timers.delete(timer); clearTimeout(timer); };
+  h.setAccountRows([{ id: 42, name: a.name }, { id: 43, name: 'second' }]);
+  h.boot();
+  await wait(200);
+  const query = selector => h.document.querySelector(selector);
+  const slot = name => query('[data-s2p-itv-slot="drawer-' + name + '"]');
+  const drawer = () => query('.s2p-aq-drawer-backdrop');
+  const modal = () => query('[data-s2p-itv-backdrop]');
+  const open = async (row = 0) => {
+    h.document.dispatchClick(h.tbody.children[row].querySelector('td[data-s2p-col="err"]'));
+    await wait(12);
+  };
+  const control = (key, value, root = modal() || drawer()) => {
+    const target = root.querySelector('[data-s2p-' + key + (value == null ? '' : '="' + value + '"') + ']');
+    assert.ok(target, 'rendered control ' + key);
+    return target;
+  };
+  const click = (key, value) => (modal() || drawer()).dispatchEvent({ type: 'click', target: control(key, value) });
+  const edit = (key, value) => {
+    const target = control(key);
+    const check = typeof value === 'boolean';
+    target[check ? 'checked' : 'value'] = value;
+    (modal() || drawer()).dispatchEvent({ type: check ? 'change' : 'input', target });
+  };
+  await open();
+  return { ...h, calls, live, requests, timers, query, slot, drawer, modal, open, control, click, edit,
+    preview: async action => { click('itv-action', action); await wait(12); } };
+}
+
+test('Scenario 48 (R6): four badges, context actions, XSS, column precedence, Pin in place, five audit rows and collapse', async t => {
+  const entries = Array.from({ length: 6 }, (_, i) => ({
+    trigger: 'intervention', intervention_action: 'clear_auth_lock', reason: itvAttack, watermarks_set: ['auth'],
+    changes: [{ account_id: 42, old_priority: 950, new_priority: 150, old_schedulable: false, new_schedulable: true }], run_id: String(i)
+  }));
+  const h = await interventionHarness(t, { auth_locked: true, pinned: true, manual_drained: true, manual_drain_reason: itvAttack,
+    auth_lock_remaining_sec: 3900, circuit_broken_by_plugin: true, circuit_break_fail_count: 2, schedulable: false }, undefined, entries);
+  const dock = h.slot('control'), audit = h.slot('audit');
+  assert.match(dock.innerHTML, /认证锁死 · 剩余 1h 5m.*TTFT 熔断隔离.*#2.*手动 Drain 摘流中.*已 Pin 固定/);
+  assert.match(dock.innerHTML, /清认证锁并放行.*强解熔断/);
+  assert.doesNotMatch(dock.innerHTML + audit.innerHTML, /<img/);
+  assert.match(dock.innerHTML, /&lt;img/);
+  assert.match(audit.innerHTML, /Auth 水位线.*P950 → P150.*停用 → 启用/);
+  assert.equal(audit.innerHTML.match(/s2p-aq-itv-audit-row/g).length, 5);
+  assert.ok(h.calls.some(c => c.url.endsWith('audit?account_id=42&limit=5')));
+  h.click('itv-toggle-drawer-audit');
+  assert.doesNotMatch(audit.innerHTML, /P950/);
+  const status = h.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+  assert.equal(status.innerHTML.match(/s2p-aq-itv-col5-tag/g).length, 1);
+  assert.match(status.innerHTML, /锁死/);
+  h.click('grp-pin-id');
+  await wait(15);
+  assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, pinned: false });
+  assert.equal(dock, h.slot('control'));
+  assert.doesNotMatch(dock.innerHTML, /已 Pin 固定/);
+  assert.match(h.slot('toast').innerHTML, /已取消/);
+  assert.doesNotMatch(h.query('[data-s2p-role="toolbar"]').innerHTML, /data-s2p-itv/);
+});
+
+test('Scenario 49 (R6): healthy / blocked / CB / Undrain states and reset_watermarks re-preview', async t => {
+  for (const [account, expected] of [
+    [{}, /安全 Drain 摘流/], [{ status: 'disabled', auth_locked: true }, /disabled>清认证锁并放行.*请先在原后台启用/],
+    [{ status: 'error', schedulable: false }, /disabled>一键恢复 Undrain.*请先在原后台启用/],
+    [{ circuit_broken_by_plugin: true, schedulable: false }, /强解熔断.*安全 Drain 摘流/],
+    [{ manual_drained: true, schedulable: false, pre_drain_priority: 8 }, /一键恢复 Undrain/]
+  ]) {
+    const h = await interventionHarness(t, account);
+    assert.match(h.slot('control').innerHTML, expected);
+    if (!account.status && account.schedulable == null) assert.doesNotMatch(h.slot('control').innerHTML, /itv-strip/);
+    if (account.status) {
+      h.click('itv-action');
+      assert.equal(h.requests.length, 0);
+    }
+    if (account.circuit_broken_by_plugin) {
+      await h.preview('force_unbreak_cb');
+      assert.ok(!('enable_schedulable' in h.requests[0]));
+    }
+    if (account.manual_drained) {
+      await h.preview('manual_undrain');
+      assert.match(h.modal().innerHTML, /原摘流前 P8/);
+      h.edit('itv-reset-watermarks', true);
+      await wait(12);
+      assert.deepEqual(h.requests.map(r => [r.dry_run, r.reset_watermarks]), [[true, false], [true, true]]);
+      h.click('itv-submit');
+      assert.equal(h.live[0].reset_watermarks, true);
+    }
+    h.teardown();
+  }
+});
+
+test('Scenario 50 (R6): explicit auth option, re-preview, priority validation, templates, concurrency warning, escaped response and refresh', async t => {
+  const h = await interventionHarness(t, { auth_locked: true, schedulable: false, name: itvAttack });
+  await h.preview('clear_auth_lock');
+  assert.equal(h.requests[0].dry_run, true);
+  assert.equal(h.requests[0].enable_schedulable, true);
+  assert.equal(h.control('itv-enable-schedulable').checked, true);
+  assert.match(h.modal().innerHTML, /清认证死锁时间.*-92.6%.*高并发容量骤降预警/);
+  assert.doesNotMatch(h.modal().innerHTML, /<img/);
+  h.edit('itv-enable-schedulable', false);
+  await wait(12);
+  assert.equal(h.requests[1].enable_schedulable, false);
+  assert.equal(h.requests[1].dry_run, true);
+  for (const value of ['0', '-1', '1.1', '1001', '', '1e2']) {
+    h.edit('itv-prio-input', value);
+    assert.equal(h.control('itv-submit').disabled, true);
+    h.click('itv-submit');
+  }
+  assert.equal(h.live.length, 0);
+  h.click('itv-priority', '50');
+  h.click('itv-template');
+  h.click('itv-submit');
+  await wait(20);
+  assert.equal(h.modal(), null);
+  assert.equal(h.live[0].enable_schedulable, false);
+  assert.equal(h.live[0].target_priority, 50);
+  assert.match(h.live[0].reason, /已更换/);
+  assert.match(h.slot('toast').innerHTML, /P950 → P50/);
+  for (const endpoint of ['/detail', '/audit', '/metrics/batch']) assert.ok(h.calls.filter(c => c.url.includes(endpoint)).length >= 2);
+});
+
+test('Scenario 51 (R6): live 409 refreshes full blackout matrix and requires fresh acknowledgement plus four Unicode characters', async t => {
+  let risk = false;
+  const h = await interventionHarness(t, {}, (_, d) => {
+    if (!d || (!risk && d.dry_run)) return;
+    risk = true;
+    d.blackout_risk = true;
+    d.group_impacts.push({ group_name: 'live-guard', blackout_risk: true, available_after: 0, available_before: 1 });
+    return d.dry_run ? itvOk(d) : itvError(409, 'GROUP_BLACKOUT_GUARD', { ...d, status: 'failed' });
+  });
+  await h.preview('manual_drain');
+  h.click('itv-submit');
+  await wait(12);
+  assert.match(h.modal().innerHTML, /GROUP_BLACKOUT_GUARD.*live-guard.*全灭阻断/);
+  assert.doesNotMatch(h.modal().innerHTML, /<img/);
+  h.click('itv-preview');
+  await wait(12);
+  assert.equal(h.control('itv-submit').disabled, true);
+  assert.equal(h.control('itv-toggle-bypass').getAttribute('aria-expanded'), 'false');
+  h.click('itv-toggle-bypass');
+  h.edit('itv-bypass-check', true);
+  for (const short of ['  abc ', '😃😃😃', 'a\nbc', '   ']) {
+    h.edit('itv-reason-input', short);
+    assert.equal(h.control('itv-submit').disabled, true);
+  }
+  h.edit('itv-reason-input', '临时紧急维护');
+  assert.equal(h.control('itv-submit').disabled, false);
+  assert.match(h.control('itv-submit').textContent, /强行绕过/);
+  h.click('itv-submit');
+  assert.equal(h.live[1].acknowledge_blackout_risk, true);
+  assert.notEqual(h.live[1].idempotency_key, h.live[0].idempotency_key);
+});
+
+test('Scenario 52 (R6): double submit, Escape lock, same-key network retry, changed options rotate key, idempotent replay', async t => {
+  let attempts = 0, reject;
+  const h = await interventionHarness(t, { auth_locked: true, schedulable: false }, (_, d) => {
+    if (!d || d.dry_run) return;
+    if (++attempts === 1) return new Promise((_, fail) => { reject = fail; });
+    if (attempts === 2) return itvError(503, 'PERSISTENCE_UNAVAILABLE', { status: 'failed', error_message: 'fsync' });
+    return itvOk({ ...d, idempotent_replay: true });
+  });
+  await h.preview('clear_auth_lock');
+  h.click('itv-submit');
+  h.click('itv-submit');
+  h.document.dispatchKeyDown('Escape');
+  h.click('itv-close');
+  assert.ok(h.modal());
+  assert.equal(h.live.length, 1);
+  reject(new Error('offline'));
+  await wait(10);
+  assert.match(h.control('itv-submit').textContent, /原幂等键重试/);
+  h.click('itv-submit');
+  await wait(10);
+  assert.match(h.modal().innerHTML, /持久层只读或受损.*PERSISTENCE_UNAVAILABLE.*fsync.*未执行任何上游写操作/);
+  assert.match(h.live[0].idempotency_key, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.equal(h.live[1].idempotency_key, h.live[0].idempotency_key);
+  h.edit('itv-enable-schedulable', false);
+  await wait(10);
+  h.click('itv-submit');
+  await wait(10);
+  assert.notEqual(h.live[2].idempotency_key, h.live[0].idempotency_key);
+  assert.match(h.slot('toast').innerHTML, /幂等命中/);
+});
+
+test('Scenario 53 (R6): HTTP 502 partial failure retains real state, escaped diagnostics and R1 single rollback preview', async t => {
+  let compensated = false;
+  const h = await interventionHarness(t, {}, (_, d) => d && !d.dry_run && (!compensated
+    ? itvError(502, 'INTERVENTION_UPSTREAM_FAILED', { ...d, status: 'failed', compensation_succeeded: true, after: d.before })
+    : itvError(502, 'INTERVENTION_PARTIAL_FAILED', {
+    ...d, status: 'partial_failed', run_id: 'itv-' + itvAttack, error_message: itvAttack, after: { priority: 150, schedulable: true }
+  })));
+  await h.preview('manual_drain');
+  h.click('itv-submit');
+  await wait(20);
+  assert.match(h.modal().innerHTML, /INTERVENTION_UPSTREAM_FAILED.*已自动补偿回 P950/);
+  assert.doesNotMatch(h.modal().innerHTML, /回滚此批次/);
+  compensated = true;
+  h.click('itv-submit');
+  await wait(20);
+  assert.match(h.modal().innerHTML, /部分失败.*INTERVENTION_PARTIAL_FAILED.*P150.*仍为启用.*回滚此批次.*刷新抽屉真实状态/);
+  assert.doesNotMatch(h.modal().innerHTML, /<img|data-s2p-itv-submit/);
+  h.click('itv-rollback');
+  assert.deepEqual(h.calls.find(c => c.url.endsWith('/rollback')).body, { run_id: 'itv-' + itvAttack, account_ids: [42], dry_run: true });
+});
+
+test('Scenario 54 (R6): account and trigger filtering, exact audit marks, real rollback eligibility and Tab 2 shared modal', async t => {
+  const change = { status: 'applied', account_id: 42, old_priority: 950, new_priority: 150, priority_applied: true };
+  const entries = [
+    { run_id: 'itv-1', trigger: 'intervention', intervention_action: 'manual_undrain', watermarks_set: ['auth','ttft_cb'],
+      reason: itvAttack, forced_blackout_override: true, changes: [change] },
+    { run_id: 'itv-2', trigger: 'intervention', intervention_action: 'clear_auth_lock', summary: { applied: 1 },
+      changes: [{ ...change, priority_applied: false, schedulable_applied: false }] },
+    { run_id: 'pin-3', trigger: 'pin', pinned_state: true, changes: [change] }
+  ];
+  const h = await interventionHarness(t, { auth_locked: true, manual_drained: true }, undefined, entries);
+  h.click('itv-open-audit');
+  await wait(20);
+  const audit = h.drawer().innerHTML;
+  assert.match(audit, /test-account #42.*应急处置.*Auth 水位线.*TTFT 水位线.*强绕过防全灭.*Pin 变更/);
+  assert.equal(audit.match(/>Auth 水位线</g).length, 1);
+  assert.match(audit, /data-s2p-rb-preview-batch="itv-1"/);
+  assert.doesNotMatch(audit, /data-s2p-rb-preview-(?:row|batch)="(?:itv-2|pin-3)"|<img/);
+  h.click('audit-trigger', 'intervention');
+  await wait(12);
+  assert.ok(h.calls.some(c => c.url.includes('trigger=intervention&account_id=42')));
+  h.click('audit-clear-account');
+  await wait(12);
+  h.edit('audit-account', 'test-account');
+  h.click('audit-search');
+  assert.match(h.calls.at(-1).url, /account_id=42/);
+  await wait(12);
+  h.click('sched-tab', 'overview');
+  await wait(20);
+  assert.match(h.drawer().innerHTML, /认证锁.*手动 Drain.*itv-op-stack.*处置/);
+  h.click('itv-overview');
+  await wait(12);
+  assert.equal(h.requests[0].action, 'clear_auth_lock');
+  assert.ok(!('enable_schedulable' in h.requests[0]));
+  assert.ok(h.modal());
+  const counts = () => ['/overview', '/audit'].map(path => h.calls.filter(c => c.url.includes(path)).length);
+  const before = counts();
+  h.click('itv-submit');
+  await wait(20);
+  assert.equal(h.modal(), null);
+  assert.deepEqual(counts(), before.map(n => n + 1));
+});
+
+test('Scenario 55 (R6): preview conflict, stale account switch, persistence warning retained, audit retry, abort and zero unmount residue', async t => {
+  let late, failAudit = true, pending = false, conflict = true;
+  const h = await interventionHarness(t, {}, (url, d, opts) => {
+    if (pending && (url.endsWith('/pin') || url.includes('/audit'))) return new Promise(() => {});
+    if (url.includes('/audit') && failAudit) {
+      failAudit = false;
+      return itvError(500, 'READ_FAILED');
+    }
+    if (!d) return;
+    if (conflict) {
+      conflict = false;
+      return itvError(409, 'ACCOUNT_RUNTIME_BLOCKED', { ...d, error_message: 'blocked' });
+    }
+    if (pending) return new Promise((resolve, reject) => {
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+    if (d.account_id === 42) return new Promise(resolve => { late = () => resolve(itvOk({ ...d, account_name: 'stale' })); });
+    return itvOk({ ...d, persistence_warnings: d.dry_run ? [] : ['audit_append_failed'] });
+  });
+  h.click('itv-retry-audit');
+  await wait(12);
+  assert.match(h.slot('audit').innerHTML, /暂无调度/);
+  await h.preview('manual_drain');
+  assert.match(h.modal().innerHTML, /ACCOUNT_RUNTIME_BLOCKED.*blocked/);
+  assert.doesNotMatch(h.modal().innerHTML, /data-s2p-itv-submit/);
+  h.click('itv-preview');
+  const stale = h.calls.at(-1);
+  await h.open(1);
+  assert.ok(stale.signal.aborted);
+  await h.preview('manual_drain');
+  late();
+  await wait(12);
+  assert.doesNotMatch(h.modal().innerHTML, /stale/);
+  h.click('itv-submit');
+  await wait(12);
+  assert.match(h.modal().innerHTML, /audit_append_failed/);
+  assert.doesNotMatch(h.modal().innerHTML, /data-s2p-itv-submit/);
+  h.click('itv-close');
+  pending = true;
+  await h.open(1);
+  h.click('grp-pin-id');
+  const pin = h.calls.at(-1), audit = h.calls.at(-2);
+  assert.match(pin.url, /pin$/);
+  assert.match(audit.url, /audit\?account_id=43/);
+  await h.preview('manual_drain');
+  const modal = h.modal(), drawer = h.drawer(), last = h.calls.at(-1);
+  h.teardown();
+  await wait(20);
+  assert.equal(last.signal.aborted, true);
+  assert.ok(pin.signal.aborted && audit.signal.aborted);
+  assert.equal(h.query('[data-s2p-plugin="account-quality"]'), null);
+  for (const el of [modal, drawer]) for (const listeners of el.listeners.values()) assert.equal(listeners.length, 0);
+  for (const listeners of h.docListeners.values()) assert.equal(listeners.length, 0);
+  assert.equal(h.winListeners.get('resize').length, 0);
+  assert.equal(h.timers.size, 0);
+});
+
+test('Scenario 56 (R6): whole-loader ES5 scan, namespaced dark alpha limits, mobile sheet and no inline events', () => {
+  const css = fs.readFileSync(path.join(path.dirname(LOADER_PATH), 'loader.css'), 'utf8');
+  const dark = css.match(/html\.dark\s*\{([^}]*)\}/)[1];
+  const tokens = [...dark.matchAll(/(--s2p-itv-[\w-]+):\s*rgba\([^)]*,\s*([.\d]+)\)/g)];
+  assert.ok(tokens.length >= 14);
+  for (const [, name, alpha] of tokens) assert.ok(+alpha <= (name.endsWith('-border') ? 0.36 : 0.16), name);
+  const section = css.slice(css.indexOf('Section 16:'));
+  assert.match(section, /max-height: 92vh/);
+  assert.doesNotMatch(section, /backdrop-filter|prefers-color-scheme|data-theme|rgba\(/);
+  assert.doesNotMatch(LOADER_SOURCE.replace(/^\s*\/\/.*$/gm, ''), /\b(?:const|let|class)\s+\w+|=>|`|\.finally\s*\(|document\.getElementById|\?\.|\?\?/);
+  assert.doesNotMatch(LOADER_SOURCE.slice(LOADER_SOURCE.indexOf('R6 Single-account interventions'), LOADER_SOURCE.indexOf('560px Account Quality Diagnostic Drawer')), /\son[a-z]+\s*=/i);
 });
