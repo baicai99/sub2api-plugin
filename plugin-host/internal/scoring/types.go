@@ -627,6 +627,15 @@ type AccountEvalOutput struct {
 
 // AccountScoringState is persisted per account in PLUGIN_DATA_DIR/scoring/state.json.
 type AccountScoringState struct {
+	// Single-account emergency intervention state & telemetry watermarks (R6 / v1.6.0)
+	AuthResetAt            *time.Time `json:"auth_reset_at,omitempty"`
+	TTFTCBResetAt          *time.Time `json:"ttft_cb_reset_at,omitempty"`
+	ManualDrainedAt        *time.Time `json:"manual_drained_at,omitempty"`
+	ManualDrainReason      string     `json:"manual_drain_reason,omitempty"`
+	PreDrainPriority       *int       `json:"pre_drain_priority,omitempty"`
+	LastInterventionAt     *time.Time `json:"last_intervention_at,omitempty"`
+	LastInterventionAction string     `json:"last_intervention_action,omitempty"`
+
 	AccountID             int64      `json:"account_id"`
 	EMAScore              float64    `json:"ema_score"`
 	HasEMA                bool       `json:"has_ema"`
@@ -814,6 +823,20 @@ type WindowSampleSummary struct {
 
 // AccountScoringOverviewItem is one row in GET /api/plugins/account-quality/scoring/overview.
 type AccountScoringOverviewItem struct {
+	AuthLocked             bool    `json:"auth_locked,omitempty"`
+	AuthLockRemainingSec   int64   `json:"auth_lock_remaining_sec,omitempty"`
+	AuthLockUntil          *string `json:"auth_lock_until,omitempty"`
+	LastAuthErrorAt        *string `json:"last_auth_error_at,omitempty"`
+	AuthResetAt            *string `json:"auth_reset_at,omitempty"`
+	CircuitBreakFailCount  int     `json:"circuit_break_fail_count,omitempty"`
+	TTFTCBResetAt          *string `json:"ttft_cb_reset_at,omitempty"`
+	ManualDrained          bool    `json:"manual_drained,omitempty"`
+	ManualDrainedAt        *string `json:"manual_drained_at,omitempty"`
+	ManualDrainReason      string  `json:"manual_drain_reason,omitempty"`
+	PreDrainPriority       *int    `json:"pre_drain_priority,omitempty"`
+	LastInterventionAction string  `json:"last_intervention_action,omitempty"`
+	LastInterventionAt     *string `json:"last_intervention_at,omitempty"`
+
 	AccountID                     int64               `json:"account_id"`
 	Name                          string              `json:"name"`
 	Platform                      string              `json:"platform"`
@@ -1055,6 +1078,9 @@ type SchedulingPinRequest struct {
 
 // SchedulingPinResponse is returned in Envelope.Data on HTTP 200.
 type SchedulingPinResponse struct {
+	RunID               string   `json:"run_id,omitempty"`
+	PersistenceWarnings []string `json:"persistence_warnings,omitempty"`
+
 	AccountID        int64   `json:"account_id"`
 	Pinned           bool    `json:"pinned"`
 	Changed          bool    `json:"changed"`
@@ -1631,6 +1657,15 @@ type PriorityAuditSummary struct {
 
 // PriorityAuditRecord is returned by POST /scheduling/apply and appended to priority-audit.jsonl.
 type PriorityAuditRecord struct {
+	InterventionAction      string                       `json:"intervention_action,omitempty"`
+	ForcedBlackoutOverride  bool                         `json:"forced_blackout_override,omitempty"`
+	IdempotencyKey          string                       `json:"idempotency_key,omitempty"`
+	PinnedState             *bool                        `json:"pinned_state,omitempty"`
+	ClearedFields           []string                     `json:"cleared_fields,omitempty"`
+	WatermarksSet           []string                     `json:"watermarks_set,omitempty"`
+	InterventionFingerprint string                       `json:"intervention_fingerprint,omitempty"`
+	InterventionResult      *AccountInterventionResponse `json:"intervention_result,omitempty"`
+
 	RunID                string                `json:"run_id"`
 	ExecutedAt           string                `json:"executed_at"`
 	Trigger              string                `json:"trigger"` // "manual" | "auto" | "rollback"
@@ -1660,6 +1695,7 @@ type AuditRollbackState struct {
 
 // AuditListOptions filters and paginates GET /api/plugins/account-quality/scheduling/audit.
 type AuditListOptions struct {
+	AccountID *int64
 	Limit   int
 	Offset  int
 	Trigger string // "" | "all" | "auto" | "manual" | "rollback"
@@ -1667,6 +1703,8 @@ type AuditListOptions struct {
 
 // AuditListResult holds paginated audit entries along with total match count and pagination metadata.
 type AuditListResult struct {
+	AccountID *int64 `json:"account_id,omitempty"`
+
 	Limit          int                   `json:"limit"`
 	Offset         int                   `json:"offset"`
 	Trigger        string                `json:"trigger"`
@@ -1792,6 +1830,7 @@ type SchedulerRunner interface {
 
 // AccountAlertSignal carries read-only per-account health & burst signals from an existing pool evaluation.
 type AccountAlertSignal struct {
+	ManualDrained, IsRateLimitedNow, IsOverloadedNow bool
 	AccountID                    int64
 	Name                         string
 	Platform                     string
@@ -1885,4 +1924,157 @@ type LatencySamplesFile struct {
 	SchemaVersion    int                              `json:"schema_version"`
 	UpdatedAt        time.Time                        `json:"updated_at"`
 	SamplesByAccount map[string][]ManualLatencySample `json:"samples_by_account"`
+}
+
+// WatermarkedFeatureRepository 仅供实时调度路径调用；daily.go / period.go / export.go
+// 仅调用无水位线原方法，从编译期彻底阻断历史账本被水位线污染的可能。
+type WatermarkedFeatureRepository interface {
+	QueryErrorsMultiWindowBatchWithWatermarks(
+		ctx context.Context,
+		accountIDs []int64,
+		longStart, medStart, shortStart, end time.Time,
+		includeRecovered, exemptNonUpstream bool,
+		authWatermarks map[int64]time.Time,
+	) (map[int64]MultiWindowErrorRow, error)
+
+	QueryUsageMultiWindowBatchWithWatermarks(
+		ctx context.Context,
+		accountIDs []int64,
+		longStart, medStart, shortStart, end time.Time,
+		ttftSlowThresholdMs int,
+		ttftWatermarks map[int64]time.Time,
+	) (map[int64]MultiWindowUsageRow, error)
+
+	QueryScheduledTestLatencyBatchWithWatermarks(
+		ctx context.Context,
+		accountIDs []int64,
+		windowStart, windowEnd, latestLookback time.Time,
+		authWatermarks map[int64]time.Time,
+	) (map[int64]ScheduledTestAggRow, error)
+
+	QueryAccountModelStatsBatchWithWatermarks(
+		ctx context.Context,
+		accountIDs []int64,
+		start, end time.Time,
+		ttftWatermarks map[int64]time.Time,
+	) ([]AccountModelStatsRow, error)
+}
+
+// BlackoutOverrideGroupSignal 描述 manual_drain 强绕过防全灭时单个归零分组的实时快照。
+type BlackoutOverrideGroupSignal struct {
+	GroupKey                   string  `json:"group_key"`
+	GroupID                    *int64  `json:"group_id,omitempty"`
+	DisplayName                string  `json:"display_name"`
+	TotalActiveAccounts        int     `json:"total_active_accounts"`
+	AvailableAccountsBefore    int     `json:"available_accounts_before"`
+	AvailableAccountsAfter     int     `json:"available_accounts_after"`
+	TotalConcurrency           *int    `json:"total_concurrency,omitempty"`
+	AvailableConcurrencyBefore *int    `json:"available_concurrency_before,omitempty"`
+	AvailableConcurrencyAfter  *int    `json:"available_concurrency_after,omitempty"`
+	DeadAccounts               int     `json:"dead_accounts"`
+	QuarantinedAccounts        int     `json:"quarantined_accounts"`
+	CircuitBrokenAccounts      int     `json:"circuit_broken_accounts"`
+	ManualDrainedAccounts      int     `json:"manual_drained_accounts"`
+	UnavailableAccountIDs      []int64 `json:"unavailable_account_ids,omitempty"`
+}
+
+// BlackoutOverrideEvent 描述一次经管理员显式确认的防全灭强绕过人工摘流事件。
+type BlackoutOverrideEvent struct {
+	ObservedAt    time.Time                     `json:"observed_at"`
+	RunID         string                        `json:"run_id"`
+	AccountID     int64                         `json:"account_id"`
+	AccountName   string                        `json:"account_name"`
+	ActorAuthType string                        `json:"actor_auth_type"`
+	Reason        string                        `json:"reason"`
+	Groups        []BlackoutOverrideGroupSignal `json:"groups"`
+}
+
+// BlackoutOverrideObserver 接收 manual_drain 强绕过落盘提交后的告警通知。
+// 实现方严禁回调用 scoring.Service 的任何加锁方法。
+type BlackoutOverrideObserver interface {
+	ObserveBlackoutOverride(ev BlackoutOverrideEvent)
+}
+
+type AccountInterventionRequest struct {
+	AccountID               int64  `json:"account_id"`
+	Action                  string `json:"action"`
+	DryRun                  *bool  `json:"dry_run"`
+	TargetPriority          *int   `json:"target_priority"`
+	EnableSchedulable       *bool  `json:"enable_schedulable"`
+	ResetWatermarks         bool   `json:"reset_watermarks"`
+	AcknowledgeBlackoutRisk bool   `json:"acknowledge_blackout_risk"`
+	Reason                  string `json:"reason"`
+	IdempotencyKey          string `json:"idempotency_key"`
+}
+
+type AccountInterventionResponse struct {
+	RunID                  string                      `json:"run_id"`
+	DryRun                 bool                        `json:"dry_run"`
+	Action                 string                      `json:"action"`
+	Status                 string                      `json:"status"`
+	IdempotentReplay       bool                        `json:"idempotent_replay"`
+	AccountID              int64                       `json:"account_id"`
+	AccountName            string                      `json:"account_name"`
+	Platform               string                      `json:"platform"`
+	RuntimeStatus          string                      `json:"runtime_status"`
+	RecommendedPriority    int                         `json:"recommended_priority"`
+	ForcedBlackoutOverride bool                        `json:"forced_blackout_override"`
+	BlackoutRisk           bool                        `json:"blackout_risk"`
+	CompensationAttempted  bool                        `json:"compensation_attempted"`
+	CompensationSucceeded  bool                        `json:"compensation_succeeded"`
+	Before                 AccountInterventionBefore   `json:"before"`
+	After                  AccountInterventionAfter    `json:"after"`
+	GroupImpacts           []AccountInterventionImpact `json:"group_impacts"`
+	Warnings               []string                    `json:"warnings"`
+	PersistenceWarnings    []string                    `json:"persistence_warnings"`
+	ErrorCode              string                      `json:"error_code"`
+	ErrorMessage           string                      `json:"error_message"`
+}
+
+type AccountInterventionBefore struct {
+	Priority               int     `json:"priority"`
+	Schedulable            bool    `json:"schedulable"`
+	HealthState            string  `json:"health_state"`
+	AssignedTier           string  `json:"assigned_tier"`
+	AuthLocked             bool    `json:"auth_locked"`
+	AuthLockRemainingSec   int64   `json:"auth_lock_remaining_sec"`
+	AuthLockUntil          *string `json:"auth_lock_until"`
+	LastAuthErrorAt        *string `json:"last_auth_error_at"`
+	AuthResetAt            *string `json:"auth_reset_at"`
+	CircuitBreakFailCount  int     `json:"circuit_break_fail_count"`
+	TTFTCBResetAt          *string `json:"ttft_cb_reset_at"`
+	ManualDrained          bool    `json:"manual_drained"`
+	ManualDrainedAt        *string `json:"manual_drained_at"`
+	ManualDrainReason      string  `json:"manual_drain_reason"`
+	PreDrainPriority       *int    `json:"pre_drain_priority"`
+	LastInterventionAction string  `json:"last_intervention_action"`
+	LastInterventionAt     *string `json:"last_intervention_at"`
+	Pinned                 bool    `json:"pinned"`
+	CircuitBrokenByPlugin  bool    `json:"circuit_broken_by_plugin"`
+	CircuitBreakResumeAt   *string `json:"circuit_break_resume_at"`
+}
+
+type AccountInterventionAfter struct {
+	Priority      int      `json:"priority"`
+	Schedulable   bool     `json:"schedulable"`
+	AuthResetAt   *string  `json:"auth_reset_at"`
+	TTFTCBResetAt *string  `json:"ttft_cb_reset_at"`
+	ManualDrained bool     `json:"manual_drained"`
+	ClearedFields []string `json:"cleared_fields"`
+}
+
+type AccountInterventionImpact struct {
+	GroupKey                   string  `json:"group_key"`
+	GroupID                    *int64  `json:"group_id"`
+	GroupName                  string  `json:"group_name"`
+	Platform                   string  `json:"platform"`
+	TotalAccounts              int     `json:"total_accounts"`
+	AvailableBefore            int     `json:"available_before"`
+	AvailableAfter             int     `json:"available_after"`
+	TotalConcurrency           *int    `json:"total_concurrency"`
+	AvailableConcurrencyBefore *int    `json:"available_concurrency_before"`
+	AvailableConcurrencyAfter  *int    `json:"available_concurrency_after"`
+	ConcurrencyKnown           bool    `json:"concurrency_known"`
+	BlackoutRisk               bool    `json:"blackout_risk"`
+	ConcurrencyDropPct         float64 `json:"concurrency_drop_pct"`
 }

@@ -114,8 +114,9 @@ func main() {
 	// checks it inside Engine.mu without ever acquiring plugin.Manager.mu (strict Lock DAG).
 	alertEngine.SetPluginEnabled(pluginEnabledLockFreeFn)
 
-	scoringSvc.SetPluginEnabled(pluginEnabledFn)
+	scoringSvc.SetPluginEnabled(pluginEnabledLockFreeFn)
 	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine, pluginMgr))
+	scoringSvc.SetBlackoutOverrideObserver(alertBlackoutBridge{alertEngine, pluginMgr.IsEnabledLockFree})
 	scoringSvc.SetAutoApplyFailureFiringChecker(func() bool {
 		return alertEngine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply")
 	})
@@ -467,4 +468,33 @@ func initLogger(level string) *slog.Logger {
 		lv = slog.LevelInfo
 	}
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lv}))
+}
+
+type alertBlackoutBridge struct {
+	engine  *alerting.Engine
+	enabled func(string) bool
+}
+
+func (b alertBlackoutBridge) ObserveBlackoutOverride(ev scoring.BlackoutOverrideEvent) {
+	if !b.enabled(telemetry.PluginIDAccountQuality) {
+		return
+	}
+	sig := alerting.BlackoutOverrideSignal{ObservedAt: ev.ObservedAt, RunID: ev.RunID, AccountID: ev.AccountID, AccountName: ev.AccountName, ActorAuthType: ev.ActorAuthType, Reason: ev.Reason}
+	for _, g := range ev.Groups {
+		cp := alerting.BlackoutOverrideGroupSignal(g)
+		cp.GroupID = cloneOverrideValue(g.GroupID)
+		cp.TotalConcurrency = cloneOverrideValue(g.TotalConcurrency)
+		cp.AvailableConcurrencyBefore = cloneOverrideValue(g.AvailableConcurrencyBefore)
+		cp.AvailableConcurrencyAfter = cloneOverrideValue(g.AvailableConcurrencyAfter)
+		cp.UnavailableAccountIDs = append([]int64(nil), g.UnavailableAccountIDs...)
+		sig.Groups = append(sig.Groups, cp)
+	}
+	b.engine.EmitGroupCapacityRiskOverride(sig)
+}
+func cloneOverrideValue[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	x := *v
+	return &x
 }

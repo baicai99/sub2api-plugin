@@ -21,13 +21,14 @@ const maxPinRequestBodyBytes = 16 << 10 // 16 KiB
 type Handler struct {
 	service *Service
 	plugins telemetry.EnabledChecker
+	interventionSlots chan struct{}
 }
 
 // NewHandler creates the HTTP handler for the scoring extension endpoints.
 func NewHandler(svc *Service, plugins telemetry.EnabledChecker) *Handler {
 	return &Handler{
 		service: svc,
-		plugins: plugins,
+		plugins: plugins, interventionSlots: make(chan struct{}, 8),
 	}
 }
 
@@ -47,6 +48,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("POST /api/plugins/account-quality/scoring/preview-curve", guard(h.handlePreviewCurve))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/apply", guard(h.handleApplyScheduling))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/rollback", guard(h.handleRollbackScheduling))
+	mux.Handle("POST /api/plugins/account-quality/scheduling/intervene", guard(h.handleIntervene))
 	mux.Handle("POST /api/plugins/account-quality/scheduling/pin", guard(h.handlePinAccount))
 	mux.Handle("GET /api/plugins/account-quality/daily", guard(h.handleDailyReport))
 	mux.Handle("GET /api/plugins/account-quality/daily/dates", guard(h.handleDailyDates))
@@ -164,7 +166,10 @@ func (h *Handler) handleRollbackScheduling(w http.ResponseWriter, r *http.Reques
 	resp, err := h.service.RollbackScheduling(r.Context(), req, forwarded)
 	if err != nil {
 		var conflictErr *RollbackConflictError
+		var guardErr *interventionError
 		switch {
+		case errors.As(err, &guardErr):
+			httpx.WriteError(w, guardErr.status, guardErr.code, guardErr.msg)
 		case errors.Is(err, telemetry.ErrInvalidArgument):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		case errors.Is(err, ErrAuditRunNotFound):
@@ -339,13 +344,22 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 
 	trigger := strings.ToLower(strings.TrimSpace(q.Get("trigger")))
 	switch trigger {
-	case "", "all", "auto", "manual", "rollback":
+	case "", "all", "auto", "manual", "rollback", "pin", "intervention":
 	default:
-		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "trigger must be one of all, auto, manual, rollback")
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "trigger must be one of all, auto, manual, rollback, pin, intervention")
 		return
 	}
 
-	res, err := h.service.ListAuditFiltered(AuditListOptions{
+	var accountID *int64
+	if q.Has("account_id") {
+		id, err := strconv.ParseInt(q.Get("account_id"), 10, 64)
+		if err != nil || id <= 0 || len(q["account_id"]) != 1 {
+			httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid account_id")
+			return
+		}
+		accountID = &id
+	}
+	res, err := h.service.ListAuditFiltered(AuditListOptions{AccountID: accountID,
 		Limit:   limit,
 		Offset:  offset,
 		Trigger: trigger,
@@ -494,4 +508,41 @@ func isUpstreamAuthError(err error) bool {
 		return isFatalUpstreamAuthStatus(statusErr.HTTPStatusCode())
 	}
 	return false
+}
+
+func (h *Handler) handleIntervene(w http.ResponseWriter, r *http.Request) {
+	// Bound simultaneous full-pool previews and queued live requests.
+	select {
+	case h.interventionSlots <- struct{}{}:
+		defer func() { <-h.interventionSlots }()
+	default:
+		httpx.WriteError(w, 429, "INTERVENTION_BUSY", "处置请求过多，请稍后重试")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		httpx.WriteError(w, 413, "REQUEST_BODY_TOO_LARGE", "request body exceeds 64KiB")
+		return
+	}
+	var q AccountInterventionRequest
+	if err != nil || decodeStrictJSON(body, &q) != nil {
+		httpx.WriteError(w, 400, "INVALID_JSON", "invalid JSON request body")
+		return
+	}
+	resp, err := h.service.InterveneAccount(r.Context(), q, extractForwardedAuth(r))
+	if err != nil {
+		var e *interventionError
+		if errors.As(err, &e) {
+			if resp != nil {
+				resp.ErrorCode = e.code
+				resp.ErrorMessage = e.msg
+			}
+			httpx.WriteErrorData(w, e.status, e.code, e.msg, resp)
+		} else {
+			httpx.WriteError(w, 500, "INTERVENTION_FAILED", "处置失败")
+		}
+		return
+	}
+	httpx.WriteJSON(w, resp)
 }

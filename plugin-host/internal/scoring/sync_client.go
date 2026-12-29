@@ -384,6 +384,9 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 	auth ForwardedAuth,
 	dryRun bool,
 ) ([]PriorityApplyChange, error) {
+	return c.ExecutePriorityPlanWithGuard(ctx, plan, auth, dryRun, nil)
+}
+func (c *Sub2APIAdminClient) ExecutePriorityPlanWithGuard(ctx context.Context, plan []PriorityChangePlan, auth ForwardedAuth, dryRun bool, guard func(int64) string) ([]PriorityApplyChange, error) {
 	changes := make([]PriorityApplyChange, len(plan))
 
 	// Dry-Run guardrail: never touch credentials or issue any network call.
@@ -506,6 +509,13 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 				return
 			}
 
+			if guard != nil {
+				if reason := guard(item.AccountID); reason != "" {
+					changes[i].Status = "skipped"
+					changes[i].Reason = reason
+					return
+				}
+			}
 			// Idempotent ordering for both circuit-break OFF (priority=600 then schedulable=false)
 			// and gradual recovery ON (priority=150 then schedulable=true):
 			// 1) Update priority FIRST (when priority changes or no schedulable toggle is requested),
@@ -533,7 +543,11 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 					} else if errors.Is(err, context.DeadlineExceeded) {
 						changes[i].Reason = "request_timeout"
 					} else {
-						changes[i].Reason = "request_error"
+						if statusCode >= 200 && statusCode < 300 {
+							changes[i].Reason = err.Error()
+						} else {
+							changes[i].Reason = "request_error"
+						}
 					}
 					return
 				}
@@ -560,13 +574,26 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 			}
 
 			if item.TargetSchedulable != nil {
-				statusCode, err := c.postAccountSchedulable(runCtx, item.AccountID, *item.TargetSchedulable, headerName, headerValue)
+				// Pin/pause can arrive while the first PUT is in flight.
+				// Never issue the second write on a stale plan. Undo a completed
+				// priority change via the same single compensation path below.
+				var statusCode int
+				var err error
+				var stopped string
+				if priorityMutated && guard != nil {
+					stopped = guard(item.AccountID)
+				}
+				if stopped == "" {
+					statusCode, err = c.postAccountSchedulable(runCtx, item.AccountID, *item.TargetSchedulable, headerName, headerValue)
+				}
 				step2Failed := err != nil || statusCode < 200 || statusCode >= 300
 				if step2Failed {
 					changes[i].HTTPStatus = statusCode
 					changes[i].SchedulableApplied = boolPtr(false)
 					var step2Reason string
-					if err != nil {
+					if stopped != "" {
+						step2Reason = stopped
+					} else if err != nil {
 						if aborted.Load() {
 							step2Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
 						} else if errors.Is(err, context.Canceled) {
@@ -574,7 +601,11 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 						} else if errors.Is(err, context.DeadlineExceeded) {
 							step2Reason = "request_timeout"
 						} else {
-							step2Reason = "schedulable_request_error"
+							if statusCode >= 200 && statusCode < 300 {
+								step2Reason = err.Error()
+							} else {
+								step2Reason = "schedulable_request_error"
+							}
 						}
 					} else {
 						if isFatalUpstreamAuthStatus(statusCode) {
@@ -682,12 +713,13 @@ func (c *Sub2APIAdminClient) putAccountPriority(
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}()
-
-	return resp.StatusCode, nil
+	defer resp.Body.Close()
+	_, validationErr := validateSyncWriteResponse(resp.StatusCode, resp.Header.Get("Content-Type"), resp.Body)
+	// Preserve the caller's existing fatal-auth abort and HTTP failure paths.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, validationErr
 }
 
 func (c *Sub2APIAdminClient) postAccountSchedulable(
@@ -725,12 +757,13 @@ func (c *Sub2APIAdminClient) postAccountSchedulable(
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}()
-
-	return resp.StatusCode, nil
+	defer resp.Body.Close()
+	_, validationErr := validateSyncWriteResponse(resp.StatusCode, resp.Header.Get("Content-Type"), resp.Body)
+	// Preserve the caller's existing fatal-auth abort and HTTP failure paths.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, nil
+	}
+	return resp.StatusCode, validationErr
 }
 
 func resolveSyncAuthHeader(auth ForwardedAuth, defaultAPIKey string) (name, value string, ok bool) {
@@ -814,4 +847,50 @@ func defaultPriorityChangeReason(action string) string {
 	default:
 		return action
 	}
+}
+
+const maxSyncWriteBodyBytes = 64 << 10
+
+func validateSyncWriteResponse(status int, ct string, body io.Reader) (string, error) {
+	fail := func(code string) (string, error) { return code, errors.New(code) }
+	raw, err := io.ReadAll(io.LimitReader(body, maxSyncWriteBodyBytes+1))
+	if err != nil {
+		return fail("upstream_response_read_error")
+	}
+	if len(raw) > maxSyncWriteBodyBytes {
+		return fail("upstream_response_too_large")
+	}
+	if isFatalUpstreamAuthStatus(status) {
+		return fail(fmt.Sprintf("upstream_auth_failed_%d", status))
+	}
+	if status < 200 || status >= 300 {
+		return fail(fmt.Sprintf("upstream_http_%d", status))
+	}
+	if ct != "" {
+		mt, _, err := mime.ParseMediaType(ct)
+		if err != nil || !(mt == "application/json" || strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json")) {
+			return fail("upstream_non_json_response")
+		}
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		if status == 204 || ct == "" {
+			return "", nil
+		}
+		return fail("upstream_empty_json_response")
+	}
+	var obj map[string]json.RawMessage
+	if raw[0] != '{' || json.Unmarshal(raw, &obj) != nil {
+		return fail("upstream_invalid_json_response")
+	}
+	if v, ok := obj["code"]; ok {
+		n, valid := decodeStrictJSONInt(v)
+		if !valid {
+			return fail("upstream_invalid_json_response")
+		}
+		if n != 0 {
+			return fail(fmt.Sprintf("upstream_business_error_%d", n))
+		}
+	}
+	return "", nil
 }

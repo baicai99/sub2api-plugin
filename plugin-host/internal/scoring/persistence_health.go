@@ -372,6 +372,11 @@ func copyTimePtr(t *time.Time) *time.Time {
 
 func cloneAccountScoringState(src AccountScoringState) AccountScoringState {
 	cp := src
+	cp.AuthResetAt = copyTimePtr(src.AuthResetAt)
+	cp.TTFTCBResetAt = copyTimePtr(src.TTFTCBResetAt)
+	cp.ManualDrainedAt = copyTimePtr(src.ManualDrainedAt)
+	cp.PreDrainPriority = copyIntPtr(src.PreDrainPriority)
+	cp.LastInterventionAt = copyTimePtr(src.LastInterventionAt)
 	cp.LastEvaluatedAt = copyTimePtr(src.LastEvaluatedAt)
 	cp.LastAppliedPriority = copyIntPtr(src.LastAppliedPriority)
 	cp.LastAppliedScore = copyFloat64Ptr(src.LastAppliedScore)

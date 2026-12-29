@@ -227,8 +227,8 @@ func TestProxy_LargeUncompressed6MiB_CrossBoundaryUTF8(t *testing.T) {
 	provider := &mockAssetProvider{
 		assets: []plugin.FrontendAssets{{
 			ID:     "account-quality",
-			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.5.0",
-			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.5.0",
+			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.6.0",
+			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.6.0",
 		}},
 	}
 	rp, err := NewReverseProxy(upstream.URL, provider, nil)
@@ -305,8 +305,8 @@ func TestProxy_LargeGzip6MiB_ChunkedNoTruncation(t *testing.T) {
 	provider := &mockAssetProvider{
 		assets: []plugin.FrontendAssets{{
 			ID:     "account-quality",
-			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.5.0",
-			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.5.0",
+			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.6.0",
+			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.6.0",
 		}},
 	}
 	rp, err := NewReverseProxy(upstream.URL, provider, nil)
@@ -457,8 +457,8 @@ func TestProxy_CorruptAndEmptyGzipAndMultiCE_Zero502(t *testing.T) {
 	provider := &mockAssetProvider{
 		assets: []plugin.FrontendAssets{{
 			ID:     "account-quality",
-			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.5.0",
-			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.5.0",
+			CSSURL: "/plugins/account-quality/assets/loader.css?v=1.6.0",
+			JSURL:  "/plugins/account-quality/assets/loader.js?v=1.6.0",
 		}},
 	}
 	rp, err := NewReverseProxy(upstream.URL, provider, nil)
@@ -867,8 +867,8 @@ func TestProxy_EdgeHardening_PathMediaTypeAndCSP3(t *testing.T) {
 		provider := &mockAssetProvider{
 			assets: []plugin.FrontendAssets{{
 				ID:     "account-quality",
-				CSSURL: "/plugins/account-quality/assets/loader.css?v=1.5.0",
-				JSURL:  "/plugins/account-quality/assets/loader.js?v=1.5.0",
+				CSSURL: "/plugins/account-quality/assets/loader.css?v=1.6.0",
+				JSURL:  "/plugins/account-quality/assets/loader.js?v=1.6.0",
 			}},
 		}
 		// Upstream base path starts with /api/sub2api — incoming /admin/accounts must STILL be eligible!
@@ -926,7 +926,7 @@ func TestProxy_EdgeHardening_PathMediaTypeAndCSP3(t *testing.T) {
 		provider := &mockAssetProvider{
 			assets: []plugin.FrontendAssets{{
 				ID:    "account-quality",
-				JSURL: "/plugins/account-quality/assets/loader.js?v=1.5.0",
+				JSURL: "/plugins/account-quality/assets/loader.js?v=1.6.0",
 			}},
 		}
 		rp, err := NewReverseProxy(upstream.URL, provider, nil)
@@ -1016,7 +1016,7 @@ func BenchmarkInjectBeforeBodyClose_4MiB(b *testing.B) {
 	payload = append(payload, bytes.Repeat([]byte{'a'}, maxInjectableHTMLBytes-len(prefix)-len(suffix))...)
 	payload = append(payload, suffix...)
 
-	snippet := "\n<script defer src=\"/plugins/account-quality/assets/loader.js?v=1.5.0\" data-s2p-plugin-js=\"account-quality\"></script>\n"
+	snippet := "\n<script defer src=\"/plugins/account-quality/assets/loader.js?v=1.6.0\" data-s2p-plugin-js=\"account-quality\"></script>\n"
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))

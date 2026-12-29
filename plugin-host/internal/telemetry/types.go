@@ -1233,6 +1233,23 @@ type BatchMetricsResponse struct {
 
 // AccountQualityMetric represents the exact per-account quality telemetry contract.
 type AccountQualityMetric struct {
+	AuthLocked             bool    `json:"auth_locked,omitempty"`
+	AuthLockRemainingSec   int64   `json:"auth_lock_remaining_sec,omitempty"`
+	AuthLockUntil          *string `json:"auth_lock_until,omitempty"`
+	LastAuthErrorAt        *string `json:"last_auth_error_at,omitempty"`
+	AuthResetAt            *string `json:"auth_reset_at,omitempty"`
+	CircuitBreakFailCount  int     `json:"circuit_break_fail_count,omitempty"`
+	TTFTCBResetAt          *string `json:"ttft_cb_reset_at,omitempty"`
+	ManualDrained          bool    `json:"manual_drained,omitempty"`
+	ManualDrainedAt        *string `json:"manual_drained_at,omitempty"`
+	ManualDrainReason      string  `json:"manual_drain_reason,omitempty"`
+	PreDrainPriority       *int    `json:"pre_drain_priority,omitempty"`
+	LastInterventionAction string  `json:"last_intervention_action,omitempty"`
+	LastInterventionAt     *string `json:"last_intervention_at,omitempty"`
+	Pinned                 bool    `json:"pinned,omitempty"`
+	CircuitBrokenByPlugin  bool    `json:"circuit_broken_by_plugin,omitempty"`
+	CircuitBreakResumeAt   *string `json:"circuit_break_resume_at,omitempty"`
+
 	AccountID                int64               `json:"account_id"`
 	HealthGrade              string              `json:"health_grade"`
 	HealthScore              *int                `json:"health_score"`

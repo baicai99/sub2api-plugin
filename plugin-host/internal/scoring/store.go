@@ -1028,6 +1028,9 @@ func isSchedulableApplied(ch PriorityApplyChange) bool {
 }
 
 func isRollbackableChange(ch PriorityApplyChange) bool {
+	if ch.Status == "applied" && ch.PriorityApplied != nil && !*ch.PriorityApplied && (ch.SchedulableApplied == nil || !*ch.SchedulableApplied) {
+		return false
+	}
 	return ch.AccountID > 0 && (ch.Status == "applied" ||
 		(ch.Status == "partial_failed" && (isPriorityApplied(ch) || isSchedulableApplied(ch))))
 }
@@ -1110,6 +1113,7 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 				Limit:   limit,
 				Offset:  offset,
 				Trigger: trigger,
+				AccountID: opts.AccountID,
 				Entries: []PriorityAuditRecord{},
 			}, nil
 		}
@@ -1129,6 +1133,18 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 		// in filtered views (e.g. trigger=manual/auto) retain accurate rollback status links.
 		recordRollbackTracker(rollbacksByTarget, rec)
 
+		if opts.AccountID != nil {
+			match := false
+			for _, ch := range rec.Changes {
+				if ch.AccountID == *opts.AccountID {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+		}
 		if trigger != "all" && !strings.EqualFold(strings.TrimSpace(rec.Trigger), trigger) {
 			continue
 		}
@@ -1143,6 +1159,7 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 		Limit:          limit,
 		Offset:         offset,
 		Trigger:        trigger,
+		AccountID:      opts.AccountID,
 		TotalReturned:  len(out),
 		TotalAvailable: totalAvailable,
 		HasMore:        offset+len(out) < totalAvailable,

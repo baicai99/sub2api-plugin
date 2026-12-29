@@ -85,7 +85,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			shortWin,
 			testWindowStart,
 			testLookback,
-			now,
+			now, stateFile.Accounts[idStr].AuthResetAt,
 		)
 		latSigByID[acc.ID] = latSig
 		gKeys := groupKeysFor(acc)
@@ -140,6 +140,14 @@ func (s *Service) finalizeEvaluatePoolV2(
 
 		prevState := stateFile.Accounts[idStr]
 		prevState.AccountID = acc.ID
+		if acc.Schedulable {
+			clearDrain(&prevState)
+		}
+		if pinnedSet[acc.ID] {
+			clearCircuitBreakFields(&prevState)
+			prevState.CircuitBreakFailCount = 0
+			prevState.PendingTTFTCircuitBreakTicks = 0
+		}
 		if profileChanged {
 			// Reset EMA, score anchor, tier memory, and dwell counter on profile/version change
 			// while preserving cooldown & auth-lock safety timestamps.
@@ -224,10 +232,21 @@ func (s *Service) finalizeEvaluatePoolV2(
 	// AND max-group-disable-pct blast-radius cap.
 	remainingSchedByGroup := make(map[string]int)
 	usableNonDeadByGroup := make(map[string]int)
+	available := map[int64]bool{}
 	pluginDisabledByGroup := make(map[string]int)
 	for i := range prepared {
 		p := &prepared[i]
-		usable, sched, pluginDis := ClassifyCBUsableMember(p.acc.Status, p.evalOut.Health.State, p.acc.Schedulable, p.prevState.CircuitBrokenByPlugin)
+		a := p.acc
+		class := ClassifyGroupMemberCapacity(GroupMemberCapacityInput{
+			Status: a.Status, RawHealthState: p.evalOut.Health.State,
+			Schedulable: a.Schedulable, PrevCBByPlugin: p.prevState.CircuitBrokenByPlugin && !a.Schedulable,
+			IsTempUnschedNow: a.TempUnschedulableUntil != nil && a.TempUnschedulableUntil.After(now),
+			IsRateLimitedNow: a.RateLimitResetAt != nil && a.RateLimitResetAt.After(now),
+			IsOverloadedNow:  a.OverloadUntil != nil && a.OverloadUntil.After(now),
+			ManualDrained:    p.prevState.ManualDrainedAt != nil,
+		})
+		usable, sched, pluginDis := class.UsableNonDead, class.TrulyAvailableSched, class.PluginDisabled
+		available[a.ID] = sched
 		if !usable {
 			continue
 		}
@@ -341,7 +360,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 				remainingSchedByGroup[gk],
 				pluginDisabledByGroup[gk],
 				maxGroupDisablePct,
-				acc.Schedulable,
+				available[acc.ID],
 			)
 			if !hasOther {
 				groupHasOtherSched = false
@@ -395,7 +414,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			}
 			if ctrlOut.DisabledSchedulable && acc.Schedulable {
 				for _, gk := range p.groupKeys {
-					if remainingSchedByGroup[gk] > 0 {
+					if available[acc.ID] && remainingSchedByGroup[gk] > 0 {
 						remainingSchedByGroup[gk]--
 					}
 					pluginDisabledByGroup[gk]++
@@ -630,6 +649,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			Reasons:                  mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
 		}
 
+		setControls(&items[i], p.prevState, p.evalOut.Health.ConfirmedAuthDead, scCfg, now)
 		var cbResumeCopy *time.Time
 		if finalState.CircuitBreakResumeAt != nil {
 			t := finalState.CircuitBreakResumeAt.UTC()
@@ -672,6 +692,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ShortTTFTAvgMs:               copyIntPtr(p.shortWin.TTFTAvgMs),
 			TTFTCircuitBreakAvgMs:        v2Cfg.TTFTCircuitBreakAvgMs,
 			TTFTCircuitBreakConfirmTicks: confirmTicks,
+			IsRateLimitedNow:             isRateLimited,
+			IsOverloadedNow:              isOverloaded,
+			ManualDrained:                p.prevState.ManualDrainedAt != nil,
 			IsTempUnschedNow:             isTempUnsched,
 			ErrorMessage:                 derefString(acc.ErrorMessage),
 			Reasons:                      append([]string(nil), items[i].Reasons...),
@@ -698,6 +721,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 			IsCBPlanned:      isCBPlanned,
 			IsCBConfirming:   isCBConfirming,
 			IsTempUnschedNow: isTempUnsched,
+			IsRateLimitedNow: isRateLimited,
+			IsOverloadedNow:  isOverloaded,
+			ManualDrained:    p.prevState.ManualDrainedAt != nil,
 			LiveCBResumeAt:   liveCBResumeAt,
 			CanaryActive:     p.prevState.CanaryStartedAt != nil || p.prevState.ExploreStartedAt != nil,
 			Concurrency:      acc.Concurrency,
@@ -722,6 +748,8 @@ func (s *Service) finalizeEvaluatePoolV2(
 	return &poolEvalResult{
 		items:                 items,
 		groups:                topoGroups,
+		topoInputs:            topoInputs,
+		topologyUnknown:       topoDegraded && groupMap == nil,
 		groupSummary:          topoSummary,
 		groupTopologyDegraded: topoDegraded,
 		groupTopologyWarning:  topoWarning,

@@ -38,6 +38,13 @@ func ApplyHysteresis(
 	reasons := make([]string, 0, 4)
 
 	// 1. Pinned accounts are strictly protected from any automated priority projection changes.
+	if in.Schedulable {
+		clearDrain(&next)
+	}
+	if next.ManualDrainedAt != nil && !in.IsPinned {
+		next.LastProjectedPriority = currP
+		return HysteresisOutput{ProjectedPriority: currP, TargetPriorityRaw: targetRaw, PriorityDirection: "unchanged", PriorityAction: PriorityActionKeep, HysteresisStatus: HysteresisStable, Reasons: []string{"manual_drained"}}, next
+	}
 	if in.IsPinned {
 		next.LastProjectedPriority = currP
 		return HysteresisOutput{

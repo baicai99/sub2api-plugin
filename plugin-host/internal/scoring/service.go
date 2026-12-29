@@ -123,6 +123,10 @@ type Service struct {
 	persistHealth *persistenceHealthTracker
 
 	applyMu                sync.Mutex
+	stateMutationSeq         atomic.Uint64
+	recentMutations          []stateMutationRecord
+	blackoutOverrideObserver BlackoutOverrideObserver
+	replayCache              []PriorityAuditRecord // guarded by applyMu
 	hookMu                 sync.RWMutex
 	onPriorityApplied      func()
 	tickObserver           TickObserver
@@ -313,6 +317,9 @@ func (s *Service) PurgeAll() error {
 	defer s.applyMu.Unlock()
 
 	s.InvalidateCache()
+	s.replayCache = nil
+	s.recentMutations = nil
+	s.stateMutationSeq.Add(1)
 	if s.persistHealth != nil {
 		s.persistHealth.ResetOnPurge()
 	}
@@ -448,6 +455,22 @@ func (s *Service) EnrichBatch(
 			score := item.DynamicScore
 			proj := item.ProjectedPriority
 			delta := item.PriorityDelta
+			m.AuthLocked = item.AuthLocked
+			m.AuthLockRemainingSec = item.AuthLockRemainingSec
+			m.AuthLockUntil = copyStringPtr(item.AuthLockUntil)
+			m.LastAuthErrorAt = copyStringPtr(item.LastAuthErrorAt)
+			m.AuthResetAt = copyStringPtr(item.AuthResetAt)
+			m.CircuitBreakFailCount = item.CircuitBreakFailCount
+			m.TTFTCBResetAt = copyStringPtr(item.TTFTCBResetAt)
+			m.ManualDrained = item.ManualDrained
+			m.ManualDrainedAt = copyStringPtr(item.ManualDrainedAt)
+			m.ManualDrainReason = item.ManualDrainReason
+			m.PreDrainPriority = copyIntPtr(item.PreDrainPriority)
+			m.LastInterventionAction = item.LastInterventionAction
+			m.LastInterventionAt = copyStringPtr(item.LastInterventionAt)
+			m.Pinned = item.Pinned
+			m.CircuitBrokenByPlugin = item.CircuitBrokenByPlugin
+			m.CircuitBreakResumeAt = copyStringPtr(item.CircuitBreakResumeAt)
 			m.CurrentPriority = &cur
 			m.DynamicScore = &score
 			m.ProjectedPriority = &proj
@@ -1000,16 +1023,31 @@ func (s *Service) applySchedulingLocked(
 	// Step B: Strictly read-only pool evaluation (persistState=false) so alerting always gets fresh signals.
 	forceIgnoreCooldown := req.ForceIgnoreCooldown && trigger == "manual"
 	bypassDwell := trigger == "manual"
-	evalRes, err := s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
+	seq := s.stateMutationSeq.Load()
+	evalRes, err := func() (*poolEvalResult, error) {
+		s.applyMu.Unlock()
+		defer s.applyMu.Lock()
+		return s.evaluatePoolWithConfigOpts(ctx, aqCfg, now, forceIgnoreCooldown, bypassDwell, targetFilter, false)
+	}()
 	if err != nil {
 		return nil, nil, err, false, now
 	}
 
 	// Re-verify plugin enabled AFTER PG evaluation and BEFORE any Sub2API write (closes TOCTOU disable race).
-	if trigger == "auto" && !dryRun && !s.isPluginEnabled() {
+	if !dryRun && !s.isPluginEnabled() {
 		return nil, nil, errPluginDisabled, false, time.Time{}
 	}
 
+	latest := s.cfgStore.Get().EffectiveScoring()
+	profile := evalRes.scCfg.ScoringProfileHash()
+	invalidated := func(cfg telemetry.ScoringConfig) bool {
+		return s.store != nil && storeGen != s.store.PurgeGen() ||
+			cfg.ScoringProfileHash() != profile ||
+			trigger == "auto" && (!cfg.Enabled || cfg.Scheduling.Mode != "auto" || !s.syncClient.HasDefaultAPIKey())
+	}
+	if !dryRun && invalidated(latest) {
+		return nil, nil, nil, false, now
+	}
 	// Step C: Pre-write Fail-Closed persistence gates (strictly BEFORE ExecutePriorityPlan).
 	if !dryRun && s.store != nil {
 		if evalRes.stateLoadDegraded {
@@ -1037,6 +1075,60 @@ func (s *Service) applySchedulingLocked(
 
 	plans := buildPriorityPlans(evalRes.items, evalRes.scCfg, targetFilter)
 
+	guard := func(id int64) string {
+		cfg := s.cfgStore.Get().EffectiveScoring()
+		if !s.isPluginEnabled() || invalidated(cfg) {
+			return "config_changed_mid_flight"
+		}
+		if toPinnedSet(cfg.Scheduling.PinnedAccountIDs)[id] {
+			return "pinned_mid_flight"
+		}
+		return ""
+	}
+	if !dryRun {
+		changed, overflow := s.mutatedAccountIDsSinceLocked(seq)
+		stale := seq != s.stateMutationSeq.Load()
+		if stale {
+			// A pre-intervention snapshot cannot resolve the newer emergency alert.
+			evalRes.alertAccounts = nil
+			evalRes.alertGroups = nil
+		}
+		if stale && s.store != nil {
+			fresh := s.store.LoadStateDetailed()
+			if fresh.Degraded {
+				return nil, nil, ErrStateLoadDegraded, false, now
+			}
+			if _, _, pending := s.persistHealth.PendingState(); pending {
+				return nil, nil, ErrPersistenceUnavailable, false, now
+			}
+			if fresh.State.UpdatedAt.After(evalRes.stateFile.UpdatedAt) {
+				evalRes.stateFile.UpdatedAt = fresh.State.UpdatedAt
+			}
+			for key, st := range fresh.State.Accounts {
+				if overflow || changed[st.AccountID] {
+					evalRes.stateFile.Accounts[key] = st
+				}
+			}
+		}
+		pins := toPinnedSet(latest.Scheduling.PinnedAccountIDs)
+		beforePins := toPinnedSet(evalRes.scCfg.Scheduling.PinnedAccountIDs)
+		for i := range plans {
+			p := &plans[i]
+			switch {
+			case pins[p.AccountID] && !beforePins[p.AccountID]:
+				p.SkipReason = "pinned_mid_flight"
+			case overflow || changed[p.AccountID]:
+				p.SkipReason = "intervened_mid_flight"
+			case p.TargetSchedulable != nil && !*p.TargetSchedulable && (stale || evalRes.topologyUnknown):
+				p.SkipReason = "topology_changed_mid_flight"
+			default:
+				continue
+			}
+			p.TargetSchedulable = nil
+			p.NewPriority = p.OldPriority
+			p.PriorityDelta = 0
+		}
+	}
 	// Step D: Safe-guard filter — block new auto schedulable=false circuit breaks during probe recovery tick.
 	var persistenceWarnings []string
 	if !dryRun && trigger == "auto" && wasSafeGuardActive {
@@ -1049,7 +1141,11 @@ func (s *Service) applySchedulingLocked(
 	var changes []PriorityApplyChange
 	var execErr error
 	if s.syncClient != nil {
-		changes, execErr = s.syncClient.ExecutePriorityPlan(ctx, plans, auth, dryRun)
+		if c, ok := s.syncClient.(*Sub2APIAdminClient); ok && !dryRun {
+			changes, execErr = c.ExecutePriorityPlanWithGuard(ctx, plans, auth, false, guard)
+		} else {
+			changes, execErr = s.syncClient.ExecutePriorityPlan(ctx, plans, auth, dryRun)
+		}
 	} else {
 		changes = buildDryRunChangesFallback(plans, dryRun)
 		if !dryRun {
@@ -1110,7 +1206,14 @@ func (s *Service) applySchedulingLocked(
 				}
 			}
 		}
-		evalRes.stateFile.UpdatedAt = now
+		ids := make([]int64, 0, len(evalRes.items))
+		for _, item := range evalRes.items {
+			ids = append(ids, item.AccountID)
+		}
+		s.recordMutationLocked(ids, trigger, now)
+		if evalRes.stateFile.UpdatedAt.Before(now) {
+			evalRes.stateFile.UpdatedAt = now
+		}
 		if s.store != nil {
 			if saveErr := s.store.SaveStateIfGen(storeGen, evalRes.stateFile); saveErr != nil {
 				if errors.Is(saveErr, ErrStorePurged) {
@@ -1235,6 +1338,9 @@ func (s *Service) RollbackScheduling(
 	}
 
 	target := rbState.Target
+	if target.Trigger == "pin" {
+		return nil, fmt.Errorf("%w: pin is not rollbackable", telemetry.ErrInvalidArgument)
+	}
 	if target.DryRun {
 		return nil, fmt.Errorf("%w: target run_id %q was a dry-run and cannot be rolled back", telemetry.ErrInvalidArgument, targetRunID)
 	}
@@ -1418,6 +1524,31 @@ func (s *Service) RollbackScheduling(
 			}
 		}
 
+		// A reversal of an intervention can itself remove a group's last
+		// account. Re-evaluate that risk while still holding the writer lock.
+		if target.Trigger == "intervention" {
+			for _, plan := range plans {
+				if plan.SkipReason != "" {
+					continue
+				}
+				if !s.isPluginEnabled() {
+					return nil, reject(404, "PLUGIN_DISABLED", "插件已停用")
+				}
+				if toPinnedSet(s.cfgStore.Get().EffectiveScoring().Scheduling.PinnedAccountIDs)[plan.AccountID] {
+					return nil, reject(409, "ACCOUNT_PINNED", "请先取消 Pin 固定")
+				}
+				if plan.TargetSchedulable != nil && !*plan.TargetSchedulable {
+					pool, err := s.evaluatePool(telemetry.WithPGClass(ctx, telemetry.PGClassRealTime), now, false, false)
+					if err != nil || pool.stateLoadDegraded {
+						return nil, reject(503, "TOPOLOGY_UNAVAILABLE", "无法核实分组余量")
+					}
+					q := AccountInterventionRequest{Action: "manual_drain", AccountID: plan.AccountID}
+					if _, _, _, err := previewIntervention(q, pool, baseState.Accounts[strconv.FormatInt(plan.AccountID, 10)], now, false); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		changes, aborted, abortReason, execErr = s.executeRollbackSequential(ctx, plans, auth)
 	}
 	if changes == nil {
@@ -1457,7 +1588,7 @@ func (s *Service) RollbackScheduling(
 				key := strconv.FormatInt(ch.AccountID, 10)
 				st := baseState.Accounts[key]
 				if ch.Status == "applied" {
-					resetStateForRollback(&st, ch, scCfg, now)
+					resetStateForRollback(&st, ch, target, scCfg, now)
 				} else if isPriorityApplied(ch) {
 					newPrio := ch.NewPriority
 					ts := now.UTC()
@@ -1470,6 +1601,7 @@ func (s *Service) RollbackScheduling(
 				}
 				baseState.Accounts[key] = st
 			}
+			s.recordMutationLocked(mutatedIDs, "rollback", now)
 			baseState.UpdatedAt = now
 			if saveErr := s.store.SaveStateIfGen(storeGen, baseState); saveErr != nil {
 				if errors.Is(saveErr, ErrStorePurged) {
@@ -1692,6 +1824,12 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 		return nil, errors.New("config store is not configured")
 	}
 
+	reason = sanitizeInterventionReason(reason)
+	var gen uint64
+	if s.store != nil {
+		gen = s.store.PurgeGen()
+	}
+	cached, _ := s.overviewCache.Get(overviewCacheKeyFull)
 	wantPinned := *req.Pinned
 	var changed bool
 	var noopCfg telemetry.AccountQualityConfig
@@ -1755,7 +1893,7 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 		"reason", reason,
 	)
 
-	return &SchedulingPinResponse{
+	resp := &SchedulingPinResponse{
 		AccountID:        req.AccountID,
 		Pinned:           wantPinned,
 		Changed:          changed,
@@ -1763,7 +1901,39 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 		PinnedCount:      len(pinnedIDs),
 		SchedulingMode:   scAfter.Scheduling.Mode,
 		UpdatedAt:        now.Format(time.RFC3339),
-	}, nil
+	}
+	if changed && s.store != nil {
+		now = s.nowFunc().UTC()
+		resp.RunID = fmt.Sprintf("pin-%d-%d-%s", now.UnixNano(), req.AccountID, strings.TrimPrefix(generateRunID(now), "apply-"))
+		ch := PriorityApplyChange{AccountID: req.AccountID, PriorityApplied: boolPtr(false), SchedulableApplied: boolPtr(false), Status: "applied", Reason: "pinned"}
+		if !wantPinned {
+			ch.Reason = "unpinned"
+		}
+		if reason == "" {
+			reason = "pin_account"
+			if !wantPinned {
+				reason = "unpin_account"
+			}
+		}
+		if cached != nil {
+			for _, a := range cached.Accounts {
+				if a.AccountID == req.AccountID {
+					ch.AccountName = a.Name
+					ch.OldPriority = a.CurrentPriority
+					ch.NewPriority = a.CurrentPriority
+					ch.OldSchedulable = boolPtr(a.Schedulable)
+					ch.NewSchedulable = boolPtr(a.Schedulable)
+					break
+				}
+			}
+		}
+		rec := PriorityAuditRecord{RunID: resp.RunID, Trigger: "pin", ExecutedAt: now.Format(time.RFC3339Nano), PinnedState: &wantPinned, ActorAuthType: actorType, Reason: reason, Changes: []PriorityApplyChange{ch}}
+		if err := s.store.AppendAuditIfGen(gen, rec); err != nil {
+			s.persistHealth.RecordAuditAppendFailure(err, now)
+			resp.PersistenceWarnings = []string{"audit_append_failed:" + classifyPersistenceErrorCode(err)}
+		}
+	}
+	return resp, nil
 }
 
 func (s *Service) executeRollbackSequential(
@@ -1872,13 +2042,40 @@ func buildReverseRollbackPlan(orig PriorityApplyChange) PriorityChangePlan {
 	return plan
 }
 
-func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, scCfg telemetry.ScoringConfig, now time.Time) {
+func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, target *PriorityAuditRecord, scCfg telemetry.ScoringConfig, now time.Time) {
 	if st == nil {
 		return
 	}
 	newPrio := ch.NewPriority
 	ts := now.UTC()
 
+	enabled := ch.NewSchedulable != nil && *ch.NewSchedulable
+	if enabled {
+		clearDrain(st)
+	}
+	dead := 950
+	if scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
+		dead = scCfg.EffectiveV2().Tiers.Dead
+	}
+	if enabled || newPrio < dead {
+		st.LastAuthErrorAt = nil
+	}
+	if target != nil && target.Summary.PartialFailed == 0 && (target.InterventionResult == nil || target.InterventionResult.Status == "applied") {
+		switch target.InterventionAction {
+		case "manual_drain":
+			clearDrain(st)
+		case "manual_undrain":
+			if ch.NewSchedulable != nil && !*ch.NewSchedulable {
+				st.ManualDrainedAt = &ts
+				st.ManualDrainReason = "rollback of manual_undrain"
+				st.PreDrainPriority = &ch.OldPriority
+			}
+		case "clear_auth_lock":
+			st.AuthResetAt = nil
+		case "force_unbreak_cb":
+			st.TTFTCBResetAt = nil
+		}
+	}
 	st.AccountID = ch.AccountID
 	st.LastAppliedPriority = &newPrio
 	st.LastAppliedScore = nil
@@ -2833,18 +3030,42 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 		return nil
 	}
 	// In dry-run mode, advance EMA & persist ScoringProfileHash cleanly on the fixed scheduler cadence.
-	// Serialize with applyMu so dry-run state persistence never races with ApplyScheduling / RollbackScheduling.
+	// Evaluate without blocking interventions. Commit the observation only if
+	// its snapshot is still current, never replacing a pending live save.
+	seq := s.stateMutationSeq.Load()
+	gen := s.overviewCache.Gen()
+	var storeGen uint64
+	if s.store != nil {
+		storeGen = s.store.PurgeGen()
+	}
+	now := s.nowFunc().UTC().Truncate(time.Second)
+	evalRes, err := s.evaluatePool(telemetry.WithPGClass(ctx, telemetry.PGClassRealTime), now, false, false)
+	if err != nil {
+		return err
+	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-
 	if !s.isPluginEnabled() {
 		return errPluginDisabled
 	}
-	now := s.nowFunc().UTC().Truncate(time.Second)
-	gen := s.overviewCache.Gen()
-	evalRes, err := s.evaluatePool(telemetry.WithPGClass(ctx, telemetry.PGClassRealTime), now, false, true)
-	if err != nil {
-		return err
+	if seq != s.stateMutationSeq.Load() || gen != s.overviewCache.Gen() {
+		return nil
+	}
+	if s.store != nil && !evalRes.stateLoadDegraded {
+		if _, _, pending := s.persistHealth.PendingState(); pending {
+			return nil
+		}
+		if err := s.store.SaveStateIfGen(storeGen, evalRes.stateFile); err != nil {
+			if !errors.Is(err, ErrStorePurged) {
+				s.logger.Warn("failed to persist scoring state", "error", err)
+			}
+			return nil
+		}
+		ids := make([]int64, 0, len(evalRes.items))
+		for _, a := range evalRes.items {
+			ids = append(ids, a.AccountID)
+		}
+		s.recordMutationLocked(ids, "observation", now)
 	}
 	resp := s.buildOverviewResponse(evalRes, now)
 	s.overviewCache.SetIfGen(overviewCacheKeyFull, resp, overviewCacheTTL, gen)
@@ -2906,6 +3127,8 @@ func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 // -----------------------------------------------------------------------------
 
 type poolEvalResult struct {
+	topoInputs            []GroupTopologyAccountInput
+	topologyUnknown       bool
 	items                 []AccountScoringOverviewItem
 	groups                []GroupSLATopologyItem
 	groupSummary          GroupTopologySummary
@@ -3006,6 +3229,51 @@ func (s *Service) evaluatePoolWithConfigOpts(
 
 	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 
+	func() {
+		if s.store == nil {
+			stateFile = ScoringStateFile{SchemaVersion: 1, Accounts: make(map[string]AccountScoringState)}
+			return
+		}
+		res := s.store.LoadStateDetailed()
+		if res.Degraded {
+			cause := res.PrimaryErr
+			if cause == nil || errors.Is(cause, os.ErrNotExist) {
+				cause = firstNonNilErr(res.BackupErr, res.PrimaryErr)
+			}
+			stateLoadDegraded = true
+			stateLoadErr = cause
+			s.persistHealth.RecordStateLoadDegraded(cause, now)
+			s.logger.Warn("failed to load scoring state; continuing read-only in degraded mode without clobbering disk", "error", cause)
+			stateFile = emptyScoringState()
+			return
+		}
+		if res.RecoveredFromBackup {
+			s.logger.Warn("corrupt or missing scoring state.json; recovered from state.json.bak",
+				"state_path", s.store.StatePath(),
+				"backup_path", s.store.StateBackupPath(),
+				"primary_error", res.PrimaryErr,
+			)
+		}
+		s.persistHealth.RecordStateLoadHealthy()
+		stateFile = res.State
+		return
+	}()
+
+	authWM, ttftWM := map[int64]time.Time{}, map[int64]time.Time{}
+	minTime := longStart
+	if testLookback.Before(minTime) {
+		minTime = testLookback
+	}
+	for _, id := range accountIDs {
+		st := stateFile.Accounts[strconv.FormatInt(id, 10)]
+		if st.AuthResetAt != nil && st.AuthResetAt.After(minTime) {
+			authWM[id] = *st.AuthResetAt
+		}
+		if st.TTFTCBResetAt != nil && st.TTFTCBResetAt.After(longStart) {
+			ttftWM[id] = *st.TTFTCBResetAt
+		}
+	}
+	marked, _ := s.repo.(WatermarkedFeatureRepository)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
 	g.Go(func() error {
@@ -3017,7 +3285,13 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil
 	})
 	g.Go(func() error {
-		v, err := s.repo.QueryUsageMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs)
+		var v map[int64]MultiWindowUsageRow
+		var err error
+		if marked != nil && len(ttftWM) > 0 {
+			v, err = marked.QueryUsageMultiWindowBatchWithWatermarks(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs, ttftWM)
+		} else {
+			v, err = s.repo.QueryUsageMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, scCfg.EffectiveV2().TTFTCircuitBreakAvgMs)
+		}
 		if err != nil {
 			return err
 		}
@@ -3025,7 +3299,13 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil
 	})
 	g.Go(func() error {
-		v, err := s.repo.QueryErrorsMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
+		var v map[int64]MultiWindowErrorRow
+		var err error
+		if marked != nil && len(authWM) > 0 {
+			v, err = marked.QueryErrorsMultiWindowBatchWithWatermarks(gctx, accountIDs, longStart, medStart, shortStart, now, aqCfg.IncludeRecoveredFailovers, exemptEnabled, authWM)
+		} else {
+			v, err = s.repo.QueryErrorsMultiWindowBatch(gctx, accountIDs, longStart, medStart, shortStart, now, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
+		}
 		if err != nil {
 			return err
 		}
@@ -3033,7 +3313,13 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil
 	})
 	g.Go(func() error {
-		v, err := s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, testWindowStart, now, testLookback)
+		var v map[int64]ScheduledTestAggRow
+		var err error
+		if marked != nil && len(authWM) > 0 {
+			v, err = marked.QueryScheduledTestLatencyBatchWithWatermarks(gctx, accountIDs, testWindowStart, now, testLookback, authWM)
+		} else {
+			v, err = s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, testWindowStart, now, testLookback)
+		}
 		if err != nil {
 			return err
 		}
@@ -3096,7 +3382,13 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			if !ok {
 				return nil
 			}
-			v, mErr := mp.QueryAccountModelStatsBatch(gctx, accountIDs, longStart, now)
+			var v []AccountModelStatsRow
+			var mErr error
+			if marked != nil && len(ttftWM) > 0 {
+				v, mErr = marked.QueryAccountModelStatsBatchWithWatermarks(gctx, accountIDs, longStart, now, ttftWM)
+			} else {
+				v, mErr = mp.QueryAccountModelStatsBatch(gctx, accountIDs, longStart, now)
+			}
 			if mErr != nil {
 				// Fail-open: fall back to absolute TTFT/cache thresholds if model stats query fails.
 				s.logger.Warn("failed to load per-model stats for v2 peer baselines", "error", mErr)
@@ -3116,35 +3408,6 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			return nil
 		}
 		manualFile = v
-		return nil
-	})
-	g.Go(func() error {
-		if s.store == nil {
-			stateFile = ScoringStateFile{SchemaVersion: 1, Accounts: make(map[string]AccountScoringState)}
-			return nil
-		}
-		res := s.store.LoadStateDetailed()
-		if res.Degraded {
-			cause := res.PrimaryErr
-			if cause == nil || errors.Is(cause, os.ErrNotExist) {
-				cause = firstNonNilErr(res.BackupErr, res.PrimaryErr)
-			}
-			stateLoadDegraded = true
-			stateLoadErr = cause
-			s.persistHealth.RecordStateLoadDegraded(cause, now)
-			s.logger.Warn("failed to load scoring state; continuing read-only in degraded mode without clobbering disk", "error", cause)
-			stateFile = emptyScoringState()
-			return nil
-		}
-		if res.RecoveredFromBackup {
-			s.logger.Warn("corrupt or missing scoring state.json; recovered from state.json.bak",
-				"state_path", s.store.StatePath(),
-				"backup_path", s.store.StateBackupPath(),
-				"primary_error", res.PrimaryErr,
-			)
-		}
-		s.persistHealth.RecordStateLoadHealthy()
-		stateFile = res.State
 		return nil
 	})
 	if err := g.Wait(); err != nil {
@@ -3195,11 +3458,19 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			shortWin,
 			testWindowStart,
 			testLookback,
-			now,
+			now, stateFile.Accounts[idStr].AuthResetAt,
 		)
 
 		prevState := stateFile.Accounts[idStr]
 		prevState.AccountID = acc.ID
+		if acc.Schedulable {
+			clearDrain(&prevState)
+		}
+		if pinnedSet[acc.ID] {
+			clearCircuitBreakFields(&prevState)
+			prevState.CircuitBreakFailCount = 0
+			prevState.PendingTTFTCircuitBreakTicks = 0
+		}
 		if profileChanged {
 			// Reset EMA, head-tier baseline, and score anchor when scoring dimension/weight profile changes,
 			// while preserving priority application & anti-starvation cooldown timestamps.
@@ -3430,7 +3701,6 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			LastAppliedPriority:      copyIntPtr(finalState.LastAppliedPriority),
 			Reasons:                  mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
 		}
-		items = append(items, v1Item)
 
 		v1AuthDead := evalOut.IsFatal && (sliceContainsString(evalOut.Reasons, "auth_error_detected") || sliceContainsString(evalOut.Reasons, "probe_auth_failed"))
 		v1Health := HealthStateHealthy
@@ -3439,6 +3709,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		} else if evalOut.IsBalanceExhausted {
 			v1Health = HealthStateQuarantined
 		}
+		v1Item.HealthState = v1Health
+		setControls(&v1Item, prevState, v1AuthDead, scCfg, now)
+		items = append(items, v1Item)
 		v2Cfg := scCfg.EffectiveV2()
 		confirmTicks := v2Cfg.TTFTCircuitBreakConfirmTicks
 		if confirmTicks <= 0 {
@@ -3471,6 +3744,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			ShortTTFTAvgMs:               copyIntPtr(shortWin.TTFTAvgMs),
 			TTFTCircuitBreakAvgMs:        v2Cfg.TTFTCircuitBreakAvgMs,
 			TTFTCircuitBreakConfirmTicks: confirmTicks,
+			IsRateLimitedNow:             isRateLimited,
+			IsOverloadedNow:              isOverloaded,
+			ManualDrained:                prevState.ManualDrainedAt != nil,
 			IsTempUnschedNow:             isTempUnsched,
 			ErrorMessage:                 derefString(acc.ErrorMessage),
 			Reasons:                      mergeStringSlices(evalOut.Reasons, hystOut.Reasons),
@@ -3481,6 +3757,9 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			Schedulable:      acc.Schedulable,
 			RawHealthState:   v1Health,
 			IsTempUnschedNow: isTempUnsched,
+			IsRateLimitedNow: isRateLimited,
+			IsOverloadedNow:  isOverloaded,
+			ManualDrained:    prevState.ManualDrainedAt != nil,
 			Concurrency:      acc.Concurrency,
 			ConcurrencyKnown: acc.ConcurrencyKnown,
 			GroupIDs:         accGroupIDs,
@@ -3503,6 +3782,8 @@ func (s *Service) evaluatePoolWithConfigOpts(
 	return &poolEvalResult{
 		items:                 items,
 		groups:                topoGroups,
+		topoInputs:            topoInputs,
+		topologyUnknown:       topoDegraded && groupMap == nil,
 		groupSummary:          topoSummary,
 		groupTopologyDegraded: topoDegraded,
 		groupTopologyWarning:  topoWarning,
@@ -3569,13 +3850,7 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int
 		if stNorm == "disabled" {
 			continue
 		}
-		isAvail := (stNorm == "" || stNorm == "active") &&
-			acc.Schedulable &&
-			acc.HealthState != HealthStateDead &&
-			acc.HealthState != HealthStateQuarantined &&
-			!acc.CircuitBrokenByPlugin &&
-			!acc.IsTempUnschedNow
-
+		isAvail := IsAccountTrulyAvailable(stNorm, acc.HealthState, acc.Schedulable, acc.CircuitBrokenByPlugin, acc.IsTempUnschedNow, acc.IsRateLimitedNow, acc.IsOverloadedNow, acc.ManualDrained)
 		var targets []*accBucket
 		if len(acc.GroupIDs) > 0 {
 			for _, gid := range acc.GroupIDs {
@@ -4006,6 +4281,12 @@ func buildPriorityPlans(
 			Action:            item.PriorityAction,
 		}
 		switch {
+		case item.ManualDrained:
+			plan.NewPriority = item.CurrentPriority
+			plan.PriorityDelta = 0
+			plan.TargetSchedulable = nil
+			plan.Action = PriorityActionKeep
+			plan.SkipReason = "manual_drained"
 		case item.Pinned:
 			plan.NewPriority = item.CurrentPriority
 			plan.PriorityDelta = 0
@@ -4163,8 +4444,28 @@ func mergeLatencySignal(
 	pgRow ScheduledTestAggRow,
 	manual []ManualLatencySample,
 	shortWin WindowTelemetry,
-	windowStart, lookback, now time.Time,
+	windowStart, lookback, now time.Time, resets ...*time.Time,
 ) LatencySignal {
+	stale := func(ts time.Time, status, msg string) bool {
+		return len(resets) > 0 && resets[0] != nil && ts.Before(*resets[0]) && status != "success" && !telemetry.IsBalanceInsufficientMessage(msg) && engIsAuthProbeFailure(status, msg)
+	}
+	if len(resets) > 0 && resets[0] != nil {
+		var kept []ScheduledTestSample
+		for _, r := range pgRow.RecentSamples {
+			if stale(r.CreatedAt, r.Status, r.ErrorMessage) {
+				if !r.CreatedAt.Before(windowStart) && pgRow.WindowFailCount > pgRow.WindowBalanceFailCount && pgRow.WindowTotalCount > 0 {
+					pgRow.WindowFailCount--
+					pgRow.WindowTotalCount--
+				}
+				continue
+			}
+			kept = append(kept, r)
+		}
+		pgRow.RecentSamples = kept
+		if pgRow.LatestCreatedAt != nil && stale(*pgRow.LatestCreatedAt, pgRow.LatestStatus, pgRow.LatestErrorMessage) {
+			pgRow.LatestCreatedAt = nil
+		}
+	}
 	sig := LatencySignal{
 		Source:                 LatencySourceNone,
 		WindowTotalCount:       pgRow.WindowTotalCount,
@@ -4198,7 +4499,7 @@ func mergeLatencySignal(
 	for i := range manual {
 		m := manual[i]
 		ts := m.TestedAt.UTC()
-		if ts.Before(lookback) || ts.After(now.Add(time.Minute)) {
+		if stale(ts, m.Status, m.ErrorMessage) || ts.Before(lookback) || ts.After(now.Add(time.Minute)) {
 			continue
 		}
 		isBalFail := m.Status != "success" && telemetry.IsBalanceInsufficientMessage(m.ErrorMessage)

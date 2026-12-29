@@ -1860,3 +1860,32 @@ func TestEngine_CancelPurgedJobsClearsInflightAndRefundsQuota(t *testing.T) {
 			stAfter.NotifiedInEpisode, hourlyAfter)
 	}
 }
+
+func TestEmitGroupCapacityRiskOverride_TargetedAndResolves(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngine(store, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if _, err = e.UpdatePolicy(PolicyUpdateRequest{Enabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	other := GroupSignal{GroupKey: "group:2", TotalActiveAccounts: 1}
+	e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now, Groups: []GroupSignal{other}})
+	e.EmitGroupCapacityRiskOverride(BlackoutOverrideSignal{ObservedAt: now.Add(time.Second), AccountID: 101, Groups: []BlackoutOverrideGroupSignal{{GroupKey: "group:1", TotalActiveAccounts: 1}, {GroupKey: "group:3", TotalActiveAccounts: 2, AvailableAccountsAfter: 1}}})
+	if !e.IsEntityFiring(EventGroupCapacityRisk, "group:2") || !e.IsEntityFiring(EventGroupCapacityRisk, "group:1") || e.IsEntityFiring(EventGroupCapacityRisk, "group:3") {
+		t.Fatal("targeted override swept unrelated groups")
+	}
+	if e.state.Entities[EventGroupCapacityRisk+":group:1"].Severity != SeverityCritical {
+		t.Fatal("must be critical")
+	}
+	e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now.Add(2 * time.Second), Groups: []GroupSignal{other, {GroupKey: "group:1", TotalActiveAccounts: 1, AvailableAccounts: 1}}})
+	if e.IsEntityFiring(EventGroupCapacityRisk, "group:1") {
+		t.Fatal("recovery failed")
+	}
+}

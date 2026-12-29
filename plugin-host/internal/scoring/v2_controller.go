@@ -100,8 +100,14 @@ func ApplyV2Control(
 	reasons := make([]string, 0, 5)
 
 	// 1. Pinned accounts are strictly immutable (also release any active canary/explore slot).
+	if in.Schedulable {
+		clearDrain(&next)
+	}
 	if in.IsPinned {
 		return c.applyPinned(next)
+	}
+	if next.ManualDrainedAt != nil {
+		return c.applyManualDrained(next)
 	}
 
 	// 1b. Respect manual operator overrides on plugin-managed circuit breaks:
@@ -342,7 +348,17 @@ func (c *v2ControlCtx) evalProbeWindow(startedAt time.Time, baseSucc, baseHardEr
 	}
 }
 
+func (c *v2ControlCtx) applyManualDrained(next AccountScoringState) (V2ControlOutput, AccountScoringState) {
+	out, next := c.applyPinned(next)
+	out.Hysteresis.PriorityAction = PriorityActionKeep
+	out.Hysteresis.HysteresisStatus = HysteresisStable
+	out.Hysteresis.Reasons = []string{"manual_drained"}
+	return out, next
+}
+
 func (c *v2ControlCtx) applyPinned(next AccountScoringState) (V2ControlOutput, AccountScoringState) {
+	clearCircuitBreakFields(&next)
+	next.CircuitBreakFailCount = 0
 	next.LastProjectedPriority = c.currP
 	next.PendingDwellTicks = 0
 	next.PendingTTFTCircuitBreakTicks = 0

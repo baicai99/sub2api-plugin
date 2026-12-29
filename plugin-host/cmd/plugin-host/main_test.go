@@ -84,7 +84,7 @@ func writeTestAccountQualitySource(t *testing.T, sourceDir string) {
   "schema_version": 1,
   "id": "account-quality",
   "name": "Account Quality",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "frontend": {
     "entry_js": "assets/loader.js",
     "entry_css": "assets/loader.css",

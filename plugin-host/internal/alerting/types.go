@@ -815,3 +815,31 @@ type HealthSnapshot struct {
 	AutoApplyFailedIDs      []int64
 	AutoApplyHealthVerified bool
 }
+
+type BlackoutOverrideGroupSignal struct {
+	GroupKey                   string  `json:"group_key"`
+	GroupID                    *int64  `json:"group_id,omitempty"`
+	DisplayName                string  `json:"display_name"`
+	TotalActiveAccounts        int     `json:"total_active_accounts"`
+	AvailableAccountsBefore    int     `json:"available_accounts_before"`
+	AvailableAccountsAfter     int     `json:"available_accounts_after"`
+	TotalConcurrency           *int    `json:"total_concurrency,omitempty"`
+	AvailableConcurrencyBefore *int    `json:"available_concurrency_before,omitempty"`
+	AvailableConcurrencyAfter  *int    `json:"available_concurrency_after,omitempty"`
+	DeadAccounts               int     `json:"dead_accounts"`
+	QuarantinedAccounts        int     `json:"quarantined_accounts"`
+	CircuitBrokenAccounts      int     `json:"circuit_broken_accounts"`
+	ManualDrainedAccounts      int     `json:"manual_drained_accounts"`
+	UnavailableAccountIDs      []int64 `json:"unavailable_account_ids,omitempty"`
+}
+
+// BlackoutOverrideSignal 描述一次经管理员显式确认的防全灭强绕过人工摘流事件。
+type BlackoutOverrideSignal struct {
+	ObservedAt    time.Time                     `json:"observed_at"`
+	RunID         string                        `json:"run_id"`
+	AccountID     int64                         `json:"account_id"`
+	AccountName   string                        `json:"account_name"`
+	ActorAuthType string                        `json:"actor_auth_type"`
+	Reason        string                        `json:"reason"`
+	Groups        []BlackoutOverrideGroupSignal `json:"groups"`
+}

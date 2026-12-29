@@ -67,17 +67,63 @@ func NormalizeCBMaxDisablePct(pct int) int {
 //   - EXCLUDED: disabled/error, DEAD (auth/balance/probe_all_failed), or manually unschedulable (!schedulable && !prevCBByPlugin)
 //   - Pinned active non-DEAD accounts ARE included (they contribute to routing capacity & blackout safety).
 func ClassifyCBUsableMember(status, rawHealthState string, schedulable, prevCBByPlugin bool) (usable, sched, pluginDisabled bool) {
+	c := ClassifyGroupMemberCapacity(GroupMemberCapacityInput{Status: status, RawHealthState: rawHealthState, Schedulable: schedulable, PrevCBByPlugin: prevCBByPlugin})
+	return c.UsableNonDead, c.TrulyAvailableSched, c.PluginDisabled
+}
+
+// IsAccountTrulyAvailable 定义严格真可用口径（单一真值源）。
+// 严格排除：disabled/error、!schedulable、插件熔断中、人工 Drain 中、
+// HealthStateDead、HealthStateQuarantined、IsTempUnschedNow、IsRateLimitedNow、IsOverloadedNow。
+func IsAccountTrulyAvailable(
+	status, rawHealthState string,
+	schedulable, prevCBByPlugin bool,
+	isTempUnschedNow, isRateLimitedNow, isOverloadedNow bool,
+	manualDrained bool,
+) bool {
 	stNorm := strings.ToLower(strings.TrimSpace(status))
-	if (stNorm != "" && stNorm != "active") || rawHealthState == HealthStateDead {
-		return false, false, false
+	if stNorm != "" && stNorm != "active" {
+		return false
 	}
-	if schedulable {
-		return true, true, false
+	if !schedulable || prevCBByPlugin || manualDrained {
+		return false
 	}
-	if prevCBByPlugin {
-		return true, false, true
+	if rawHealthState == HealthStateDead || rawHealthState == HealthStateQuarantined {
+		return false
 	}
-	return false, false, false
+	if isTempUnschedNow || isRateLimitedNow || isOverloadedNow {
+		return false
+	}
+	return true
+}
+
+type GroupMemberCapacityInput struct {
+	Status           string
+	RawHealthState   string
+	Schedulable      bool
+	PrevCBByPlugin   bool
+	IsTempUnschedNow bool
+	IsRateLimitedNow bool
+	IsOverloadedNow  bool
+	ManualDrained    bool
+}
+
+type GroupMemberCapacityClass struct {
+	UsableNonDead       bool // 仅作分组熔断百分比上限 (cb_max_allowed) 分母；排除 disabled/error/Dead/ManualDrained/非插件!sched
+	TrulyAvailableSched bool // 严格防全灭真可用同伴数（IsAccountTrulyAvailable）
+	PluginDisabled      bool // 当前由插件熔断禁调计数
+}
+
+func ClassifyGroupMemberCapacity(in GroupMemberCapacityInput) GroupMemberCapacityClass {
+	status := strings.ToLower(strings.TrimSpace(in.Status))
+	if (status != "" && status != "active") || in.RawHealthState == HealthStateDead || in.ManualDrained {
+		return GroupMemberCapacityClass{}
+	}
+	return GroupMemberCapacityClass{
+		UsableNonDead:       in.Schedulable || in.PrevCBByPlugin,
+		PluginDisabled:      !in.Schedulable && in.PrevCBByPlugin,
+		TrulyAvailableSched: IsAccountTrulyAvailable(status, in.RawHealthState, in.Schedulable, in.PrevCBByPlugin, in.IsTempUnschedNow, in.IsRateLimitedNow, in.IsOverloadedNow, in.ManualDrained),
+	}
+
 }
 
 // ComputeGroupCBCapacity computes exact Engine v2 circuit-breaker headroom and blackout floor.
@@ -127,6 +173,9 @@ func CanCircuitBreakDisableInGroup(usableNonDead, schedulableNonDead, pluginDisa
 
 // GroupTopologyAccountInput carries per-account live state required by BuildGroupSLATopology.
 type GroupTopologyAccountInput struct {
+	IsRateLimitedNow bool
+	IsOverloadedNow  bool
+	ManualDrained    bool
 	Item             AccountScoringOverviewItem
 	RuntimeStatus    string
 	Schedulable      bool
@@ -305,15 +354,13 @@ func BuildGroupSLATopology(
 			effectiveHealth = HealthStateHealthy
 		}
 
-		isAvail := isActiveStatus &&
-			acc.Schedulable &&
-			effectiveHealth != HealthStateDead &&
-			effectiveHealth != HealthStateQuarantined &&
-			!liveCB &&
-			!acc.IsTempUnschedNow
-
-		usable, sched, pluginDis := ClassifyCBUsableMember(stNorm, rawHealth, acc.Schedulable, acc.PrevCBByPlugin)
-
+		class := ClassifyGroupMemberCapacity(GroupMemberCapacityInput{
+			Status: stNorm, RawHealthState: rawHealth, Schedulable: acc.Schedulable, PrevCBByPlugin: liveCB,
+			IsTempUnschedNow: acc.IsTempUnschedNow, IsRateLimitedNow: acc.IsRateLimitedNow,
+			IsOverloadedNow: acc.IsOverloadedNow, ManualDrained: acc.ManualDrained,
+		})
+		usable, sched, pluginDis := class.UsableNonDead, class.TrulyAvailableSched, class.PluginDisabled
+		isAvail := sched
 		for _, b := range targets {
 			b.totalAccounts++
 			b.scoreSum += acc.Item.DynamicScore
@@ -721,6 +768,13 @@ func cloneScoreBreakdown(b ScoreBreakdown) ScoreBreakdown {
 
 func cloneAccountOverviewItem(a AccountScoringOverviewItem) AccountScoringOverviewItem {
 	cp := a
+	cp.AuthLockUntil = copyStringPtr(a.AuthLockUntil)
+	cp.LastAuthErrorAt = copyStringPtr(a.LastAuthErrorAt)
+	cp.AuthResetAt = copyStringPtr(a.AuthResetAt)
+	cp.TTFTCBResetAt = copyStringPtr(a.TTFTCBResetAt)
+	cp.ManualDrainedAt = copyStringPtr(a.ManualDrainedAt)
+	cp.PreDrainPriority = copyIntPtr(a.PreDrainPriority)
+	cp.LastInterventionAt = copyStringPtr(a.LastInterventionAt)
 	if a.GroupIDs != nil {
 		cp.GroupIDs = append([]int64(nil), a.GroupIDs...)
 	} else {

@@ -313,9 +313,9 @@ LIMIT 2000`
 // that recorded usage_logs or non-noise ops_error_logs (including multi-hop upstream_errors)
 // within [start, end).
 // Two-step fast path:
-//  1) Lightweight scan of accounts table only; when zero soft-deleted accounts exist,
+//  1. Lightweight scan of accounts table only; when zero soft-deleted accounts exist,
 //     returns immediately with 0 usage_logs / ops_error_logs scans.
-//  2) Targeted probes for soft-deleted IDs only: (a) usage_logs semi-join (guarantees FinOps accuracy),
+//  2. Targeted probes for soft-deleted IDs only: (a) usage_logs semi-join (guarantees FinOps accuracy),
 //     (b) direct ops_error_logs.account_id semi-join, (c) pushed-down upstream_errors probe
 //     (only step c fails open on PG 57014 / deadline timeout, preserving active + a + b).
 func (r *PostgresFeatureRepo) QueryAccountsForWindow(
@@ -528,6 +528,15 @@ func (r *PostgresFeatureRepo) QueryScheduledTestLatencyBatch(
 	accountIDs []int64,
 	windowStart, windowEnd, latestLookback time.Time,
 ) (map[int64]ScheduledTestAggRow, error) {
+	return r.QueryScheduledTestLatencyBatchWithWatermarks(ctx, accountIDs, windowStart, windowEnd, latestLookback, nil)
+}
+
+func (r *PostgresFeatureRepo) QueryScheduledTestLatencyBatchWithWatermarks(
+	ctx context.Context,
+	accountIDs []int64,
+	windowStart, windowEnd, latestLookback time.Time,
+	wm map[int64]time.Time,
+) (map[int64]ScheduledTestAggRow, error) {
 	out := make(map[int64]ScheduledTestAggRow, len(accountIDs))
 	qer := r.activeQueryer()
 	if len(accountIDs) == 0 || qer == nil {
@@ -537,8 +546,25 @@ func (r *PostgresFeatureRepo) QueryScheduledTestLatencyBatch(
 		latestLookback = windowStart
 	}
 
-	const q = `
-WITH account_plans AS (
+	args := []any{accountIDs, windowStart, windowEnd, latestLookback}
+	var cte, join, exclude, fraction string
+	if len(wm) > 0 {
+		ids, ts := marshalWatermarks(wm)
+		args = append(args, ids, ts)
+		fraction = ".US" // preserve subsecond samples at the inclusive reset boundary
+		cte = `auth_wm AS (
+ SELECT * FROM UNNEST($5::BIGINT[], $6::TIMESTAMPTZ[]) AS wm(id,reset_at)
+),
+`
+		join = `LEFT JOIN auth_wm wm ON wm.id=ap.account_id
+  `
+		exclude = `
+    AND NOT (COALESCE(r.status,'') <> 'success' AND wm.reset_at IS NOT NULL AND r.created_at < wm.reset_at
+      AND NOT (lower(COALESCE(r.error_message,'')) ~ '` + telemetry.BalanceInsufficientSQLPattern + `')
+      AND lower(COALESCE(r.status,'') || ' ' || COALESCE(r.error_message,'')) ~ '` + authProbeErrorSQLPattern + `')`
+	}
+	q := `
+WITH ` + cte + `account_plans AS (
   SELECT
     p.id AS plan_id,
     p.account_id,
@@ -564,7 +590,7 @@ recent_ranked AS (
     ROW_NUMBER() OVER (PARTITION BY ap.account_id ORDER BY r.created_at DESC) AS rn
   FROM account_plans ap
   JOIN scheduled_test_results r ON r.plan_id = ap.plan_id
-  WHERE r.created_at >= $4 AND r.created_at < $3
+  ` + join + `WHERE r.created_at >= $4 AND r.created_at < $3` + exclude + `
     AND NOT (r.status <> 'success' AND lower(COALESCE(r.error_message, '')) ~ '` + telemetry.BalanceInsufficientSQLPattern + `')
 ),
 latest_res AS (
@@ -585,7 +611,7 @@ recent_top3 AS (
         'latency_ms', COALESCE(latency_ms, 0),
         'status', status,
         'error_message', error_message,
-        'created_at', to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+        'created_at', to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS` + fraction + `"Z"')
       )
       ORDER BY created_at DESC
     ) AS recent_samples
@@ -605,7 +631,7 @@ window_stats AS (
     ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) FILTER (WHERE r.status = 'success' AND r.latency_ms IS NOT NULL AND r.latency_ms > 0))::numeric)::BIGINT AS p95_latency_ms
   FROM account_plans ap
   JOIN scheduled_test_results r ON r.plan_id = ap.plan_id
-  WHERE r.created_at >= $2 AND r.created_at < $3
+  ` + join + `WHERE r.created_at >= $2 AND r.created_at < $3` + exclude + `
   GROUP BY ap.account_id
 ),
 latest_success AS (
@@ -656,7 +682,7 @@ LEFT JOIN window_stats ws ON ws.account_id = ps.account_id
 LEFT JOIN recent_top3 rt ON rt.account_id = ps.account_id
 LEFT JOIN balance_fails bf ON bf.account_id = ps.account_id`
 
-	rows, err := qer.Query(ctx, q, accountIDs, windowStart, windowEnd, latestLookback)
+	rows, err := qer.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -707,6 +733,16 @@ func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatch(
 	longStart, medStart, shortStart, end time.Time,
 	ttftSlowThresholdMs int,
 ) (map[int64]MultiWindowUsageRow, error) {
+	return r.QueryUsageMultiWindowBatchWithWatermarks(ctx, accountIDs, longStart, medStart, shortStart, end, ttftSlowThresholdMs, nil)
+}
+
+func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatchWithWatermarks(
+	ctx context.Context,
+	accountIDs []int64,
+	longStart, medStart, shortStart, end time.Time,
+	ttftSlowThresholdMs int,
+	wm map[int64]time.Time,
+) (map[int64]MultiWindowUsageRow, error) {
 	out := make(map[int64]MultiWindowUsageRow, len(accountIDs))
 	qer := r.activeQueryer()
 	if len(accountIDs) == 0 || qer == nil {
@@ -716,19 +752,28 @@ func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatch(
 		ttftSlowThresholdMs = 15000
 	}
 
-	const q = `
+	args := []any{accountIDs, longStart, end, medStart, shortStart, ttftSlowThresholdMs}
+	var join, fresh string
+	if len(wm) > 0 {
+		ids, ts := marshalWatermarks(wm)
+		args = append(args, ids, ts)
+		join = ` u
+LEFT JOIN UNNEST($7::BIGINT[], $8::TIMESTAMPTZ[]) AS wm(id,reset_at) ON wm.id=u.account_id`
+		fresh = `(wm.reset_at IS NULL OR u.created_at >= wm.reset_at) AND `
+	}
+	q := `
 SELECT
   account_id,
   -- Short window
   COUNT(*) FILTER (WHERE created_at >= $5) AS s_success,
-  COUNT(*) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms > 0) AS s_ttft_n,
-  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_avg,
-  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_p50,
-  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_p95,
-  COUNT(*) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms >= $6) AS s_ttft_slow_n,
+  COUNT(*) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS s_ttft_n,
+  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_avg,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_p50,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS s_ttft_p95,
+  COUNT(*) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6) AS s_ttft_slow_n,
   COALESCE(ROUND(EXTRACT(EPOCH FROM (
-    MAX(created_at) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms >= $6)
-    - MIN(created_at) FILTER (WHERE created_at >= $5 AND first_token_ms IS NOT NULL AND first_token_ms >= $6)
+    MAX(created_at) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6)
+    - MIN(created_at) FILTER (WHERE created_at >= $5 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6)
   )))::BIGINT, 0) AS s_ttft_slow_span_s,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE created_at >= $5 AND duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS s_dur_p50,
   ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE created_at >= $5 AND duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS s_dur_p95,
@@ -747,10 +792,10 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS s_ce_in_tok,
   -- Medium window
   COUNT(*) FILTER (WHERE created_at >= $4) AS m_success,
-  COUNT(*) FILTER (WHERE created_at >= $4 AND first_token_ms IS NOT NULL AND first_token_ms > 0) AS m_ttft_n,
-  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= $4 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_avg,
-  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $4 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_p50,
-  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $4 AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_p95,
+  COUNT(*) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS m_ttft_n,
+  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_avg,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_p50,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS m_ttft_p95,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE created_at >= $4 AND duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS m_dur_p50,
   ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE created_at >= $4 AND duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS m_dur_p95,
   COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)) FILTER (WHERE created_at >= $4), 0)::BIGINT AS m_out_tok,
@@ -768,10 +813,10 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS m_ce_in_tok,
   -- Long window
   COUNT(*) AS l_success,
-  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS l_ttft_n,
-  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_avg,
-  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_p50,
-  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_p95,
+  COUNT(*) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS l_ttft_n,
+  ROUND((AVG(first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_avg,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_p50,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS l_ttft_p95,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS l_dur_p50,
   ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS l_dur_p95,
   COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS l_out_tok,
@@ -789,15 +834,15 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS l_ce_in_tok,
   -- 5m burst window (for sudden-outage & fresh-5m TTFT corroboration without extra SQL scan)
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes')) AS b_success,
-  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND first_token_ms IS NOT NULL AND first_token_ms > 0) AS b_ttft_n,
-  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS b_ttft_avg,
-  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND first_token_ms IS NOT NULL AND first_token_ms >= $6) AS b_ttft_slow_n
-FROM usage_logs
+  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS b_ttft_n,
+  ROUND((AVG(first_token_ms) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS b_ttft_avg,
+  COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms >= $6) AS b_ttft_slow_n
+FROM usage_logs` + join + `
 WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id`
 
-	rows, err := qer.Query(ctx, q, accountIDs, longStart, end, medStart, shortStart, ttftSlowThresholdMs)
+	rows, err := qer.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -890,13 +935,34 @@ func (r *PostgresFeatureRepo) QueryErrorsMultiWindowBatch(
 	includeRecovered bool,
 	exemptNonUpstream bool,
 ) (map[int64]MultiWindowErrorRow, error) {
+	return r.QueryErrorsMultiWindowBatchWithWatermarks(ctx, accountIDs, longStart, medStart, shortStart, end, includeRecovered, exemptNonUpstream, nil)
+}
+
+func (r *PostgresFeatureRepo) QueryErrorsMultiWindowBatchWithWatermarks(
+	ctx context.Context,
+	accountIDs []int64,
+	longStart, medStart, shortStart, end time.Time,
+	includeRecovered bool,
+	exemptNonUpstream bool,
+	wm map[int64]time.Time,
+) (map[int64]MultiWindowErrorRow, error) {
 	out := make(map[int64]MultiWindowErrorRow, len(accountIDs))
 	qer := r.activeQueryer()
 	if len(accountIDs) == 0 || qer == nil {
 		return out, nil
 	}
 
-	const suffix = `
+	args := []any{accountIDs, longStart, end, includeRecovered, medStart, shortStart, exemptNonUpstream}
+	var filter string
+	if len(wm) > 0 {
+		ids, ts := marshalWatermarks(wm)
+		args = append(args, ids, ts)
+		filter = ` c
+LEFT JOIN UNNEST($8::BIGINT[], $9::TIMESTAMPTZ[]) AS wm(id, reset_at) ON wm.id=c.account_id
+WHERE NOT (c.err_category='auth' AND NOT (c.is_exempt AND $7::BOOL)
+           AND wm.reset_at IS NOT NULL AND c.created_at < wm.reset_at)`
+	}
+	suffix := `
 SELECT
   account_id,
   -- Short window ($6), effective exempt toggle ($7)
@@ -957,10 +1023,10 @@ SELECT
   -- 5m burst hard-error window (for fast outage circuit breaker & 1-error Canary abort)
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND NOT (is_exempt AND $7::BOOL) AND err_category IN ('auth', 'timeout', '5xx')) AS b_hard_err,
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND NOT (is_exempt AND $7::BOOL) AND NOT is_recovered AND err_category IN ('auth', 'timeout', '5xx')) AS b_vis_hard_err
-FROM classified
+FROM classified` + filter + `
 GROUP BY account_id`
 
-	rows, err := qer.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, accountIDs, longStart, end, includeRecovered, medStart, shortStart, exemptNonUpstream)
+	rows, err := qer.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2246,29 +2312,47 @@ func (r *PostgresFeatureRepo) QueryAccountModelStatsBatch(
 	accountIDs []int64,
 	start, end time.Time,
 ) ([]AccountModelStatsRow, error) {
+	return r.QueryAccountModelStatsBatchWithWatermarks(ctx, accountIDs, start, end, nil)
+}
+
+func (r *PostgresFeatureRepo) QueryAccountModelStatsBatchWithWatermarks(
+	ctx context.Context,
+	accountIDs []int64,
+	start, end time.Time,
+	wm map[int64]time.Time,
+) ([]AccountModelStatsRow, error) {
 	qer := r.activeQueryer()
 	if len(accountIDs) == 0 || qer == nil {
 		return nil, nil
 	}
 
-	const q = `
+	args := []any{accountIDs, start, end}
+	var join, fresh string
+	if len(wm) > 0 {
+		ids, ts := marshalWatermarks(wm)
+		args = append(args, ids, ts)
+		join = ` u
+LEFT JOIN UNNEST($4::BIGINT[], $5::TIMESTAMPTZ[]) AS wm(id,reset_at) ON wm.id=u.account_id`
+		fresh = `(wm.reset_at IS NULL OR u.created_at >= wm.reset_at) AND `
+	}
+	q := `
 SELECT
   account_id,
   COALESCE(NULLIF(model, ''), 'unknown') AS model,
   COUNT(*) AS req_count,
-  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
-  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
-  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  COUNT(*) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
   COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
   COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `) AS cache_eligible_requests,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens
-FROM usage_logs
+FROM usage_logs` + join + `
 WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id, COALESCE(NULLIF(model, ''), 'unknown')
 ORDER BY account_id ASC, req_count DESC`
 
-	rows, err := qer.Query(ctx, q, accountIDs, start, end)
+	rows, err := qer.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2629,4 +2713,21 @@ GROUP BY GROUPING SETS ((account_id), ())`
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+var _ WatermarkedFeatureRepository = (*PostgresFeatureRepo)(nil)
+
+const authProbeErrorSQLPattern = "(401|403|unauthorized|forbidden|invalid[_ ]?api[_ ]?key|authentication|permission[_ ]?(error|denied)|account_auth|token[_ ]?expired|oauth|revoked|credential)"
+
+func marshalWatermarks(wm map[int64]time.Time) ([]int64, []time.Time) {
+	ids := make([]int64, 0, len(wm))
+	for id := range wm {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	ts := make([]time.Time, len(ids))
+	for i, id := range ids {
+		ts[i] = wm[id].UTC()
+	}
+	return ids, ts
 }

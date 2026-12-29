@@ -1214,6 +1214,16 @@ type evaluatedCandidate struct {
 // EvaluateSnapshot processes one read-only HealthSnapshot from scoring.Service.
 // Strict lock hygiene: acquires Engine.mu for pure state evaluation and releases BEFORE dispatching or logging.
 func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
+	e.evaluate(snap, nil)
+}
+
+// EmitGroupCapacityRiskOverride shares delivery, silence and quota handling,
+// but never marks a whole event type as evaluated for the missing-entity sweep.
+func (e *Engine) EmitGroupCapacityRiskOverride(sig BlackoutOverrideSignal) {
+	e.evaluate(HealthSnapshot{ObservedAt: sig.ObservedAt}, &sig)
+}
+
+func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal) {
 	if e == nil {
 		return
 	}
@@ -1258,7 +1268,31 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 
 	// Build candidate evaluations for this tick.
-	candidates, evaluatedTypes := e.buildTickCandidates(snap, policy)
+	var candidates []evaluatedCandidate
+	var evaluatedTypes map[string]bool
+	if override == nil {
+		candidates, evaluatedTypes = e.buildTickCandidates(snap, policy)
+	} else {
+		if !policy.Rules.GroupCapacityRisk.Enabled {
+			e.mu.Unlock()
+			return
+		}
+		for _, g := range override.Groups {
+			if g.AvailableAccountsAfter >= 1 {
+				continue
+			}
+			var ids []int64
+			if g.GroupID != nil {
+				ids = []int64{*g.GroupID}
+			}
+			candidates = append(candidates, evaluatedCandidate{
+				eventType: EventGroupCapacityRisk, entityKey: g.GroupKey, entityName: SanitizeText(g.DisplayName), groupLabel: SanitizeText(g.DisplayName), groupIDs: ids,
+				active: true, severity: SeverityCritical,
+				summary: fmt.Sprintf("[应急绕过摘流] 账号 #%d(%s) 手动 Drain 后分组可用 0/%d", override.AccountID, SanitizeText(override.AccountName), g.TotalActiveAccounts),
+				details: map[string]any{"available": 0, "total": g.TotalActiveAccounts, "ratio": 0.0, "forced_blackout_override": true, "run_id": override.RunID, "account_id": override.AccountID, "reason": SanitizeText(override.Reason)},
+			})
+		}
+	}
 
 	presentKeys := make(map[string]struct{}, len(candidates))
 	var poolEvents []AlertEventItem
@@ -1346,7 +1380,7 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			next.ConsecutiveCleanTicks = 0
 
 			prevNotifiedSev := effectiveNotifiedSeverity(prev)
-			inCooldown := prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown
+			inCooldown := override == nil && prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown
 
 			if prev.State != EntityStateFiring {
 				// Transition: ok -> firing
@@ -1408,6 +1442,9 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 					if silenced {
 						next.SuppressedCount++
 						stateDirty = true
+					} else if override != nil {
+						stateDirty = true
+						poolEvents = append(poolEvents, AlertEventItem{EventType: cand.eventType, Action: ActionFiring, Severity: cand.severity, EntityKey: cand.entityKey, EntityName: cand.entityName, GroupLabel: cand.groupLabel, GroupIDs: cand.groupIDs, Summary: cand.summary, FirstFiredAt: prev.FirstFiredAt, ObservedAt: now, Details: cand.details})
 					} else if escalated {
 						// Severity escalation pierces cooldown_minutes and deliveryRetryBackoff.
 						if !hasInflight || SeverityRank(cand.severity) > SeverityRank(inflightAtt.severity) {
