@@ -1965,14 +1965,19 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 			if grp.TotalConcurrency > 0 && grp.ConcurrencyCoverage != "unknown" {
 				n := grp.AvailableConcurrency
 				cr := float64(n) / float64(grp.TotalConcurrency)
-				hard := grp.HasCustomConcurrencyFloor && (n < grp.HardConcurrencyFloor || cr*100+1e-9 < grp.HardConcurrencyRatioPct)
+				hard := (grp.HasCustomConcurrencyAbsFloor && n < grp.HardConcurrencyFloor) ||
+					(grp.HasCustomConcurrencyRatioFloor && cr*100+1e-9 < grp.HardConcurrencyRatioPct)
+				hardRatioResolved := !grp.HasCustomConcurrencyRatioFloor || cr*100+1e-9 >= grp.HardConcurrencyRatioPct+5
 				if hard || n == 0 && (minConcRatio > 0 || grp.EffectiveMinAvailConcurrency > 0) {
 					grpSev = SeverityCritical
 					grpActive = true
 				}
 				grpActive = grpActive || n < grp.EffectiveMinAvailConcurrency || cr+1e-9 < minConcRatio
-				grpResolved = grpResolved && !hard && n >= grp.EffectiveMinAvailConcurrency && (minConcRatio == 0 || cr+1e-9 >= minConcRatio+0.05)
-				concSummary = fmt.Sprintf(" [%s] 可用并发 %d/%d (%.1f%%，阈值 %.1f%% / %d)，缺失主力 %s", grp.SLATier, n, grp.TotalConcurrency, cr*100, minConcRatio*100, grp.EffectiveMinAvailConcurrency, SanitizeText(strings.Join(grp.TopUnavailableConcurrencyAccounts, "、")))
+				grpResolved = grpResolved && !hard && hardRatioResolved && n >= grp.EffectiveMinAvailConcurrency && (minConcRatio == 0 || cr+1e-9 >= minConcRatio+0.05)
+				concSummary = fmt.Sprintf(" [%s] 可用并发 %d/%d (%.1f%%，阈值 %.1f%% / %d)", grp.SLATier, n, grp.TotalConcurrency, cr*100, minConcRatio*100, grp.EffectiveMinAvailConcurrency)
+				if len(grp.TopUnavailableConcurrencyAccounts) > 0 {
+					concSummary += "，缺失主力 " + SanitizeText(strings.Join(grp.TopUnavailableConcurrencyAccounts, "、"))
+				}
 			}
 			var gids []int64
 			if grp.GroupID != nil {

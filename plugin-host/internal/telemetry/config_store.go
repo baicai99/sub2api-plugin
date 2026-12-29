@@ -792,6 +792,9 @@ func (s *ConfigStore) Reload() error {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("parse config %q: %w", s.path, err)
 	}
+	if cfg.ConfigVersion < 1 {
+		cfg.ConfigVersion = 1
+	}
 	if cfg.Scoring == nil {
 		sc := DefaultScoringConfig()
 		cfg.Scoring = &sc

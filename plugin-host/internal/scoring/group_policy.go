@@ -26,7 +26,8 @@ type EffectiveGroupSLAPolicy struct {
 	MinAvailableAccountsFloor            int      `json:"min_available_accounts_floor"`
 	MinAvailableConcurrencyFloor         int      `json:"min_available_concurrency_floor"`
 	MinAvailableConcurrencyRatioPct      float64  `json:"min_available_concurrency_ratio_pct"`
-	HasCustomConcurrencyFloor            bool     `json:"has_custom_concurrency_floor"`
+	HasCustomConcurrencyAbsFloor         bool     `json:"has_custom_concurrency_abs_floor"`
+	HasCustomConcurrencyRatioFloor       bool     `json:"has_custom_concurrency_ratio_floor"`
 	AlertMinAvailableAccounts            *int     `json:"alert_min_available_accounts,omitempty"`
 	AlertMinAvailableRatioPct            *float64 `json:"alert_min_available_ratio_pct,omitempty"`
 	AlertMinAvailableConcurrency         *int     `json:"alert_min_available_concurrency,omitempty"`
@@ -114,7 +115,8 @@ func ResolveEffectiveGroupPolicy(k string, sc telemetry.ScoringConfig) Effective
 		}
 	}
 	return EffectiveGroupSLAPolicy{GroupKey: k, Customized: ok, SLATier: tier, Note: p.Note,
-		HasCustomConcurrencyFloor:            p.MinAvailableConcurrencyFloor != nil || p.MinAvailableConcurrencyRatioPct != nil,
+		HasCustomConcurrencyAbsFloor:         inherited(p.MinAvailableConcurrencyFloor, 0) > 0,
+		HasCustomConcurrencyRatioFloor:       inherited(p.MinAvailableConcurrencyRatioPct, 0) > 0,
 		TTFTCircuitBreakEnabled:              inherited(p.TTFTCircuitBreakEnabled, v.EffectiveTTFTCircuitBreakEnabled()),
 		TTFTCircuitBreakAvgMs:                inherited(p.TTFTCircuitBreakAvgMs, v.TTFTCircuitBreakAvgMs),
 		TTFTCircuitBreakDisableSchedulable:   inherited(p.TTFTCircuitBreakDisableSchedulable, v.EffectiveTTFTCircuitBreakDisableSchedulable()),
@@ -223,7 +225,8 @@ func topologySignals(groups []GroupSLATopologyItem, inputs []GroupTopologyAccoun
 			ConcurrencyCoverage:               g.ConcurrencyCoverage,
 			SLATier:                           p.SLATier,
 			PolicyCustomized:                  p.Customized,
-			HasCustomConcurrencyFloor:         p.HasCustomConcurrencyFloor,
+			HasCustomConcurrencyAbsFloor:      p.HasCustomConcurrencyAbsFloor,
+			HasCustomConcurrencyRatioFloor:    p.HasCustomConcurrencyRatioFloor,
 			HardConcurrencyFloor:              p.MinAvailableConcurrencyFloor,
 			HardConcurrencyRatioPct:           p.MinAvailableConcurrencyRatioPct,
 			EffectiveMinAvailAccounts:         p.AlertMinAvailableAccounts,

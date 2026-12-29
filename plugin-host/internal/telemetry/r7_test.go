@@ -54,3 +54,23 @@ func TestR7ConfigMigration(t *testing.T) {
 		t.Fatal("legacy validation")
 	}
 }
+
+func TestR7ReloadVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	s, err := NewConfigStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"0", "-12", "7"} {
+		if err := os.WriteFile(path, []byte(`{"config_version":`+v+"}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		want := int64(1)
+		if v == "7" {
+			want = 7
+		}
+		if err := s.Reload(); err != nil || s.Get().ConfigVersion != want {
+			t.Fatal(v, err, s.Get().ConfigVersion)
+		}
+	}
+}

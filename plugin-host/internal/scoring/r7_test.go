@@ -460,7 +460,7 @@ func TestR7GateSecurity(t *testing.T) {
 	call("PUT", gp+"group:2", `{"policy":{"note":"ok"},"enforce_what_if_gate":true}`, 409, `"degraded_olap":true`)
 	call("PUT", gp+"group:2", `{"policy":{"note":"ok"},"enforce_what_if_gate":true,"high_risk_ack":true}`, 200, "group:2")
 	call("PUT", "config", `{"scoring":{"enabled":false},"enforce_what_if_gate":true}`, 200, "config_version")
-	call("DELETE", gp+"group:2", "", 200, `"changed":true`)
+	call("DELETE", gp+"group:2?high_risk_ack=true", "", 200, `"changed":true`)
 	call("DELETE", gp+"group:2", "", 200, `"changed":false`)
 	call("POST", wi, "{}", 503, "SCORING_QUERY_FAILED")
 }
@@ -490,8 +490,206 @@ func TestR7TopologyDefaults(t *testing.T) {
 	if level, reasons := evaluateGroupRiskState(item, true, GroupCBCapacity{}); level != GroupRiskWarning || !slices.Contains(reasons, "concurrency_ratio_below_default_floor") {
 		t.Fatal(level, reasons)
 	}
-	item.EffectivePolicy.HasCustomConcurrencyFloor = true
+	item.EffectivePolicy.HasCustomConcurrencyRatioFloor = true
 	if level, reasons := evaluateGroupRiskState(item, true, GroupCBCapacity{}); level != GroupRiskCritical {
 		t.Fatal(level, reasons)
+	}
+}
+
+func TestR7GroupGateDefault(t *testing.T) {
+	s, r, m, _ := r7Pool(t, 6)
+	_, err := s.cfgStore.Update(func(c *telemetry.AccountQualityConfig) { c.Scoring.Scheduling.Mode = "auto" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(method, key, body string, status int, match string) {
+		t.Helper()
+		before := s.cfgStore.Get().ConfigVersion
+		w := r7Call(m, method, "scoring/group-policies/group%3A"+key, body)
+		if w.Code != status || !strings.Contains(w.Body.String(), match) || status == 409 && s.cfgStore.Get().ConfigVersion != before {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	check("PUT", "1", `{"policy":{"ttft_circuit_break_avg_ms":8000},"high_risk_ack":false}`, 409, "HIGH_RISK_CONFIG_CONFIRM_REQUIRED")
+	r.fail = true
+	check("PUT", "2", `{"policy":{"note":"test"}}`, 409, `"degraded_olap":true`)
+	check("PUT", "2", `{"policy":{"note":"test"},"enforce_what_if_gate":false}`, 200, `"changed":true`)
+	check("DELETE", "2", "", 409, `"degraded_olap":true`)
+	check("DELETE", "2?enforce_what_if_gate=0", "", 400, "INVALID_ARGUMENT")
+	check("DELETE", "2?enforce_what_if_gate=false", "", 200, `"changed":true`)
+}
+
+func TestR7IndependentConcurrencyFloors(t *testing.T) {
+	sc := telemetry.DefaultScoringConfig()
+	for _, abs := range []int{10, 0, 30} {
+		for _, ratio := range []*float64{nil, new(float64), v2FloatPtr(40)} {
+			p := telemetry.GroupSLAPolicyOverride{MinAvailableConcurrencyFloor: &abs, MinAvailableConcurrencyRatioPct: ratio}
+			sc.GroupPolicies = map[string]telemetry.GroupSLAPolicyOverride{"group:1": p}
+			g := GroupSLATopologyItem{GroupKey: "group:1", TotalAccounts: 3, AvailableAccounts: 3, AvailableRatioPct: 100, TotalConcurrency: v2IntPtr(100), AvailableConcurrency: v2IntPtr(20), ConcurrencyCoverage: "full"}
+			risk := func() (string, []string) {
+				g.EffectivePolicy = ResolveEffectiveGroupPolicy(g.GroupKey, sc)
+				sig := topologySignals([]GroupSLATopologyItem{g}, nil)[0]
+				if sig.HasCustomConcurrencyAbsFloor != (abs > 0) || sig.HasCustomConcurrencyRatioFloor != (inherited(ratio, 0) > 0) {
+					t.Fatal(sig)
+				}
+				return evaluateGroupRiskState(g, true, GroupCBCapacity{})
+			}
+			level, reasons := risk()
+			switch {
+			case abs > 20 || inherited(ratio, 0) > 20:
+				if level != GroupRiskCritical {
+					t.Fatal(level, reasons)
+				}
+			case ratio == nil:
+				if level != GroupRiskWarning || !slices.Contains(reasons, "concurrency_ratio_below_default_floor") {
+					t.Fatal(level, reasons)
+				}
+				sc.V2.DefaultMinAvailableConcurrencyRatioPct = new(float64)
+				if level, reasons = risk(); level != GroupRiskHealthy {
+					t.Fatal(level, reasons)
+				}
+				sc.V2.DefaultMinAvailableConcurrencyRatioPct = v2FloatPtr(25)
+			default:
+				if level != GroupRiskHealthy {
+					t.Fatal(level, reasons)
+				}
+				p.AlertMinAvailableConcurrencyRatioPct = v2FloatPtr(30)
+				sc.GroupPolicies[g.GroupKey] = p
+				if level, reasons = risk(); level != GroupRiskWarning || !slices.Contains(reasons, "concurrency_ratio_warning") {
+					t.Fatal(level, reasons)
+				}
+			}
+		}
+	}
+}
+
+func TestR7MultiGroupFiveDimensionArbitration(t *testing.T) {
+	s, r, _, _ := r7Pool(t, 12)
+	cfg := s.cfgStore.Get()
+	sc := cfg.Scoring
+	sc.GroupPolicies = r7Policies()
+	a, b := sc.GroupPolicies["group:1"], sc.GroupPolicies["group:2"]
+	a.MinAvailableConcurrencyFloor = nil
+	a.MinAvailableConcurrencyRatioPct = new(float64)
+	a.TTFTCircuitBreakMaxGroupDisablePct = v2IntPtr(80)
+	b.MinAvailableConcurrencyFloor = v2IntPtr(20)
+	b.MinAvailableConcurrencyRatioPct = new(float64)
+	r.groups[101] = []int64{2, 1}
+	r.groups[102] = []int64{1, 2}
+	now := s.nowFunc().UTC()
+	sc.GroupPolicies["group:1"], sc.GroupPolicies["group:2"] = a, b
+	snap, e := s.fetchPoolSnapshot(context.Background(), cfg, nil, now)
+	if e != nil {
+		t.Fatal(e)
+	}
+	run := func() *poolEvalResult {
+		t.Helper()
+		sc.GroupPolicies["group:1"], sc.GroupPolicies["group:2"] = a, b
+		res, e := evaluatePoolFromSnapshot(snap, snap.UsageMap, cfg, poolEvalOpts{WhatIfSteadyState: true, BypassDwell: true, ForceIgnoreCooldown: true})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return res
+	}
+	if snap.UsageMap[101].Short.TTFTSlowCount != 15 || snap.UsageMap[104].Short.TTFTSlowCount != 0 {
+		t.Fatal("8s/30s arbitration")
+	}
+	disabled := func(res *poolEvalResult) int {
+		n := 0
+		for _, it := range res.items {
+			if it.AccountID == 101 || it.AccountID == 102 {
+				if !inherited(it.TargetSchedulable, true) {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	if disabled(run()) != 0 {
+		t.Fatal("batch veto ignored")
+	}
+	b.TTFTCircuitBreakDisableSchedulable = boolPtr(true)
+	if disabled(run()) != 1 {
+		t.Fatal("shared capacity not debited")
+	}
+	b.MinAvailableConcurrencyFloor = v2IntPtr(10)
+	if disabled(run()) != 2 {
+		t.Fatal("unexpected debit")
+	}
+	// Isolate probe-window logic: only a burst exceeds 8s. The full window is clean.
+	started := now.Add(-time.Minute)
+	snap.StateFile.Accounts = map[string]AccountScoringState{"102": {AccountID: 102, CanaryStartedAt: &started}}
+	row := snap.UsageMap[103]
+	row.AccountID = 102
+	row.BurstTTFTAvgMs = v2IntPtr(12000)
+	row.BurstTTFTSlowCount = 2
+	snap.UsageMap[102] = row
+	if st := run().hystStates[102]; st.CircuitBreakReason != "canary_rebreak_severe_ttft" {
+		t.Fatalf("probe: %+v", st)
+	}
+	a.TTFTCircuitBreakAvgMs = v2IntPtr(15000)
+	if run().hystStates[102].CircuitBrokenByPlugin {
+		t.Fatal("healthy probe retripped")
+	}
+	// A quarantine candidate shares group 2 with a running canary, but group 1 is free.
+	old := now.Add(-2 * time.Hour)
+	snap.Accounts[1].Priority = 600
+	snap.StateFile.Accounts = map[string]AccountScoringState{"102": {AccountID: 102, HasEMA: true, EMAScore: 20, LastProjectedPriority: 600, DemotedSince: &old, LastSeenActiveAt: &started}, "105": {AccountID: 105, CanaryStartedAt: &started}}
+	snap.UsageMap[102] = MultiWindowUsageRow{AccountID: 102, Long: WindowUsageStats{SuccessCount: 2}}
+	snap.ErrorMap = map[int64]MultiWindowErrorRow{102: {Long: WindowErrorStats{ErrorCount: 12, ClientVisibleErrorCount: 12, Error5xxCount: 12}}}
+	a.MaxCanariesPerGroup = v2IntPtr(2)
+	b.MaxCanariesPerGroup = v2IntPtr(1)
+	if run().hystStates[102].CanaryStartedAt != nil {
+		t.Fatal("shared slot overbooked")
+	}
+	b.MaxCanariesPerGroup = v2IntPtr(2)
+	if st := run().hystStates[102]; st.CanaryStartedAt == nil {
+		t.Fatalf("free slots: %+v", st)
+	}
+	for i := 0; i < 6; i++ {
+		id := int64(101 + i)
+		snap.GroupMap[id] = []int64{1, 2}
+		snap.Accounts[i].Priority = 999
+		row := snap.UsageMap[103]
+		row.AccountID = id
+		ms := 500
+		if i > 0 {
+			ms = 2100 + i*80
+		}
+		for _, w := range []*WindowUsageStats{&row.Short, &row.Medium, &row.Long} {
+			w.TTFTP50Ms = &ms
+			w.TTFTP95Ms = &ms
+			w.TTFTAvgMs = &ms
+		}
+		snap.UsageMap[id] = row
+	}
+	snap.ErrorMap = nil
+	snap.StateFile.Accounts = nil
+	// Both groups see the same measured pool (leader 89.90, runner-up 88.67).
+	// The runner-up fails A's minimum and B's one-point gap independently.
+	a.HeadMinScore = v2FloatPtr(89)
+	a.HeadGapPoints = v2FloatPtr(6)
+	b.HeadMinScore = v2FloatPtr(80)
+	b.HeadGapPoints = v2FloatPtr(1)
+	tier := func() string {
+		for _, it := range run().items {
+			if it.AccountID == 102 {
+				return it.AssignedTier
+			}
+		}
+		t.Fatal("missing 102")
+		return ""
+	}
+	if tier() == TierPrimary {
+		t.Fatal("fails minimum in A and gap in B")
+	}
+	b.HeadGapPoints = v2FloatPtr(6)
+	if tier() != TierPrimary {
+		t.Fatal("B eligible")
+	}
+	b.HeadGapPoints = v2FloatPtr(1)
+	a.HeadMinScore = v2FloatPtr(80)
+	if tier() != TierPrimary {
+		t.Fatal("A eligible")
 	}
 }

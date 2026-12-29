@@ -599,29 +599,32 @@ func evaluateGroupRiskState(item GroupSLATopologyItem, isV2 bool, cbCap GroupCBC
 	if item.TotalConcurrency != nil && *item.TotalConcurrency > 0 && item.AvailableConcurrency != nil {
 		n := *item.AvailableConcurrency
 		r := 100 * float64(n) / float64(*item.TotalConcurrency)
-		severity := GroupRiskWarning
-		code := "concurrency_ratio_below_default_floor"
-		if p.HasCustomConcurrencyFloor {
-			severity = GroupRiskCritical
-			code = "concurrency_ratio_critical"
-		}
 		if n == 0 {
 			elevate(GroupRiskCritical)
 			reasons = append(reasons, "zero_available_concurrency")
 		}
 		if n < p.MinAvailableConcurrencyFloor {
-			elevate(severity)
+			if p.HasCustomConcurrencyAbsFloor {
+				elevate(GroupRiskCritical)
+			} else {
+				elevate(GroupRiskWarning)
+			}
 			reasons = append(reasons, "concurrency_floor_breached")
 		}
 		if r+1e-9 < p.MinAvailableConcurrencyRatioPct {
-			elevate(severity)
-			reasons = append(reasons, code)
+			if p.HasCustomConcurrencyRatioFloor {
+				elevate(GroupRiskCritical)
+				reasons = append(reasons, "concurrency_ratio_critical")
+			} else {
+				elevate(GroupRiskWarning)
+				reasons = append(reasons, "concurrency_ratio_below_default_floor")
+			}
 		}
 		if n < inherited(p.AlertMinAvailableConcurrency, 0) {
 			elevate(GroupRiskWarning)
 			reasons = append(reasons, "concurrency_alert_threshold_breached")
 		}
-		if r+1e-9 < inherited(p.AlertMinAvailableConcurrencyRatioPct, 25) {
+		if (p.AlertMinAvailableConcurrencyRatioPct != nil || p.MinAvailableConcurrencyRatioPct > 0) && r+1e-9 < inherited(p.AlertMinAvailableConcurrencyRatioPct, 25) {
 			elevate(GroupRiskWarning)
 			reasons = append(reasons, "concurrency_ratio_warning")
 		}

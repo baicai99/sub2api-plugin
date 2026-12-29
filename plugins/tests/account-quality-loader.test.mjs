@@ -2216,6 +2216,7 @@ test('Scenario 10: Settings Modal error policy (weight_4xx=0, exempt_non_upstrea
     await wait(100);
 
     assert.ok(savedConfigPayload && savedConfigPayload.scoring && savedConfigPayload.scoring.reliability, 'PUT /config must include scoring.reliability');
+    assert.equal('expected_config_version' in savedConfigPayload, false);
     assert.equal(savedConfigPayload.scoring.reliability.weight_4xx, 0);
     assert.equal(savedConfigPayload.scoring.reliability.weight_429, 0.5);
     assert.equal(savedConfigPayload.scoring.reliability.exempt_non_upstream, false);
@@ -6270,7 +6271,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
     schedDrawer.dispatchEvent({ type: 'click', target: pin501Btn });
     await wait(25);
     assert.equal(pinCalls.length, 1, 'loading dedupe lock prevents duplicate concurrent POST /scheduling/pin');
-    assert.deepEqual(pinCalls[0], { account_id: 501, expected_config_version: 1, pinned: true }, 'sends exact atomic payload {account_id, expected_config_version, pinned}');
+    assert.deepEqual(pinCalls[0], { account_id: 501, pinned: true }, 'legacy config has no version');
     assert.equal(putConfigCalls.length, 0, 'NEVER calls PUT /config for Pin');
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-loading[^>]*data-s2p-grp-pin-id="501"[\s\S]*处理中/, 'loading state renders spinner + 处理中');
 
@@ -8440,7 +8441,7 @@ test('Scenario 48 (R6): four badges, context actions, XSS, column precedence, Pi
   assert.match(status.innerHTML, /s2p-aq-cell-main.*锁死.*s2p-aq-cell-sub/);
   h.click('grp-pin-id');
   await wait(15);
-  assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, expected_config_version: 1, pinned: false });
+  assert.deepEqual(h.calls.find(c => c.url.endsWith('/pin')).body, { account_id: 42, pinned: false });
   assert.equal(dock, h.slot('control'));
   assert.doesNotMatch(dock.innerHTML, /已 Pin 固定/);
   assert.match(h.slot('toast').innerHTML, /已取消/);
@@ -8909,4 +8910,202 @@ test('R7 gate reasons, atomic endpoint encoding and modal layers', () => {
   const css = fs.readFileSync(path.join(path.dirname(LOADER_PATH),'loader.css'),'utf8');
   assert.match(css,/\.s2p-aq-gate-modal-backdrop\s*\{[^}]*z-index:\s*10015/);
   assert.match(css,/\.s2p-aq-sla-drawer-backdrop[^{}]*\{[^}]*z-index:\s*10005/);
+});
+
+test('R7 overview version, Pin 409 recovery and retry', async t => {
+  let version = 5, pins = 0, reads = 0;
+  const h = await interventionHarness(t, {pinned: true}, url => {
+    if (url.endsWith('account-quality/config')) {
+      reads++;
+      return itvOk({config_version: version, auto_refresh_seconds: 0});
+    }
+    if (url.includes('/scoring/overview')) return itvOk({config_version: 6, accounts: [], groups: []});
+    if (url.endsWith('/pin')) {
+      version = 7;
+      if (!pins++) return itvError(409, 'CONFIG_VERSION_CONFLICT', {current_config_version: 7});
+      return itvOk({pinned: false, pinned_account_ids: [], config_version: 8});
+    }
+  });
+  assert.ok(h.calls.some(c => c.url.includes('/overview')));
+  const before = reads;
+  h.click('grp-pin-id');
+  await wait(40);
+  assert.match(h.slot('toast').innerHTML, /配置已更新，请核对后重试/);
+  assert.equal(reads, before + 1);
+  h.click('grp-pin-id');
+  await wait(40);
+  assert.deepEqual(h.calls.filter(c => c.url.endsWith('/pin')).map(c => c.body.expected_config_version), [6,7]);
+  assert.match(h.slot('toast').innerHTML, /已取消/);
+});
+
+test('R7 quick config retains edits after conflicts and omits missing versions', async t => {
+  const bodies = [];
+  let version;
+  const h = await interventionHarness(t, {}, (url, _, opts) => {
+    if (!url.endsWith('account-quality/config')) return;
+    if (opts.method !== 'PUT') return itvOk({config_version: version, auto_refresh_seconds: 0});
+    bodies.push(JSON.parse(opts.body));
+    version = 8;
+    if (bodies.length === 1) return itvError(409, 'CONFIG_VERSION_CONFLICT', {current_config_version: version});
+    if (bodies.length === 2) return itvError(409, 'HIGH_RISK_CONFIG_CONFIRM_REQUIRED');
+    return itvOk({config_version: 9});
+  });
+  const click = (root,key,value) => {
+    const target = h.document.createElement('button');
+    target.setAttribute(key,value);
+    root.dispatchEvent({type:'click',target});
+  };
+  click(h.query('[data-s2p-role="toolbar"]'),'data-s2p-action','config');
+  await wait(40);
+  const modal = h.query('.s2p-aq-modal-backdrop');
+  modal.querySelector('[data-s2p-config-form="1"]').elements.min_sample_count.value = '17';
+  for (let i=0;i<3;i++) {
+    click(modal,'data-s2p-modal-save','1');
+    await wait(40);
+    if (i===0) assert.match(modal.innerHTML,/表单仍保留/);
+    if (i===1) assert.match(modal.innerHTML,/server/);
+  }
+  assert.equal('expected_config_version' in bodies[0],false);
+  assert.equal(bodies[1].expected_config_version,8);
+  assert.equal(bodies[2].min_sample_count,17);
+});
+
+test('R7 drain floor impact and distinct blocked action', async t => {
+  const h = await interventionHarness(t,{},(_,d)=>{
+    if (!d) return;
+    d.floor_breach_risk = true;
+    Object.assign(d.group_impacts[0], {floor_breach_risk:true, available_before:3,available_after:2,
+      effective_min_available_accounts_floor:1,effective_min_available_concurrency_floor:50,
+      effective_min_available_concurrency_ratio_pct:30,available_concurrency_ratio_after:9.1});
+    return itvOk(d);
+  });
+  await h.preview('manual_drain');
+  assert.match(h.modal().innerHTML,/护底：并发≥50 \/ 30%/);
+  assert.equal(h.control('itv-submit').textContent,'已触发护底阻断');
+});
+
+
+test('R7 settings conflicts without data keep the unsaved draft', async t => {
+  const puts = [];
+  const h = createHarness({
+    pathname:'/admin/settings',hash:'#plugin-account-quality',
+    fetchImpl: async (url,opts) => {
+      if (url.endsWith('account-quality/config')) {
+        if (opts.method !== 'PUT') return itvOk({config_version:5});
+        puts.push(JSON.parse(opts.body));
+        return itvError(409,'CONFIG_VERSION_CONFLICT');
+      }
+      if (url.endsWith('/scoring/what-if')) return itvOk({baseline_config_version:5,group_sla_diffs:[],
+        account_diffs:[],account_diff_summary:{net_changed_count:0},risk_gate:{requires_confirmation:false}});
+      return itvOk({groups:[]});
+    }
+  });
+  t.after(()=>h.teardown());
+  h.mountSettingsHostDOM();
+  h.boot();
+  await wait(200);
+  const panel=h.document.querySelector('#settings-panel-account-quality');
+  function click(key,value){
+    const target=h.document.createElement('button');
+    target.setAttribute(key,value);
+    panel.dispatchEvent({type:'click',target});
+  }
+  click('data-s2p-sp-sched-mode','auto');
+  click('data-s2p-sp-save','1');
+  await wait(50);
+  assert.match(panel.innerHTML,/保存已中止.*拉取最新配置.*暂留当前草稿/);
+  click('data-s2p-wi','retain');
+  click('data-s2p-sp-save','1');
+  await wait(50);
+  assert.equal(puts.length,2);
+  assert.equal(puts[1].scoring.scheduling.mode,'auto');
+  assert.equal(puts[1].expected_config_version,5);
+});
+
+// Render the actual R7 helpers in isolation, including empty Tier and truncated views.
+function r7View() {
+  const view = {settings:{}};
+  const start=LOADER_SOURCE.indexOf('// R7. Keep atomic edits');
+  const end=LOADER_SOURCE.indexOf('function scheduleCurvePreview()',start);
+  const escape=LOADER_SOURCE.slice(LOADER_SOURCE.indexOf('function escapeHtml(val)'),LOADER_SOURCE.indexOf('\n  }',LOADER_SOURCE.indexOf('function escapeHtml(val)'))+4);
+  vm.runInNewContext(escape+'\n'+LOADER_SOURCE.slice(start,end),view);
+  return view;
+}
+const r7Styles=fs.readFileSync(path.join(path.dirname(LOADER_PATH),'loader.css'),'utf8');
+test('R7 filtered truncation, translated reasons and v1 tiers',()=>{
+  const view=r7View();
+  const a={changed_fields:['tier'],group_keys:['group:1'],baseline_tier:'T5',candidate_tier:'',tier_changed:true,
+    candidate_reasons:['severe_high_ttft_avg','step_clamped_max_150','<unknown>']};
+  const d={accounts_truncated:true,account_diffs:[a],group_sla_diffs:[],account_diff_summary:{total_accounts:510}};
+  const html=view.wiAccounts(d);
+  assert.match(html,/wi-toolbar.*wi-filters.*wi-trunc-banner.*当前筛选命中 1 条/);
+  assert.match(html,/T5 → <span[^>]*>v1\(无分档\)/);
+  assert.match(html,/首字延迟严重超标 · 单次调整上限 150/);
+  assert.match(html,/&lt;unknown&gt;/);
+  for(const code of ['high_ttft_avg_penalty','severe_ttft_penalty','group_concurrency_floor_protected',
+    'group_concurrency_ratio_protected','group_account_floor_protected','group_cb_cap_reached','ttft_circuit_break']){
+    assert.notEqual(view.wiReason(code),code);
+  }
+  d.account_diffs=Array(500).fill(a);
+  assert.match(view.wiAccounts(d),/优先展示前 500 条/);
+  assert.match(r7Styles,/wi-toolbar \.s2p-aq-select[^}]*width:auto;min-width:168px;max-width:240px/);
+});
+
+test('R7 sandbox modes, neutral KPI, risk labels, loading and conflict actions',()=>{
+  const v=r7View();
+  const d={group_sla_diffs:[{sla_tier_before:'vip',sla_tier_after:'global',risk_before:'warning',risk_after:'critical'}],
+    account_diff_summary:{cb_blocked_by_floor_count:0}};
+  const ctx={wiData:d,draft:{scoring:{scheduling:{mode:'auto'}}}};
+  const html=v.wiSandbox(ctx);
+  assert.match(html,/wi-title-group.*wi-auto.*自动生效模式/);
+  assert.match(html,/VIP 定制 → 全局继承.*risk-badge-warning.*预警.*risk-badge-critical.*高危/);
+  assert.doesNotMatch(html,/wi-green">护底拦截保护/);
+  ctx.draft.scoring.scheduling.mode='dry_run';
+  d.account_diff_summary.cb_blocked_by_floor_count=1;
+  assert.match(v.wiSandbox(ctx),/预演模式.*wi-green">护底拦截保护/);
+  assert.equal(v.slaStrip({wiPending:true}).match(/s2p-aq-wi-loading/g).length,4);
+  for(const c of [ctx,v.settings]){
+    c.conflict=7;c.draft={config_version:5};
+    assert.match(v.wiConflict(c),/v5.*v7.*conflict-actions.*conflict-btn-primary/);
+  }
+  const caps=v.slaCapacity({raw:{total_concurrency:100,available_concurrency:20,effective_policy:{min_available_concurrency_ratio_pct:0}}});
+  assert.match(caps,/grp-conc-head.*healthy-fg.*20 \/ 100/);
+});
+
+test('R7 chart overlays, nonzero minimum and changed buckets',()=>{
+  const html=r7View().wiChart({curve_preview:{baseline_curve_points:[],candidate_curve_points:[],
+    distribution:[{range:'6–40',current_count:0,baseline_count:2,candidate_count:3}]},account_diffs:[],account_diff_summary:{total_accounts:510}});
+  assert.equal(html.match(/s2p-aq-curve-panel/g).length,2);
+  assert.equal(html.match(/s2p-aq-wi-nonzero/g).length,2);
+  assert.match(html,/wi-line.*wi-solid.*wi-dot.*wi-key.*wi-different.*6–40/);
+  assert.match(r7Styles,/wi-nonzero\s*\{min-width:3px/);
+});
+
+test('R7 gate states and responsive layout contracts',()=>{
+  for(const cls of ['gate-dryrun-banner','gate-kpis','gate-worse-list','gate-worse-row','sla-head-title',
+    'grp-plat-badge','wi-short','sla-dirty-dot','sla-chips','grp-conc-head','conflict-btn-primary']){
+    assert.ok(LOADER_SOURCE.includes('s2p-aq-'+cls),cls);
+    assert.ok(r7Styles.includes('.s2p-aq-'+cls),cls);
+  }
+  assert.match(LOADER_SOURCE,/pending.textContent='待高危确认...'/);
+  for(const rule of [
+    /itv-impact-table-wrap th:nth-child\(3\).*176px/,
+    /itv-impact-table-wrap td:nth-child\(3\) small.*white-space:normal/,
+    /font:12px\/1.55 var\(--s2p-font-sans\)/,
+    /gate-body \{.*flex-direction:column;gap:10px/,
+    /gate-btn-warn .*--s2p-gate-warn-btn-fg/,
+    /wi-tabs .*inline-flex;width:fit-content/,
+    /wi-tabs \.s2p-aq-btn-primary:hover/,
+    /wi-tabs button .*padding:5px 8px;font-size:11px/,
+    /sla-preview-grid \.s2p-aq-wi-card .*min-height:82px/,
+    /sla-dirty-dot .*width:6px;height:6px/,
+    /first-child .*position:sticky.*box-shadow:4px 0 8px/,
+    /sla-matrix-block td:nth-child\(2\) small .*max-width:none/,
+    /sla-form small .*margin-top:5px;line-height:1.35/,
+    /sla-tristate button .*font-size:10.5px;line-height:1.25/,
+    /sla-foot \.s2p-aq-wi-head .*gap:8px/,
+    /sla-chips .*flex-wrap:wrap;gap:4px/,
+    /sla-chip:not.*--s2p-text-muted.*font-weight:500/,
+    /grp-conc-head .*justify-content:space-between;align-items:baseline/
+  ])assert.match(r7Styles,rule);
 });

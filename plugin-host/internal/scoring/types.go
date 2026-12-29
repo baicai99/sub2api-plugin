@@ -1892,16 +1892,16 @@ type AccountAlertSignal struct {
 
 // GroupCapacitySignal aggregates available vs active account counts per scheduling group or platform.
 type GroupCapacitySignal struct {
-	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount int
-	ConcurrencyCoverage, SLATier                                  string
-	EffectiveMinAvailAccounts                                     *int
-	EffectiveMinAvailRatio                                        *float64
-	EffectiveMinAvailConcurrency                                  int
-	EffectiveMinAvailConcurrencyRatio                             *float64
-	PolicyCustomized, HasCustomConcurrencyFloor                   bool
-	HardConcurrencyFloor                                          int
-	HardConcurrencyRatioPct                                       float64
-	TopUnavailableConcurrencyAccounts                             []string
+	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount                  int
+	ConcurrencyCoverage, SLATier                                                   string
+	EffectiveMinAvailAccounts                                                      *int
+	EffectiveMinAvailRatio                                                         *float64
+	EffectiveMinAvailConcurrency                                                   int
+	EffectiveMinAvailConcurrencyRatio                                              *float64
+	PolicyCustomized, HasCustomConcurrencyAbsFloor, HasCustomConcurrencyRatioFloor bool
+	HardConcurrencyFloor                                                           int
+	HardConcurrencyRatioPct                                                        float64
+	TopUnavailableConcurrencyAccounts                                              []string
 
 	GroupKey              string
 	GroupID               *int64

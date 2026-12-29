@@ -76,3 +76,42 @@ func TestR7LegacyPolicy(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestR7FloorSeverityAndRecovery(t *testing.T) {
+	now := time.Now().UTC()
+	e, d, _, _ := setupTestEngine(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }, &now)
+	g := GroupSignal{GroupKey: "group:77", TotalActiveAccounts: 3, AvailableAccounts: 2, ConcurrencyCoverage: "full", TotalConcurrency: 100, HardConcurrencyFloor: 10, HasCustomConcurrencyAbsFloor: true, HardConcurrencyRatioPct: 25, EffectiveMinAvailConcurrencyRatio: new(float64)}
+	tick := func(n int, active bool) {
+		t.Helper()
+		g.AvailableConcurrency = n
+		e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now, Trigger: "auto", Groups: []GroupSignal{g}})
+		if !d.WaitIdle(3*time.Second) || e.IsEntityFiring(EventGroupCapacityRisk, g.GroupKey) != active {
+			t.Fatal(n, e.state.Entities)
+		}
+		now = now.Add(time.Minute)
+	}
+	check := func(want string) {
+		st := e.state.Entities[EventGroupCapacityRisk+":"+g.GroupKey]
+		if string(st.Severity) != want || strings.Contains(st.LastSummary, "缺失主力") {
+			t.Fatal(st)
+		}
+	}
+	tick(20, false)
+	tick(9, true)
+	check(string(SeverityCritical))
+	tick(20, false)
+	g.HardConcurrencyFloor = 0
+	g.HasCustomConcurrencyAbsFloor = false
+	tick(20, false)
+	g.EffectiveMinAvailConcurrencyRatio = nil
+	tick(20, true)
+	check(string(SeverityHigh))
+	tick(30, false)
+	g.HasCustomConcurrencyRatioFloor = true
+	g.HardConcurrencyRatioPct = 40
+	tick(39, true)
+	check(string(SeverityCritical))
+	tick(40, true)
+	tick(44, true)
+	tick(45, false)
+}

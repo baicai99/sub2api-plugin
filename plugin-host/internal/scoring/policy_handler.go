@@ -63,7 +63,7 @@ type groupWrite struct {
 	Expected *int64                            `json:"expected_config_version"`
 	Reason   string                            `json:"reason"`
 	Ack      bool                              `json:"high_risk_ack"`
-	Gate     bool                              `json:"enforce_what_if_gate"`
+	Gate     *bool                             `json:"enforce_what_if_gate"`
 }
 
 var errPolicyNoop = errors.New("group policy unchanged")
@@ -99,14 +99,22 @@ func (h *Handler) handleGroupPolicy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		q.Reason = v.Get("reason")
-		for k, dst := range map[string]*bool{"high_risk_ack": &q.Ack, "enforce_what_if_gate": &q.Gate} {
+		for _, k := range []string{"high_risk_ack", "enforce_what_if_gate"} {
 			if v.Has(k) {
+				if k == "enforce_what_if_gate" && v.Get(k) != "true" && v.Get(k) != "false" {
+					bad()
+					return
+				}
 				b, e := strconv.ParseBool(v.Get(k))
 				if e != nil {
 					bad()
 					return
 				}
-				*dst = b
+				if k == "high_risk_ack" {
+					q.Ack = b
+				} else {
+					q.Gate = &b
+				}
 			}
 		}
 	}
@@ -119,7 +127,7 @@ func (h *Handler) handleGroupPolicy(w http.ResponseWriter, r *http.Request) {
 		ExpectedConfigVersion: ver,
 		ActorAuthType:         extractForwardedAuth(r).AuthType,
 		HighRiskAck:           q.Ack,
-		EnforceWhatIfGate:     q.Gate,
+		EnforceWhatIfGate:     q.Gate == nil || *q.Gate,
 		ChangeReason:          q.Reason,
 	}
 	s := h.service

@@ -1098,7 +1098,7 @@
   function mergeConfig(raw) {
     var cfg = cloneDefaultConfig();
     if (!raw || typeof raw !== 'object') return cfg;
-    if (raw.config_version) cfg.config_version=raw.config_version;
+    if (raw.config_version > 0) cfg.config_version=raw.config_version;
     if (WINDOWS.indexOf(raw.default_window) !== -1) cfg.default_window = raw.default_window;
     if (typeof raw.auto_refresh_seconds === 'number' && isFinite(raw.auto_refresh_seconds)) {
       cfg.auto_refresh_seconds = Math.max(0, Math.round(raw.auto_refresh_seconds));
@@ -5445,6 +5445,10 @@
         var pct = Number(g.concurrency_drop_pct).toFixed(1) + '%';
         min = Math.min(min, g.available_after);
         var floor = g.floor_breach_risk ? '跌穿护底 · 账号 ≥ '+g.effective_min_available_accounts_floor+' · 并发 ≥ '+g.effective_min_available_concurrency_floor+' / '+g.effective_min_available_concurrency_ratio_pct+'%' : '';
+        var thresholds = [];
+        if (g.available_after < g.effective_min_available_accounts_floor) thresholds.push('账号≥' + g.effective_min_available_accounts_floor);
+        if (g.concurrency_known && g.available_concurrency_after < g.effective_min_available_concurrency_floor) thresholds.push('并发≥' + g.effective_min_available_concurrency_floor);
+        if (g.concurrency_known && g.available_concurrency_ratio_after < g.effective_min_available_concurrency_ratio_pct) thresholds.push((thresholds.length ? '' : '并发≥') + g.effective_min_available_concurrency_ratio_pct + '%');
         if (risk) blocked.push(name+(floor?' '+(g.concurrency_known?g.available_concurrency_before+' → '+g.available_concurrency_after+' ('+g.available_concurrency_ratio_after+'%) ':'')+floor:''));
         else if (drop) warn.push('分组 ' + name + ' 可用并发将由 ' + g.available_concurrency_before + ' 降至 ' + g.available_concurrency_after + '（骤降 ' + pct + '）');
         var concurrency = g.concurrency_known ? escapeHtml(g.available_concurrency_before + ' → ' + g.available_concurrency_after) +
@@ -5452,7 +5456,7 @@
         return '<tr class="' + (risk ? 's2p-aq-itv-critical' : drop ? 's2p-aq-itv-warning' : '') + '">' +
           '<td><div class="s2p-aq-itv-ellipsis" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</div><small>' + escapeHtml(g.platform) + '</small></td>' +
           '<td>' + escapeHtml(g.available_before) + ' → ' + (g.available_after < 1 ? itvTag('auth', '0 归零') :
-            g.available_after > g.available_before ? itvTag('ok', g.available_after) : escapeHtml(g.available_after)) + '</td><td>' + concurrency + (floor?'<small>'+escapeHtml(floor)+'</small>':'') + '</td><td>' +
+            g.available_after > g.available_before ? itvTag('ok', g.available_after) : escapeHtml(g.available_after)) + '</td><td>' + concurrency + (floor?'<small>'+escapeHtml(thresholds.length ? '护底：' + thresholds.join(' / ') : '跌穿护底')+'</small>':'') + '</td><td>' +
           (risk ? itvTag('auth', g.blackout_risk?'全灭阻断':'护底阻断') : drop ? itvTag('warn', '并发骤降') : itvTag('ok', '安全')) + '</td></tr>';
       }).join('');
       var matrix = rows ? '<div class="s2p-aq-itv-impact-table-wrap"><table><thead><tr><th>受影响分组</th><th>可用账号</th><th>可用并发</th><th>风险判定</th></tr></thead><tbody>' +
@@ -5611,7 +5615,7 @@
       var order = s.el.querySelector('[data-s2p-itv-order]');
       if (order) order.hidden = !valid || Number(s.priority) === s.previewData.before.priority;
       submit.disabled = !itvReady(s);
-      submit.textContent = s.risk && submit.disabled ? '已触发防全灭阻断' : s.stage === 'retry' ? '原幂等键重试' :
+      submit.textContent = s.risk && submit.disabled ? (s.previewData && s.previewData.floor_breach_risk && !s.previewData.blackout_risk ? '已触发护底阻断' : '已触发防全灭阻断') : s.stage === 'retry' ? '原幂等键重试' :
         s.risk ? '强行绕过并执行 Drain' : '确认执行';
     }
 
@@ -9331,6 +9335,7 @@
       }).then(function (data) {
         if (!state.mounted || seq !== sched.toolbarOverviewSeq) return;
         if (!data || typeof data !== 'object') return;
+        syncConfigVersion(data.config_version);
         var hasPayload = Array.isArray(data.groups) || Array.isArray(data.group_topology) || Array.isArray(data.accounts) || data.group_topology_degraded === true;
         if (!hasPayload) return;
         sched.overviewData = data;
@@ -9409,6 +9414,28 @@
       '</div>';
     }
 
+    function withExpectedVersion(payload, version) {
+      if (version > 0) payload.expected_config_version = version;
+      return payload;
+    }
+
+    // A delayed overview must not undo the version returned by a newer Pin.
+    function syncConfigVersion(version) {
+      if (state.config && version > 0 && !(state.config.config_version > version)) {
+        state.config.config_version = version;
+      }
+    }
+
+    function recoverConfigConflict(err) {
+      syncConfigVersion(err && err.data && err.data.current_config_version);
+      apiFetch('/config', { ignore404: true }).then(function (latest) {
+        if (!state.mounted || !latest || state.config.config_version > (latest.config_version || 0)) return;
+        state.config = mergeConfig(latest);
+        applyThresholdsFromConfig(state.config);
+        renderToolbar();
+      }).catch(function () {});
+    }
+
     function toggleAccountPin(accountId, nextPinned, accountName) {
       var idNum = Number(accountId);
       if (!state.mounted || !isFinite(idNum) || idNum <= 0) return;
@@ -9426,16 +9453,12 @@
         signal: pending.controller && pending.controller.signal,
         method: 'POST',
         ignore404: true,
-        body: {
-          account_id: idNum,
-          expected_config_version: state.config.config_version || 1,
-          pinned: Boolean(nextPinned)
-        }
+        body: withExpectedVersion({ account_id: idNum, pinned: Boolean(nextPinned) }, state.config && state.config.config_version)
       }).then(function (res) {
         if (sched.pinPendingIds[idKey] !== pending) return;
         delete sched.pinPendingIds[idKey];
         if (!state.mounted) return;
-        if (res && res.config_version) state.config.config_version=res.config_version;
+        syncConfigVersion(res && res.config_version);
         var finalPinned = (res && typeof res.pinned === 'boolean') ? res.pinned : Boolean(nextPinned);
 
         if (state.config && state.config.scoring) {
@@ -9493,6 +9516,10 @@
         var errMsg = (err && (err.code === 401 || err.code === 403))
           ? '管理员会话已过期，请刷新页面重新登录'
           : ((err && err.message) ? err.message : '请求失败');
+        if (err && err.reason === 'CONFIG_VERSION_CONFLICT') {
+          recoverConfigConflict(err);
+          errMsg = '配置已更新，请核对后重试';
+        }
         if (state.drawerAccountId === idKey) renderDrawerControlSlot();
         itvToast(idKey, 'Pin 操作失败：' + errMsg, true);
         renderSchedPanel();
@@ -9714,6 +9741,7 @@
       }).then(function (data) {
         if (!state.mounted || seq !== sched.reqSeq) return;
         sched.overviewLoading = false;
+        syncConfigVersion(data && data.config_version);
         sched.overviewData = data;
         renderToolbar();
         if (sched.open) {
@@ -10485,6 +10513,7 @@
     }
 
     function applyPostRollbackClientSync(res) {
+      syncConfigVersion(res && res.config_version);
       if (state.drawerAccountId) {
         fetchDrawerDetail(state.drawerAccountId, true);
         loadDrawerAudit();
@@ -10505,7 +10534,7 @@
         state.metricsCache.clear();
         triggerBatchFetch(true);
         apiFetch('/config', { ignore404: true }).then(function (cfgData) {
-          if (!state.mounted || !cfgData) return;
+          if (!state.mounted || !cfgData || state.config.config_version > (cfgData.config_version || 0)) return;
           state.config = mergeConfig(cfgData);
           renderToolbar();
         }).catch(function () {});
@@ -14268,7 +14297,7 @@
       state.modalOpen = true;
       renderConfigModal(state.config, null, false);
       apiFetch('/config').then(function (data) {
-        if (!state.mounted || !state.modalOpen) return;
+        if (!state.mounted || !state.modalOpen || (data && state.config.config_version > (data.config_version || 0))) return;
         state.config = mergeConfig(data);
         renderConfigModal(state.config, null, false);
       }).catch(function () {});
@@ -14426,7 +14455,7 @@
         return;
       }
       var payload = res.payload;
-      payload.expected_config_version=state.config.config_version||1;
+      withExpectedVersion(payload, state.config && state.config.config_version);
       payload.enforce_what_if_gate=true;
       payload.high_risk_ack=ack===true;
       payload.change_reason=reason||'';
@@ -14452,7 +14481,12 @@
       }).catch(function (err) {
         if (!state.mounted) return;
         if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
-        if(err.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'){
+        if (err && err.reason === 'CONFIG_VERSION_CONFLICT') {
+          recoverConfigConflict(err);
+          renderConfigModal(payload, '配置已更新，本次保存已中止。表单仍保留，请核对后重试或关闭并重新打开以查看最新配置。', false);
+          return;
+        }
+        if(err && err.data && err.data.risk_gate && err.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'){
           renderConfigModal(payload,null,false);
           gateOpen(state,{risk_gate:err.data.risk_gate,scheduling_mode:payload.scoring.scheduling.mode},submitConfigModal,function(){});
           return;
@@ -15131,8 +15165,9 @@
         alert_min_available_concurrency_ratio_pct:100*(r.min_available_concurrency_ratio == null ? Math.min(0.25,r.min_available_ratio || 0.3) : r.min_available_concurrency_ratio)
       });
     }
+    var slaLabels={vip:'VIP 定制',batch:'慢思考',custom:'自定义 SLA',standard:'标准定制',global:'全局继承'};
     function slaBadge(t,n) {
-      var labels={vip:'VIP 定制',batch:'慢思考',custom:'自定义 SLA',standard:'标准定制',global:'全局继承'};
+      var labels=slaLabels;
       return '<span class="s2p-aq-sla-badge s2p-aq-sla-'+escapeHtml(t)+'" title="'+escapeHtml((labels[t]||'自定义 SLA')+' · '+(n||''))+'">'+(labels[t]||'自定义 SLA')+'</span>';
     }
     function slaCapacity(g) {
@@ -15140,14 +15175,16 @@
       var f=Math.max(p.min_available_concurrency_ratio_pct||0,t?100*(p.min_available_concurrency_floor||0)/t:0);
       var pct=t?100*c/t:0, partial=a.concurrency_coverage==='partial';
       var warn=p.alert_min_available_concurrency_ratio_pct;
-      var color=pct<f?'critical':(pct<(warn==null?25:warn)||c<p.alert_min_available_concurrency?'warning':'healthy');
+      var hard=(p.has_custom_concurrency_abs_floor && c<p.min_available_concurrency_floor) ||
+        (p.has_custom_concurrency_ratio_floor && pct+1e-9<p.min_available_concurrency_ratio_pct);
+      var color=hard||c===0?'critical':(pct+1e-9<f||pct<(warn==null?(p.min_available_concurrency_ratio_pct>0?25:0):warn)||c<p.alert_min_available_concurrency?'warning':'healthy');
       var bar=!t||a.concurrency_coverage==='unknown'?'<div class="s2p-aq-grp-conc-unknown">未上报并发 · 仅按账号护底</div>':
-        '<b style="color:var(--s2p-grp-'+color+'-fg)">'+c+' / '+t+' · '+pct.toFixed(1)+'%</b>'+
+        '<div class="s2p-aq-grp-conc-head"><span>可用并发</span><b style="color:var(--s2p-grp-'+color+'-fg)">'+c+' / '+t+' · '+pct.toFixed(1)+'%</b></div>'+
         '<div class="s2p-aq-grp-conc-track" title="可用并发 '+c+'/'+t+' · 本组护底红线 ≥ '+f.toFixed(1)+'%"><div class="s2p-aq-grp-conc-rail"><div class="s2p-aq-grp-conc-fill'+(partial?' s2p-aq-sla-partial':'')+'" style="width:'+Math.min(100,pct)+'%;background-color:var(--s2p-grp-'+color+'-bar)"></div></div>'+
         (f?'<i class="s2p-aq-grp-conc-floor-tick" style="left:'+Math.min(99,Math.max(2,f))+'%"></i>':'')+'</div>'+
         (partial?'<small>部分号未报并发（已知 '+a.concurrency_known_count+'/'+g.totalAccounts+'），按已知下界护底</small>':'')+
         (f>100?'<small class="s2p-aq-wi-red">护底 '+p.min_available_concurrency_floor+' 高于当前总并发</small>':'');
-      return '<div class="s2p-aq-grp-cap-row s2p-aq-sla-cap"><div>可用账号<br><b>'+g.availableAccounts+' / '+g.totalAccounts+'</b>'+(p.min_available_accounts_floor>1?' 护底 ≥'+p.min_available_accounts_floor:'')+'</div><div>可用并发 '+bar+'</div></div>'+
+      return '<div class="s2p-aq-grp-cap-row s2p-aq-sla-cap"><div>可用账号<br><b>'+g.availableAccounts+' / '+g.totalAccounts+'</b>'+(p.min_available_accounts_floor>1?' 护底 ≥'+p.min_available_accounts_floor:'')+'</div><div>'+bar+'</div></div>'+
         (a.concurrency_floor_protected||a.account_floor_protected?'<small>已触发分组护底保护</small>':'');
     }
     function wiButton(action,label,key,cls) {
@@ -15178,10 +15215,10 @@
           var k=g.group_key, p=m[k]||{}, v=Object.assign(slaDefaults(sc,p),p), dead=!g.total_accounts&&!degraded;
           var dirty=JSON.stringify((state.config.scoring.group_policies||{})[k])!==JSON.stringify(m[k]);
           function chip(key,text){return '<span class="s2p-aq-sla-chip'+(p[key]!=null?' s2p-aq-sla-custom':'')+'">'+text+'</span>';}
-          return '<tr class="'+(dead?'s2p-aq-sla-row-orphan':'')+'"><td>'+wiName((dirty?'● ':'')+g.display_name)+'<small>'+escapeHtml(dead?'无活跃账号 · 孤儿策略':(g.platform||'')+' '+formatGroupRateMultiplier(g.rate_multiplier))+'</small>'+wiName(p.note||'')+'</td><td>'+
+          return '<tr class="'+(dead?'s2p-aq-sla-row-orphan':'')+'"><td>'+(dirty?'<span class="s2p-aq-sla-dirty-dot" title="草稿未保存"></span>':'')+wiName(g.display_name)+'<small>'+escapeHtml(dead?'无活跃账号 · 孤儿策略':(g.platform||'')+' '+formatGroupRateMultiplier(g.rate_multiplier))+'</small>'+wiName(p.note||'')+'</td><td>'+
             (g.total_accounts?'可用 '+g.available_accounts+'/'+g.total_accounts+' 账号<small>'+(g.total_concurrency?(g.concurrency_coverage==='partial'?'~':'')+'并发 '+g.available_concurrency+'/'+g.total_concurrency+' ('+g.available_concurrency_ratio_pct+'%)':'并发未上报')+'</small>':'—')+
-            '</td><td>'+slaBadge(m[k]?p.sla_tier||'custom':'global',p.note)+'</td><td>'+chip('ttft_circuit_break_avg_ms','TTFT '+(v.ttft_circuit_break_enabled?v.ttft_circuit_break_avg_ms/1000+'s':'关'))+chip('min_available_accounts_floor','账号≥'+v.min_available_accounts_floor)+chip('min_available_concurrency_ratio_pct','并发≥'+v.min_available_concurrency_ratio_pct+'%')+(v.min_available_concurrency_floor?chip('min_available_concurrency_floor','≥'+v.min_available_concurrency_floor):'')+
-            '</td><td>'+(dead?'':wiButton('edit','编辑策略',k))+(m[k]?wiButton('reset',dead?'清理':'恢复继承',k):'')+'</td></tr>';
+            '</td><td>'+slaBadge(m[k]?p.sla_tier||'custom':'global',p.note)+'</td><td><div class="s2p-aq-sla-chips">'+chip('ttft_circuit_break_avg_ms','TTFT '+(v.ttft_circuit_break_enabled?v.ttft_circuit_break_avg_ms/1000+'s':'关'))+chip('min_available_accounts_floor','账号≥'+v.min_available_accounts_floor)+chip('min_available_concurrency_ratio_pct','并发≥'+v.min_available_concurrency_ratio_pct+'%')+(v.min_available_concurrency_floor?chip('min_available_concurrency_floor','≥'+v.min_available_concurrency_floor):'')+
+            '</div></td><td>'+(dead?'':wiButton('edit','编辑策略',k))+(m[k]?wiButton('reset',dead?'清理':'恢复继承',k):'')+'</td></tr>';
         }).join('')) )+'</div>';
     }
     function wiPayload(sc,key) {
@@ -15235,7 +15272,8 @@
     }
     function slaStrip(ctx) {
       if(ctx.invalid)return '<span class="s2p-aq-wi-red">请先修正下方标红参数，再生成即时影响预演</span>';
-      if(ctx.wiPending)return '<div class="s2p-aq-wi-loading">测算中...</div>';
+      if(ctx.wiPending)return 'What-If · 本组预演（测算中...）<div class="s2p-aq-sla-preview-grid" aria-busy="true">'+
+        [1,2,3,4].map(function(){return '<div class="s2p-aq-wi-card s2p-aq-wi-loading"></div>';}).join('')+'</div>';
       var d=ctx.wiData,g=d&&d.group_sla_diffs[0];
       if(wiWarning(ctx))return wiWarning(ctx);
       if(!g)return '暂无活跃账号';
@@ -15252,26 +15290,46 @@
       function line(points,base){
         return '<polyline fill="none" '+(base?'stroke="var(--s2p-wi-baseline-line)" stroke-width="1.75" stroke-dasharray="5 3"':'stroke="var(--s2p-accent)" stroke-width="2.25"')+' points="'+points.map(function(a){return xy(a.score,a.priority).join(',');}).join(' ')+'"/>';
       }
-      return '<div class="s2p-aq-curve-grid"><div><svg viewBox="0 0 500 225" width="100%" role="img" aria-label="分数与优先级"><rect x="36" y="12" width="440" height="186" fill="var(--s2p-bg-subtle)"/><rect x="388" y="12" width="88" height="186" fill="var(--s2p-accent-bg)"/><path d="M36 12V198H476" fill="none" stroke="currentColor"/><g font-size="11" fill="currentColor"><text x="7" y="18">P1</text><text x="0" y="198">1000</text><text x="36" y="216">0</text><text x="235" y="216">评分</text><text x="458" y="216">100</text></g>'+
+      return '<div class="s2p-aq-curve-grid"><div class="s2p-aq-curve-panel"><b>评分与优先级</b><svg viewBox="0 0 500 225" width="100%" role="img" aria-label="分数与优先级"><rect x="36" y="12" width="440" height="186" fill="var(--s2p-bg-subtle)"/><rect x="388" y="12" width="88" height="186" fill="var(--s2p-accent-bg)"/><path d="M36 12V198H476" fill="none" stroke="currentColor"/><g font-size="11" fill="currentColor"><text x="7" y="18">P1</text><text x="0" y="198">1000</text><text x="36" y="216">0</text><text x="235" y="216">评分</text><text x="458" y="216">100</text></g>'+
         line(p.candidate_curve_points,false)+line(p.baseline_curve_points,true)+d.account_diffs.map(function(a){
           var pos=xy(a.candidate_score,a.candidate_priority);
           return '<circle cx="'+pos[0]+'" cy="'+pos[1]+'" r="3" fill="var(--s2p-grp-'+(a.net_priority_delta>0?'critical-bar':a.net_priority_delta<0?'healthy-bar':'track-bg')+')"><title>'+escapeHtml(a.name)+'</title></circle>';
-        }).join('')+'</svg>虚线 基线曲线 · 实线 新草稿曲线 · 绿点 净提权 · 红点 净降权 · 灰点 不变/免疫</div><div>'+
-        p.distribution.map(function(v){return '<div class="s2p-aq-wi-bucket">P'+escapeHtml(v.range)+'　现 '+v.current_count+' · 基 '+v.baseline_count+' → <b>候 '+v.candidate_count+'</b>'+
-          ['current','baseline','candidate'].map(function(k){return '<div style="height:4px;margin:2px 0;background:var(--s2p-'+(k==='candidate'?'accent':'wi-bar-'+k)+');width:'+100*v[k+'_count']/total+'%"></div>';}).join('')+'</div>';}).join('')+'</div></div>';
+        }).join('')+'</svg>'+
+          '<div class="s2p-aq-chart-legend"><span><i class="s2p-aq-wi-line"></i>基线</span><span><i class="s2p-aq-wi-line s2p-aq-wi-solid"></i>草稿</span>'+
+          '<span><i class="s2p-aq-wi-dot"></i>净提权</span><span><i class="s2p-aq-wi-dot s2p-aq-wi-down"></i>净降权</span><span><i class="s2p-aq-wi-dot s2p-aq-wi-same"></i>不变或免疫</span></div></div>'+
+          '<div class="s2p-aq-curve-panel"><b>优先级分布</b><div class="s2p-aq-chart-legend"><span><i class="s2p-aq-wi-key"></i>现状</span><span><i class="s2p-aq-wi-key s2p-aq-wi-same"></i>基线</span><span><i class="s2p-aq-wi-key s2p-aq-wi-draft"></i>草稿</span></div>'+
+        p.distribution.map(function(v){return '<div class="s2p-aq-wi-bucket'+(v.candidate_count!==v.baseline_count?' s2p-aq-wi-different':'')+'">P'+escapeHtml(v.range)+'　现 '+v.current_count+' · 基 '+v.baseline_count+' → <b>候 '+v.candidate_count+'</b>'+
+          ['current','baseline','candidate'].map(function(k){return '<div class="s2p-aq-wi-microbar'+(v[k+'_count']>0?' s2p-aq-wi-nonzero':'')+'" style="background:var(--s2p-'+(k==='candidate'?'accent':'wi-bar-'+k)+');width:'+100*v[k+'_count']/total+'%"></div>';}).join('')+'</div>';}).join('')+'</div></div>';
+    }
+    function wiTier(t) { return escapeHtml(t || 'v1(无分档)'); }
+    function wiRiskBadge(level) {
+      return '<span class="s2p-aq-grp-risk-badge s2p-aq-grp-risk-badge-'+escapeHtml(level)+'">'+wiRisk(level)+'</span>';
+    }
+    function wiReason(code) {
+      var names={
+        severe_high_ttft_avg:'首字延迟严重超标', high_ttft_avg_penalty:'平均首字延迟过高', severe_ttft_penalty:'严重首字延迟扣分',
+        group_concurrency_floor_protected:'并发绝对值护底', group_concurrency_ratio_protected:'并发比例护底',
+        group_account_floor_protected:'可用账号护底', group_cb_cap_reached:'已达分组熔断上限',
+        ttft_circuit_break:'首字超时熔断', severe_ttft_circuit_break:'严重首字超时熔断',
+        ttft_circuit_break_confirmed:'首字熔断已确认', t1_unverified_online:'缺少在线实战样本',
+        t1_speed_penalty:'速度未达主力要求', t1_below_floor:'低于主力分数线',
+        canary_aborted_circuit_rebreak:'金丝雀复断', low_tps_penalty:'输出速度过低'
+      };
+      return Object.prototype.hasOwnProperty.call(names,code)?names[code]:String(code).replace(/^step_clamped_max_(\d+)$/, '单次调整上限 $1');
     }
     function wiAccounts(d) {
       var rows=d.account_diffs.filter(function(a){return (!wiOnly||a.changed_fields.length)&&(!wiGroup||a.group_keys.indexOf(wiGroup)!==-1);});
-      return '<label><input type="checkbox" data-wi-filter="accounts" '+(wiOnly?'checked':'')+'> 仅看净变动账号</label> <select class="s2p-aq-select" data-wi-filter="group"><option value="">全部分组</option>'+
-        d.group_sla_diffs.map(function(g){return '<option value="'+escapeHtml(g.group_key)+'" '+(wiGroup===g.group_key?'selected':'')+'>'+escapeHtml(g.display_name)+' ('+g.net_account_changes_in_group+')</option>';}).join('')+'</select>　显示 '+rows.length+' / 共 '+d.account_diff_summary.total_accounts+' 个账号'+
-        (d.accounts_truncated?'<p>明细按影响严重度展示前 500 条账号，KPI、分组与门控均基于全池计算。</p>':'')+
+      return '<div class="s2p-aq-wi-toolbar"><div class="s2p-aq-wi-filters"><label><input type="checkbox" data-wi-filter="accounts" '+(wiOnly?'checked':'')+'> 仅看净变动账号</label> <select class="s2p-aq-select" data-wi-filter="group"><option value="">全部分组</option>'+
+        d.group_sla_diffs.map(function(g){return '<option value="'+escapeHtml(g.group_key)+'" '+(wiGroup===g.group_key?'selected':'')+'>'+escapeHtml(g.display_name)+' ('+g.net_account_changes_in_group+')</option>';}).join('')+'</select></div><span>显示 '+rows.length+' / 共 '+d.account_diff_summary.total_accounts+' 个账号</span></div>'+
+        (d.accounts_truncated?'<div class="s2p-aq-wi-trunc-banner">ⓘ '+(rows.length>=500?'明细按影响严重度优先展示前 500 条账号。上方 KPI、分组与门控均基于全池计算。':'全池超 500 账号，接口已按高危优先级截断前 500 条，当前筛选命中 '+rows.length+' 条。KPI 与门控均基于全池计算。')+'</div>':'')+
         (!rows.length?'<p>当前筛选下无净变动账号 '+wiButton('all','切换查看全部基线账号')+'</p>':wiTable(['账号','归属分组','优先级 · 基线 → 草稿','分数与 Tier 跃迁','熔断与原因'],rows.map(function(a){
           var reasons=a.candidate_reasons||[],delta=a.net_priority_delta;
-          return '<tr><td>'+wiName(a.name)+'<small>#'+a.account_id+' · '+escapeHtml(a.platform)+' · 并发 '+(a.concurrency_known?a.concurrency:'—')+(a.pinned?' Pin 免疫':a.manual_drained?' 人工 Drain':'')+'</small></td><td>'+wiName((a.group_names||a.group_keys).join(' / '))+'<small>'+escapeHtml(a.matched_policy_group_key||'')+'</small></td><td>'+wiDelta('P'+a.baseline_priority,'P'+a.candidate_priority)+' <b class="'+(delta>0?'s2p-aq-wi-red':'s2p-aq-wi-green')+'">'+(delta?(delta>0?'↓':'↑')+Math.abs(delta):'不变')+'</b><small>线上现状 P'+a.current_priority+'</small></td><td>'+wiDelta(a.baseline_score,a.candidate_score)+' ('+a.net_score_delta+')<small>'+wiDelta(a.baseline_tier,a.candidate_tier)+'</small></td><td>'+(a.cb_status_changed?(a.candidate_cb_planned?'新增熔断':'解除熔断'):a.cb_blocked_by_floor?'护底拦截':'')+'<small title="'+escapeHtml(reasons.join(', '))+'">'+escapeHtml(reasons.slice(0,2).join(' · '))+'</small></td></tr>';
+          return '<tr><td>'+wiName(a.name)+'<small>#'+a.account_id+' · '+escapeHtml(a.platform)+' · 并发 '+(a.concurrency_known?a.concurrency:'—')+(a.pinned?' Pin 免疫':a.manual_drained?' 人工 Drain':'')+'</small></td><td>'+wiName((a.group_names||a.group_keys).join(' / '))+'<small>'+escapeHtml(a.matched_policy_group_key||'')+'</small></td><td>'+wiDelta('P'+a.baseline_priority,'P'+a.candidate_priority)+' <b class="'+(delta>0?'s2p-aq-wi-red':'s2p-aq-wi-green')+'">'+(delta?(delta>0?'↓':'↑')+Math.abs(delta):'不变')+'</b><small>线上现状 P'+a.current_priority+'</small></td><td>'+wiDelta(a.baseline_score,a.candidate_score)+' ('+a.net_score_delta+')<small>'+wiTier(a.baseline_tier)+' → '+(a.tier_changed?'<span class="s2p-aq-sla-chip s2p-aq-sla-custom">'+wiTier(a.candidate_tier)+'</span>':wiTier(a.candidate_tier))+'</small></td><td>'+(a.cb_status_changed?(a.candidate_cb_planned?'新增熔断':'解除熔断'):a.cb_blocked_by_floor?'护底拦截':'')+'<small title="'+escapeHtml(reasons.join(', '))+'">'+escapeHtml(reasons.slice(0,2).map(wiReason).join(' · '))+'</small></td></tr>';
         }).join('')));
     }
     function wiSandbox(ctx) {
-      var d=ctx.wiData, header='<div class="s2p-aq-wi-head"><b>What-If 双态沙箱对比（基线 → 新草稿）</b> '+(ctx.draft.scoring.scheduling.mode==='auto'?'自动生效模式':'预演模式')+' '+wiButton('retry','重新测算')+'</div>';
+      var auto=ctx.draft.scoring.scheduling.mode==='auto';
+      var d=ctx.wiData, header='<div class="s2p-aq-wi-head"><div class="s2p-aq-wi-title-group"><b>What-If 双态沙箱对比（基线 → 新草稿）</b><span class="s2p-aq-wi-mode '+(auto?'s2p-aq-wi-auto':'')+'">'+(auto?'自动生效模式':'预演模式')+'</span></div>'+wiButton('retry','重新测算')+'</div>';
       if(ctx.wiPending)return header+'<div class="s2p-aq-wi-loading">测算中...</div>';
       if(!d)return header+wiWarning(ctx);
       var s=d.account_diff_summary,gs=d.group_sla_diffs, changed=gs.filter(function(g){return g.policy_changed||g.net_account_changes_in_group||g.risk_worsened||g.risk_improved;});
@@ -15279,7 +15337,7 @@
       var tab=wiTab===2?wiChart(d):wiTab===1?wiAccounts(d):
         '<p><label><input type="checkbox" data-wi-filter="groups" '+(only?'checked':'')+'> 仅看有变动分组 ('+changed.length+'/'+gs.length+')</label>　红边=风险恶化 · 绿边=风险改善</p>'+
         wiTable(['分组','风险状态','可用账号','可用并发','熔断与护底','T1 主力变化'],(only?changed:gs).map(function(g){
-          return '<tr class="'+(g.risk_worsened?'s2p-aq-wi-worse':g.risk_improved?'s2p-aq-wi-better':'')+'"><td>'+wiName(g.display_name)+'<small>'+escapeHtml(g.platform)+' '+(g.policy_changed?'策略已改 ':'')+wiDelta(g.sla_tier_before,g.sla_tier_after)+'</small></td><td>'+wiDelta(wiRisk(g.risk_before),wiRisk(g.risk_after))+'</td><td>'+wiDelta(g.avail_accounts_before,g.avail_accounts_after)+' / '+g.total_accounts+'</td><td>'+wiConc(g)+'</td><td>计划熔断 '+wiDelta(g.cb_planned_before,g.cb_planned_after)+(g.cb_blocked_by_floor_after?'<small class="s2p-aq-wi-green">护底拦截 '+g.cb_blocked_by_floor_after+'</small>':'')+'</td><td>'+wiDelta(g.t1_primary_count_before,g.t1_primary_count_after)+'</td></tr>';
+          return '<tr class="'+(g.risk_worsened?'s2p-aq-wi-worse':g.risk_improved?'s2p-aq-wi-better':'')+'"><td>'+wiName(g.display_name)+'<small>'+escapeHtml(g.platform)+' '+(g.policy_changed?'策略已改 ':'')+wiDelta(slaLabels[g.sla_tier_before]||'全局继承',slaLabels[g.sla_tier_after]||'全局继承')+'</small></td><td>'+wiRiskBadge(g.risk_before)+' → '+wiRiskBadge(g.risk_after)+'</td><td>'+wiDelta(g.avail_accounts_before,g.avail_accounts_after)+' / '+g.total_accounts+'</td><td>'+wiConc(g)+'</td><td>计划熔断 '+wiDelta(g.cb_planned_before,g.cb_planned_after)+(g.cb_blocked_by_floor_after?'<small class="s2p-aq-wi-green">护底拦截 '+g.cb_blocked_by_floor_after+'</small>':'')+'</td><td>'+wiDelta(g.t1_primary_count_before,g.t1_primary_count_after)+'</td></tr>';
         }).join(''));
       return header+'基线 v'+d.baseline_config_version+' · 快照 '+escapeHtml(new Date(d.snapshot_at).toLocaleTimeString())+
         (wiWarning(ctx)||(!changed.length&&!s.net_changed_count?'<p class="s2p-aq-wi-green">✓ 当前草稿零净影响，可切换查看基线曲线与号池分布。</p>':''))+
@@ -15287,14 +15345,14 @@
         wiCard('净变动账号',s.net_changed_count,'爆炸半径 '+s.blast_radius_pct+'%',s.blast_radius_pct>=30&&s.net_changed_count>=3?'s2p-aq-wi-red':'')+
         wiCard('净提权 / 净降权','↑'+s.net_promoted_count+' / ↓'+s.net_demoted_count,'Tier 跃迁 '+s.tier_changed_count+' 个')+
         wiCard('净新增熔断',s.newly_circuit_broken_count,'解除熔断 '+s.circuit_break_released_count+' 个',s.newly_circuit_broken_count?'s2p-aq-wi-red':'')+
-        wiCard('护底拦截保护',s.cb_blocked_by_floor_count,'避免击穿并发/账号护底','s2p-aq-wi-green')+
+        wiCard('护底拦截保护',s.cb_blocked_by_floor_count,'避免击穿并发/账号护底',s.cb_blocked_by_floor_count>0?'s2p-aq-wi-green':'')+
         wiCard('风险恶化分组',worsened+' 组','改善 '+gs.filter(function(g){return g.risk_improved;}).length+' · 策略变更 '+gs.filter(function(g){return g.policy_changed;}).length,worsened?'s2p-aq-wi-red':'')+
-        '</div><div class="s2p-aq-wi-tabs">'+['分组 SLA 影响对比 '+changed.length,'账号净 Diff 明细 '+s.net_changed_count,'曲线与分布叠加'].map(function(label,i){return wiButton('tab',label,String(i),wiTab===i?'s2p-aq-btn-primary':'');}).join('')+'</div>'+tab+'</div>';
+        '</div><div class="s2p-aq-wi-tabs">'+['分组 SLA 影响对比 '+changed.length,'账号净 Diff 明细 '+s.net_changed_count,'曲线与分布叠加'].map(function(label,i){return wiButton('tab','<span class="s2p-aq-wi-long">'+label+'</span><span class="s2p-aq-wi-short">'+['分组影响','账号变化','曲线与分布'][i]+'</span>',String(i),wiTab===i?'s2p-aq-btn-primary':'');}).join('')+'</div>'+tab+'</div>';
     }
     function wiConflict(ctx) {
       if(!ctx.conflict)return '';
-      return '<div class="s2p-aq-conflict-banner" role="alert"><div><b>保存已中止，配置版本已更新（本地 v'+ctx.draft.config_version+' → 线上最新 v'+ctx.conflict+'）</b><br>配置已被其他操作（如一键 Pin 或其他标签页）更新。为防止覆盖线上保护，已拦截本次提交。</div>'+
-        (ctx===settings?wiButton('fresh','拉取最新配置')+wiButton('retain','暂留当前草稿'):wiButton('rebase','拉取最新版本并保留本组编辑')+wiButton('discard','放弃修改并刷新本组'))+'</div>';
+      return '<div class="s2p-aq-conflict-banner" role="alert"><div><b>保存已中止，配置版本已更新（本地 v'+escapeHtml(ctx.draft.config_version)+' → 线上最新 v'+escapeHtml(ctx.conflict)+'）</b><br>配置已被其他操作（如一键 Pin 或其他标签页）更新。为防止覆盖线上保护，已拦截本次提交。</div>'+
+        '<div class="s2p-aq-conflict-actions">'+(ctx===settings?wiButton('fresh','拉取最新配置','','s2p-aq-conflict-btn-primary')+wiButton('retain','暂留当前草稿'):wiButton('rebase','拉取最新版本并保留本组编辑','','s2p-aq-conflict-btn-primary')+wiButton('discard','放弃修改并刷新本组'))+'</div></div>';
     }
     function wiClick(b) {
       var act=b.getAttribute('data-s2p-wi'), k=b.getAttribute('data-key'), m=settings.draft&&settings.draft.scoring.group_policies;
@@ -15376,7 +15434,7 @@
       var top=el.querySelector('.s2p-aq-sla-body'),scroll=top?top.scrollTop:0;
       function tri(k,label,yes,no){
         return '<div class="s2p-aq-sla-wide '+(k==='ttft_circuit_break_enabled'?'':'s2p-aq-sla-dep')+'">'+label+'<div class="s2p-aq-sla-tristate">'+['inherit','on','off'].map(function(a,i){
-          return wiButton(a,['继承全局 ('+(v[k]?yes:no)+')',yes,no][i],k,(i===0?p[k]==null:p[k]===(i===1))?'s2p-aq-btn-primary':'');
+          return wiButton(a,['继承('+(v[k]?yes:no)+')',yes,no][i],k,(i===0?p[k]==null:p[k]===(i===1))?'s2p-aq-btn-primary':'');
         }).join('')+'</div></div>';
       }
       function field(f){
@@ -15384,7 +15442,7 @@
         return '<div class="'+(fields.indexOf(f)<2?'s2p-aq-sla-dep':'')+'"><div class="s2p-aq-sla-label">'+f[1]+'<span data-sla-state="'+k+'"></span></div><input type="number" aria-label="'+f[1]+'" min="'+f[2]+'" max="'+f[3]+'" step="'+(f[4]?'any':'1')+'" data-sla-field="'+k+'" value="'+(p[k]==null?'':p[k])+'"><small data-sla-hint="'+k+'"></small></div>';
       }
       var advanced=fields.slice(5).filter(function(f){return p[f[0]]!=null;}).length;
-      ctx.el.innerHTML='<section class="s2p-aq-sla-drawer" role="dialog" aria-modal="true" aria-label="分组 SLA 策略"><div class="s2p-aq-sla-head"><div class="s2p-aq-wi-head">'+wiName(g.display_name)+' '+escapeHtml(g.platform||'')+' '+escapeHtml(formatGroupRateMultiplier(g.rate_multiplier))+slaBadge(ctx.reset?'global':p.sla_tier||'custom',p.note)+wiButton('cancel','关闭')+'</div>'+
+      ctx.el.innerHTML='<section class="s2p-aq-sla-drawer" role="dialog" aria-modal="true" aria-label="分组 SLA 策略"><div class="s2p-aq-sla-head"><div class="s2p-aq-wi-head"><div class="s2p-aq-sla-head-title">'+wiName(g.display_name)+'<span class="s2p-aq-grp-plat-badge">'+escapeHtml(g.platform||'')+'</span>'+escapeHtml(formatGroupRateMultiplier(g.rate_multiplier))+slaBadge(ctx.reset?'global':p.sla_tier||'custom',p.note)+'</div>'+wiButton('cancel','关闭')+'</div>'+
         wiRisk(g.risk_level)+' · 可用账号 '+(g.available_accounts||0)+'/'+(g.total_accounts||0)+' · '+(g.total_concurrency?'可用并发 '+g.available_concurrency+'/'+g.total_concurrency:'并发未上报')+' · TTFT '+((g.effective_policy||v).ttft_circuit_break_avg_ms/1000)+'s'+
         '<div class="s2p-aq-sla-preset-seg">'+['vip','standard','batch','global'].map(function(k,i){return wiButton('preset',['VIP 极速','标准均衡','慢思考宽容','恢复全局继承'][i],k,(ctx.reset?k==='global':p.sla_tier===k)?'s2p-aq-btn-primary':'');}).join('')+'</div></div>'+
         '<div class="s2p-aq-sla-body"><div class="s2p-aq-sla-preview-strip" data-s2p-wi-slot></div><h3>熔断与并发护底</h3><div class="s2p-aq-sla-form">'+
@@ -15444,15 +15502,24 @@
       var g=d.risk_gate, s=d.account_diff_summary, el=document.createElement('div');
       var auto=d.scheduling_mode==='auto', critical=g.level==='critical', required=critical||auto||g.degraded_olap;
       var worse=(d.group_sla_diffs||[]).filter(function(a){return a.risk_worsened;});
-      function row(a){return '<div class="'+(a.risk_after==='warning'?'':'s2p-aq-wi-red')+'">'+wiName(a.display_name)+' '+wiDelta(wiRisk(a.risk_before),wiRisk(a.risk_after))+' · 并发 '+wiConc(a)+' · 新增熔断 +'+Math.max(0,a.cb_planned_after-a.cb_planned_before)+'</div>';}
-      gate={el:el,focus:document.activeElement,cancel:function(){gateClose();cancel();}};
+      function row(a){return '<div class="s2p-aq-gate-worse-row">'+wiName(a.display_name)+' '+wiDelta(wiRisk(a.risk_before),wiRisk(a.risk_after))+' · 并发 '+wiConc(a)+' · 新增熔断 +'+Math.max(0,a.cb_planned_after-a.cb_planned_before)+'</div>';}
+      var root=ctx===state?state.modalEl:ctx===settings?settings.panelEl:ctx.el;
+      var pending=root && root.querySelector(ctx===state?'[data-s2p-modal-save]':ctx===settings?'[data-s2p-sp-save]':'[data-s2p-wi="apply"]');
+      var previous=pending && pending.textContent;
+      if(pending){pending.disabled=true;pending.textContent='待高危确认...';}
+      function finish(){
+        gateClose();
+        if(pending){pending.textContent=previous;pending.disabled=false;}
+      }
+      function stat(label,value){return '<div class="s2p-aq-gate-kpi">'+label+'<b>'+escapeHtml(value)+'</b></div>';}
+      gate={el:el,focus:document.activeElement,cancel:function(){finish();cancel();}};
       el.className='s2p-aq-gate-modal-backdrop';
       el.innerHTML='<section class="s2p-aq-gate-modal '+(critical?'s2p-aq-gate-critical':'')+'" role="dialog" aria-modal="true" aria-label="高危策略变更确认"><div class="s2p-aq-gate-head"><b>⚠ '+(critical?'高危策略变更确认 · 存在分组降级或熔断风险':'策略影响面较大 · 请核验后确认保存')+'</b><p>'+escapeHtml(g.summary)+'</p></div><div class="s2p-aq-gate-body">'+
         (g.degraded_olap?'<div class="s2p-aq-conflict-banner">OLAP 预演不可用，当前影响未知。仅在确认风险后应急提交。</div>':'')+
-        (auto?'<div class="s2p-aq-conflict-banner">自动调度模式已开启（auto），新策略将在下一调度周期自动写入上游路由并生效。</div>':'<p>安全预演模式（dry_run），保存后不会立即改写上游路由。</p>')+
-        (s?'<p>爆炸半径 '+s.blast_radius_pct+'%（'+s.net_changed_count+' 账号） · 净新增熔断 '+s.newly_circuit_broken_count+' 个 · 恶化至高危/单点 '+worse.filter(function(x){return x.risk_after!=='warning';}).length+' 组</p>':'')+
-        '<ul>'+g.reasons.map(function(r){return '<li>'+escapeHtml(wiReasons[r]||r)+'</li>';}).join('')+'</ul>'+worse.slice(0,5).map(row).join('')+
-        (worse.length>5?'<details><summary>展开其余 '+(worse.length-5)+' 个分组</summary>'+worse.slice(5).map(row).join('')+'</details>':'')+
+        (auto?'<div class="s2p-aq-conflict-banner">自动调度模式已开启（auto），新策略将在下一调度周期自动写入上游路由并生效。</div>':'<div class="s2p-aq-gate-dryrun-banner">安全预演模式（dry_run），保存后不会立即改写上游路由。</div>')+
+        (s?'<div class="s2p-aq-gate-kpis">'+stat('爆炸半径',s.blast_radius_pct+'%')+stat('净新增熔断',s.newly_circuit_broken_count+' 个')+stat('恶化至高危/单点',worse.filter(function(x){return x.risk_after!=='warning';}).length+' 组')+'</div>':'')+
+        '<ul>'+g.reasons.map(function(r){return '<li>'+escapeHtml(wiReasons[r]||r)+'</li>';}).join('')+'</ul>'+(worse.length?'<div class="s2p-aq-gate-worse-list">':'')+worse.slice(0,5).map(row).join('')+
+        (worse.length>5?'<details><summary>展开其余 '+(worse.length-5)+' 个分组</summary>'+worse.slice(5).map(row).join('')+'</details>':'')+(worse.length?'</div>':'')+
         '<label>变更原因（可选，将记录至审计日志） <span>0 / 200</span><textarea rows="2" maxlength="200" placeholder="例如 VIP 专线收紧 TTFT 熔断至 8s"></textarea></label>'+
         (required?'<label class="s2p-aq-gate-ack-row"><input type="checkbox"> 我已核对上述风险影响，确认提交本次策略保存</label>':'')+
         '</div><div class="s2p-aq-gate-foot">'+wiButton('back','返回修改')+wiButton('confirm',g.degraded_olap?'确认应急提交':auto?'确认保存并生效':'确认保存策略','',critical||auto?'s2p-aq-btn-danger-solid':'s2p-aq-gate-btn-warn')+'</div></section>';
@@ -15462,7 +15529,7 @@
       if(ack)ack.onchange=function(){ok.disabled=!ack.checked;};
       reason.oninput=function(){reason.parentNode.querySelector('span').textContent=reason.value.length+' / 200';};
       back.onclick=gate.cancel;back.focus();
-      ok.onclick=function(){if(required&&!ack.checked)return;gateClose();commit(true,reason.value);};
+      ok.onclick=function(){if(required&&!ack.checked)return;finish();commit(true,reason.value);};
     }
     function wiSubmit(ctx) {
       if(ctx.busy)return;
@@ -15477,23 +15544,27 @@
       function cancel(){ctx.busy=false;button.disabled=false;button.textContent=label;}
       function problem(e){
         if(!active())return;
-        if(e.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'&&e.data){
+        e = e || {};
+        if(e.data && e.data.risk_gate && e.reason==='HIGH_RISK_CONFIG_CONFIRM_REQUIRED'){
           gateOpen(ctx,{risk_gate:e.data.risk_gate,scheduling_mode:cfg.scoring.scheduling.mode},commit,cancel);return;
         }
         cancel();
-        if(e.reason==='CONFIG_VERSION_CONFLICT')ctx.conflict=e.data.current_config_version;
+        if (e.reason === 'CONFIG_VERSION_CONFLICT') {
+          ctx.conflict = e.data && e.data.current_config_version > 0 ? e.data.current_config_version : '未知';
+        }
         if(atomic){ctx.message=ctx.conflict?'':e.message;slaRender(ctx);}
         else{settings.saving=false;settings.statusText=e.message||'保存失败';settings.statusType='err';renderSettingsPanel();}
       }
       function commit(ack,reason) {
         if(!active())return;
+        button.disabled=true;button.textContent='保存中...';
         if(JSON.stringify(mergeConfig(ctx.draft))!==JSON.stringify(cfg)){problem({message:'草稿已更改，请重新预演后提交'});return;}
         var version=cfg.config_version, policy=cfg.scoring.group_policies[groupKey];
         if(!atomic){saveSettingsPanelConfig(true,ack,reason,problem,cancel);return;}
         var url='/scoring/group-policies/'+encodeURIComponent(groupKey);
-        var opts={method:'PUT',body:{policy:policy,expected_config_version:version,enforce_what_if_gate:true,high_risk_ack:ack,reason:reason}};
+        var opts={method:'PUT',body:withExpectedVersion({policy:policy,enforce_what_if_gate:true,high_risk_ack:ack,reason:reason},version)};
         if(!policy){
-          url+='?expected_config_version='+version+'&enforce_what_if_gate=true&high_risk_ack='+ack+'&reason='+encodeURIComponent(reason);
+          url+='?'+(version>0?'expected_config_version='+version+'&':'')+'enforce_what_if_gate=true&high_risk_ack='+ack+'&reason='+encodeURIComponent(reason);
           opts={method:'DELETE'};
         }
         apiFetch(url,opts).then(function(res){
@@ -15506,7 +15577,7 @@
       wiStop(ctx);ctx.wiPending=false;
       apiFetch('/scoring/what-if',{method:'POST',body:wiPayload(cfg.scoring),ignore404:true}).then(function(d){
         if(!active())return;
-        if(d.baseline_config_version!==cfg.config_version){problem({reason:'CONFIG_VERSION_CONFLICT',data:{current_config_version:d.baseline_config_version}});return;}
+        if(cfg.config_version>0 && d.baseline_config_version!==cfg.config_version){problem({reason:'CONFIG_VERSION_CONFLICT',data:{current_config_version:d.baseline_config_version}});return;}
         if(d.risk_gate.requires_confirmation)gateOpen(ctx,d,commit,cancel);else commit(false,'');
       },function(e){
         if(e.code===429||e.code===503||e.code>=500)commit(false,'');
@@ -17771,7 +17842,7 @@
       }
       if(!reviewed&&settings.draft.config_version){wiSubmit(settings);return;}
       var payload = mergeConfig(settings.draft);
-      payload.expected_config_version=settings.draft.config_version||1;
+      withExpectedVersion(payload, settings.draft.config_version);
       payload.enforce_what_if_gate=true;
       payload.high_risk_ack=!!ack;
       payload.change_reason=reason||'';

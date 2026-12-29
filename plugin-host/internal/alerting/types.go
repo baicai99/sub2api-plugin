@@ -797,16 +797,16 @@ type AccountSignal struct {
 }
 
 type GroupSignal struct {
-	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount int
-	ConcurrencyCoverage, SLATier                                  string
-	EffectiveMinAvailAccounts                                     *int
-	EffectiveMinAvailRatio                                        *float64
-	EffectiveMinAvailConcurrency                                  int
-	EffectiveMinAvailConcurrencyRatio                             *float64
-	PolicyCustomized, HasCustomConcurrencyFloor                   bool
-	HardConcurrencyFloor                                          int
-	HardConcurrencyRatioPct                                       float64
-	TopUnavailableConcurrencyAccounts                             []string
+	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount                  int
+	ConcurrencyCoverage, SLATier                                                   string
+	EffectiveMinAvailAccounts                                                      *int
+	EffectiveMinAvailRatio                                                         *float64
+	EffectiveMinAvailConcurrency                                                   int
+	EffectiveMinAvailConcurrencyRatio                                              *float64
+	PolicyCustomized, HasCustomConcurrencyAbsFloor, HasCustomConcurrencyRatioFloor bool
+	HardConcurrencyFloor                                                           int
+	HardConcurrencyRatioPct                                                        float64
+	TopUnavailableConcurrencyAccounts                                              []string
 
 	GroupKey              string
 	GroupID               *int64
