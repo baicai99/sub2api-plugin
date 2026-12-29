@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1387,8 +1388,11 @@ func TestClassifiedEventsCTE_PredicatePushdown(t *testing.T) {
 	requiredBranch1Predicates := []string{
 		"CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev",
 		"AND ($4::BOOL = true OR COALESCE(o.status_code, 0) >= 400)",
-		"AND (ev->>'account_id') ~ '^[0-9]+$'",
-		"AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)",
+		"WHEN (ev->>'account_id') ~ '^0*[0-9]{1,19}$' THEN",
+		"WHEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807",
+		"THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT",
+		"ELSE NULL",
+		") = ANY($1)",
 	}
 	for _, pred := range requiredBranch1Predicates {
 		if !strings.Contains(branch1, pred) {
@@ -1736,5 +1740,48 @@ func TestGetAccountDetail_ConsolidatedSingleScan(t *testing.T) {
 	}
 	if !bytes.Equal(legacyJSON, consJSON) {
 		t.Fatalf("consolidated AccountDetailResponse diverged from legacy path:\nlegacy: %s\ncons:   %s", legacyJSON, consJSON)
+	}
+}
+
+func TestClassifiedEventsCTE_OverflowSafeJSONBCasts(t *testing.T) {
+	// Must have ZERO bare ^[0-9]+$ patterns anywhere in ClassifiedEventsCTE (prevents SQLSTATE 22003 overflow).
+	bareDigitsRe := regexp.MustCompile(`\^\[0-9\]\+\$`)
+	if bareDigitsRe.MatchString(ClassifiedEventsCTE) {
+		t.Fatalf("ClassifiedEventsCTE must NOT contain bare ^[0-9]+$ regex before ::BIGINT/::INT casts")
+	}
+	bareBeforeCastRe := regexp.MustCompile(`(?is)\^\[0-9\]\+\$.{0,120}::(BIGINT|INT)\b`)
+	if bareBeforeCastRe.MatchString(ClassifiedEventsCTE) {
+		t.Fatalf("ClassifiedEventsCTE contains unsafe bare ^[0-9]+$ cast to ::BIGINT/::INT")
+	}
+
+	requiredTokens := []string{
+		"WHEN (ev->>'account_id') ~ '^0*[0-9]{1,19}$' THEN",
+		"WHEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807",
+		"THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT",
+		"WHEN (ev->>'upstream_status_code') ~ '^0*[0-9]{1,4}$'",
+		"THEN COALESCE(NULLIF(ltrim(ev->>'upstream_status_code', '0'), ''), '0')::INT",
+	}
+	for _, tok := range requiredTokens {
+		if !strings.Contains(ClassifiedEventsCTE, tok) {
+			t.Fatalf("ClassifiedEventsCTE missing overflow-safe cast token %q", tok)
+		}
+	}
+
+	// Ensure WHERE pushdown uses ELSE NULL (never ELSE 0) so invalid/overflow IDs never match = ANY($1).
+	parts := strings.Split(ClassifiedEventsCTE, "UNION ALL")
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 UNION ALL branches in ClassifiedEventsCTE, got %d", len(parts))
+	}
+	whereIdx := strings.Index(parts[0], "WHERE o.created_at")
+	if whereIdx < 0 {
+		t.Fatalf("missing WHERE clause in Branch 1 of ClassifiedEventsCTE")
+	}
+	branch1Where := parts[0][whereIdx:]
+	if strings.Contains(branch1Where, "ELSE 0") {
+		t.Fatalf("Branch 1 WHERE pushdown must use ELSE NULL, not ELSE 0:\n%s", branch1Where)
+	}
+	if strings.Count(branch1Where, "ELSE NULL") != 2 {
+		t.Fatalf("Branch 1 WHERE pushdown nested CASE must have 2 ELSE NULL branches, got %d:\n%s",
+			strings.Count(branch1Where, "ELSE NULL"), branch1Where)
 	}
 }

@@ -175,6 +175,34 @@ func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"code":0,"data":null}`))
+			case "bool-false-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":false}`))
+			case "bool-true-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":true}`))
+			case "zero-num-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":0}`))
+			case "empty-str-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":""}`))
+			case "login-str-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"data":"login required"}`))
+			case "null-code-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":null,"data":{"items":[]}}`))
+			case "array-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":[]}`))
 			case "nonzero-code-200":
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
@@ -211,14 +239,62 @@ func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusLocked)
 				_, _ = w.Write([]byte(`{"code":500,"reason":"LOCKED"}`))
+			case "bad-code-ack-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":500,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
+			case "null-code-ack-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":null,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
 			case "missing-msg-423":
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusLocked)
 				_, _ = w.Write([]byte(`{"code":423,"detail":"not-standard"}`))
+			case "bool-reason-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"reason":false}`))
+			case "whitespace-msg-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"message":"   "}`))
+			case "whitespace-code-msg-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"message":"   "}`))
+			case "obj-error-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"error":{}}`))
+			case "str-error-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"error":"locked"}`))
+			case "code-error-only-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"error":"locked"}`))
+			case "code-zero-generic-msg-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":0,"message":"locked"}`))
 			case "valid-423":
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusLocked)
 				_, _ = w.Write([]byte(`{"code":423,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
+			case "valid-423-reason-only":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
+			case "valid-423-code-zero-ack":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":0,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
+			case "valid-423-code-msg":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"message":"compliance ack required"}`))
 			case "revocable-key":
 				if revoked.Load() {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -255,6 +331,12 @@ func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
 		"html-200-key",
 		"empty-json-200",
 		"null-data-200",
+		"bool-false-data-200",
+		"bool-true-data-200",
+		"zero-num-data-200",
+		"empty-str-data-200",
+		"login-str-data-200",
+		"null-code-200",
 		"nonzero-code-200",
 		"string-code-200",
 		"array-body-200",
@@ -263,7 +345,16 @@ func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
 		"html-423",
 		"empty-423",
 		"bad-code-423",
+		"bad-code-ack-423",
+		"null-code-ack-423",
 		"missing-msg-423",
+		"bool-reason-423",
+		"whitespace-msg-423",
+		"whitespace-code-msg-423",
+		"obj-error-423",
+		"str-error-423",
+		"code-error-only-423",
+		"code-zero-generic-msg-423",
 	}
 	for _, k := range rejectedKeys {
 		before := apiKeyHits.Load()
@@ -299,8 +390,15 @@ func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
 		t.Fatalf("bearer verifier must never follow 3xx redirects, got %d hits on /login", loginHits.Load())
 	}
 
-	// 4. Valid items-array 200 and valid JSON 423 pass.
-	for _, k := range []string{"items-array-200", "valid-423"} {
+	// 4. Valid items-array / array-data 200 and valid JSON 423 pass.
+	for _, k := range []string{
+		"items-array-200",
+		"array-data-200",
+		"valid-423",
+		"valid-423-reason-only",
+		"valid-423-code-zero-ack",
+		"valid-423-code-msg",
+	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
 		req.Header.Set("x-api-key", k)
 		rec := httptest.NewRecorder()

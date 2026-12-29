@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,6 +40,9 @@ func TestRace_ConcurrentOperationsPurgeAndGracefulShutdown(t *testing.T) {
 
 	en := true
 	_, _ = eng.UpdatePolicy(PolicyUpdateRequest{Enabled: &en})
+	var pluginEnabled atomic.Bool
+	pluginEnabled.Store(true)
+	eng.SetPluginEnabled(pluginEnabled.Load)
 	chView, err := eng.CreateChannel(ChannelUpsertRequest{
 		Name:        "Race Hook",
 		Type:        ChannelTypeWebhook,
@@ -105,11 +109,15 @@ func TestRace_ConcurrentOperationsPurgeAndGracefulShutdown(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 15; i++ {
+			pluginEnabled.Store(i%3 != 0)
 			_ = eng.Diagnostics(time.Now().UTC())
 			_ = eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey)
 			eng.ConvergeAutoApplyFailure("race_test")
-			disp.PurgePending()
+			purged := disp.PurgePending()
+			eng.CancelPurgedJobs(purged)
+			disp.ResetQueueDropped()
 		}
+		pluginEnabled.Store(true)
 	}()
 
 	wg.Wait()
@@ -165,6 +173,9 @@ func TestRace_PurgeAllDoesNotRecreateAlertsDirUnderInFlightLoad(t *testing.T) {
 
 	en := true
 	_, _ = eng.UpdatePolicy(PolicyUpdateRequest{Enabled: &en})
+	var pluginEnabled atomic.Bool
+	pluginEnabled.Store(true)
+	eng.SetPluginEnabled(pluginEnabled.Load)
 	chView, err := eng.CreateChannel(ChannelUpsertRequest{
 		Name:        "Slow Hook",
 		Type:        ChannelTypeWebhook,

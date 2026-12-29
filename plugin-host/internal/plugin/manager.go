@@ -27,19 +27,32 @@ var (
 var nonceFallbackSeq atomic.Uint64
 
 // Manager owns plugin installation, lifecycle state transitions, and asset serving lookups.
+//
+// Lock ordering DAG:
+//   Level 0: hookMu — serializes lifecycle write operations (BootstrapFromSource, InstallFromPath,
+//                     InstallFromArchiveBytes, Enable, Disable, Uninstall) and lifecycle hooks
+//                     (onDisable, onPurgeConfig). NEVER acquired by read-only methods.
+//   Level 1: mu     — protects plugins, installGen, lifecycleGen, stateExisted, and hook pointers.
+//                     Always acquired after hookMu when both are taken.
+//   Lock-free: enabledFlags (sync.Map of *atomic.Bool) — updated under mu.Lock; read without locks
+//                     by IsEnabledLockFree so callers holding external locks (e.g. alerting.Engine.mu)
+//                     never introduce an ordering edge into Manager.mu.
 type Manager struct {
 	dataDir   string
 	sourceDir string
 
+	hookMu sync.Mutex
+
 	mu                sync.RWMutex
 	plugins           map[string]Record
+	enabledFlags      sync.Map // pluginID string -> *atomic.Bool
 	installGen        map[string]uint64
 	lifecycleGen      map[string]uint64
 	stateExisted      bool
 	onDisable         func(pluginID string)
 	onPurgeConfig     func(pluginID string)
-	beforeDisableHook func() // optional test hook invoked after Disable unlock and before disable hook check
-	beforePurgeHook   func() // optional test hook invoked after Uninstall unlock and before purge/disable hook check
+	beforeDisableHook func() // optional test hook invoked after Disable unlocks mu (while hookMu is held)
+	beforePurgeHook   func() // optional test hook invoked after Uninstall unlocks mu (while hookMu is held)
 }
 
 // NewManager initializes the plugin manager rooted at dataDir (isolated from Sub2API).
@@ -266,6 +279,7 @@ func (m *Manager) recoverInterruptedTransitions() {
 		syncDirBestEffort(pluginsDir)
 		slog.Warn("rolled back uncommitted or invalid plugin directory to committed backup", "plugin_id", id, "backup", filepath.Base(bestPath))
 	}
+	m.syncAllEnabledFlagsLocked()
 }
 
 func (m *Manager) cleanupOrphanWorkDirs() {
@@ -314,6 +328,9 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 	if m.sourceDir == "" || len(autoEnable) == 0 {
 		return nil, nil
 	}
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+
 	m.mu.RLock()
 	existed := m.stateExisted
 	m.mu.RUnlock()
@@ -373,7 +390,7 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 		if !wantAll && !wantSet[mf.ID] && !wantSet[e.Name()] {
 			continue
 		}
-		rec, err := m.InstallFromPath(e.Name(), true)
+		rec, err := m.installFromPathHookLocked(e.Name(), true)
 		if err != nil {
 			return enabled, fmt.Errorf("auto-enable plugin %q: %w", e.Name(), err)
 		}
@@ -385,6 +402,12 @@ func (m *Manager) BootstrapFromSource(autoEnable []string) ([]string, error) {
 // InstallFromPath installs or upgrades a plugin from a directory, .tar.gz, or .zip path
 // strictly confined within m.sourceDir (PLUGIN_SOURCE_DIR).
 func (m *Manager) InstallFromPath(srcPath string, enable bool) (Record, error) {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+	return m.installFromPathHookLocked(srcPath, enable)
+}
+
+func (m *Manager) installFromPathHookLocked(srcPath string, enable bool) (Record, error) {
 	resolved, err := m.resolveSafeSourcePath(srcPath)
 	if err != nil {
 		return Record{}, err
@@ -405,7 +428,7 @@ func (m *Manager) InstallFromPath(srcPath string, enable bool) (Record, error) {
 	if fi, statErr := os.Lstat(filepath.Join(stagingDir, "plugin.json")); statErr != nil || !fi.Mode().IsRegular() {
 		return Record{}, fmt.Errorf("%w: missing plugin.json", ErrSourcePathInvalid)
 	}
-	return m.finalizeInstall(stagingDir, enable)
+	return m.finalizeInstallHookLocked(stagingDir, enable)
 }
 
 func (m *Manager) resolveSourceRoot() (absRoot, realRoot string, err error) {
@@ -542,6 +565,9 @@ func randomHex8() string {
 
 // InstallFromArchiveBytes installs or upgrades a plugin from raw .tar.gz or .zip bytes.
 func (m *Manager) InstallFromArchiveBytes(data []byte, enable bool) (Record, error) {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+
 	stagingDir, err := os.MkdirTemp(filepath.Join(m.dataDir, "plugins"), ".staging-*")
 	if err != nil {
 		return Record{}, err
@@ -554,10 +580,10 @@ func (m *Manager) InstallFromArchiveBytes(data []byte, enable bool) (Record, err
 		}
 		return Record{}, fmt.Errorf("%w: %v", ErrPluginInvalid, err)
 	}
-	return m.finalizeInstall(stagingDir, enable)
+	return m.finalizeInstallHookLocked(stagingDir, enable)
 }
 
-func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error) {
+func (m *Manager) finalizeInstallHookLocked(stagingDir string, enable bool) (Record, error) {
 	manifestBytes, err := os.ReadFile(filepath.Join(stagingDir, "plugin.json"))
 	if err != nil {
 		return Record{}, fmt.Errorf("%w: missing plugin.json", ErrPluginInvalid)
@@ -649,6 +675,7 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 		m.mu.Unlock()
 		return Record{}, err
 	}
+	m.setEnabledFlagLocked(mf.ID, rec.Status == StatusEnabled)
 	m.installGen[mf.ID]++
 	m.lifecycleGen[mf.ID]++
 	m.mu.Unlock()
@@ -677,6 +704,9 @@ func ensureAssetExists(pluginRoot, declared string) error {
 
 // Enable transitions an installed plugin to enabled.
 func (m *Manager) Enable(id string) (Record, error) {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -693,15 +723,19 @@ func (m *Manager) Enable(id string) (Record, error) {
 			m.plugins[id] = prev
 			return Record{}, err
 		}
+		m.setEnabledFlagLocked(id, true)
 		m.lifecycleGen[id]++
 		return next, nil
 	}
 	return prev, nil
 }
 
-// Disable transitions an installed plugin to disabled and fires onDisable outside the lock
-// only if no newer lifecycle transition has superseded this disable.
+// Disable transitions an installed plugin to disabled and fires onDisable outside m.mu
+// while still holding Level 0 hookMu so concurrent Enable/Install cannot race with the hook.
 func (m *Manager) Disable(id string) (Record, error) {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+
 	m.mu.Lock()
 	prev, ok := m.plugins[id]
 	if !ok {
@@ -722,6 +756,7 @@ func (m *Manager) Disable(id string) (Record, error) {
 		m.mu.Unlock()
 		return Record{}, err
 	}
+	m.setEnabledFlagLocked(id, false)
 	m.lifecycleGen[id]++
 	disableGen := m.lifecycleGen[id]
 	hook := m.onDisable
@@ -744,8 +779,13 @@ func (m *Manager) Disable(id string) (Record, error) {
 }
 
 // Uninstall disables (if enabled), atomically stages plugin files out of the active directory
-// under lock, removes registry entry, optionally unlinks config under lock, and cleans trash outside lock.
+// under lock, removes registry entry, optionally unlinks config under lock, cleans trash outside
+// m.mu, and fires lifecycle hooks while holding Level 0 hookMu so concurrent Install/Enable cannot
+// race with a late purge/disable hook.
 func (m *Manager) Uninstall(id string, purge bool) error {
+	m.hookMu.Lock()
+	defer m.hookMu.Unlock()
+
 	m.mu.Lock()
 	prev, ok := m.plugins[id]
 	if !ok {
@@ -781,6 +821,7 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 		m.mu.Unlock()
 		return err
 	}
+	m.setEnabledFlagLocked(id, false)
 	m.installGen[id]++
 	uninstallGen := m.installGen[id]
 	m.lifecycleGen[id]++
@@ -849,6 +890,40 @@ func (m *Manager) IsEnabled(id string) bool {
 	defer m.mu.RUnlock()
 	r, ok := m.plugins[id]
 	return ok && r.Status == StatusEnabled
+}
+
+// IsEnabledLockFree returns true iff the plugin is currently enabled using an atomic flag
+// with zero mutex acquisition (safe to call while holding external mutexes such as alerting.Engine.mu).
+func (m *Manager) IsEnabledLockFree(id string) bool {
+	v, ok := m.enabledFlags.Load(id)
+	if !ok {
+		return false
+	}
+	return v.(*atomic.Bool).Load()
+}
+
+func (m *Manager) setEnabledFlagLocked(id string, enabled bool) {
+	if v, ok := m.enabledFlags.Load(id); ok {
+		v.(*atomic.Bool).Store(enabled)
+		return
+	}
+	flag := &atomic.Bool{}
+	flag.Store(enabled)
+	if actual, loaded := m.enabledFlags.LoadOrStore(id, flag); loaded {
+		actual.(*atomic.Bool).Store(enabled)
+	}
+}
+
+func (m *Manager) syncAllEnabledFlagsLocked() {
+	m.enabledFlags.Range(func(k, v any) bool {
+		id, _ := k.(string)
+		rec, ok := m.plugins[id]
+		v.(*atomic.Bool).Store(ok && rec.Status == StatusEnabled)
+		return true
+	})
+	for id, rec := range m.plugins {
+		m.setEnabledFlagLocked(id, rec.Status == StatusEnabled)
+	}
 }
 
 // EnabledIDs returns sorted IDs of all enabled plugins.
@@ -937,13 +1012,21 @@ func (m *Manager) resolveAssetPathLocked(pluginID, relPath string) (string, erro
 	if err != nil {
 		return "", ErrPluginNotFound
 	}
-	assetsRoot := filepath.Join(m.dataDir, "plugins", pluginID, "assets")
+	pluginsDir := filepath.Join(m.dataDir, "plugins")
+	realPluginsDir, err := filepath.EvalSymlinks(pluginsDir)
+	if err != nil {
+		return "", ErrPluginNotFound
+	}
+	assetsRoot := filepath.Join(pluginsDir, pluginID, "assets")
 	fullPath, err := safeJoin(assetsRoot, norm)
 	if err != nil {
 		return "", ErrPluginNotFound
 	}
 	realAssetsRoot, err := filepath.EvalSymlinks(assetsRoot)
 	if err != nil {
+		return "", ErrPluginNotFound
+	}
+	if !isStrictSubpath(realPluginsDir, realAssetsRoot) {
 		return "", ErrPluginNotFound
 	}
 	rootInfo, err := os.Stat(realAssetsRoot)
@@ -1015,6 +1098,7 @@ func (m *Manager) loadState() error {
 	if st.Plugins != nil {
 		m.plugins = st.Plugins
 	}
+	m.syncAllEnabledFlagsLocked()
 	return nil
 }
 

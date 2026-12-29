@@ -10,6 +10,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -184,6 +185,7 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 		Transport:     transport,
 		FlushInterval: -1, // Zero-buffering SSE / streaming pass-through
 		Director: func(req *http.Request) {
+			origPath := req.URL.Path
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			if target.Path != "" && target.Path != "/" {
@@ -202,7 +204,7 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 			}
 			req.Host = target.Host
 
-			eligible := isEligibleHTMLRequest(req) && provider != nil && provider.HasEnabledFrontendPlugins()
+			eligible := isEligibleHTMLRequestForPath(req, origPath) && provider != nil && provider.HasEnabledFrontendPlugins()
 			if eligible {
 				// Strip Accept-Encoding & conditional cache headers ONLY on eligible
 				// HTML navigation requests so upstream returns fresh uncompressed HTML.
@@ -223,8 +225,8 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 			if resp.StatusCode != http.StatusOK {
 				return nil
 			}
-			ct := strings.ToLower(resp.Header.Get("Content-Type"))
-			if !strings.Contains(ct, "text/html") {
+			mediaType, _, parseErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			if parseErr != nil || !strings.EqualFold(mediaType, "text/html") {
 				return nil
 			}
 			if provider == nil {
@@ -272,6 +274,10 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 }
 
 func isEligibleHTMLRequest(req *http.Request) bool {
+	return isEligibleHTMLRequestForPath(req, req.URL.Path)
+}
+
+func isEligibleHTMLRequestForPath(req *http.Request, reqPath string) bool {
 	if req.Method != http.MethodGet {
 		return false
 	}
@@ -292,26 +298,28 @@ func isEligibleHTMLRequest(req *http.Request) bool {
 	if !hasHTML {
 		return false
 	}
-	return !isSkippedAPIOrAssetPath(req.URL.Path)
+	return !isSkippedAPIOrAssetPath(reqPath)
 }
 
 func isSkippedAPIOrAssetPath(p string) bool {
 	if p == "" {
 		return false
 	}
-	// Exact or prefix match for API / health / metrics / plugin routes
-	skippedPrefixes := []string{
-		"/api/",
-		"/v1/",
-		"/v1beta/",
+	// Exact or path-segment prefix match for API / health / metrics / plugin routes.
+	// Using p == base || strings.HasPrefix(p, base+"/") ensures sibling HTML pages
+	// like /health-dashboard or /metrics-overview are NOT falsely skipped.
+	skippedBases := []string{
+		"/api",
+		"/v1",
+		"/v1beta",
 		"/responses",
 		"/health",
 		"/metrics",
-		"/plugins/",
-		"/assets/",
+		"/plugins",
+		"/assets",
 	}
-	for _, prefix := range skippedPrefixes {
-		if strings.HasPrefix(p, prefix) || p == strings.TrimSuffix(prefix, "/") {
+	for _, base := range skippedBases {
+		if p == base || strings.HasPrefix(p, base+"/") {
 			return true
 		}
 	}
@@ -379,7 +387,7 @@ func readHTMLBody(resp *http.Response, logger *slog.Logger) (body []byte, decomp
 		br := bufio.NewReaderSize(origBody, gzipPeekBufSize)
 		magic, peekErr := br.Peek(2)
 		if peekErr != nil {
-			if errors.Is(peekErr, io.EOF) || errors.Is(peekErr, io.ErrUnexpectedEOF) {
+			if errors.Is(peekErr, io.EOF) {
 				resp.Body = &compositeReadCloser{
 					Reader:  br,
 					closers: []io.Closer{origBody},
@@ -406,7 +414,7 @@ func readHTMLBody(resp *http.Response, logger *slog.Logger) (body []byte, decomp
 		}
 		gz, err = gzip.NewReader(rec)
 		if err != nil {
-			if rec.srcErr != nil && !errors.Is(rec.srcErr, io.EOF) && !errors.Is(rec.srcErr, io.ErrUnexpectedEOF) {
+			if rec.srcErr != nil {
 				_ = origBody.Close()
 				return nil, false, false, rec.srcErr
 			}
@@ -434,6 +442,15 @@ func readHTMLBody(resp *http.Response, logger *slog.Logger) (body []byte, decomp
 			}
 			logger.Warn("skipping HTML injection for corrupt gzip stream", "error", readErr)
 			return nil, false, true, nil
+		}
+		if gz != nil && gzipRec != nil && gzipRec.overflowed && gzipRec.srcErr == nil {
+			// Documented memory-safety boundary: lossless raw replay is capped at maxGzipReplayBytes (64 KiB)
+			// to prevent unbounded buffering / OOM on large compressed streams. Once >64 KiB of compressed
+			// input has been consumed, mid-stream gzip corruption cannot be replayed raw and returns readErr.
+			logger.Warn("corrupt gzip stream exceeded replay buffer limit; cannot replay raw body",
+				"limit_bytes", maxGzipReplayBytes,
+				"error", readErr,
+			)
 		}
 		if gz != nil {
 			_ = gz.Close()
@@ -485,12 +502,22 @@ func extractCSPNonceFromHeaders(headers http.Header) string {
 	var elemNonce, scriptNonce, defaultNonce string
 	for _, headerVal := range headers.Values("Content-Security-Policy") {
 		for _, policy := range strings.Split(headerVal, ",") {
+			seenDirectives := make(map[string]struct{}, 4)
 			for _, directive := range strings.Split(policy, ";") {
 				fields := strings.Fields(directive)
+				if len(fields) == 0 {
+					continue
+				}
+				name := strings.ToLower(fields[0])
+				if _, dup := seenDirectives[name]; dup {
+					// Per CSP3 spec, duplicate directives within a single policy are ignored (first occurrence wins).
+					continue
+				}
+				seenDirectives[name] = struct{}{}
 				if len(fields) < 2 {
 					continue
 				}
-				switch strings.ToLower(fields[0]) {
+				switch name {
 				case "script-src-elem":
 					if elemNonce == "" {
 						elemNonce = firstCSPNonceInTokens(fields[1:])
@@ -534,10 +561,25 @@ func parseCSPNonceToken(tok string) (string, bool) {
 		return "", false
 	}
 	val := tok[len(prefix) : len(tok)-1]
-	if val == "" || strings.ContainsAny(val, `'"`) {
+	if !isValidCSPNonceValue(val) {
 		return "", false
 	}
 	return val, true
+}
+
+func isValidCSPNonceValue(val string) bool {
+	if val == "" {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '+' && c != '/' && c != '=' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func buildInjectionSnippet(assets []plugin.FrontendAssets, nonce string) string {

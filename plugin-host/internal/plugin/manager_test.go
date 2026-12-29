@@ -846,30 +846,51 @@ func TestManager_UninstallPurgeConcurrentReinstallSkipsPurgeHook(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	purgeHookCalled := false
+	var v2Installed atomic.Bool
+	var purgeHookSawV2 atomic.Bool
+	var purgeHookCalls atomic.Int32
 	mgr.SetOnPurgeConfig(func(string) {
-		purgeHookCalled = true
+		purgeHookCalls.Add(1)
+		if v2Installed.Load() {
+			purgeHookSawV2.Store(true)
+		}
+		// Simulate realistic purge work (e.g. removing config / resetting state) while holding hookMu.
+		_ = os.Remove(cfgPath)
 	})
 
-	// Deterministically reinstall v2 + write new v2 config AFTER Uninstall releases m.mu
-	// and BEFORE Uninstall evaluates the post-unlock purge hook.
+	// Launch a concurrent reinstall AFTER Uninstall unlocks m.mu and BEFORE Uninstall runs onPurgeConfig.
+	// Level 0 hookMu must serialize InstallFromArchiveBytes strictly AFTER onPurgeConfig completes so
+	// a late purge hook can NEVER run after or wipe the newly reinstalled v2 config.
+	reinstallDone := make(chan error, 1)
 	mgr.beforePurgeHook = func() {
-		if _, err := mgr.InstallFromArchiveBytes(v2Zip, true); err != nil {
-			t.Errorf("concurrent reinstall failed: %v", err)
-		}
-		if err := os.WriteFile(cfgPath, []byte(`{"v":2}`), 0o644); err != nil {
-			t.Errorf("write v2 config failed: %v", err)
-		}
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, installErr := mgr.InstallFromArchiveBytes(v2Zip, true)
+			if installErr == nil {
+				v2Installed.Store(true)
+				installErr = os.WriteFile(cfgPath, []byte(`{"v":2}`), 0o644)
+			}
+			reinstallDone <- installErr
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	if err := mgr.Uninstall("account-quality", true); err != nil {
 		t.Fatalf("Uninstall failed: %v", err)
 	}
-	if purgeHookCalled {
-		t.Fatal("regression: stale Uninstall(purge=true) invoked onPurgeConfig hook after concurrent reinstall!")
+	if err := <-reinstallDone; err != nil {
+		t.Fatalf("concurrent reinstall failed: %v", err)
 	}
-	if !mgr.IsEnabled("account-quality") {
-		t.Fatal("reinstalled v2 plugin must remain enabled")
+	if purgeHookCalls.Load() != 1 {
+		t.Fatalf("expected v1 purge hook to run once before v2 install, got %d", purgeHookCalls.Load())
+	}
+	if purgeHookSawV2.Load() {
+		t.Fatal("regression: stale Uninstall(purge=true) invoked onPurgeConfig after concurrent reinstall started!")
+	}
+	if !mgr.IsEnabled("account-quality") || !mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("reinstalled v2 plugin must remain enabled (both locked and lock-free views)")
 	}
 	rawCfg, err := os.ReadFile(cfgPath)
 	if err != nil || string(rawCfg) != `{"v":2}` {
@@ -952,54 +973,79 @@ func TestManager_DisableAndUninstallHooksAndGenGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Generation guard on Disable: concurrent Enable after unlock suppresses stale onDisable.
+	// 4. Level 0 hookMu serialization on Disable: concurrent Enable blocks until onDisable finishes
+	//    so onDisable NEVER observes enabled=true or fires late after Enable.
+	enableDone := make(chan error, 1)
 	mgr.beforeDisableHook = func() {
-		if _, err := mgr.Enable("account-quality"); err != nil {
-			t.Errorf("concurrent Enable failed: %v", err)
-		}
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, enableErr := mgr.Enable("account-quality")
+			enableDone <- enableErr
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
 	}
 	if _, err := mgr.Disable("account-quality"); err != nil {
 		t.Fatalf("Disable with concurrent Enable failed: %v", err)
 	}
 	mgr.beforeDisableHook = nil
-	if !mgr.IsEnabled("account-quality") {
+	if err := <-enableDone; err != nil {
+		t.Fatalf("concurrent Enable failed: %v", err)
+	}
+	if !mgr.IsEnabled("account-quality") || !mgr.IsEnabledLockFree("account-quality") {
 		t.Fatal("plugin should be enabled after concurrent Enable")
 	}
-	if disableCalls.Load() != 1 {
-		t.Fatalf("stale Disable must not fire onDisable after concurrent Enable, got %d", disableCalls.Load())
+	if disableCalls.Load() != 2 {
+		t.Fatalf("expected onDisable to complete cleanly before serialized Enable, got %d", disableCalls.Load())
 	}
 
 	// 5. Uninstall(purge=false) fires onDisable (not onPurgeConfig).
 	if err := mgr.Uninstall("account-quality", false); err != nil {
 		t.Fatalf("Uninstall(purge=false) failed: %v", err)
 	}
-	if disableCalls.Load() != 2 || purgeCalls.Load() != 0 {
-		t.Fatalf("Uninstall(purge=false): expected disable=2 purge=0, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	if disableCalls.Load() != 3 || purgeCalls.Load() != 0 {
+		t.Fatalf("Uninstall(purge=false): expected disable=3 purge=0, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
 	}
 
-	// 6. Uninstall(purge=false) generation guard: concurrent reinstall suppresses stale onDisable.
+	// 6. Uninstall(purge=false) hookMu serialization: concurrent reinstall waits until onDisable finishes.
 	if _, err := mgr.InstallFromArchiveBytes(zipBytes, true); err != nil {
 		t.Fatal(err)
 	}
+	reinstallDone := make(chan error, 1)
 	mgr.beforePurgeHook = func() {
-		if _, err := mgr.InstallFromArchiveBytes(zipBytes, true); err != nil {
-			t.Errorf("concurrent reinstall failed: %v", err)
-		}
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, installErr := mgr.InstallFromArchiveBytes(zipBytes, true)
+			reinstallDone <- installErr
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
 	}
 	if err := mgr.Uninstall("account-quality", false); err != nil {
 		t.Fatalf("Uninstall(purge=false) with concurrent reinstall failed: %v", err)
 	}
 	mgr.beforePurgeHook = nil
-	if disableCalls.Load() != 2 {
-		t.Fatalf("stale Uninstall(purge=false) must not fire onDisable after concurrent reinstall, got %d", disableCalls.Load())
+	if err := <-reinstallDone; err != nil {
+		t.Fatalf("concurrent reinstall failed: %v", err)
+	}
+	if disableCalls.Load() != 4 {
+		t.Fatalf("expected onDisable to complete before serialized reinstall, got %d", disableCalls.Load())
+	}
+	if !mgr.IsEnabled("account-quality") || !mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("reinstalled plugin should be enabled after Uninstall+reinstall")
 	}
 
 	// 7. Uninstall(purge=true) fires onPurgeConfig (not onDisable).
 	if err := mgr.Uninstall("account-quality", true); err != nil {
 		t.Fatalf("Uninstall(purge=true) failed: %v", err)
 	}
-	if disableCalls.Load() != 2 || purgeCalls.Load() != 1 {
-		t.Fatalf("Uninstall(purge=true): expected disable=2 purge=1, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	if disableCalls.Load() != 4 || purgeCalls.Load() != 1 {
+		t.Fatalf("Uninstall(purge=true): expected disable=4 purge=1, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	}
+	if mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("IsEnabledLockFree must be false after Uninstall")
 	}
 }
 
@@ -1214,4 +1260,227 @@ func TestManager_StartupCrashRecoveryFromBackupAndUninstalling(t *testing.T) {
 			t.Fatalf("NewManager must not fail startup when backup is absent, got: %v", err)
 		}
 	})
+}
+
+func TestComputeDirChecksumAndValidatePluginDir_RejectsSymlinkFIFOAndOversize(t *testing.T) {
+	t.Run("symlink_inside_plugin_dir_rejected", func(t *testing.T) {
+		dir := createSamplePluginDir(t)
+		if err := os.Symlink("/etc/hosts", filepath.Join(dir, "assets", "leak.js")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := computeDirChecksum(dir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected computeDirChecksum to reject symlink inside plugin dir, got: %v", err)
+		}
+		if _, _, err := validatePluginDir(dir, "account-quality"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected validatePluginDir to reject symlink inside plugin dir, got: %v", err)
+		}
+	})
+
+	t.Run("fifo_inside_plugin_dir_rejected_without_hanging", func(t *testing.T) {
+		dir := createSamplePluginDir(t)
+		fifoPath := filepath.Join(dir, "assets", "stall.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := computeDirChecksum(dir)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "non-regular") {
+				t.Fatalf("expected computeDirChecksum to reject FIFO with non-regular error, got: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("computeDirChecksum hung on FIFO inside plugin directory!")
+		}
+
+		valDone := make(chan error, 1)
+		go func() {
+			_, _, err := validatePluginDir(dir, "account-quality")
+			valDone <- err
+		}()
+		select {
+		case err := <-valDone:
+			if err == nil || !strings.Contains(err.Error(), "non-regular") {
+				t.Fatalf("expected validatePluginDir to reject FIFO with non-regular error, got: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("validatePluginDir hung on FIFO inside plugin directory!")
+		}
+	})
+
+	t.Run("oversize_file_rejected_by_bounded_checksum_stream", func(t *testing.T) {
+		dir := createSamplePluginDir(t)
+		if err := os.WriteFile(filepath.Join(dir, "assets", "big.bin"), bytes.Repeat([]byte("A"), 2048), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := computeDirChecksumWithLimit(dir, 1024); !errors.Is(err, ErrArchiveTooLarge) {
+			t.Fatalf("expected ErrArchiveTooLarge when file exceeds checksum limit, got: %v", err)
+		}
+	})
+}
+
+func TestManager_ResolveAssetPath_RejectsEscapeOutsidePluginsDir(t *testing.T) {
+	dataDir := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "loader.js"), []byte("console.log('escaped');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.InstallFromArchiveBytes(buildSampleZipArchive(t, "console.log('safe');"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify normal resolution succeeds before tampering.
+	if _, err := mgr.ResolveEnabledAsset("account-quality", "loader.js"); err != nil {
+		t.Fatalf("expected valid asset resolution to succeed: %v", err)
+	}
+
+	// Replace plugins/account-quality/assets with a symlink pointing outside pluginsDir.
+	assetsDir := filepath.Join(dataDir, "plugins", "account-quality", "assets")
+	if err := os.RemoveAll(assetsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, assetsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.ResolveEnabledAsset("account-quality", "loader.js"); !errors.Is(err, ErrPluginNotFound) {
+		t.Fatalf("expected ResolveEnabledAsset to reject assets dir symlink escaping plugins dir, got: %v", err)
+	}
+	if f, _, _, err := mgr.OpenEnabledAsset("account-quality", "loader.js"); !errors.Is(err, ErrPluginNotFound) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("expected OpenEnabledAsset to reject assets dir symlink escaping plugins dir, got: %v", err)
+	}
+}
+
+func TestManager_ConcurrentLifecycleHooksLockFreeAndAssetRead_Race(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes := buildSampleZipArchive(t, "console.log('lockfree');")
+	if _, err := mgr.InstallFromArchiveBytes(archiveBytes, true); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("expected IsEnabledLockFree=true after enabled install")
+	}
+
+	var disableHookErrs atomic.Int32
+	var purgeHookErrs atomic.Int32
+	mgr.SetOnDisable(func(id string) {
+		// Hooks run under Level 0 hookMu with m.mu released; read-only & lock-free calls must never deadlock
+		// and must never see enabled=true during disable.
+		if mgr.IsEnabled(id) || mgr.IsEnabledLockFree(id) {
+			disableHookErrs.Add(1)
+		}
+	})
+	mgr.SetOnPurgeConfig(func(id string) {
+		if mgr.IsEnabled(id) || mgr.IsEnabledLockFree(id) {
+			purgeHookErrs.Add(1)
+		}
+	})
+
+	stop := make(chan struct{})
+	var writerWG sync.WaitGroup
+	var readerWG sync.WaitGroup
+
+	// Writer 1: Enable/Disable churn
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = mgr.Disable("account-quality")
+			_, _ = mgr.Enable("account-quality")
+		}
+	}()
+
+	// Writer 2: Uninstall/Install churn
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; i < 20; i++ {
+			_ = mgr.Uninstall("account-quality", i%2 == 0)
+			_, _ = mgr.InstallFromArchiveBytes(archiveBytes, true)
+		}
+	}()
+
+	// Reader 1: Continuous lock-free enabled checks
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = mgr.IsEnabledLockFree("account-quality")
+				_ = mgr.IsEnabled("account-quality")
+			}
+		}
+	}()
+
+	// Reader 2: Continuous OpenEnabledAsset calls (never acquires hookMu)
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if f, _, _, openErr := mgr.OpenEnabledAsset("account-quality", "loader.js"); openErr == nil {
+					_ = f.Close()
+				}
+			}
+		}
+	}()
+
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	if disableHookErrs.Load() != 0 {
+		t.Fatalf("onDisable observed enabled state %d times (hookMu race!)", disableHookErrs.Load())
+	}
+	if purgeHookErrs.Load() != 0 {
+		t.Fatalf("onPurgeConfig observed enabled state %d times (hookMu race!)", purgeHookErrs.Load())
+	}
+
+	// Final deterministic state convergence check: IsEnabled and IsEnabledLockFree must agree.
+	if _, err := mgr.InstallFromArchiveBytes(archiveBytes, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Disable("account-quality"); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.IsEnabled("account-quality") || mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("expected disabled in both IsEnabled and IsEnabledLockFree")
+	}
+	if _, err := mgr.Enable("account-quality"); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.IsEnabled("account-quality") || !mgr.IsEnabledLockFree("account-quality") {
+		t.Fatal("expected enabled in both IsEnabled and IsEnabledLockFree")
+	}
+
+	// Persistence reload check: NewManager must populate enabledFlags from plugin-state.json.
+	reloaded, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.IsEnabledLockFree("account-quality") {
+		t.Fatal("expected NewManager loadState to initialize IsEnabledLockFree=true")
+	}
 }

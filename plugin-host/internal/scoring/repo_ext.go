@@ -346,7 +346,7 @@ SELECT
 FROM (
   (SELECT * FROM accounts WHERE deleted_at IS NULL ORDER BY COALESCE(priority, 50) ASC, id ASC LIMIT 2000)
   UNION ALL
-  (SELECT * FROM accounts WHERE deleted_at IS NOT NULL ORDER BY COALESCE(priority, 50) ASC, id ASC LIMIT 2000)
+  (SELECT * FROM accounts WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC LIMIT 2000)
 ) a
 ORDER BY (a.deleted_at IS NOT NULL) ASC, COALESCE(a.priority, 50) ASC, a.id ASC`
 
@@ -452,8 +452,18 @@ WHERE EXISTS (
 	remaining = filterUnmatchedIDs(deletedIDs, keepDeleted)
 	if len(remaining) > 0 {
 		// Step 2c: pushed-down upstream_errors probe (only this step fails open on 57014 / deadline).
+		// Overflow-proof nested CASE WHEN prevents PostgreSQL SQLSTATE 22003 on >19-digit or >INT64_MAX JSONB strings.
+		const safeAccountIDExpr = `CASE
+  WHEN (ev->>'account_id') ~ '^0*[0-9]{1,19}$' THEN
+    CASE
+      WHEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807
+      THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT
+      ELSE NULL
+    END
+  ELSE NULL
+END`
 		const upstreamOpsProbeSQL = `
-SELECT DISTINCT (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) AS account_id
+SELECT DISTINCT (` + safeAccountIDExpr + `) AS account_id
 FROM ops_error_logs o
 CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
 WHERE o.created_at >= $2 AND o.created_at < $3
@@ -462,8 +472,8 @@ WHERE o.created_at >= $2 AND o.created_at < $3
   AND jsonb_array_length(o.upstream_errors) > 0
   AND COALESCE(o.is_count_tokens, false) = false
   AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
-  AND (ev->>'account_id') ~ '^[0-9]+$'
-  AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)`
+  AND (ev->>'account_id') ~ '^0*[0-9]{1,19}$'
+  AND (` + safeAccountIDExpr + `) = ANY($1)`
 		upRows, upErr := q.Query(ctx, upstreamOpsProbeSQL, remaining, start, end)
 		if upErr != nil {
 			if pgErrorCode(upErr) == "57014" || errors.Is(upErr, context.DeadlineExceeded) {

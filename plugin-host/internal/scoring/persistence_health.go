@@ -228,6 +228,14 @@ func (t *persistenceHealthTracker) RecordStateLoadHealthy() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stateLoadDegraded = false
+	if t.safeGuardReason == "state_load_degraded" && t.pendingState == nil && t.auditHealthy {
+		t.stateHealthy = true
+		t.safeGuardActive = false
+		t.safeGuardReason = ""
+		t.consecutiveErrors = 0
+		t.lastErrorCode = ""
+		t.lastErrorOp = ""
+	}
 }
 
 func (t *persistenceHealthTracker) RecordPrecheckFailure(err error, now time.Time) {

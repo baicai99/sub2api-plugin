@@ -106,6 +106,13 @@ func main() {
 	pluginEnabledFn := func() bool {
 		return pluginMgr.IsEnabled(telemetry.PluginIDAccountQuality)
 	}
+	pluginEnabledLockFreeFn := func() bool {
+		return pluginMgr.IsEnabledLockFree(telemetry.PluginIDAccountQuality)
+	}
+
+	// Inject lock-free atomic enabled gate into alerting.Engine so EvaluateSnapshot
+	// checks it inside Engine.mu without ever acquiring plugin.Manager.mu (strict Lock DAG).
+	alertEngine.SetPluginEnabled(pluginEnabledLockFreeFn)
 
 	scoringSvc.SetPluginEnabled(pluginEnabledFn)
 	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine, pluginMgr))
@@ -117,14 +124,14 @@ func main() {
 	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
 	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
 
-	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, alertEngine, alertDispatcher, logger)
-
 	// 3.6 Background scoring & optional opt-in auto-apply / read-only health-inspect scheduler
 	scoringScheduler := scoring.NewScheduler(scoringSvc, cfgStore, logger)
 	scoringScheduler.SetPluginEnabled(pluginEnabledFn)
 	scoringScheduler.SetHealthInspectEnabled(func() bool {
 		return pluginEnabledFn() && alertEngine.IsEnabled()
 	})
+
+	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, scoringScheduler, alertEngine, alertDispatcher, logger)
 
 	// 4. Initialize Sub2API admin auth verifier
 	verifier := auth.NewVerifier(
@@ -311,6 +318,7 @@ func bindPluginLifecycleHooks(
 	pluginMgr *plugin.Manager,
 	telemetrySvc *telemetry.Service,
 	scoringSvc *scoring.Service,
+	scoringScheduler *scoring.Scheduler,
 	alertEngine *alerting.Engine,
 	alertDispatcher *alerting.Dispatcher,
 	logger *slog.Logger,
@@ -322,10 +330,12 @@ func bindPluginLifecycleHooks(
 		if pluginID != telemetry.PluginIDAccountQuality {
 			return
 		}
+		var purged []alerting.DispatchJob
 		if alertDispatcher != nil {
-			alertDispatcher.PurgePending()
+			purged = alertDispatcher.PurgePending()
 		}
 		if alertEngine != nil {
+			alertEngine.CancelPurgedJobs(purged)
 			alertEngine.ConvergeAutoApplyFailure("plugin_disabled")
 		}
 	})
@@ -333,8 +343,16 @@ func bindPluginLifecycleHooks(
 		if pluginID != telemetry.PluginIDAccountQuality {
 			return
 		}
+		var purged []alerting.DispatchJob
 		if alertDispatcher != nil {
-			alertDispatcher.PurgePending()
+			purged = alertDispatcher.PurgePending()
+			alertDispatcher.ResetQueueDropped()
+		}
+		if alertEngine != nil {
+			alertEngine.CancelPurgedJobs(purged)
+		}
+		if scoringScheduler != nil {
+			scoringScheduler.ResetDiagnostics()
 		}
 		if telemetrySvc != nil {
 			telemetrySvc.ReloadConfig()

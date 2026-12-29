@@ -49,6 +49,7 @@ type Engine struct {
 	nowFunc    func() time.Time
 
 	mu                 sync.Mutex
+	pluginEnabled      func() bool
 	policy             PolicyConfig
 	channels           []Channel
 	state              StateFile
@@ -182,6 +183,90 @@ func (e *Engine) clearActiveInflightLocked(stateKey string) {
 	}
 }
 
+// SetPluginEnabled registers a LOCK-FREE predicate (e.g. backed by atomic.Bool)
+// checked inside Engine.mu during EvaluateSnapshot to close Disable/in-flight races.
+// Caller MUST NOT pass a closure that acquires plugin.Manager.mu or scoring locks.
+func (e *Engine) SetPluginEnabled(fn func() bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.pluginEnabled = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) refundHourlyQuotaLocked(dispatchedAt time.Time) bool {
+	for i := len(e.state.HourlySentTimestamps) - 1; i >= 0; i-- {
+		if e.state.HourlySentTimestamps[i].Equal(dispatchedAt) {
+			e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps[:i], e.state.HourlySentTimestamps[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// CancelPurgedJobs cleans up inflightAttempts/activeAttemptByKey and refunds
+// QuotaReserved timestamps for jobs drained by Dispatcher.PurgePending() on Disable/Purge.
+func (e *Engine) CancelPurgedJobs(jobs []DispatchJob) {
+	if e == nil || len(jobs) == 0 {
+		return
+	}
+
+	e.mu.Lock()
+	now := e.nowFunc().UTC()
+	currentGen := e.store.PurgeGen()
+	stateDirty := false
+
+	for _, job := range jobs {
+		if job.PurgeGen != currentGen {
+			continue
+		}
+		if job.QuotaReserved {
+			if e.refundHourlyQuotaLocked(job.DispatchedAt) {
+				stateDirty = true
+			}
+		}
+		for _, ref := range job.EntityRefs {
+			if ref.AttemptID == 0 {
+				continue
+			}
+			att, ok := e.inflightAttempts[ref.AttemptID]
+			if !ok || att.purgeGen != job.PurgeGen {
+				continue
+			}
+			if att.remaining > 0 {
+				att.remaining--
+			}
+			if att.remaining <= 0 {
+				delete(e.inflightAttempts, ref.AttemptID)
+				stateKey := ref.StateKey
+				if stateKey == "" {
+					stateKey = att.stateKey
+				}
+				if e.activeAttemptByKey[stateKey] == ref.AttemptID {
+					delete(e.activeAttemptByKey, stateKey)
+				}
+			}
+		}
+	}
+
+	var stateToSave *StateFile
+	var saveSeq uint64
+	if stateDirty {
+		e.stateSaveSeq++
+		saveSeq = e.stateSaveSeq
+		cp := e.state.Clone()
+		stateToSave = &cp
+	}
+	e.mu.Unlock()
+
+	if stateToSave != nil {
+		if err := e.store.SaveStateIfGenSeq(currentGen, saveSeq, *stateToSave, now); err != nil {
+			e.logger.Warn("failed to persist alerts state.json after canceling purged jobs", "error", err)
+		}
+	}
+}
+
 func (e *Engine) onJobCompleted(job DispatchJob, entry HistoryEntry) {
 	e.mu.Lock()
 	if e.store.PurgeGen() != job.PurgeGen {
@@ -219,12 +304,8 @@ func (e *Engine) onJobCompleted(job DispatchJob, entry HistoryEntry) {
 
 	// Refund 1 hourly quota slot if this job reserved one and did not succeed.
 	if !sent && job.QuotaReserved {
-		for i := len(e.state.HourlySentTimestamps) - 1; i >= 0; i-- {
-			if e.state.HourlySentTimestamps[i].Equal(job.DispatchedAt) {
-				e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps[:i], e.state.HourlySentTimestamps[i+1:]...)
-				stateDirty = true
-				break
-			}
+		if e.refundHourlyQuotaLocked(job.DispatchedAt) {
+			stateDirty = true
 		}
 	}
 
@@ -399,6 +480,7 @@ func (e *Engine) PurgeAll() error {
 
 	if e.dispatcher != nil {
 		e.dispatcher.PurgePending()
+		e.dispatcher.ResetQueueDropped()
 	}
 	err := e.store.PurgeAll()
 
@@ -1137,7 +1219,8 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 
 	e.mu.Lock()
-	if !e.policy.Enabled {
+	pluginEnabledFn := e.pluginEnabled
+	if (pluginEnabledFn != nil && !pluginEnabledFn()) || !e.policy.Enabled {
 		e.mu.Unlock()
 		return
 	}
@@ -1599,8 +1682,14 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	e.mu.Unlock()
 
 	// Enqueue non-blocking async deliveries OUTSIDE Engine.mu.
+	// If the plugin was disabled after releasing Engine.mu, cancel remaining pending jobs
+	// cleanly instead of enqueueing them post-Disable.
 	// If Enqueue fails (queue full / shutting down / nil dispatcher), complete immediately to roll back attempt & quota.
-	for _, job := range pendingJobs {
+	for i, job := range pendingJobs {
+		if pluginEnabledFn != nil && !pluginEnabledFn() {
+			e.CancelPurgedJobs(pendingJobs[i:])
+			break
+		}
 		ok := false
 		if e.dispatcher != nil {
 			ok = e.dispatcher.Enqueue(job)

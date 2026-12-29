@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	maxArchiveBytes   = 32 << 20                 // 32 MiB
-	maxTarStreamBytes = maxArchiveBytes + 4<<20  // 36 MiB decompressed tar stream ceiling (data + headers)
-	maxArchiveFiles   = 500
-	maxSingleFile     = 16 << 20                 // 16 MiB
+	maxArchiveBytes      = 32 << 20                // 32 MiB
+	maxTarStreamBytes    = maxArchiveBytes + 4<<20 // 36 MiB decompressed tar stream ceiling (data + headers)
+	maxArchiveFiles      = 500
+	maxSingleFile        = 16 << 20 // 16 MiB
+	maxChecksumFileBytes = 64 << 20 // 64 MiB per-file ceiling for checksum streaming
 )
 
 // extractPackageFromPath extracts a directory, .tar.gz/.tgz, or .zip into dstDir.
@@ -385,17 +386,27 @@ func copyDirSafeWithLimits(srcDir, dstDir string, maxTotalBytes int64, maxFiles 
 }
 
 func computeDirChecksum(dir string) (string, error) {
+	return computeDirChecksumWithLimit(dir, maxChecksumFileBytes)
+}
+
+func computeDirChecksumWithLimit(dir string, maxFileBytes int64) (string, error) {
 	var files []string
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() {
-			return nil
-		}
 		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlinks are not permitted in plugin directory (%q)", filepath.ToSlash(rel))
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("non-regular file is not permitted in plugin directory (%q)", filepath.ToSlash(rel))
 		}
 		files = append(files, filepath.ToSlash(rel))
 		return nil
@@ -408,11 +419,22 @@ func computeDirChecksum(dir string) (string, error) {
 	for _, rel := range files {
 		h.Write([]byte(rel))
 		h.Write([]byte{0})
-		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		fullPath := filepath.Join(dir, filepath.FromSlash(rel))
+		f, _, err := openRegularNoFollow(fullPath)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("open %q for checksum: %w", rel, err)
 		}
-		h.Write(b)
+		n, copyErr := io.CopyN(h, f, maxFileBytes+1)
+		closeErr := f.Close()
+		if copyErr != nil && !errors.Is(copyErr, io.EOF) {
+			return "", fmt.Errorf("read %q for checksum: %w", rel, copyErr)
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("close %q after checksum: %w", rel, closeErr)
+		}
+		if n > maxFileBytes {
+			return "", fmt.Errorf("%w: file %q exceeds max checksum size (%d bytes)", ErrArchiveTooLarge, rel, maxFileBytes)
+		}
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

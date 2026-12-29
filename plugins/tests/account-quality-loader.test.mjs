@@ -187,6 +187,9 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     }
     set innerHTML(html) {
       const removed = this.children.slice();
+      for (const oldChild of removed) {
+        oldChild.parentElement = null;
+      }
       this.children = [];
       this._innerHTML = String(html || '');
       this._textContent = this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -7932,7 +7935,7 @@ test('Scenario 46 (R5): 3 P1 bug fixes — (1) sched.applying close-and-reopen z
     h1.teardown();
   }
 
-  // ---- Subtest B: Bug 3 (v2 toggles input + change dedup fires single preview) ----
+  // ---- Subtest B: QA P2-1 / Bug 3 (v2 toggles input-alone 0 requests & 0 re-renders, then change fires exact 1 preview) ----
   let previewCalls = 0;
   const h2 = createHarness({
     pathname: '/admin/settings',
@@ -7954,7 +7957,16 @@ test('Scenario 46 (R5): 3 P1 bug fixes — (1) sched.applying close-and-reopen z
     h2.boot();
     await wait(160);
     const panel = h2.document.querySelector('#settings-panel-account-quality');
-    const beforeCalls = previewCalls;
+    const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(panel), 'innerHTML');
+    let panelRenderCount = 0;
+    Object.defineProperty(panel, 'innerHTML', {
+      configurable: true,
+      get() { return protoDesc.get.call(this); },
+      set(val) {
+        panelRenderCount += 1;
+        return protoDesc.set.call(this, val);
+      }
+    });
 
     const v2Fields = [
       'scoring.v2.ttft_circuit_break_enabled',
@@ -7965,14 +7977,356 @@ test('Scenario 46 (R5): 3 P1 bug fixes — (1) sched.applying close-and-reopen z
       const cb = h2.document.createElement('input');
       cb.setAttribute('data-s2p-sp-field', fieldName);
       cb.checked = true;
-      // Dispatch BOTH input and change as browsers do on checkbox toggle
-      panel.dispatchEvent({ type: 'input', target: cb });
-      panel.dispatchEvent({ type: 'change', target: cb });
-      await wait(380);
-    }
 
-    assert.equal(previewCalls - beforeCalls, 3, 'Bug 3 fixed: input+change on 3 v2 toggles fires exactly 3 previews (1 per toggle, zero duplicates)');
+      // Step 1: Dispatch ONLY 'input' and wait past preview debounce (>300ms) -> 0 preview requests AND 0 re-renders
+      const beforeInputCalls = previewCalls;
+      panelRenderCount = 0;
+      panel.dispatchEvent({ type: 'input', target: cb });
+      await wait(360);
+      assert.equal(previewCalls - beforeInputCalls, 0, `${fieldName}: input alone must fire 0 preview requests`);
+      assert.equal(panelRenderCount, 0, `${fieldName}: input alone must trigger 0 panel re-renders`);
+
+      // Step 2: Dispatch 'change' and wait past preview debounce -> exact 1 preview request
+      const beforeChangeCalls = previewCalls;
+      panel.dispatchEvent({ type: 'change', target: cb });
+      await wait(360);
+      assert.equal(previewCalls - beforeChangeCalls, 1, `${fieldName}: change must fire exact 1 preview request`);
+      assert.ok(panelRenderCount >= 1, `${fieldName}: change must re-render panel`);
+    }
   } finally {
     h2.teardown();
+  }
+});
+
+test('Scenario 47 (R5 Fixes): UIUX P0-1/P2-1/P2-3/P2-4 + QA P1-10/P2-9 regressions', async () => {
+  // ---- Part A: UIUX P0-1 (detached anchor fallback to live #s2p-diag-pill-btn & real offsetHeight flip) ----
+  const hPos = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/plugins/diagnostics')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            status: 'degraded',
+            scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 3, last_error_code: 'persistence_save_failed', last_tick_at: '2026-12-29T03:00:00Z' },
+            persistence: { state_healthy: false, audit_healthy: true, safe_guard_active: true, last_error_code: 'disk_full' },
+            database: { status: 'ok', pool_acquired: 1, pool_max: 10, olap_inflight: 0, olap_max: 4, timeouts_1h: 0 },
+            alerting: { enabled: true, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+          }
+        });
+      }
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+  hPos.window.innerWidth = 1440;
+  hPos.window.innerHeight = 900;
+  try {
+    hPos.setAccountRows([{ id: 701, name: 'acc-701' }]);
+    hPos.boot();
+    await wait(120);
+
+    const toolbar = hPos.document.querySelector('[data-s2p-role="toolbar"]');
+    const origPill = hPos.document.querySelector('#s2p-diag-pill-btn');
+    assert.ok(origPill, 'initial diag pill rendered');
+
+    // Simulate real browser behavior: detached elements return {0,0,0,0}, connected live pill sits on right side of 1440px viewport
+    let liveRect = { left: 1080, top: 88, right: 1210, bottom: 118, width: 130, height: 30 };
+    const origProtoRect = Object.getPrototypeOf(origPill).getBoundingClientRect;
+    Object.getPrototypeOf(origPill).getBoundingClientRect = function () {
+      if (this.id === 's2p-diag-pill-btn') {
+        if (!this.isConnected) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        return liveRect;
+      }
+      return origProtoRect.call(this);
+    };
+
+    toolbar.dispatchEvent({ type: 'click', target: origPill });
+    await wait(30);
+    assert.equal(origPill.isConnected, false, 'renderToolbar detached the original clicked pill button');
+    const pop = hPos.document.querySelector('#s2p-diag-popover');
+    assert.ok(pop, 'diag popover mounted in portal');
+    assert.equal(pop.style.left, '810px', 'P0-1: popover right-aligned to live pill (1210 - 400 = 810px), NEVER 12px');
+    assert.equal(pop.style.top, '124px', 'P0-1: popover anchored below live pill (118 + 6 = 124px), NEVER 6px');
+
+    // Verify real offsetHeight is measured for upward flip when near bottom of viewport
+    liveRect = { left: 1080, top: 760, right: 1210, bottom: 790, width: 130, height: 30 };
+    pop.offsetHeight = 260;
+    // Trigger re-render of popover via refresh icon inside popover
+    const refreshBtn = hPos.document.createElement('button');
+    refreshBtn.setAttribute('data-s2p-diag-refresh', '1');
+    pop.dispatchEvent({ type: 'click', target: refreshBtn });
+    await wait(80);
+    assert.equal(pop.style.top, '494px', 'P0-1: upward flip uses real measured offsetHeight (760 - 260 - 6 = 494px)');
+  } finally {
+    hPos.teardown();
+  }
+
+  // ---- Part B: UIUX P2-1 (unavail no dot) & P2-4 (db.status=disabled / null olap -> —/—) ----
+  let settingsDiagMode = '401';
+  const hSet = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/plugins/diagnostics')) {
+        if (settingsDiagMode === '401') return jsonResponse({ code: 401, message: 'unauthorized' }, 401);
+        return jsonResponse({
+          code: 0,
+          data: {
+            status: 'ok',
+            scheduler: { plugin_enabled: true, mode: 'dry_run', auto_apply_ready: false, consecutive_failures: 0 },
+            persistence: { state_healthy: true, audit_healthy: true, safe_guard_active: false },
+            database: { status: 'disabled', pool_acquired: null, pool_max: null, olap_inflight: null, olap_max: null, timeouts_1h: 0 },
+            alerting: { enabled: false, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+          }
+        });
+      }
+      if (u.includes('/api/plugins/health')) return jsonResponse({ code: 0, data: { status: 'ok', version: '1.5.0', uptime_sec: 100, database: 'disabled', enabled_plugins: ['account-quality'] } });
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+  hSet.mountSettingsHostDOM();
+  try {
+    hSet.boot();
+    await wait(140);
+    const panel = hSet.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel mounted');
+    // P2-1: unavail state renders clean — without any solid dot inside .s2p-aq-diag-sp-val
+    const spValMatches = panel.innerHTML.match(/<div class="s2p-aq-diag-sp-val">[\s\S]*?<\/div>/g) || [];
+    assert.equal(spValMatches.length, 4, '4 diagnostic summary cards rendered in unavail state');
+    for (const chunk of spValMatches) {
+      assert.ok(!chunk.includes('s2p-aq-dot'), 'P2-1: unavail summary card must NOT render solid dot next to —');
+      assert.ok(chunk.includes('<span>—</span>'), 'P2-1: unavail summary card renders clean —');
+    }
+
+    // P2-4: db.status === 'disabled' displays 重型舱壁 —/— (NOT 0/0)
+    settingsDiagMode = 'db_disabled';
+    const refBtn = hSet.document.createElement('button');
+    refBtn.setAttribute('data-s2p-sp-diag-refresh', '1');
+    panel.dispatchEvent({ type: 'click', target: refBtn });
+    await wait(100);
+    assert.match(panel.innerHTML, /重型舱壁 —\/—/, 'P2-4: disabled/null olap renders —/— consistent with popover');
+    assert.ok(!panel.innerHTML.includes('重型舱壁 0/0'), 'P2-4: must NOT fall back to 0/0 when db is disabled/null');
+  } finally {
+    hSet.teardown();
+  }
+
+  // ---- Part C: UIUX P2-3 (/app/ path sanitization) + QA P1-10 (404 business reasons, clearSchedLoadingFlags, runSchedulingApply sync throw) ----
+  let applyCallCount = 0;
+  let applyBehavior = 'pending';
+  let resolveLiveApply = null;
+  let overviewReturnRunNotFound = false;
+  const hQa = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: (url, init) => {
+      const u = String(url);
+      if (u.includes('/scheduling/apply')) {
+        applyCallCount += 1;
+        if (applyBehavior === 'sync_throw') {
+          throw new Error('sync fetch boom');
+        }
+        if (applyBehavior === 'pending') {
+          return new Promise((resolve) => {
+            resolveLiveApply = () => resolve(jsonResponse({
+              code: 0,
+              data: {
+                run_id: 'run-live-1',
+                dry_run: false,
+                summary: { applied: 1, skipped: 0, failed: 0 },
+                changes: [],
+                persistence_warnings: ['open /app/secret/state.json permission denied']
+              }
+            }));
+          });
+        }
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: {
+            run_id: 'run-after-sync-err',
+            dry_run: true,
+            summary: { applied: 0, skipped: 0, failed: 0 },
+            changes: [],
+            persistence_warnings: ['open /app/secret/state.json permission denied']
+          }
+        }));
+      }
+      if (u.includes('/accounts/801/detail')) {
+        return Promise.resolve(jsonResponse({ code: 404, reason: 'ACCOUNT_NOT_FOUND', message: 'account not found' }, 404));
+      }
+      if (u.includes('/scoring/overview')) {
+        if (overviewReturnRunNotFound) {
+          return Promise.resolve(jsonResponse({ code: 404, reason: 'RUN_NOT_FOUND', message: 'run missing' }, 404));
+        }
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: {
+            auto_apply_ready: true,
+            scheduling_mode: 'auto',
+            accounts: [{ account_id: 801, account_name: 'acc-801', current_priority: 50, projected_priority: 65, score: 80, tier: 'T1' }]
+          }
+        }));
+      }
+      if (u.includes('/config')) return Promise.resolve(jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: 'auto' } } } }));
+      if (u.includes('/metrics/batch')) {
+        return Promise.resolve(jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '801': { account_id: 801, health_grade: 'healthy', health_score: 90, total_requests: 10, success_count: 10, error_count: 0, error_rate_pct: 0, ttft_p95_ms: 500, health_reasons: [] }
+            }
+          }
+        }));
+      }
+      if (u.includes('/daily')) return Promise.resolve(jsonResponse({ code: 0, data: { date: '2026-12-29', pool_summary: {}, accounts: [] } }));
+      return Promise.resolve(jsonResponse({ code: 0, data: {} }));
+    }
+  });
+  const makeElQa = (tag, attrs) => {
+    const el = hQa.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+  try {
+    hQa.setAccountRows([{ id: 801, name: 'acc-801' }]);
+    hQa.boot();
+    await wait(120);
+
+    // 1. P1-10a: Clicking deleted account -> 404 ACCOUNT_NOT_FOUND must NOT teardown plugin & shows 账号不存在或已删除
+    const td801 = hQa.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.ok(td801, 'status cell mounted for 801');
+    hQa.document.dispatchClick(td801);
+    await wait(80);
+    assert.ok(hQa.document.querySelector('[data-s2p-role="toolbar"]'), 'P1-10: 404 ACCOUNT_NOT_FOUND must NOT teardown plugin');
+    assert.equal(hQa.document.querySelector('#s2p-aq-disabled-notice'), null, 'P1-10: no PLUGIN_DISABLED notice on ACCOUNT_NOT_FOUND');
+    const detailDrawer = hQa.document.querySelector('.s2p-aq-drawer-backdrop');
+    assert.ok(detailDrawer, 'detail drawer stays mounted');
+    assert.match(detailDrawer.innerHTML, /账号不存在或已删除/, 'P1-10: detail drawer shows 账号不存在或已删除');
+    assert.ok(!detailDrawer.innerHTML.includes('正在加载时序趋势与错误明细'), 'P1-10: drawerLoading cleared on 404');
+    // Close detail drawer
+    detailDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-drawer-close': '1' }) });
+    await wait(20);
+
+    // 2. P1-10b: Business 404 (RUN_NOT_FOUND) even without ignore404 must NOT teardown plugin
+    const toolbar = hQa.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(60);
+    const schedDrawer = hQa.document.querySelector('.s2p-aq-drawer-backdrop');
+    overviewReturnRunNotFound = true;
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(80);
+    assert.ok(hQa.document.querySelector('[data-s2p-role="toolbar"]'), 'P1-10: explicit business 404 (RUN_NOT_FOUND) on non-ignore404 endpoint must NOT teardown plugin');
+    assert.equal(hQa.document.querySelector('#s2p-aq-disabled-notice'), null, 'P1-10: no disabled notice for RUN_NOT_FOUND');
+
+    // Load overview cleanly
+    overviewReturnRunNotFound = false;
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-sched-refresh': '1' }) });
+    await wait(80);
+
+    // 3. P1-10c: Live Apply in-flight + switching tab / clicking refresh (clearSchedLoadingFlags) MUST NOT unlock sched.applying
+    applyBehavior = 'pending';
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-apply-live-start': '1' }) });
+    await wait(15);
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-apply-live-confirm': '1' }) });
+    await wait(20);
+    assert.equal(applyCallCount, 1, 'live apply initiated once');
+
+    // Trigger clearSchedLoadingFlags() via tab switch & refresh while live Apply is still in-flight
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-sched-tab': 'daily' }) });
+    await wait(40);
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(40);
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-sched-refresh': '1' }) });
+    await wait(40);
+
+    assert.match(schedDrawer.innerHTML, /data-s2p-apply-dry="1"[^>]*disabled/, 'P1-10: sched.applying stays locked after clearSchedLoadingFlags()');
+    // Attempt duplicate live apply -> must be blocked
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-apply-live-confirm': '1' }) });
+    await wait(20);
+    assert.equal(applyCallCount, 1, 'P1-10: duplicate live Apply blocked while in-flight');
+
+    // Resolve live Apply -> also verifies UIUX P2-3 (/app/secret/state.json sanitized!)
+    resolveLiveApply();
+    await wait(100);
+    assert.ok(!schedDrawer.innerHTML.includes('/app/secret/state.json'), 'P2-3: /app/ path stripped from warning text');
+    assert.match(schedDrawer.innerHTML, /\[已脱敏路径\]/, 'P2-3: /app/ path replaced with [已脱敏路径]');
+
+    // 4. P1-10d: Synchronous throw inside runSchedulingApply resets sched.applying via finalizeApply() (no deadlock)
+    applyBehavior = 'sync_throw';
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-apply-dry': '1' }) });
+    await wait(30);
+    assert.equal(applyCallCount, 2, 'sync-throw apply attempt reached fetch');
+    assert.match(schedDrawer.innerHTML, /sync fetch boom/, 'P1-10: sync throw surfaced in applyError');
+    assert.doesNotMatch(schedDrawer.innerHTML, /data-s2p-apply-dry="1"[^>]*disabled/, 'P1-10: sched.applying unlocked after sync throw');
+
+    // Verify subsequent apply works cleanly
+    applyBehavior = 'ok';
+    schedDrawer.dispatchEvent({ type: 'click', target: makeElQa('button', { 'data-s2p-apply-dry': '1' }) });
+    await wait(60);
+    assert.equal(applyCallCount, 3, 'P1-10: subsequent apply succeeds without deadlock');
+  } finally {
+    hQa.teardown();
+  }
+
+  // ---- Part D: QA P2-9 (skipped stale incremental batch failure still populates failedIds and exits skeleton) ----
+  let p29BatchCalls = 0;
+  let failStaleBatch1 = null;
+  const hP29 = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true } } });
+      if (u.includes('/metrics/batch')) {
+        p29BatchCalls += 1;
+        if (p29BatchCalls === 1) {
+          // Batch #1 requests 501 only, fails AFTER batch #2 succeeds for 502
+          return new Promise((resolve) => {
+            failStaleBatch1 = () => resolve(jsonResponse({ code: 500, message: 'stale 500 for 501' }, 500));
+          });
+        }
+        // Batch #2 incrementally fetches 502 and succeeds (does NOT include 501!)
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '502': { account_id: 502, health_grade: 'healthy', health_score: 92, total_requests: 15, success_count: 15, error_count: 0, error_rate_pct: 0, ttft_p95_ms: 400, health_reasons: [] }
+            }
+          }
+        });
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+  try {
+    hP29.setAccountRows([{ id: 501, name: 'acc-501' }]);
+    hP29.boot();
+    await wait(100);
+    assert.equal(p29BatchCalls, 1, 'initial slow batch #1 for 501 in flight');
+
+    // Add row 502 -> incremental batch #2 succeeds for 502 while 501 is still uncached
+    hP29.setAccountRows([{ id: 501, name: 'acc-501' }, { id: 502, name: 'acc-502' }]);
+    await wait(120);
+    assert.equal(p29BatchCalls, 2, 'incremental batch #2 for 502 completed');
+
+    // Now stale batch #1 fails -> global error chip MUST NOT show, AND row 501 MUST exit skeleton into failed/retry state
+    failStaleBatch1();
+    await wait(60);
+    const tb = hP29.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(!tb.innerHTML.includes('s2p-aq-err-chip'), 'P2-9: skipped stale failure still avoids overwriting global error chip');
+    const row501Status = hP29.tbody.children[0].querySelector('td[data-s2p-col="status"]');
+    assert.ok(row501Status, 'status cell mounted for 501');
+    assert.ok(!row501Status.innerHTML.includes('s2p-aq-skeleton'), 'P2-9: row 501 exits skeleton even when stale batch failure is skipped globally');
+    assert.match(row501Status.innerHTML, /加载失败|data-s2p-cell-retry="1"/, 'P2-9: row 501 marked in failedIds with retry UI');
+  } finally {
+    hP29.teardown();
   }
 });

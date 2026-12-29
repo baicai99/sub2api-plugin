@@ -2135,7 +2135,7 @@
         return '已达 500 个固定账号上限（已固定 ' + mPin[1] + ' 个，跳过 ' + mPin[2] + '/' + mPin[3] + ' 个），后台自动调权已暂停防止覆写';
       }
       // Strip absolute OS paths and stack trace fragments defensively
-      s = s.replace(/(?:[A-Za-z]:\\|\/(?:data|var|etc|tmp|home|Users|usr|opt|root|proc|sys|dev|srv|mnt)\/)[^\s,;:'"()<>]*/g, '[已脱敏路径]');
+      s = s.replace(/(?:[A-Za-z]:\\|\/(?:data|var|etc|tmp|home|Users|usr|opt|root|proc|sys|dev|srv|mnt|app)\/)[^\s,;:'"()<>]*/g, '[已脱敏路径]');
       s = s.replace(/\bat\s+\S+\s+\([^)]+\)/g, '');
       if (s.length > 240) s = s.slice(0, 237) + '...';
       return s;
@@ -2343,7 +2343,8 @@
               try { parsed404 = JSON.parse(txt404); } catch (_) { parsed404 = null; }
             }
             var isDisabled404 = !!(parsed404 && parsed404.reason === 'PLUGIN_DISABLED');
-            if (isDisabled404 || !opts.ignore404) {
+            var hasExplicitBusinessReason = !!(parsed404 && typeof parsed404.reason === 'string' && parsed404.reason && parsed404.reason !== 'PLUGIN_DISABLED');
+            if (isDisabled404 || (!opts.ignore404 && !hasExplicitBusinessReason)) {
               handlePluginDisabledExit('external');
               var err404 = new Error((parsed404 && parsed404.message) ? parsed404.message : 'PLUGIN_DISABLED');
               err404.code = 404;
@@ -3032,6 +3033,23 @@
         }
         if (seq < state.batchSeq || seq <= state.lastSuccessBatchSeq) {
           state.isFetching = state.inFlightIds.size > 0;
+          if (!err || err.code !== 404) {
+            var staleIsAuthErr = !!(err && (err.code === 401 || err.code === 403));
+            var staleIsTimeout = !!(err && err.isTimeout);
+            var staleCellErrMsg = staleIsAuthErr ? '登录已过期' : (staleIsTimeout ? '请求超时' : '加载失败');
+            var staleMarked = false;
+            for (var sf = 0; sf < requestedKeyStrings.length; sf++) {
+              var sfk = requestedKeyStrings[sf];
+              if (!state.metricsCache.has(sfk) && !state.inFlightIds.has(sfk)) {
+                state.failedIds.set(sfk, staleCellErrMsg);
+                staleMarked = true;
+              }
+            }
+            if (staleMarked) {
+              state.cacheEpoch += 1;
+              syncDOM();
+            }
+          }
           updateRefreshButtonUI();
           return;
         }
@@ -4874,18 +4892,18 @@
       var winW = window.innerWidth || 1280;
       var winH = window.innerHeight || 800;
       if (winW > 639) {
-        var btn = anchorBtn || document.querySelector('#s2p-diag-pill-btn');
+        var btn = (anchorBtn && anchorBtn.isConnected) ? anchorBtn : document.querySelector('#s2p-diag-pill-btn');
         if (btn && typeof btn.getBoundingClientRect === 'function') {
           var rect = btn.getBoundingClientRect();
-          var popW = 400;
-          var popH = 380;
-          var left = Math.max(12, Math.min(rect.right - popW, winW - popW - 12));
-          var top = rect.bottom + 6;
+          var popW = state.diagPopoverEl.offsetWidth || 400;
+          var popH = state.diagPopoverEl.offsetHeight || 380;
+          var left = Math.max(12, Math.min(Math.round(rect.right - popW), winW - popW - 12));
+          var top = Math.round(rect.bottom + 6);
           if (winH - rect.bottom < popH + 12 && rect.top > (winH - rect.bottom)) {
-            top = Math.max(12, rect.top - popH - 6);
+            top = Math.max(12, Math.round(rect.top - popH - 6));
           }
-          state.diagPopoverEl.style.left = Math.round(left) + 'px';
-          state.diagPopoverEl.style.top = Math.round(top) + 'px';
+          state.diagPopoverEl.style.left = left + 'px';
+          state.diagPopoverEl.style.top = top + 'px';
         }
       }
 
@@ -5184,7 +5202,8 @@
         '&include_recovered_failovers=' + (state.includeRecovered ? 'true' : 'false');
 
       apiFetch('/accounts/' + encodeURIComponent(accountId) + '/detail' + qs, {
-        signal: controller ? controller.signal : undefined
+        signal: controller ? controller.signal : undefined,
+        ignore404: true
       }).then(function (data) {
         if (!state.mounted || state.drawerAccountId !== String(accountId)) return;
         state.drawerLoading = false;
@@ -5194,11 +5213,15 @@
         }
         renderDrawer();
       }).catch(function (err) {
-        if (!state.mounted) return;
+        if (!state.mounted || state.drawerAccountId !== String(accountId)) return;
         if (err && err.name === 'AbortError') return;
-        if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
+        if (err && (err.code === 401 || err.code === 403)) return;
         state.drawerLoading = false;
-        state.drawerError = (err && err.message) ? err.message : '加载账号诊断详情失败';
+        if (err && err.code === 404) {
+          state.drawerError = '账号不存在或已删除';
+        } else {
+          state.drawerError = (err && err.message) ? err.message : '加载账号诊断详情失败';
+        }
         renderDrawer();
       });
     }
@@ -6332,7 +6355,6 @@
       sched.overviewLoading = false;
       sched.auditLoading = false;
       sched.auditLoadingMore = false;
-      sched.applying = false;
     }
 
     function clearAuditTimers() {
@@ -8958,17 +8980,6 @@
     function runSchedulingApply(dryRun) {
       if (!state.mounted || sched.applying) return;
       var seq = ++sched.applySeq;
-      if (sched.applyAbortController && sched.applyIsDryRun) {
-        try { sched.applyAbortController.abort(); } catch (_) {}
-      }
-      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      sched.applyAbortController = controller;
-      sched.applyIsDryRun = !!dryRun;
-      sched.applying = true;
-      sched.confirmApplyLive = false;
-      sched.applyError = null;
-      sched.applyResult = null;
-      renderSchedPanel();
 
       function finalizeApply() {
         if (seq === sched.applySeq) {
@@ -8978,16 +8989,40 @@
         }
       }
 
-      apiFetch('/scheduling/apply', {
-        method: 'POST',
-        signal: controller ? controller.signal : undefined,
-        body: {
-          dry_run: !!dryRun,
-          account_ids: [],
-          force_ignore_cooldown: false,
-          reason: dryRun ? 'dry-run preview from admin UI' : 'manual sync from admin UI'
+      var req;
+      try {
+        if (sched.applyAbortController && sched.applyIsDryRun) {
+          try { sched.applyAbortController.abort(); } catch (_) {}
         }
-      }).then(function (record) {
+        var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        sched.applyAbortController = controller;
+        sched.applyIsDryRun = !!dryRun;
+        sched.applying = true;
+        sched.confirmApplyLive = false;
+        sched.applyError = null;
+        sched.applyResult = null;
+        renderSchedPanel();
+
+        req = apiFetch('/scheduling/apply', {
+          method: 'POST',
+          signal: controller ? controller.signal : undefined,
+          body: {
+            dry_run: !!dryRun,
+            account_ids: [],
+            force_ignore_cooldown: false,
+            reason: dryRun ? 'dry-run preview from admin UI' : 'manual sync from admin UI'
+          }
+        });
+      } catch (syncErr) {
+        finalizeApply();
+        if (seq === sched.applySeq && state.mounted && sched.open) {
+          sched.applyError = (syncErr && syncErr.message) ? syncErr.message : '优先级同步请求失败';
+          try { renderSchedPanel(); } catch (_) {}
+        }
+        return;
+      }
+
+      req.then(function (record) {
         finalizeApply();
         if (seq !== sched.applySeq || !state.mounted || !sched.open) return;
         sched.applyResult = record;
@@ -15354,10 +15389,10 @@
       if (unavail) {
         var subText = settings.loading ? '正在检测运行时诊断...' : '诊断接口暂不可用';
         items = [
-          { label: '调度引擎', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
-          { label: '本地持久化', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
-          { label: '只读库与舱壁', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
-          { label: '主动告警', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText }
+          { label: '调度引擎', tone: '', dotCls: '', val: '—', sub: subText },
+          { label: '本地持久化', tone: '', dotCls: '', val: '—', sub: subText },
+          { label: '只读库与舱壁', tone: '', dotCls: '', val: '—', sub: subText },
+          { label: '主动告警', tone: '', dotCls: '', val: '—', sub: subText }
         ];
       } else {
         var sc = sum.sc;
@@ -15425,7 +15460,10 @@
           }
           dbVal = '连接 ' + (db.pool_acquired != null ? db.pool_acquired : 0) + '/' + (db.pool_max != null ? db.pool_max : 0);
         }
-        var dbSub = '重型舱壁 ' + (db.olap_inflight != null ? db.olap_inflight : 0) + '/' + (db.olap_max != null ? db.olap_max : 0) + ' · 1h超时 ' + sum.dbTimeouts;
+        var dbOlapStr = (db.status === 'disabled' || db.olap_inflight == null || db.olap_max == null)
+          ? '—/—'
+          : (db.olap_inflight + '/' + db.olap_max);
+        var dbSub = '重型舱壁 ' + dbOlapStr + ' · 1h超时 ' + sum.dbTimeouts;
 
         // 4. 主动告警
         var alTone = '';
@@ -15455,9 +15493,10 @@
       }
 
       var cardsHtml = items.map(function (it) {
+        var dotHtml = it.dotCls ? ('<span class="s2p-aq-dot ' + it.dotCls + '" aria-hidden="true"></span>') : '';
         return '<div class="s2p-aq-diag-sp-item' + it.tone + '">' +
           '<span class="s2p-aq-sp-stat-label">' + escapeHtml(it.label) + '</span>' +
-          '<div class="s2p-aq-diag-sp-val"><span class="s2p-aq-dot ' + it.dotCls + '" aria-hidden="true"></span><span>' + escapeHtml(it.val) + '</span></div>' +
+          '<div class="s2p-aq-diag-sp-val">' + dotHtml + '<span>' + escapeHtml(it.val) + '</span></div>' +
           '<span class="s2p-aq-diag-sp-sub">' + escapeHtml(it.sub) + '</span>' +
         '</div>';
       }).join('');

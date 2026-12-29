@@ -2,6 +2,7 @@ package alerting
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1599,5 +1601,262 @@ func TestAlerting_TTFTCircuitBreak_PostApplyAndDeadSilentClose(t *testing.T) {
 	}
 	if !eng.IsEntityFiring(EventAccountAuthDead, "account:501") {
 		t.Fatalf("expected account_auth_dead firing")
+	}
+}
+
+func TestEngine_SetPluginEnabledBlocksInFlightEvaluateSnapshot(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
+	eng, disp, store, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	var pluginEnabled atomic.Bool
+	pluginEnabled.Store(false)
+	eng.SetPluginEnabled(pluginEnabled.Load)
+
+	deadSnap := HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "auto",
+		Mode:       "auto",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         601,
+			Name:              "disabled-check-acc",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   4,
+		}},
+		AutoApplyError:      "upstream_auth_failed_401",
+		AutoApplyHTTPStatus: 401,
+		AutoApplyEligible:   1,
+		AutoApplyFailed:     1,
+	}
+
+	// 1. Direct call while disabled: 0 state mutation, 0 enqueued jobs, no state.json written.
+	eng.EvaluateSnapshot(deadSnap)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	eng.mu.Lock()
+	entCount := len(eng.state.Entities)
+	hourlyCount := len(eng.state.HourlySentTimestamps)
+	inflightCount := len(eng.inflightAttempts)
+	activeCount := len(eng.activeAttemptByKey)
+	eng.mu.Unlock()
+	if entCount != 0 || hourlyCount != 0 || inflightCount != 0 || activeCount != 0 {
+		t.Fatalf("expected 0 state mutation when plugin disabled, got entities=%d hourly=%d inflight=%d active=%d",
+			entCount, hourlyCount, inflightCount, activeCount)
+	}
+	if disp.QueueDepth() != 0 || cap.count() != 0 {
+		t.Fatalf("expected 0 enqueued/delivered jobs when plugin disabled, got depth=%d delivered=%d",
+			disp.QueueDepth(), cap.count())
+	}
+	if _, err := os.Stat(store.StatePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected state.json not written when plugin disabled, stat err=%v", err)
+	}
+
+	// 2. Simulated in-flight race: EvaluateSnapshot enters while enabled, waits on Engine.mu,
+	// Disable flips pluginEnabled=false before Engine.mu is released -> EvaluateSnapshot aborts cleanly inside Engine.mu!
+	pluginEnabled.Store(true)
+	eng.mu.Lock()
+	entered := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		close(entered)
+		eng.EvaluateSnapshot(deadSnap)
+		close(done)
+	}()
+	<-entered
+	// Give the goroutine a brief moment to block on eng.mu.Lock(), then disable before unlocking.
+	time.Sleep(15 * time.Millisecond)
+	pluginEnabled.Store(false)
+	eng.mu.Unlock()
+	<-done
+
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle after raced tick")
+	}
+	eng.mu.Lock()
+	entCount = len(eng.state.Entities)
+	hourlyCount = len(eng.state.HourlySentTimestamps)
+	inflightCount = len(eng.inflightAttempts)
+	activeCount = len(eng.activeAttemptByKey)
+	eng.mu.Unlock()
+	if entCount != 0 || hourlyCount != 0 || inflightCount != 0 || activeCount != 0 {
+		t.Fatalf("in-flight EvaluateSnapshot mutated state after Disable: entities=%d hourly=%d inflight=%d active=%d",
+			entCount, hourlyCount, inflightCount, activeCount)
+	}
+	if disp.QueueDepth() != 0 || cap.count() != 0 {
+		t.Fatalf("in-flight EvaluateSnapshot enqueued/delivered jobs after Disable: depth=%d delivered=%d",
+			disp.QueueDepth(), cap.count())
+	}
+
+	// 3. Re-enable -> EvaluateSnapshot immediately evaluates and delivers.
+	pluginEnabled.Store(true)
+	eng.EvaluateSnapshot(deadSnap)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle after re-enable")
+	}
+	if cap.count() != 1 || !eng.IsEntityFiring(EventAccountAuthDead, "account:601") {
+		t.Fatalf("expected delivery after re-enable, got count=%d firing=%v",
+			cap.count(), eng.IsEntityFiring(EventAccountAuthDead, "account:601"))
+	}
+}
+
+func TestEngine_CancelPurgedJobsClearsInflightAndRefundsQuota(t *testing.T) {
+	cap := &capturedWebhook{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	guard, err := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true, AllowPrivateHosts: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Keep dispatcher UNSTARTED initially so enqueued jobs remain pending in d.jobs for PurgePending().
+	disp := NewDispatcher(store, guard, logger)
+	disp.retryBackoffs = []time.Duration{2 * time.Millisecond}
+
+	eng, err := NewEngine(store, disp, logger)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	now := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+	eng.nowFunc = func() time.Time { return now }
+
+	var pluginEnabled atomic.Bool
+	pluginEnabled.Store(true)
+	eng.SetPluginEnabled(pluginEnabled.Load)
+
+	en := true
+	cd := 30
+	maxH := 5
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{
+		Enabled:          &en,
+		CooldownMinutes:  &cd,
+		MaxAlertsPerHour: &maxH,
+	}); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+	for _, name := range []string{"Hook-A", "Hook-B"} {
+		if _, err := eng.CreateChannel(ChannelUpsertRequest{
+			Name:        name,
+			Type:        ChannelTypeWebhook,
+			WebhookURL:  srv.URL + "/hook",
+			AuthMode:    AuthModeNone,
+			MinSeverity: SeverityInfo,
+		}); err != nil {
+			t.Fatalf("CreateChannel %s: %v", name, err)
+		}
+	}
+
+	stateKey := EventAccountAuthDead + ":account:701"
+	snap := HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         701,
+			Name:              "purge-cancel-acc",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   4,
+		}},
+	}
+
+	// Tick 1 enqueues 2 channel jobs (1 shared inflightAttempt with remaining=2, 2 hourly quota reservations).
+	eng.EvaluateSnapshot(snap)
+	if disp.QueueDepth() != 2 {
+		t.Fatalf("expected 2 queued jobs before PurgePending, got %d", disp.QueueDepth())
+	}
+	eng.mu.Lock()
+	if len(eng.inflightAttempts) != 1 || len(eng.activeAttemptByKey) != 1 {
+		t.Fatalf("expected 1 active inflight attempt before purge, got inflight=%d active=%d",
+			len(eng.inflightAttempts), len(eng.activeAttemptByKey))
+	}
+	if len(eng.state.HourlySentTimestamps) != 2 {
+		t.Fatalf("expected 2 reserved hourly quota slots before purge, got %d", len(eng.state.HourlySentTimestamps))
+	}
+	eng.mu.Unlock()
+
+	// Disable plugin, drain pending jobs, and cancel them incrementally to verify multi-channel refcount & refund.
+	pluginEnabled.Store(false)
+	purged := disp.PurgePending()
+	if len(purged) != 2 {
+		t.Fatalf("expected PurgePending to return 2 drained jobs, got %d", len(purged))
+	}
+	if !disp.WaitIdle(time.Second) {
+		t.Fatal("expected WaitIdle=true after PurgePending")
+	}
+
+	// Cancel 1st channel job: remaining drops 2->1 (still active), hourly quota drops 2->1.
+	eng.CancelPurgedJobs(purged[:1])
+	eng.mu.Lock()
+	if len(eng.inflightAttempts) != 1 || len(eng.activeAttemptByKey) != 1 {
+		t.Fatalf("expected attempt still active after canceling 1 of 2 channel jobs, got inflight=%d active=%d",
+			len(eng.inflightAttempts), len(eng.activeAttemptByKey))
+	}
+	if len(eng.state.HourlySentTimestamps) != 1 {
+		t.Fatalf("expected 1 hourly slot remaining after partial cancel, got %d", len(eng.state.HourlySentTimestamps))
+	}
+	eng.mu.Unlock()
+
+	// Cancel 2nd channel job: remaining drops 1->0 -> inflightAttempts & activeAttemptByKey cleared, quota refunded to 0 and persisted!
+	eng.CancelPurgedJobs(purged[1:])
+	eng.mu.Lock()
+	if len(eng.inflightAttempts) != 0 || len(eng.activeAttemptByKey) != 0 {
+		t.Fatalf("expected inflight tracking completely cleared, got inflight=%d active=%d",
+			len(eng.inflightAttempts), len(eng.activeAttemptByKey))
+	}
+	if len(eng.state.HourlySentTimestamps) != 0 {
+		t.Fatalf("expected hourly quota refunded to 0, got %d", len(eng.state.HourlySentTimestamps))
+	}
+	st := eng.state.Entities[stateKey]
+	eng.mu.Unlock()
+	if st.LastAttemptFailedAt != nil || st.NotifiedInEpisode {
+		t.Fatalf("canceled jobs must NOT mark LastAttemptFailedAt or NotifiedInEpisode, got %+v", st)
+	}
+	reloaded := store.LoadState(nil)
+	if len(reloaded.HourlySentTimestamps) != 0 {
+		t.Fatalf("expected refunded hourly quota persisted to state.json, got %d", len(reloaded.HourlySentTimestamps))
+	}
+
+	// Start dispatcher and re-enable just 10s later (well inside 2m inflightAttemptTimeout & 30m cooldown):
+	// MUST fire immediately without 2m suppression!
+	disp.Start()
+	defer disp.Shutdown(5 * time.Second)
+	pluginEnabled.Store(true)
+	now = now.Add(10 * time.Second)
+	snap.ObservedAt = now
+	eng.EvaluateSnapshot(snap)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle after re-enable tick")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("expected immediate delivery to both channels on re-enable without 2m suppression, got %d", cap.count())
+	}
+	eng.mu.Lock()
+	stAfter := eng.state.Entities[stateKey]
+	hourlyAfter := len(eng.state.HourlySentTimestamps)
+	eng.mu.Unlock()
+	if !stAfter.NotifiedInEpisode || hourlyAfter != 2 {
+		t.Fatalf("expected NotifiedInEpisode=true and hourly=2 after re-enable delivery, got notified=%v hourly=%d",
+			stAfter.NotifiedInEpisode, hourlyAfter)
 	}
 }

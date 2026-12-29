@@ -471,9 +471,21 @@ const classifiedEventsCTE = `
 WITH raw_events AS (
   SELECT
     o.id AS log_id,
-    CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT ELSE 0 END AS account_id,
+    CASE
+      WHEN (ev->>'account_id') ~ '^0*[0-9]{1,19}$' THEN
+        CASE
+          WHEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807
+          THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT
+          ELSE 0
+        END
+      ELSE 0
+    END AS account_id,
     COALESCE(
-      CASE WHEN (ev->>'upstream_status_code') ~ '^[0-9]+$' THEN (ev->>'upstream_status_code')::INT ELSE NULL END,
+      CASE
+        WHEN (ev->>'upstream_status_code') ~ '^0*[0-9]{1,4}$'
+        THEN COALESCE(NULLIF(ltrim(ev->>'upstream_status_code', '0'), ''), '0')::INT
+        ELSE NULL
+      END,
       o.upstream_status_code,
       o.status_code,
       0
@@ -506,8 +518,17 @@ WITH raw_events AS (
     AND jsonb_array_length(o.upstream_errors) > 0
     AND COALESCE(o.is_count_tokens, false) = false
     AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
-    AND (ev->>'account_id') ~ '^[0-9]+$'
-    AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)
+    AND (
+      CASE
+        WHEN (ev->>'account_id') ~ '^0*[0-9]{1,19}$' THEN
+          CASE
+            WHEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807
+            THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT
+            ELSE NULL
+          END
+        ELSE NULL
+      END
+    ) = ANY($1)
 
   UNION ALL
 

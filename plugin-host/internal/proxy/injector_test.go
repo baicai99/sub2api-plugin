@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -358,11 +359,9 @@ func TestProxy_LargeGzip6MiB_ChunkedNoTruncation(t *testing.T) {
 func TestProxy_CorruptAndEmptyGzipAndMultiCE_Zero502(t *testing.T) {
 	corruptShortHeader := []byte{0x1f, 0x8b, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef}
 	corruptBadMethodHeader := []byte{0x1f, 0x8b, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 't', 'a', 'i', 'l'}
-	// Oversized (>64 KiB) FNAME gzip header to exercise failOnOverflow lossless replay cap.
-	oversizedFNameHeader := make([]byte, 0, maxGzipReplayBytes+1024)
-	oversizedFNameHeader = append(oversizedFNameHeader, 0x1f, 0x8b, 0x08, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)
-	oversizedFNameHeader = append(oversizedFNameHeader, bytes.Repeat([]byte{'f'}, maxGzipReplayBytes+512)...)
-	oversizedFNameHeader = append(oversizedFNameHeader, 0x00, 'e', 'n', 'd')
+	// Oversized (>64 KiB) FEXTRA gzip header (FLG=0x04, XLEN=65535 + 65535 bytes + tail)
+	// genuinely exceeds maxGzipReplayBytes in compress/gzip and exercises failOnOverflow lossless replay.
+	oversizedFExtraHeader := buildOversizedFExtraGzipHeader()
 	corruptDeflate := []byte{
 		0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, // valid 10-byte gzip header
 		0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x02, 0x03, // corrupt deflate stream
@@ -408,10 +407,10 @@ func TestProxy_CorruptAndEmptyGzipAndMultiCE_Zero502(t *testing.T) {
 			body:      corruptBadMethodHeader,
 		},
 		{
-			name:      "oversized >64KiB gzip FNAME header lossless replay",
-			path:      "/oversized-fname-gz",
+			name:      "oversized >64KiB gzip FEXTRA header lossless replay",
+			path:      "/oversized-fextra-gz",
 			ceHeaders: []string{"gzip"},
-			body:      oversizedFNameHeader,
+			body:      oversizedFExtraHeader,
 		},
 		{
 			name:      "valid gzip header with corrupt deflate payload",
@@ -679,6 +678,335 @@ func TestExtractCSPNonce_DirectivePriority(t *testing.T) {
 }
 
 var benchInjectSink []byte
+
+func buildOversizedFExtraGzipHeader() []byte {
+	const xlen = 65535
+	out := make([]byte, 0, 12+xlen+4)
+	// ID1=0x1f, ID2=0x8b, CM=8 (deflate), FLG=0x04 (FEXTRA), MTIME=0, XFL=0, OS=0xff
+	out = append(out, 0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)
+	// XLEN = 65535 (little-endian 0xff, 0xff) -> 12 + 65535 = 65547 > maxGzipReplayBytes (65536)
+	out = append(out, 0xff, 0xff)
+	out = append(out, bytes.Repeat([]byte{'e'}, xlen)...)
+	out = append(out, 't', 'a', 'i', 'l')
+	return out
+}
+
+func TestProxy_OversizedGzipFExtra_HitsReplayLimitExceeded(t *testing.T) {
+	payload := buildOversizedFExtraGzipHeader()
+
+	// 1. Direct verification that compress/gzip genuinely triggers errGzipReplayLimitExceeded.
+	br := bufio.NewReaderSize(bytes.NewReader(payload), gzipPeekBufSize)
+	rec := &recordingByteReader{
+		src:            br,
+		limit:          maxGzipReplayBytes,
+		failOnOverflow: true,
+	}
+	_, gzErr := gzip.NewReader(rec)
+	if !errors.Is(gzErr, errGzipReplayLimitExceeded) {
+		t.Fatalf("expected gzip.NewReader to hit errGzipReplayLimitExceeded, got %v", gzErr)
+	}
+	if !rec.overflowed {
+		t.Fatalf("expected rec.overflowed=true after hitting >64 KiB FEXTRA header")
+	}
+	if rec.srcErr != nil {
+		t.Fatalf("expected rec.srcErr=nil on replay cap overflow, got %v", rec.srcErr)
+	}
+
+	// 2. End-to-end readHTMLBody verification: skips injection and replays full payload losslessly.
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":     {"text/html; charset=utf-8"},
+			"Content-Encoding": {"gzip"},
+		},
+		Body: io.NopCloser(bytes.NewReader(payload)),
+	}
+	body, decompressed, skip, err := readHTMLBody(resp, nil)
+	if err != nil {
+		t.Fatalf("readHTMLBody returned unexpected error on oversized FEXTRA header: %v", err)
+	}
+	if !skip || decompressed || body != nil {
+		t.Fatalf("expected (nil, false, true, nil), got (len=%d, decompressed=%v, skip=%v)", len(body), decompressed, skip)
+	}
+	replayed, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("failed reading replayed body: %v", err)
+	}
+	if !bytes.Equal(replayed, payload) {
+		t.Fatalf("replayed body mismatch: got len=%d want len=%d", len(replayed), len(payload))
+	}
+}
+
+type errAfterPrefixReadCloser struct {
+	prefix []byte
+	err    error
+	closed bool
+}
+
+func (r *errAfterPrefixReadCloser) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errAfterPrefixReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestReadHTMLBody_UpstreamUnexpectedEOFNotMasked(t *testing.T) {
+	t.Run("ErrUnexpectedEOF during gzip Peek(2) returns error", func(t *testing.T) {
+		src := &errAfterPrefixReadCloser{
+			prefix: []byte{0x1f},
+			err:    io.ErrUnexpectedEOF,
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":     {"text/html; charset=utf-8"},
+				"Content-Encoding": {"gzip"},
+			},
+			Body: src,
+		}
+		_, _, skip, err := readHTMLBody(resp, nil)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF from Peek(2) truncation, got err=%v skip=%v", err, skip)
+		}
+		if skip {
+			t.Fatalf("truncated upstream stream must NOT be silently skipped as 200 OK")
+		}
+		if !src.closed {
+			t.Fatalf("expected upstream body to be closed on Peek(2) truncation error")
+		}
+	})
+
+	t.Run("ErrUnexpectedEOF during gzip header read returns error", func(t *testing.T) {
+		src := &errAfterPrefixReadCloser{
+			prefix: []byte{0x1f, 0x8b, 0x08, 0x00, 0x00},
+			err:    io.ErrUnexpectedEOF,
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":     {"text/html; charset=utf-8"},
+				"Content-Encoding": {"gzip"},
+			},
+			Body: src,
+		}
+		_, _, skip, err := readHTMLBody(resp, nil)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF from gzip header truncation, got err=%v skip=%v", err, skip)
+		}
+		if skip {
+			t.Fatalf("truncated upstream gzip header must NOT be silently skipped as 200 OK")
+		}
+		if !src.closed {
+			t.Fatalf("expected upstream body to be closed on gzip header truncation error")
+		}
+	})
+
+	t.Run("corrupt gzip payload beyond 64 KiB replay cap returns read error", func(t *testing.T) {
+		// Build a valid gzip stream whose compressed size exceeds 64 KiB (using incompressible
+		// pseudo-random bytes so compressed output > 64 KiB while decompressed < 4 MiB),
+		// then corrupt the trailing CRC/deflate bytes.
+		raw := make([]byte, 128<<10)
+		var state uint64 = 0x9e3779b97f4a7c15
+		for i := range raw {
+			state = state*6364136223846793005 + 1442695040888963407
+			raw[i] = byte(state >> 56)
+		}
+		var gzBuf bytes.Buffer
+		gzw := gzip.NewWriter(&gzBuf)
+		if _, err := gzw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := gzw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		corrupted := append([]byte(nil), gzBuf.Bytes()...)
+		if len(corrupted) <= maxGzipReplayBytes+16 {
+			t.Fatalf("fixture compressed size %d must exceed %d", len(corrupted), maxGzipReplayBytes)
+		}
+		// Corrupt the gzip CRC32 trailer at the end of the >64 KiB compressed stream.
+		corrupted[len(corrupted)-5] ^= 0xff
+
+		src := &errAfterPrefixReadCloser{
+			prefix: corrupted,
+			err:    io.EOF,
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type":     {"text/html; charset=utf-8"},
+				"Content-Encoding": {"gzip"},
+			},
+			Body: src,
+		}
+		_, _, skip, err := readHTMLBody(resp, nil)
+		if err == nil || skip {
+			t.Fatalf("expected error (skip=false) for >64 KiB mid-stream corrupt gzip, got err=%v skip=%v", err, skip)
+		}
+		if !src.closed {
+			t.Fatalf("expected upstream body to be closed on >64 KiB corrupt gzip error")
+		}
+	})
+}
+
+func TestProxy_EdgeHardening_PathMediaTypeAndCSP3(t *testing.T) {
+	t.Run("path eligibility checked before upstream base path join and segment-boundary prefixes", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>page:`+r.URL.Path+`</body></html>`)
+		}))
+		defer upstream.Close()
+
+		provider := &mockAssetProvider{
+			assets: []plugin.FrontendAssets{{
+				ID:     "account-quality",
+				CSSURL: "/plugins/account-quality/assets/loader.css?v=1.5.0",
+				JSURL:  "/plugins/account-quality/assets/loader.js?v=1.5.0",
+			}},
+		}
+		// Upstream base path starts with /api/sub2api — incoming /admin/accounts must STILL be eligible!
+		rp, err := NewReverseProxy(upstream.URL+"/api/sub2api", provider, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateway := httptest.NewServer(rp)
+		defer gateway.Close()
+
+		mustInject := []string{"/admin/accounts", "/health-dashboard", "/metrics-overview", "/responses-ui"}
+		for _, p := range mustInject {
+			req, _ := http.NewRequest(http.MethodGet, gateway.URL+p, nil)
+			req.Header.Set("Accept", "text/html")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", p, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if !strings.Contains(string(body), "data-s2p-plugin-js") {
+				t.Fatalf("expected HTML injection on %s (upstream base /api/sub2api), got: %s", p, string(body))
+			}
+		}
+
+		mustSkip := []string{"/health", "/health/live", "/metrics", "/metrics/prom", "/responses", "/responses/123", "/api", "/api/v1/x"}
+		for _, p := range mustSkip {
+			req, _ := http.NewRequest(http.MethodGet, gateway.URL+p, nil)
+			req.Header.Set("Accept", "text/html")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", p, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(body), "data-s2p-plugin-js") {
+				t.Fatalf("expected NO injection on skipped path %s, got: %s", p, string(body))
+			}
+		}
+	})
+
+	t.Run("Content-Type uses mime.ParseMediaType instead of substring match", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/plain-tricky":
+				w.Header().Set("Content-Type", `text/plain; note="text/html"`)
+				_, _ = io.WriteString(w, `<html><body>plain-text</body></html>`)
+			case "/real-html":
+				w.Header().Set("Content-Type", `TEXT/HTML; charset=utf-8`)
+				_, _ = io.WriteString(w, `<html><body>real-html</body></html>`)
+			}
+		}))
+		defer upstream.Close()
+
+		provider := &mockAssetProvider{
+			assets: []plugin.FrontendAssets{{
+				ID:    "account-quality",
+				JSURL: "/plugins/account-quality/assets/loader.js?v=1.5.0",
+			}},
+		}
+		rp, err := NewReverseProxy(upstream.URL, provider, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateway := httptest.NewServer(rp)
+		defer gateway.Close()
+
+		reqPlain, _ := http.NewRequest(http.MethodGet, gateway.URL+"/plain-tricky", nil)
+		reqPlain.Header.Set("Accept", "text/html")
+		respPlain, err := http.DefaultClient.Do(reqPlain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plainBody, _ := io.ReadAll(respPlain.Body)
+		_ = respPlain.Body.Close()
+		if strings.Contains(string(plainBody), "data-s2p-plugin-js") {
+			t.Fatalf("text/plain with note=\"text/html\" must NOT be injected, got: %s", string(plainBody))
+		}
+
+		reqHTML, _ := http.NewRequest(http.MethodGet, gateway.URL+"/real-html", nil)
+		reqHTML.Header.Set("Accept", "text/html")
+		respHTML, err := http.DefaultClient.Do(reqHTML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		htmlBody, _ := io.ReadAll(respHTML.Body)
+		_ = respHTML.Body.Close()
+		if !strings.Contains(string(htmlBody), "data-s2p-plugin-js") {
+			t.Fatalf("TEXT/HTML must be injected, got: %s", string(htmlBody))
+		}
+	})
+
+	t.Run("CSP3 base64-value charset validation and duplicate directive handling", func(t *testing.T) {
+		cases := []struct {
+			name string
+			csp  string
+			want string
+		}{
+			{
+				name: "accepts valid base64 and base64url characters",
+				csp:  "script-src 'nonce-Az09+/=_-'",
+				want: "Az09+/=_-",
+			},
+			{
+				name: "rejects non-base64 chars and selects next valid token",
+				csp:  "script-src 'nonce-bad<tag>' 'nonce-bad$val' 'nonce-bad:colon' 'nonce-Good_Token-12=='",
+				want: "Good_Token-12==",
+			},
+			{
+				name: "duplicate directive in same policy ignored when first has no nonce",
+				csp:  "script-src 'self'; script-src 'nonce-IgnoredDup'",
+				want: "",
+			},
+			{
+				name: "duplicate directive in same policy ignored when first has nonce",
+				csp:  "script-src 'nonce-FirstWins'; script-src 'nonce-SecondIgnored'",
+				want: "FirstWins",
+			},
+			{
+				name: "duplicate bare directive in same policy still blocks later duplicate",
+				csp:  "script-src; script-src 'nonce-IgnoredAfterBare'",
+				want: "",
+			},
+			{
+				name: "separate comma-delimited policies track directives independently",
+				csp:  "script-src 'self', script-src 'nonce-SecondPolicy'",
+				want: "SecondPolicy",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := extractCSPNonce(tc.csp); got != tc.want {
+					t.Fatalf("extractCSPNonce(%q) = %q, want %q", tc.csp, got, tc.want)
+				}
+			})
+		}
+	})
+}
 
 func BenchmarkInjectBeforeBodyClose_4MiB(b *testing.B) {
 	prefix := []byte(`<!doctype html><html><head></head><body><div id="app">`)

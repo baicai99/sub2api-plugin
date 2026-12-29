@@ -1055,3 +1055,72 @@ func TestQueryDailyFinOpsBreakdown_Groups0To1MinimalFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestRepoExt_NoUnboundedNumericRegexCastAndDeletedOrder(t *testing.T) {
+	// P0-1: Static guardrail ensuring repo_ext.go never uses bare ^[0-9]+$ before ::BIGINT / ::INT.
+	raw, err := os.ReadFile("repo_ext.go")
+	if err != nil {
+		t.Fatalf("read repo_ext.go: %v", err)
+	}
+	src := string(raw)
+	if strings.Contains(src, "^[0-9]+$") {
+		t.Fatalf("repo_ext.go must not contain bare ^[0-9]+$ regex (overflow risk SQLSTATE 22003)")
+	}
+
+	// Verify runtime SQL issued by QueryAccountsForWindow enforces:
+	// 1. P2-6: soft-deleted accounts ordered by deleted_at DESC, id DESC LIMIT 2000.
+	// 2. P0-1: Step 2c upstream_errors probe uses nested CASE WHEN with ^0*[0-9]{1,19}$ and <= 9223372036854775807.
+	ctx := context.Background()
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+
+	var seenAccountsSQL, seenUpstreamSQL string
+	q := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			switch {
+			case strings.Contains(sql, "UNION ALL"):
+				seenAccountsSQL = sql
+				return &fakePGRows{
+					data: [][]any{
+						{int64(1), "a1", "anthropic", "oauth", "active", 1, true, (*string)(nil), (*time.Time)(nil), (*time.Time)(nil), (*time.Time)(nil), (*string)(nil), (*time.Time)(nil), false},
+						{int64(99), "del-recent", "anthropic", "oauth", "disabled", 50, false, (*string)(nil), (*time.Time)(nil), (*time.Time)(nil), (*time.Time)(nil), (*string)(nil), (*time.Time)(nil), true},
+					},
+				}, nil
+			case strings.Contains(sql, "FROM usage_logs u"):
+				return &fakePGRows{}, nil
+			case strings.Contains(sql, "WHERE o.account_id = d.id"):
+				return &fakePGRows{}, nil
+			case strings.Contains(sql, "jsonb_array_elements(o.upstream_errors)"):
+				seenUpstreamSQL = sql
+				return &fakePGRows{data: [][]any{{int64(99)}}}, nil
+			default:
+				t.Fatalf("unexpected SQL: %s", sql)
+				return nil, nil
+			}
+		},
+	}
+
+	repo := &PostgresFeatureRepo{queryer: q}
+	rows, err := repo.QueryAccountsForWindow(ctx, start, end)
+	if err != nil {
+		t.Fatalf("QueryAccountsForWindow failed: %v", err)
+	}
+	if len(rows) != 2 || rows[1].ID != 99 {
+		t.Fatalf("expected active #1 + deleted #99, got %+v", rows)
+	}
+	if !strings.Contains(seenAccountsSQL, "deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC LIMIT 2000") {
+		t.Fatalf("P2-6 violated: soft-deleted query must order by deleted_at DESC, id DESC LIMIT 2000:\n%s", seenAccountsSQL)
+	}
+	if strings.Contains(seenUpstreamSQL, "^[0-9]+$") {
+		t.Fatalf("P0-1 violated: upstreamOpsProbeSQL contains bare ^[0-9]+$:\n%s", seenUpstreamSQL)
+	}
+	for _, want := range []string{
+		"^0*[0-9]{1,19}$",
+		"COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::NUMERIC <= 9223372036854775807",
+		"THEN COALESCE(NULLIF(ltrim(ev->>'account_id', '0'), ''), '0')::BIGINT",
+	} {
+		if !strings.Contains(seenUpstreamSQL, want) {
+			t.Fatalf("P0-1 overflow-proof guard %q missing from upstreamOpsProbeSQL:\n%s", want, seenUpstreamSQL)
+		}
+	}
+}

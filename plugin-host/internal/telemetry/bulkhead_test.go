@@ -409,3 +409,134 @@ func TestBulkhead_Timeouts1hRingBufferAndErrorClassification(t *testing.T) {
 		t.Fatalf("expected Timeouts1h=0 at t=90m, got %d", got)
 	}
 }
+
+type panickingPGXRows struct {
+	pgx.Rows
+}
+
+func (r *panickingPGXRows) Close() {
+	panic("simulated rows.Close panic")
+}
+
+type panickingPGXTx struct {
+	pgx.Tx
+	panicOnCommit   bool
+	panicOnRollback bool
+}
+
+func (tx *panickingPGXTx) Commit(_ context.Context) error {
+	if tx.panicOnCommit {
+		panic("simulated tx.Commit panic")
+	}
+	return nil
+}
+
+func (tx *panickingPGXTx) Rollback(_ context.Context) error {
+	if tx.panicOnRollback {
+		panic("simulated tx.Rollback panic")
+	}
+	return nil
+}
+
+func TestBulkhead_PanicRecoveryReleasesOLAPSlot(t *testing.T) {
+	// MaxConns=2 => olapMax=1: any leaked OLAP slot will immediately block follow-up OLAP calls!
+	b := NewPGBulkhead(nil, 2)
+	if b.OLAPMax() != 1 {
+		t.Fatalf("expected olapMax=1 for MaxConns=2, got %d", b.OLAPMax())
+	}
+
+	expectRecoveredPanic := func(t *testing.T, name string, fn func()) {
+		t.Helper()
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			fn()
+		}()
+		if recovered == nil {
+			t.Fatalf("%s: expected panic, got none", name)
+		}
+		if inflight := b.Diagnostics(time.Now()).OLAPInflight; inflight != 0 {
+			t.Fatalf("%s: OLAPInflight leaked after panic: got %d, want 0", name, inflight)
+		}
+		// Verify the single OLAP slot is genuinely usable again without blocking.
+		b.queryRowScanFn = func(_ context.Context, _ string, _ []any, _ ...any) error { return nil }
+		ctx, cancel := context.WithTimeout(WithPGClass(context.Background(), PGClassOLAP), 200*time.Millisecond)
+		defer cancel()
+		if err := b.QueryRowScan(ctx, "SELECT 1", nil); err != nil {
+			t.Fatalf("%s: follow-up OLAP query failed (slot leaked): %v", name, err)
+		}
+	}
+
+	olapCtx := WithPGClass(context.Background(), PGClassOLAP)
+
+	// 1. Panic inside Query (queryFn)
+	b.queryFn = func(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+		panic("simulated pool.Query panic")
+	}
+	expectRecoveredPanic(t, "Query panic", func() {
+		_, _ = b.Query(olapCtx, "SELECT 1")
+	})
+
+	// 2. Panic inside QueryRowScan (queryRowScanFn)
+	b.queryRowScanFn = func(_ context.Context, _ string, _ []any, _ ...any) error {
+		panic("simulated pool.QueryRow.Scan panic")
+	}
+	expectRecoveredPanic(t, "QueryRowScan panic", func() {
+		_ = b.QueryRowScan(olapCtx, "SELECT 1", nil)
+	})
+
+	// 3. Panic inside BeginReadOnlyTx (beginTxFn)
+	b.beginTxFn = func(_ context.Context, _ pgx.TxOptions) (pgx.Tx, error) {
+		panic("simulated pool.BeginTx panic")
+	}
+	expectRecoveredPanic(t, "BeginReadOnlyTx panic", func() {
+		_, _ = b.BeginReadOnlyTx(olapCtx)
+	})
+
+	// 4. Panic inside bulkheadRows.Close
+	b.queryFn = func(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+		return &panickingPGXRows{}, nil
+	}
+	rows, err := b.Query(olapCtx, "SELECT 1")
+	if err != nil {
+		t.Fatalf("Query setup for rows.Close panic failed: %v", err)
+	}
+	if inflight := b.Diagnostics(time.Now()).OLAPInflight; inflight != 1 {
+		t.Fatalf("expected OLAPInflight=1 before rows.Close, got %d", inflight)
+	}
+	expectRecoveredPanic(t, "bulkheadRows.Close panic", func() {
+		rows.Close()
+	})
+
+	// 5. Panic inside bulkheadTx.Commit
+	b.beginTxFn = func(_ context.Context, _ pgx.TxOptions) (pgx.Tx, error) {
+		return &panickingPGXTx{panicOnCommit: true}, nil
+	}
+	tx1, err := b.BeginReadOnlyTx(olapCtx)
+	if err != nil {
+		t.Fatalf("BeginReadOnlyTx setup for Commit panic failed: %v", err)
+	}
+	if inflight := b.Diagnostics(time.Now()).OLAPInflight; inflight != 1 {
+		t.Fatalf("expected OLAPInflight=1 before tx.Commit, got %d", inflight)
+	}
+	expectRecoveredPanic(t, "bulkheadTx.Commit panic", func() {
+		_ = tx1.Commit(olapCtx)
+	})
+
+	// 6. Panic inside bulkheadTx.Rollback
+	b.beginTxFn = func(_ context.Context, _ pgx.TxOptions) (pgx.Tx, error) {
+		return &panickingPGXTx{panicOnRollback: true}, nil
+	}
+	tx2, err := b.BeginReadOnlyTx(olapCtx)
+	if err != nil {
+		t.Fatalf("BeginReadOnlyTx setup for Rollback panic failed: %v", err)
+	}
+	if inflight := b.Diagnostics(time.Now()).OLAPInflight; inflight != 1 {
+		t.Fatalf("expected OLAPInflight=1 before tx.Rollback, got %d", inflight)
+	}
+	expectRecoveredPanic(t, "bulkheadTx.Rollback panic", func() {
+		_ = tx2.Rollback(olapCtx)
+	})
+}

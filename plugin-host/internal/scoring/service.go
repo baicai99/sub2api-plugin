@@ -60,6 +60,7 @@ var (
 	errAutoApplyPersistenceSaveFailed = errors.New("auto apply persistence save failed")
 	errAutoApplyPartialFailure        = errors.New("auto apply partial account failure")
 	errPauseNoOp                      = errors.New("scheduling mode already dry_run")
+	errPluginDisabled                 = errors.New("scoring plugin disabled")
 )
 
 // RollbackConflictError carries structured idempotency conflict details for HTTP 409 responses.
@@ -375,12 +376,17 @@ func (s *Service) SetAdminAPIKey(ctx context.Context, apiKey string, verify bool
 			return AdminKeyStatus{}, err
 		}
 	}
+	// Hold applyMu across local disk save + in-memory activation so PurgeAll() can never race
+	// with SetRuntimeAPIKey (upstream VerifyAdminAPIKey remains strictly outside applyMu per Lock DAG).
+	s.applyMu.Lock()
 	if s.store != nil {
 		if err := s.store.SaveAdminAPIKeyIfGen(storeGen, trimmed); err != nil {
+			s.applyMu.Unlock()
 			return AdminKeyStatus{}, err
 		}
 	}
 	mgr.SetRuntimeAPIKey(trimmed)
+	s.applyMu.Unlock()
 	s.resetAutoProbeThrottle()
 	s.InvalidateCache()
 	status := s.GetAdminKeyStatus()
@@ -391,15 +397,18 @@ func (s *Service) SetAdminAPIKey(ctx context.Context, apiKey string, verify bool
 // ClearAdminAPIKey removes the UI-configured Admin API Key from disk and memory
 // (falling back to env SUB2API_ADMIN_API_KEY if configured).
 func (s *Service) ClearAdminAPIKey() (AdminKeyStatus, error) {
+	s.applyMu.Lock()
 	if s.store != nil {
 		gen := s.store.PurgeGen()
 		if err := s.store.SaveAdminAPIKeyIfGen(gen, ""); err != nil && !errors.Is(err, ErrStorePurged) {
+			s.applyMu.Unlock()
 			return AdminKeyStatus{}, err
 		}
 	}
 	if mgr, ok := s.syncClient.(RuntimeAdminKeyManager); ok {
 		mgr.SetRuntimeAPIKey("")
 	}
+	s.applyMu.Unlock()
 	s.resetAutoProbeThrottle()
 	s.InvalidateCache()
 	return s.GetAdminKeyStatus(), nil
@@ -712,7 +721,7 @@ func (s *Service) ApplyScheduling(
 	}
 
 	if trigger == "auto" && !s.isPluginEnabled() {
-		return nil, nil
+		return nil, errPluginDisabled
 	}
 
 	targetFilter, err := normalizeApplyAccountIDs(req.AccountIDs)
@@ -737,7 +746,13 @@ func (s *Service) ApplyScheduling(
 
 	rec, evalRes, execErr, postPersistFailed, ranAt := s.applySchedulingLocked(ctx, req, auth, trigger, dryRun, targetFilter)
 
-	if trigger == "auto" && !dryRun && s.isPluginEnabled() {
+	if trigger == "auto" && !dryRun {
+		if errors.Is(execErr, errPluginDisabled) || !s.isPluginEnabled() {
+			if execErr == nil {
+				return rec, errPluginDisabled
+			}
+			return rec, execErr
+		}
 		if evalRes != nil {
 			snap := buildAutoTickSnapshot(ranAt, evalRes, rec, execErr, postPersistFailed)
 			// When auto_apply_failure is firing and this tick had Eligible==0 (zero Sub2API writes),
@@ -747,12 +762,19 @@ func (s *Service) ApplyScheduling(
 					probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSyncRequestTimeout)
 					probeErr := verifier.VerifyDefaultAPIKey(probeCtx)
 					probeCancel()
+					if !s.isPluginEnabled() {
+						return nil, errPluginDisabled
+					}
 					if probeErr == nil {
 						snap.AutoApplyHealthVerified = true
 					} else {
 						applyAutoApplyErrorToSnapshot(&snap, probeErr)
+						execErr = probeErr
 					}
 				}
+			}
+			if !s.isPluginEnabled() {
+				return nil, errPluginDisabled
 			}
 			if snap.AutoApplyError != "" || snap.AutoApplyFailed > 0 {
 				s.lastAutoApplyFailed.Store(true)
@@ -867,8 +889,9 @@ func cloneAccountOverviewItems(src []AccountScoringOverviewItem) []AccountScorin
 	return out
 }
 
-func applySafeGuardToPlans(plans []PriorityChangePlan, hystStates map[int64]AccountScoringState) int {
+func applySafeGuardToPlans(plans []PriorityChangePlan, hystStates map[int64]AccountScoringState, alertAccounts []AccountAlertSignal) int {
 	blocked := 0
+	var blockedIDs map[int64]bool
 	for i := range plans {
 		p := &plans[i]
 		if p.SkipReason != "" {
@@ -889,7 +912,19 @@ func applySafeGuardToPlans(plans []PriorityChangePlan, hystStates map[int64]Acco
 		} else {
 			p.Action = PriorityActionDemote
 		}
+		if blockedIDs == nil {
+			blockedIDs = make(map[int64]bool)
+		}
+		blockedIDs[p.AccountID] = true
 		blocked++
+	}
+	if len(blockedIDs) > 0 {
+		for i := range alertAccounts {
+			if blockedIDs[alertAccounts[i].AccountID] {
+				alertAccounts[i].PriorityAction = ""
+				alertAccounts[i].HysteresisStatus = ""
+			}
+		}
 	}
 	return blocked
 }
@@ -908,7 +943,7 @@ func (s *Service) applySchedulingLocked(
 	aqCfg := s.cfgStore.Get()
 	if trigger == "auto" && !dryRun {
 		if !s.isPluginEnabled() {
-			return nil, nil, nil, false, time.Time{}
+			return nil, nil, errPluginDisabled, false, time.Time{}
 		}
 		sc := aqCfg.EffectiveScoring()
 		if !sc.Enabled || !strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto") || s.syncClient == nil || !s.syncClient.HasDefaultAPIKey() {
@@ -926,17 +961,36 @@ func (s *Service) applySchedulingLocked(
 		wasSafeGuardActive = s.persistHealth.IsSafeGuardActive()
 
 		// Step A: Attempt to flush any in-memory pendingState held from a prior transient save failure.
+		// Fail-closed on any non-purge error and NEVER overwrite the held pendingState with stale disk state.
 		if pending, pGen, hasPending := s.persistHealth.PendingState(); hasPending {
 			if pGen != storeGen {
 				s.persistHealth.ClearPendingState(pGen)
-			} else if wErr := s.store.CheckWritableIfGen(storeGen); wErr == nil {
-				if flushErr := s.store.SaveStateIfGen(storeGen, *pending); flushErr == nil {
-					s.persistHealth.ClearPendingState(storeGen)
-				} else if errors.Is(flushErr, ErrStorePurged) {
-					return nil, nil, nil, false, time.Time{}
+			} else {
+				if wErr := s.store.CheckWritableIfGen(storeGen); wErr != nil {
+					if errors.Is(wErr, ErrStorePurged) {
+						return nil, nil, nil, false, time.Time{}
+					}
+					s.persistHealth.RecordStateSaveFailure(wErr, now, nil, storeGen)
+					pErr := &PersistenceError{
+						Op:   "save_state",
+						Code: classifyPersistenceErrorCode(wErr),
+						Err:  errors.Join(ErrPersistenceUnavailable, wErr),
+					}
+					return nil, nil, pErr, false, now
 				}
-			} else if errors.Is(wErr, ErrStorePurged) {
-				return nil, nil, nil, false, time.Time{}
+				if flushErr := s.store.SaveStateIfGen(storeGen, *pending); flushErr != nil {
+					if errors.Is(flushErr, ErrStorePurged) {
+						return nil, nil, nil, false, time.Time{}
+					}
+					s.persistHealth.RecordStateSaveFailure(flushErr, now, nil, storeGen)
+					pErr := &PersistenceError{
+						Op:   "save_state",
+						Code: classifyPersistenceErrorCode(flushErr),
+						Err:  errors.Join(ErrPersistenceUnavailable, flushErr),
+					}
+					return nil, nil, pErr, false, now
+				}
+				s.persistHealth.ClearPendingState(storeGen)
 			}
 		}
 	} else if s.store != nil {
@@ -953,7 +1007,7 @@ func (s *Service) applySchedulingLocked(
 
 	// Re-verify plugin enabled AFTER PG evaluation and BEFORE any Sub2API write (closes TOCTOU disable race).
 	if trigger == "auto" && !dryRun && !s.isPluginEnabled() {
-		return nil, nil, nil, false, time.Time{}
+		return nil, nil, errPluginDisabled, false, time.Time{}
 	}
 
 	// Step C: Pre-write Fail-Closed persistence gates (strictly BEFORE ExecutePriorityPlan).
@@ -986,7 +1040,7 @@ func (s *Service) applySchedulingLocked(
 	// Step D: Safe-guard filter — block new auto schedulable=false circuit breaks during probe recovery tick.
 	var persistenceWarnings []string
 	if !dryRun && trigger == "auto" && wasSafeGuardActive {
-		if blocked := applySafeGuardToPlans(plans, evalRes.hystStates); blocked > 0 {
+		if blocked := applySafeGuardToPlans(plans, evalRes.hystStates, evalRes.alertAccounts); blocked > 0 {
 			persistenceWarnings = append(persistenceWarnings, fmt.Sprintf("safe_guard_blocked_circuit_break:%d", blocked))
 		}
 	}
@@ -1293,17 +1347,34 @@ func (s *Service) RollbackScheduling(
 	} else {
 		storeGen = s.store.PurgeGen()
 		// Pre-write Step A: flush pendingState if present and same generation.
+		// Fail-closed on any non-purge error and preserve the held pendingState intact.
 		if pending, pGen, hasPending := s.persistHealth.PendingState(); hasPending {
 			if pGen != storeGen {
 				s.persistHealth.ClearPendingState(pGen)
-			} else if wErr := s.store.CheckWritableIfGen(storeGen); wErr == nil {
-				if flushErr := s.store.SaveStateIfGen(storeGen, *pending); flushErr == nil {
-					s.persistHealth.ClearPendingState(storeGen)
-				} else if errors.Is(flushErr, ErrStorePurged) {
-					return nil, ErrStorePurged
+			} else {
+				if wErr := s.store.CheckWritableIfGen(storeGen); wErr != nil {
+					if errors.Is(wErr, ErrStorePurged) {
+						return nil, ErrStorePurged
+					}
+					s.persistHealth.RecordStateSaveFailure(wErr, now, nil, storeGen)
+					return nil, &PersistenceError{
+						Op:   "save_state",
+						Code: classifyPersistenceErrorCode(wErr),
+						Err:  errors.Join(ErrPersistenceUnavailable, wErr),
+					}
 				}
-			} else if errors.Is(wErr, ErrStorePurged) {
-				return nil, ErrStorePurged
+				if flushErr := s.store.SaveStateIfGen(storeGen, *pending); flushErr != nil {
+					if errors.Is(flushErr, ErrStorePurged) {
+						return nil, ErrStorePurged
+					}
+					s.persistHealth.RecordStateSaveFailure(flushErr, now, nil, storeGen)
+					return nil, &PersistenceError{
+						Op:   "save_state",
+						Code: classifyPersistenceErrorCode(flushErr),
+						Err:  errors.Join(ErrPersistenceUnavailable, flushErr),
+					}
+				}
+				s.persistHealth.ClearPendingState(storeGen)
 			}
 		}
 
@@ -1376,6 +1447,7 @@ func (s *Service) RollbackScheduling(
 		}
 
 		stateSaveFailed := false
+		stateSaved := false
 		auditAppendFailed := false
 		storePurgedMidFlight := false
 
@@ -1409,6 +1481,8 @@ func (s *Service) RollbackScheduling(
 					persistenceWarnings = append(persistenceWarnings, "state_save_failed:"+code)
 					s.logger.Warn("failed to persist scoring state after rollback", "code", code, "error", saveErr)
 				}
+			} else {
+				stateSaved = true
 			}
 
 			// 2. Decoupled guardrails:
@@ -1540,8 +1614,11 @@ func (s *Service) RollbackScheduling(
 		}
 
 		if !storePurgedMidFlight && !stateSaveFailed && !auditAppendFailed && len(persistenceWarnings) == 0 {
-			if wasDegraded := s.persistHealth.RecordFullPersistSuccess(now); wasDegraded {
-				s.resetAutoProbeThrottle()
+			_, _, hasPending := s.persistHealth.PendingState()
+			if stateSaved || (!s.persistHealth.IsSafeGuardActive() && !hasPending) {
+				if wasDegraded := s.persistHealth.RecordFullPersistSuccess(now); wasDegraded {
+					s.resetAutoProbeThrottle()
+				}
 			}
 		}
 
@@ -2268,7 +2345,8 @@ func (s *Service) getDailyReport(
 			report.ExactQuantilesWarning = exactQuantilesWarning
 			// Persist snapshot when using default timezone and generation has not been invalidated mid-flight,
 			// so stale pre-invalidation flights or non-default tz queries never overwrite fresh snapshots.
-			if s.store != nil && tz == scCfg.Daily.DefaultTimezone && (s.periodCache == nil || s.periodCache.Gen() == gen) {
+			// Never persist degraded exact-quantile reports to disk cache so historical days self-heal.
+			if !exactQuantilesDegraded && s.store != nil && tz == scCfg.Daily.DefaultTimezone && (s.periodCache == nil || s.periodCache.Gen() == gen) {
 				if saveErr := s.store.SaveDailyReportIfGen(storeGen, report, scCfg.Daily.RetentionDays); saveErr != nil && !errors.Is(saveErr, ErrStorePurged) {
 					s.logger.Warn("failed to persist daily report snapshot", "date", dateStr, "error", saveErr)
 				}
@@ -2308,6 +2386,9 @@ func (s *Service) loadMatchingDailyCache(
 		return nil, false
 	}
 	if !found || cached == nil {
+		return nil, false
+	}
+	if cached.ExactQuantilesDegraded {
 		return nil, false
 	}
 	if cached.DailyPolicyHash != curPolicyHash {
@@ -2719,7 +2800,7 @@ func (s *Service) GetLatencySamples(accountID int64) (*LatencySamplesSummary, er
 // Otherwise refreshes EMA state in dry-run mode with zero writes to Sub2API.
 func (s *Service) RunScheduledTick(ctx context.Context) error {
 	if !s.isPluginEnabled() {
-		return nil
+		return errPluginDisabled
 	}
 	sc := s.cfgStore.Get().EffectiveScoring()
 	if !sc.Enabled {
@@ -2757,7 +2838,7 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 	defer s.applyMu.Unlock()
 
 	if !s.isPluginEnabled() {
-		return nil
+		return errPluginDisabled
 	}
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	gen := s.overviewCache.Gen()
@@ -2776,7 +2857,7 @@ func (s *Service) RunScheduledTick(ctx context.Context) error {
 // and does not acquire applyMu.
 func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 	if !s.isPluginEnabled() {
-		return nil
+		return errPluginDisabled
 	}
 	now := s.nowFunc().UTC().Truncate(time.Second)
 	sc := s.cfgStore.Get().EffectiveScoring()
@@ -2801,7 +2882,7 @@ func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 		s.overviewCache.SetIfGen(overviewCacheKeyFull, resp, overviewCacheTTL, gen)
 	}
 	if !s.isPluginEnabled() {
-		return nil
+		return errPluginDisabled
 	}
 	snap := TickSnapshot{
 		ObservedAt: now,
@@ -3592,7 +3673,12 @@ func buildAutoTickSnapshot(now time.Time, evalRes *poolEvalResult, rec *Priority
 		Accounts:   accounts,
 		Groups:     cloneGroupCapacitySignals(evalRes.alertGroups),
 	}
-	if rec != nil {
+	if rec == nil {
+		for i := range snap.Accounts {
+			snap.Accounts[i].PriorityAction = ""
+			snap.Accounts[i].HysteresisStatus = ""
+		}
+	} else {
 		snap.AutoApplyRunID = rec.RunID
 		snap.AutoApplyEligible = rec.Summary.Eligible
 		snap.AutoApplyApplied = rec.Summary.Applied
@@ -3621,13 +3707,16 @@ func buildAutoTickSnapshot(now time.Time, evalRes *poolEvalResult, rec *Priority
 						acc.CircuitBrokenByPlugin = false
 					}
 					groupsMutated = true
+				} else if !acc.CircuitBrokenByPlugin {
+					acc.PriorityAction = ""
+					acc.HysteresisStatus = ""
 				}
 			case "failed", "partial_failed", "skipped":
 				acc.PriorityAction = ""
 				acc.HysteresisStatus = ""
 			}
 		}
-		if groupsMutated && evalRes.groupsByID != nil {
+		if groupsMutated {
 			snap.Groups = buildGroupCapacitySignals(snap.Accounts, evalRes.groupsByID)
 		}
 	}

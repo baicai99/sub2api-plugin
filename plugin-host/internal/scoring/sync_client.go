@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,16 +192,56 @@ func parseBoundedJSONObject(r io.Reader) (map[string]json.RawMessage, error) {
 	return obj, nil
 }
 
+func decodeStrictJSONInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	i := 0
+	if trimmed[0] == '-' {
+		i = 1
+		if len(trimmed) == 1 {
+			return 0, false
+		}
+	}
+	for ; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func decodeNonEmptyJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
 func validateAdminAccountsJSON200(obj map[string]json.RawMessage) error {
 	if rawCode, hasCode := obj["code"]; hasCode {
-		var code int
-		if err := json.Unmarshal(rawCode, &code); err != nil || code != 0 {
-			return errors.New("unexpected non-zero code")
+		code, ok := decodeStrictJSONInt(rawCode)
+		if !ok || code != 0 {
+			return errors.New("unexpected non-zero or non-integer code")
 		}
 	}
 	if rawData, hasData := obj["data"]; hasData {
 		trimmed := bytes.TrimSpace(rawData)
-		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 			return nil
 		}
 	}
@@ -210,7 +251,29 @@ func validateAdminAccountsJSON200(obj map[string]json.RawMessage) error {
 			return nil
 		}
 	}
-	return errors.New("missing data or items payload")
+	return errors.New("missing object/array data or items payload")
+}
+
+func isValidComplianceLock423(obj map[string]json.RawMessage) bool {
+	if len(obj) == 0 {
+		return false
+	}
+	rawCode, hasCode := obj["code"]
+	var code int
+	if hasCode {
+		var ok bool
+		code, ok = decodeStrictJSONInt(rawCode)
+		if !ok {
+			return false
+		}
+	}
+	reason, hasReason := decodeNonEmptyJSONString(obj["reason"])
+	_, hasMessage := decodeNonEmptyJSONString(obj["message"])
+
+	if hasReason && reason == "ADMIN_COMPLIANCE_ACK_REQUIRED" {
+		return !hasCode || code == http.StatusLocked || code == 0
+	}
+	return hasCode && code == http.StatusLocked && (hasReason || hasMessage)
 }
 
 // VerifyAdminAPIKey validates a candidate Sub2API Admin API Key against Sub2API's admin accounts endpoint.
@@ -264,8 +327,12 @@ func (c *Sub2APIAdminClient) VerifyAdminAPIKey(ctx context.Context, apiKey strin
 		if !isJSONContentType(resp.Header.Get("Content-Type")) {
 			return fmt.Errorf("%w (non-json status=423)", ErrUpstreamUnreachable)
 		}
-		if _, parseErr := parseBoundedJSONObject(resp.Body); parseErr != nil {
+		obj, parseErr := parseBoundedJSONObject(resp.Body)
+		if parseErr != nil {
 			return fmt.Errorf("%w (invalid json status=423)", ErrUpstreamUnreachable)
+		}
+		if !isValidComplianceLock423(obj) {
+			return fmt.Errorf("%w (unexpected json shape status=423)", ErrUpstreamUnreachable)
 		}
 		return &UpstreamAuthError{StatusCode: http.StatusLocked}
 	}

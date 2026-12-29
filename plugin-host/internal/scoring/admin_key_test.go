@@ -211,3 +211,95 @@ func TestAdminKeyHandlers_VerifySavePrecedenceRestartAndDelete(t *testing.T) {
 		t.Fatalf("expected no admin key after PurgeAll, got %+v", st)
 	}
 }
+
+func TestVerifyAdminAPIKey_Strict200And423Validation(t *testing.T) {
+	type mockResp struct {
+		status int
+		body   string
+	}
+	cases := map[string]mockResp{
+		// P1-1: 200 cases that MUST be rejected as ErrUpstreamUnreachable
+		"200-code-null":         {http.StatusOK, `{"code":null,"data":{"items":[]}}`},
+		"200-code-string":       {http.StatusOK, `{"code":"0","data":{"items":[]}}`},
+		"200-code-float":        {http.StatusOK, `{"code":0.0,"data":{"items":[]}}`},
+		"200-code-bool":         {http.StatusOK, `{"code":false,"data":{"items":[]}}`},
+		"200-data-false":        {http.StatusOK, `{"code":0,"data":false}`},
+		"200-data-zero":         {http.StatusOK, `{"code":0,"data":0}`},
+		"200-data-empty-str":    {http.StatusOK, `{"code":0,"data":""}`},
+		"200-data-login-str":    {http.StatusOK, `{"data":"login required"}`},
+		"200-data-null":         {http.StatusOK, `{"code":0,"data":null}`},
+		"200-items-object":      {http.StatusOK, `{"code":0,"items":{}}`},
+		// P1-1: 200 cases that MUST succeed
+		"200-valid-obj":         {http.StatusOK, `{"code":0,"data":{"items":[]}}`},
+		"200-valid-arr":         {http.StatusOK, `{"code":0,"data":[]}`},
+		"200-valid-nocode-obj":  {http.StatusOK, `{"data":{"items":[]}}`},
+		"200-valid-items-arr":   {http.StatusOK, `{"code":0,"items":[]}`},
+		// P1-2: fake 423 cases that MUST be rejected as ErrUpstreamUnreachable (NOT ErrUpstreamComplianceLocked)
+		"423-empty-obj":         {http.StatusLocked, `{}`},
+		"423-code-500-foo":      {http.StatusLocked, `{"code":500,"foo":"bar"}`},
+		"423-reason-bool":       {http.StatusLocked, `{"code":423,"reason":false}`},
+		"423-msg-blank":         {http.StatusLocked, `{"code":423,"message":"   "}`},
+		"423-error-only":        {http.StatusLocked, `{"error":"locked"}`},
+		"423-code-null-reason":  {http.StatusLocked, `{"code":null,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`},
+		"423-code-500-ack":      {http.StatusLocked, `{"code":500,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`},
+		"423-code-str":          {http.StatusLocked, `{"code":"423","message":"locked"}`},
+		// P1-2: valid Sub2API 423 cases that MUST return ErrUpstreamComplianceLocked
+		"423-valid-ack-only":    {http.StatusLocked, `{"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`},
+		"423-valid-code0-ack":   {http.StatusLocked, `{"code":0,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`},
+		"423-valid-code423-ack": {http.StatusLocked, `{"code":423,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`},
+		"423-valid-code423-msg": {http.StatusLocked, `{"code":423,"message":"compliance ack required"}`},
+		"423-valid-code423-rsn": {http.StatusLocked, `{"code":423,"reason":"compliance_ack"}`},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, ok := cases[r.Header.Get("x-api-key")]
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(resp.status)
+		_, _ = w.Write([]byte(resp.body))
+	}))
+	defer srv.Close()
+
+	client := NewSub2APIAdminClient(srv.URL, "")
+	ctx := context.Background()
+
+	for _, k := range []string{
+		"200-code-null", "200-code-string", "200-code-float", "200-code-bool",
+		"200-data-false", "200-data-zero", "200-data-empty-str", "200-data-login-str",
+		"200-data-null", "200-items-object",
+	} {
+		err := client.VerifyAdminAPIKey(ctx, k)
+		if !errors.Is(err, ErrUpstreamUnreachable) {
+			t.Fatalf("case %s expected ErrUpstreamUnreachable, got %v", k, err)
+		}
+	}
+
+	for _, k := range []string{"200-valid-obj", "200-valid-arr", "200-valid-nocode-obj", "200-valid-items-arr"} {
+		if err := client.VerifyAdminAPIKey(ctx, k); err != nil {
+			t.Fatalf("case %s expected nil, got %v", k, err)
+		}
+	}
+
+	for _, k := range []string{
+		"423-empty-obj", "423-code-500-foo", "423-reason-bool", "423-msg-blank",
+		"423-error-only", "423-code-null-reason", "423-code-500-ack", "423-code-str",
+	} {
+		err := client.VerifyAdminAPIKey(ctx, k)
+		if !errors.Is(err, ErrUpstreamUnreachable) || errors.Is(err, ErrUpstreamComplianceLocked) {
+			t.Fatalf("fake 423 case %s expected ErrUpstreamUnreachable (not ComplianceLocked), got %v", k, err)
+		}
+	}
+
+	for _, k := range []string{
+		"423-valid-ack-only", "423-valid-code0-ack", "423-valid-code423-ack",
+		"423-valid-code423-msg", "423-valid-code423-rsn",
+	} {
+		err := client.VerifyAdminAPIKey(ctx, k)
+		if !errors.Is(err, ErrUpstreamComplianceLocked) || !errors.Is(err, ErrUpstreamAuthFailed) {
+			t.Fatalf("valid 423 case %s expected ErrUpstreamComplianceLocked, got %v", k, err)
+		}
+	}
+}

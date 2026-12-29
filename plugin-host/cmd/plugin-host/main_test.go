@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -50,6 +51,7 @@ func TestWaitForScheduler_ExitsBeforePoolCloseAndHandlesTimeout(t *testing.T) {
 
 type stubSchedulerRunner struct {
 	autoReady    atomic.Bool
+	failTicks    atomic.Bool
 	scheduledCnt atomic.Int64
 	inspectCnt   atomic.Int64
 }
@@ -60,6 +62,9 @@ func (s *stubSchedulerRunner) AutoApplyReady() bool {
 
 func (s *stubSchedulerRunner) RunScheduledTick(ctx context.Context) error {
 	s.scheduledCnt.Add(1)
+	if s.failTicks.Load() {
+		return errors.New("simulated upstream failure")
+	}
 	return nil
 }
 
@@ -183,8 +188,21 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
+	// Lock-free enabled predicate inside Engine.mu (P1-4).
+	engine.SetPluginEnabled(func() bool {
+		return mgr.IsEnabledLockFree(telemetry.PluginIDAccountQuality)
+	})
 
-	bindPluginLifecycleHooks(mgr, nil, nil, engine, dispatcher, logger)
+	runner := &stubSchedulerRunner{}
+	runner.autoReady.Store(true)
+	sched := scoring.NewScheduler(runner, cfgStore, logger)
+	// Fast test tick interval (25ms) so we genuinely execute >= 4 real scheduler cycles (QA P2-1).
+	sched.SetTickIntervalForTest(25 * time.Millisecond)
+	pluginEnabledFn := func() bool { return mgr.IsEnabled(telemetry.PluginIDAccountQuality) }
+	sched.SetPluginEnabled(pluginEnabledFn)
+	sched.SetHealthInspectEnabled(func() bool { return pluginEnabledFn() && engine.IsEnabled() })
+
+	bindPluginLifecycleHooks(mgr, nil, nil, sched, engine, dispatcher, logger)
 
 	// Trigger auto_apply_failure while plugin is enabled (without starting dispatcher worker so queue holds pending jobs).
 	bridge := newAlertTickBridge(engine, mgr)
@@ -202,7 +220,7 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 		t.Fatal("expected auto_apply_failure to be firing before Disable")
 	}
 
-	// Disable plugin -> must drain pending alerts and silently converge auto_apply_failure to OK.
+	// Disable plugin -> must drain pending alerts, cancel inflight attempts & refund quota, and silently converge auto_apply_failure to OK.
 	if _, err := mgr.Disable(telemetry.PluginIDAccountQuality); err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
@@ -212,6 +230,20 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 	}
 	if diag := engine.Diagnostics(time.Now().UTC()); diag.FiringCount != 0 {
 		t.Fatalf("expected FiringCount=0 after Disable, got %d", diag.FiringCount)
+	}
+
+	// Even a direct late EvaluateSnapshot call bypassing bridge must be blocked inside Engine.mu (P1-4).
+	engine.EvaluateSnapshot(alerting.HealthSnapshot{
+		ObservedAt:          time.Now().UTC(),
+		Trigger:             "auto",
+		Mode:                "auto",
+		AutoApplyError:      "upstream_auth_failed_401",
+		AutoApplyHTTPStatus: http.StatusUnauthorized,
+		AutoApplyEligible:   1,
+		AutoApplyFailed:     1,
+	})
+	if engine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply") {
+		t.Fatal("expected EvaluateSnapshot to be blocked inside Engine.mu while plugin disabled")
 	}
 
 	// Start dispatcher now: drained pending queue must produce 0 webhook hits.
@@ -224,27 +256,59 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 		t.Fatalf("expected 0 webhook deliveries after PurgePending on Disable, got %d", got)
 	}
 
-	// Start scheduler with plugin disabled: 0 scheduled ticks & 0 inspect ticks.
-	runner := &stubSchedulerRunner{}
-	runner.autoReady.Store(true)
-	sched := scoring.NewScheduler(runner, cfgStore, logger)
-	pluginEnabledFn := func() bool { return mgr.IsEnabled(telemetry.PluginIDAccountQuality) }
-	sched.SetPluginEnabled(pluginEnabledFn)
-	sched.SetHealthInspectEnabled(func() bool { return pluginEnabledFn() && engine.IsEnabled() })
-
+	// Start scheduler while plugin is disabled: run >= 5 real 25ms cycles (150ms) and verify 0 scheduled & 0 inspect ticks.
 	schedCtx, cancelSched := context.WithCancel(context.Background())
 	sched.Start(schedCtx)
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+	if runner.scheduledCnt.Load() != 0 || runner.inspectCnt.Load() != 0 {
+		cancelSched()
+		waitForScheduler(sched.Done(), time.Second, logger)
+		t.Fatalf("expected 0 ticks across >=5 real cycles while plugin disabled, got scheduled=%d inspect=%d",
+			runner.scheduledCnt.Load(), runner.inspectCnt.Load())
+	}
+
+	// Re-enable plugin on the SAME running scheduler and simulate failing ticks -> verify ticks genuinely fire and increment ConsecutiveFailures!
+	runner.failTicks.Store(true)
+	if _, err := mgr.Enable(telemetry.PluginIDAccountQuality); err != nil {
+		cancelSched()
+		waitForScheduler(sched.Done(), time.Second, logger)
+		t.Fatalf("Enable: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runner.scheduledCnt.Load() >= 2 && sched.Diagnostics().ConsecutiveFailures >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runner.scheduledCnt.Load() < 2 {
+		cancelSched()
+		waitForScheduler(sched.Done(), time.Second, logger)
+		t.Fatalf("expected scheduler ticks to genuinely execute after Enable, got scheduled=%d", runner.scheduledCnt.Load())
+	}
+	if cf := sched.Diagnostics().ConsecutiveFailures; cf < 2 {
+		cancelSched()
+		waitForScheduler(sched.Done(), time.Second, logger)
+		t.Fatalf("expected ConsecutiveFailures >= 2 before purge, got %d", cf)
+	}
+
 	cancelSched()
 	if !waitForScheduler(sched.Done(), time.Second, logger) {
 		t.Fatal("scheduler did not stop in time")
 	}
-	if runner.scheduledCnt.Load() != 0 || runner.inspectCnt.Load() != 0 {
-		t.Fatalf("expected 0 ticks while plugin disabled, got scheduled=%d inspect=%d",
-			runner.scheduledCnt.Load(), runner.inspectCnt.Load())
+
+	// Uninstall(purge=true) must reset scheduler diagnostics & dispatcher dropped counter so re-install is NOT permanently degraded (P1-4).
+	if err := mgr.Uninstall(telemetry.PluginIDAccountQuality, true); err != nil {
+		t.Fatalf("Uninstall(purge=true): %v", err)
+	}
+	if st := sched.Diagnostics(); st.ConsecutiveFailures != 0 || st.LastErrorCode != "" || st.LastTickAt != nil {
+		t.Fatalf("expected scheduler diagnostics reset after purge, got %+v", st)
+	}
+	if got := dispatcher.QueueDroppedTotal(); got != 0 {
+		t.Fatalf("expected QueueDroppedTotal=0 after purge, got %d", got)
 	}
 
-	// Diagnostics handler remains reachable when plugin is disabled and accurately reports plugin_enabled=false.
+	// Diagnostics handler remains reachable when plugin is uninstalled/disabled and accurately reports plugin_enabled=false & clean health.
 	pluginHandler := plugin.NewHandler(mgr, nil)
 	pluginHandler.SetDiagnosticsProviders(buildDiagnosticsProviders(sched, nil, nil, engine))
 	mux := http.NewServeMux()
@@ -259,21 +323,27 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
+			Status    string `json:"status"`
 			Scheduler struct {
-				PluginEnabled bool `json:"plugin_enabled"`
+				PluginEnabled       bool `json:"plugin_enabled"`
+				ConsecutiveFailures int  `json:"consecutive_failures"`
 			} `json:"scheduler"`
 			Alerting struct {
-				FiringCount int `json:"firing_count"`
+				FiringCount       int   `json:"firing_count"`
+				QueueDroppedTotal int64 `json:"queue_dropped_total"`
 			} `json:"alerting"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("unmarshal diagnostics: %v", err)
 	}
-	if env.Data.Scheduler.PluginEnabled {
-		t.Fatal("expected diagnostics scheduler.plugin_enabled=false")
+	if env.Data.Status != plugin.HealthStatusOK {
+		t.Fatalf("expected clean status=ok after purge, got %q", env.Data.Status)
 	}
-	if env.Data.Alerting.FiringCount != 0 {
-		t.Fatalf("expected diagnostics alerting.firing_count=0, got %d", env.Data.Alerting.FiringCount)
+	if env.Data.Scheduler.PluginEnabled || env.Data.Scheduler.ConsecutiveFailures != 0 {
+		t.Fatalf("expected scheduler disabled & clean after purge, got %+v", env.Data.Scheduler)
+	}
+	if env.Data.Alerting.FiringCount != 0 || env.Data.Alerting.QueueDroppedTotal != 0 {
+		t.Fatalf("expected alerting clean after purge, got %+v", env.Data.Alerting)
 	}
 }

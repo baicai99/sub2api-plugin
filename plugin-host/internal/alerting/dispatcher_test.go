@@ -123,10 +123,27 @@ func TestDispatcher_RetryPolicyTimeoutAndQueueFull(t *testing.T) {
 		t.Fatalf("expected QueueDroppedTotal()=1, got %d", got)
 	}
 
-	// PurgePending drains queued jobs and releases WaitIdle cleanly.
-	dispFull.PurgePending()
+	// PurgePending drains queued jobs, returns them, and releases WaitIdle cleanly.
+	purged := dispFull.PurgePending()
+	if len(purged) != DispatchQueueCap {
+		t.Fatalf("expected PurgePending to return %d drained jobs, got %d", DispatchQueueCap, len(purged))
+	}
 	if !dispFull.WaitIdle(time.Second) {
 		t.Fatalf("expected WaitIdle=true immediately after PurgePending")
+	}
+	if secondPurge := dispFull.PurgePending(); len(secondPurge) != 0 {
+		t.Fatalf("expected second PurgePending to return 0 jobs, got %d", len(secondPurge))
+	}
+
+	// ResetQueueDropped zeroes QueueDroppedTotal cleanly (including nil safety).
+	dispFull.ResetQueueDropped()
+	if got := dispFull.QueueDroppedTotal(); got != 0 {
+		t.Fatalf("expected QueueDroppedTotal()=0 after ResetQueueDropped, got %d", got)
+	}
+	var nilDisp *Dispatcher
+	nilDisp.ResetQueueDropped()
+	if got := nilDisp.PurgePending(); got != nil {
+		t.Fatalf("expected nil Dispatcher.PurgePending() to return nil, got %v", got)
 	}
 
 	hist, err := store.ListHistory(HistoryFilter{Statuses: []string{StatusSuppressedQueueFull}})

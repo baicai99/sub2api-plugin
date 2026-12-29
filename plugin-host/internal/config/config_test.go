@@ -81,6 +81,12 @@ func TestConfig_AuthCacheTTLAndUpstreamURLValidation(t *testing.T) {
 			{"embedded_user_pass", "http://admin:supersecret@sub2api:8080"},
 			{"embedded_user_only", "https://admin@sub2api.example.com"},
 			{"space_in_host", "http://sub2 api:8080"},
+			{"query_params", "http://sub2api:8080?a=1"},
+			{"force_query_empty", "http://sub2api:8080?"},
+			{"fragment", "http://sub2api:8080#frag"},
+			{"empty_fragment", "http://sub2api:8080#"},
+			{"query_and_fragment", "http://sub2api:8080/api?a=1#frag"},
+			{"malformed_url_with_credentials", "http://user:secret@bad:port:123"},
 		}
 		for _, tc := range invalidURLs {
 			t.Run("invalid_"+tc.name, func(t *testing.T) {
@@ -89,7 +95,7 @@ func TestConfig_AuthCacheTTLAndUpstreamURLValidation(t *testing.T) {
 				if err == nil {
 					t.Fatalf("expected invalid URL %q to fail, got cfg=%+v", tc.input, cfg)
 				}
-				if strings.Contains(err.Error(), "supersecret") {
+				if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "secret") {
 					t.Fatalf("error message must not leak embedded credentials: %v", err)
 				}
 			})

@@ -96,6 +96,14 @@ func (d *Dispatcher) QueueDroppedTotal() int64 {
 	return d.queueDroppedTotal.Load()
 }
 
+// ResetQueueDropped zeroes the dropped-job counter (called on plugin purge/uninstall).
+func (d *Dispatcher) ResetQueueDropped() {
+	if d == nil {
+		return
+	}
+	d.queueDroppedTotal.Store(0)
+}
+
 func (d *Dispatcher) addPending(delta int64) {
 	d.idleMu.Lock()
 	if d.pending == 0 && delta > 0 {
@@ -182,21 +190,24 @@ func (d *Dispatcher) Start() {
 	}
 }
 
-// PurgePending drains queued unstarted jobs without closing the channel.
+// PurgePending drains queued unstarted jobs without closing the channel and
+// returns the discarded jobs so the engine can release inflight tracking and quota.
 // Strictly lock-free of Engine.mu and Dispatcher.mu.
-func (d *Dispatcher) PurgePending() {
+func (d *Dispatcher) PurgePending() []DispatchJob {
 	if d == nil {
-		return
+		return nil
 	}
+	var drained []DispatchJob
 	for {
 		select {
-		case _, ok := <-d.jobs:
+		case job, ok := <-d.jobs:
 			if !ok {
-				return
+				return drained
 			}
 			d.markJobDone()
+			drained = append(drained, job)
 		default:
-			return
+			return drained
 		}
 	}
 }

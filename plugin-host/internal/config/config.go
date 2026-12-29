@@ -97,7 +97,8 @@ func validateUpstreamURL(raw string) error {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return err
+		// Never return raw *url.Error which echoes the input URL (may contain credentials).
+		return fmt.Errorf("malformed URL")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
@@ -108,6 +109,12 @@ func validateUpstreamURL(raw string) error {
 	}
 	if u.User != nil {
 		return fmt.Errorf("embedded credentials are not permitted")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("query parameters are not permitted")
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("URL fragments are not permitted")
 	}
 	return nil
 }

@@ -11605,6 +11605,11 @@ html.dark .s2p-aq-diag-link-btn {
 }
 
 @media (max-width: 639px) {
+  .s2p-aq-toolbar {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
   .s2p-aq-diag-popover {
     position: fixed;
     left: 12px !important;

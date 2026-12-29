@@ -278,7 +278,7 @@ func isValidAdminAccounts200(obj map[string]json.RawMessage) bool {
 			return false
 		}
 	}
-	if rawData, ok := obj["data"]; ok && !isJSONNull(rawData) {
+	if rawData, ok := obj["data"]; ok && isJSONObjectOrArray(rawData) {
 		return true
 	}
 	if rawItems, ok := obj["items"]; ok && isJSONArray(rawItems) {
@@ -291,15 +291,30 @@ func isValidComplianceLock423(obj map[string]json.RawMessage) bool {
 	if len(obj) == 0 {
 		return false
 	}
-	if rawCode, hasCode := obj["code"]; hasCode {
-		code, ok := decodeStrictJSONInt(rawCode)
-		if !ok || (code != http.StatusLocked && code != 0) {
+	hasCode := false
+	code := 0
+	if rawCode, ok := obj["code"]; ok {
+		hasCode = true
+		var validInt bool
+		code, validInt = decodeStrictJSONInt(rawCode)
+		if !validInt || (code != http.StatusLocked && code != 0) {
 			return false
 		}
 	}
-	for _, field := range []string{"reason", "message", "error"} {
-		if raw, ok := obj[field]; ok && !isJSONNullOrEmptyString(raw) {
+	// (a) Explicit Sub2API compliance lock reason (with optional code == 423 or 0 already validated above).
+	if rawReason, ok := obj["reason"]; ok {
+		if reason, okStr := isNonEmptyJSONString(rawReason); okStr && reason == "ADMIN_COMPLIANCE_ACK_REQUIRED" {
 			return true
+		}
+	}
+	// (b) Strict code == 423 accompanied by a non-empty trimmed JSON string in reason or message.
+	if hasCode && code == http.StatusLocked {
+		for _, field := range []string{"reason", "message"} {
+			if raw, ok := obj[field]; ok {
+				if _, okStr := isNonEmptyJSONString(raw); okStr {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -334,9 +349,18 @@ func isJSONNull(raw json.RawMessage) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
-func isJSONNullOrEmptyString(raw json.RawMessage) bool {
+func isJSONObjectOrArray(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`))
+	return len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[')
+}
+
+func isNonEmptyJSONString(raw json.RawMessage) (string, bool) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	return s, s != ""
 }
 
 func isJSONArray(raw json.RawMessage) bool {

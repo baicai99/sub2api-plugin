@@ -156,6 +156,30 @@ func (s *Scheduler) Diagnostics() SchedulerRuntimeStats {
 	return stats
 }
 
+// ResetDiagnostics zeros accumulated runtime tick counters and error metadata
+// (invoked during plugin uninstall purge so reinstall never inherits stale degraded health).
+func (s *Scheduler) ResetDiagnostics() {
+	if s == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.lastTickAt = time.Time{}
+	s.lastSuccessAt = time.Time{}
+	s.consecutiveFailures = 0
+	s.lastErrorCode = ""
+	s.diagMu.Unlock()
+}
+
+// SetTickIntervalForTest overrides the scheduler tick cadence for deterministic tests.
+func (s *Scheduler) SetTickIntervalForTest(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.diagMu.Lock()
+	s.overrideInterval = d
+	s.diagMu.Unlock()
+}
+
 func (s *Scheduler) recordTickSuccess(now time.Time) {
 	ts := now.UTC()
 	s.diagMu.Lock()
@@ -255,6 +279,9 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 		tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 		defer cancel()
 		err := s.svc.RunScheduledTick(tickCtx)
+		if errors.Is(err, errPluginDisabled) {
+			return
+		}
 		now := time.Now().UTC()
 		if err == nil {
 			s.recordTickSuccess(now)
@@ -266,6 +293,10 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 	}
 
 	if autoMode && !s.svc.AutoApplyReady() {
+		if !s.isPluginEnabled() {
+			*warnedNotReady = false
+			return
+		}
 		if !*warnedNotReady {
 			s.logger.Warn("scoring auto-apply mode enabled but SUB2API_ADMIN_API_KEY is not configured; staying idle in dry-run safety mode")
 			*warnedNotReady = true
@@ -276,7 +307,7 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 		}
 		tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 		defer cancel()
-		if err := s.svc.RunHealthInspectTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := s.svc.RunHealthInspectTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errPluginDisabled) {
 			s.logger.Warn("scoring read-only health inspect tick failed", "error", err)
 		}
 		return
@@ -290,6 +321,9 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 	tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
 	err := s.svc.RunHealthInspectTick(tickCtx)
+	if errors.Is(err, errPluginDisabled) {
+		return
+	}
 	now := time.Now().UTC()
 	if err == nil {
 		s.recordTickSuccess(now)
@@ -354,8 +388,11 @@ func classifySchedulerErrorCode(err error) string {
 }
 
 func (s *Scheduler) nextInterval() time.Duration {
-	if s.overrideInterval > 0 {
-		return s.overrideInterval
+	s.diagMu.RLock()
+	override := s.overrideInterval
+	s.diagMu.RUnlock()
+	if override > 0 {
+		return override
 	}
 	if s.cfgStore == nil {
 		return defaultSchedulerInterval

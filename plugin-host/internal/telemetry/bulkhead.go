@@ -172,6 +172,12 @@ func (b *PGBulkhead) Query(ctx context.Context, sql string, args ...any) (pgx.Ro
 			return nil, err
 		}
 	}
+	transferred := false
+	defer func() {
+		if !transferred && release != nil {
+			release()
+		}
+	}()
 
 	var (
 		rows pgx.Rows
@@ -186,11 +192,9 @@ func (b *PGBulkhead) Query(ctx context.Context, sql string, args ...any) (pgx.Ro
 	}
 	if err != nil {
 		b.RecordError(err)
-		if release != nil {
-			release()
-		}
 		return nil, err
 	}
+	transferred = true
 	return &bulkheadRows{
 		Rows:     rows,
 		bulkhead: b,
@@ -246,6 +250,12 @@ func (b *PGBulkhead) BeginReadOnlyTx(ctx context.Context) (pgx.Tx, error) {
 			return nil, err
 		}
 	}
+	transferred := false
+	defer func() {
+		if !transferred && release != nil {
+			release()
+		}
+	}()
 
 	opts := pgx.TxOptions{AccessMode: pgx.ReadOnly}
 	var (
@@ -261,11 +271,9 @@ func (b *PGBulkhead) BeginReadOnlyTx(ctx context.Context) (pgx.Tx, error) {
 	}
 	if err != nil {
 		b.RecordError(err)
-		if release != nil {
-			release()
-		}
 		return nil, err
 	}
+	transferred = true
 	return &bulkheadTx{
 		Tx:       tx,
 		bulkhead: b,
@@ -383,12 +391,12 @@ func (r *bulkheadRows) Next() bool {
 }
 
 func (r *bulkheadRows) Close() {
+	if r.release != nil {
+		defer r.release()
+	}
 	if r.Rows != nil {
 		r.Rows.Close()
 		r.recordFinalErr()
-	}
-	if r.release != nil {
-		r.release()
 	}
 }
 
@@ -412,19 +420,19 @@ func (t *bulkheadTx) Query(ctx context.Context, sql string, args ...any) (pgx.Ro
 }
 
 func (t *bulkheadTx) Commit(ctx context.Context) error {
+	if t.release != nil {
+		defer t.release()
+	}
 	err := t.Tx.Commit(ctx)
 	t.bulkhead.RecordError(err)
-	if t.release != nil {
-		t.release()
-	}
 	return err
 }
 
 func (t *bulkheadTx) Rollback(ctx context.Context) error {
+	if t.release != nil {
+		defer t.release()
+	}
 	err := t.Tx.Rollback(ctx)
 	t.bulkhead.RecordError(err)
-	if t.release != nil {
-		t.release()
-	}
 	return err
 }

@@ -100,14 +100,14 @@ func TestScheduler_PluginDisabledZeroWritesZeroQueriesAndDiagnostics(t *testing.
 		t.Fatalf("AutoApplyReady must be false when plugin disabled")
 	}
 	dryFalse := false
-	if rec, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto"); rec != nil || err != nil {
-		t.Fatalf("ApplyScheduling auto while disabled must return (nil, nil), got (%+v, %v)", rec, err)
+	if rec, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto"); rec != nil || !errors.Is(err, errPluginDisabled) {
+		t.Fatalf("ApplyScheduling auto while disabled must return (nil, errPluginDisabled), got (%+v, %v)", rec, err)
 	}
-	if err := svc.RunScheduledTick(context.Background()); err != nil {
-		t.Fatalf("RunScheduledTick while disabled err=%v", err)
+	if err := svc.RunScheduledTick(context.Background()); !errors.Is(err, errPluginDisabled) {
+		t.Fatalf("RunScheduledTick while disabled expected errPluginDisabled, got %v", err)
 	}
-	if err := svc.RunHealthInspectTick(context.Background()); err != nil {
-		t.Fatalf("RunHealthInspectTick while disabled err=%v", err)
+	if err := svc.RunHealthInspectTick(context.Background()); !errors.Is(err, errPluginDisabled) {
+		t.Fatalf("RunHealthInspectTick while disabled expected errPluginDisabled, got %v", err)
 	}
 	if repo.activeQueryCalls != qAfterEnabled || syncClient.execCalls.Load() != wAfterEnabled || len(obs.list()) != aAfterEnabled {
 		t.Fatalf("disabled plugin must produce 0 queries/writes/alerts: q=%d->%d w=%d->%d a=%d->%d",
@@ -1350,5 +1350,583 @@ func TestService_AlertingSignals_PostApplyCB_ThrottledProbe_EvalNil_MissingKey(t
 	noKeySnaps := obsNoKey.list()
 	if len(noKeySnaps) != 1 || noKeySnaps[0].Mode != "auto" || noKeySnaps[0].AutoApplyError != "admin_credential_required" {
 		t.Fatalf("expected admin_credential_required on health_inspect in auto mode without key, got %+v", noKeySnaps)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// QA R5 Round-2 Regression Tests: P1-4, P1-6, P1-7, P1-8, P1-9, P2-2, P2-3, P2-9
+// -----------------------------------------------------------------------------
+
+func TestP1_4_PluginDisabledAbortSkipsDiagnosticsAndResetDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "auto"
+	_ = cfgStore.Save(cfg)
+
+	var enabled atomic.Bool
+	enabled.Store(true)
+
+	// Upstream probe disables the plugin mid-flight to verify post-probe re-check returns errPluginDisabled
+	// with 0 TickObserver calls and 0 recordTickSuccess/recordTickFailure mutations.
+	probeStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts") {
+			select {
+			case <-probeStarted:
+			default:
+				close(probeStarted)
+			}
+			enabled.Store(false)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"items":[]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	repo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50}},
+	}
+	syncClient := NewSub2APIAdminClient(srv.URL, "env-key")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := NewService(repo, store, cfgStore, syncClient, logger)
+	svc.SetPluginEnabled(enabled.Load)
+	svc.SetAutoApplyFailureFiringChecker(func() bool { return true })
+	obs := &captureTickObserver{}
+	svc.SetTickObserver(obs)
+
+	sched := NewScheduler(svc, cfgStore, logger)
+	sched.SetPluginEnabled(enabled.Load)
+
+	// Seed a prior failure on scheduler diagnostics to prove errPluginDisabled neither resets nor increments it.
+	sched.recordTickFailure(time.Now().UTC().Add(-time.Minute), "upstream_unreachable")
+	beforeDiag := sched.Diagnostics()
+	if beforeDiag.ConsecutiveFailures != 1 {
+		t.Fatalf("expected seeded ConsecutiveFailures=1, got %+v", beforeDiag)
+	}
+
+	var warned bool
+	sched.runTickIfGated(context.Background(), &warned)
+
+	select {
+	case <-probeStarted:
+	default:
+		t.Fatalf("expected recovery probe to execute during tick")
+	}
+	if got := len(obs.list()); got != 0 {
+		t.Fatalf("disabled mid-probe MUST emit 0 TickObserver snapshots, got %d", got)
+	}
+	afterDiag := sched.Diagnostics()
+	if afterDiag.ConsecutiveFailures != 1 || afterDiag.LastErrorCode != "upstream_unreachable" || afterDiag.LastSuccessAt != nil {
+		t.Fatalf("errPluginDisabled MUST NOT call recordTickSuccess or recordTickFailure, got %+v", afterDiag)
+	}
+
+	// ResetDiagnostics clears all counters cleanly.
+	sched.ResetDiagnostics()
+	resetDiag := sched.Diagnostics()
+	if resetDiag.ConsecutiveFailures != 0 || resetDiag.LastErrorCode != "" || resetDiag.LastTickAt != nil || resetDiag.LastSuccessAt != nil {
+		t.Fatalf("ResetDiagnostics must zero all diagnostic fields, got %+v", resetDiag)
+	}
+
+	// SetTickIntervalForTest genuinely executes >=3 real timer ticks within ~120ms.
+	var tickCount atomic.Int32
+	stub := &stubCountingRunner{onTick: func() { tickCount.Add(1) }}
+	fastSched := NewScheduler(stub, cfgStore, logger)
+	fastSched.SetPluginEnabled(func() bool { return true })
+	fastSched.SetTickIntervalForTest(15 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	fastSched.Start(ctx)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for tickCount.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-fastSched.Done()
+	if tickCount.Load() < 3 {
+		t.Fatalf("SetTickIntervalForTest(15ms) expected >=3 ticks, got %d", tickCount.Load())
+	}
+}
+
+type stubCountingRunner struct {
+	onTick func()
+}
+
+func (r *stubCountingRunner) AutoApplyReady() bool                { return true }
+func (r *stubCountingRunner) RunScheduledTick(context.Context) error { r.onTick(); return nil }
+func (r *stubCountingRunner) RunHealthInspectTick(context.Context) error {
+	return nil
+}
+
+func TestP1_6_PendingStateFlushFailureFailClosedAndPreserved(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.AlgorithmVersion = telemetry.AlgorithmVersionV2
+	cfg.Scoring.Scheduling.Mode = "auto"
+	v2 := cfg.Scoring.EffectiveV2()
+	v2.TTFTCircuitBreakConfirmTicks = 1
+	v2.TTFTCircuitBreakAvgMs = 10000
+	v2.TTFTCircuitBreakMinSamples = 2
+	v2.TTFTCircuitBreakDisableSchedulable = telemetry.BoolPtr(true)
+	v2.TTFTCircuitBreakMaxGroupDisablePct = 50
+	cfg.Scoring.V2 = &v2
+	_ = cfgStore.Save(cfg)
+
+	slowTTFT := 25000
+	fastTTFT := 400
+	repo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts: []telemetry.AccountRuntimeRow{
+			{ID: 1, Name: "stalled-1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50},
+			{ID: 2, Name: "healthy-2", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+		},
+		usageMulti: map[int64]MultiWindowUsageRow{
+			1: {
+				AccountID:            1,
+				Short:                WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT, TTFTSlowCount: 5, TTFTSlowSpanSec: 600},
+				Medium:               WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT},
+				Long:                 WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT},
+				BurstSuccessCount:    5,
+				BurstTTFTSampleCount: 5,
+				BurstTTFTAvgMs:       &slowTTFT,
+				BurstTTFTSlowCount:   5,
+			},
+			2: {
+				AccountID:         2,
+				Short:             WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				Medium:            WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				Long:              WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				BurstSuccessCount: 20,
+			},
+		},
+	}
+
+	var execCalls atomic.Int32
+	syncClient := &recordingPlanSyncClient{
+		onPlan: func([]PriorityChangePlan) { execCalls.Add(1) },
+	}
+	svc := NewService(repo, store, cfgStore, syncClient, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	obs := &captureTickObserver{}
+	svc.SetTickObserver(obs)
+
+	// Tick 1: Sub2API circuit-breaks account 1, then SaveState fails with ENOSPC -> pendingState holds CircuitBrokenByPlugin=true!
+	store.testSaveStateHook = func() error { return syscall.ENOSPC }
+	dryFalse := false
+	rec1, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto")
+	if err != nil || rec1 == nil {
+		t.Fatalf("Tick 1 expected post-write warning record, got rec=%+v err=%v", rec1, err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("Tick 1 expected 1 Sub2API write call, got %d", execCalls.Load())
+	}
+	pending1, _, ok := svc.persistHealth.PendingState()
+	if !ok || !pending1.Accounts["1"].CircuitBrokenByPlugin {
+		t.Fatalf("Tick 1 must hold pendingState with Account 1 CircuitBrokenByPlugin=true, got ok=%v state=%+v", ok, pending1)
+	}
+
+	// Tick 2: CheckWritable (4 KiB probe) SUCCEEDS, but SaveState (larger state.json) STILL fails ENOSPC!
+	// Both auto ApplyScheduling and live RollbackScheduling MUST fail-closed with 0 Sub2API writes and preserve pendingState!
+	rec2, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto")
+	if rec2 != nil || !errors.Is(err, ErrPersistenceUnavailable) {
+		t.Fatalf("Tick 2 pending flush failure MUST fail-closed with ErrPersistenceUnavailable, got rec=%+v err=%v", rec2, err)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("Tick 2 pending flush failure MUST perform 0 Sub2API writes, got %d", execCalls.Load())
+	}
+	snaps := obs.list()
+	lastSnap := snaps[len(snaps)-1]
+	if lastSnap.AutoApplyError != "persistence_precheck_failed" && lastSnap.AutoApplyError != "persistence_save_failed" {
+		t.Fatalf("Tick 2 must notify auto_apply_failure persistence error, got %+v", lastSnap)
+	}
+
+	// RollbackScheduling Step A must ALSO fail-closed with 0 Sub2API writes and preserve pendingState!
+	_, rbErr := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  rec1.RunID,
+		DryRun: &dryFalse,
+	}, ForwardedAuth{AuthType: "api_key"})
+	if !errors.Is(rbErr, ErrPersistenceUnavailable) {
+		t.Fatalf("RollbackScheduling Step A pending flush failure MUST fail-closed with ErrPersistenceUnavailable, got %v", rbErr)
+	}
+	if execCalls.Load() != 1 {
+		t.Fatalf("RollbackScheduling Step A failure MUST perform 0 Sub2API writes, got %d", execCalls.Load())
+	}
+	pendingAfter, _, okAfter := svc.persistHealth.PendingState()
+	if !okAfter || !pendingAfter.Accounts["1"].CircuitBrokenByPlugin {
+		t.Fatalf("pendingState with CircuitBrokenByPlugin=true MUST be preserved intact, got ok=%v state=%+v", okAfter, pendingAfter)
+	}
+
+	// Tick 3: Disk recovers -> pendingState flushes cleanly and persists CircuitBrokenByPlugin=true!
+	store.testSaveStateHook = nil
+	repo.accounts[0].Schedulable = false // reflects Sub2API state from Tick 1
+	if _, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto"); err != nil {
+		t.Fatalf("Tick 3 recovery failed: %v", err)
+	}
+	diskState := store.LoadStateDetailed()
+	if diskState.Degraded || !diskState.State.Accounts["1"].CircuitBrokenByPlugin {
+		t.Fatalf("expected flushed disk state to retain Account 1 CircuitBrokenByPlugin=true, got %+v", diskState)
+	}
+}
+
+func TestP1_7_DryRunStateLoadDegradedSelfHealsOnHealthyReload(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "dry_run"
+	_ = cfgStore.Save(cfg)
+
+	repo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50}},
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. Transient EMFILE on dry_run health inspect -> enters state_load_degraded safe guard.
+	store.testLoadStateHook = func() (StateLoadResult, bool) {
+		return StateLoadResult{
+			State:      emptyScoringState(),
+			Outcome:    StateLoadDegraded,
+			Degraded:   true,
+			PrimaryErr: syscall.EMFILE,
+		}, true
+	}
+	if err := svc.RunHealthInspectTick(context.Background()); err != nil {
+		t.Fatalf("RunHealthInspectTick failed: %v", err)
+	}
+	ph := svc.PersistenceHealth()
+	if !ph.StateLoadDegraded || ph.StateHealthy || !ph.SafeGuardActive || ph.SafeGuardReason != "state_load_degraded" {
+		t.Fatalf("expected degraded state after EMFILE, got %+v", ph)
+	}
+
+	// 2. Transient EMFILE clears -> next read-only dry_run tick MUST fully self-heal!
+	store.testLoadStateHook = nil
+	if err := svc.RunHealthInspectTick(context.Background()); err != nil {
+		t.Fatalf("RunHealthInspectTick after recovery failed: %v", err)
+	}
+	ph = svc.PersistenceHealth()
+	if ph.StateLoadDegraded || !ph.StateHealthy || ph.SafeGuardActive || ph.SafeGuardReason != "" || ph.ConsecutiveErrors != 0 || ph.LastErrorCode != "" || ph.LastErrorOp != "" {
+		t.Fatalf("expected dry_run RecordStateLoadHealthy to self-heal state_load_degraded, got %+v", ph)
+	}
+
+	// 3. Contrast: real write failure (state_save_failed) MUST NOT be cleared by RecordStateLoadHealthy!
+	svc.persistHealth.RecordStateSaveFailure(syscall.ENOSPC, time.Now().UTC(), &ScoringStateFile{SchemaVersion: 1}, store.PurgeGen())
+	svc.persistHealth.RecordStateLoadHealthy()
+	phWrite := svc.PersistenceHealth()
+	if phWrite.StateHealthy || !phWrite.SafeGuardActive || phWrite.SafeGuardReason != "state_save_failed" || !phWrite.PendingStateDirty {
+		t.Fatalf("RecordStateLoadHealthy must NOT clear real state_save_failed safe guard, got %+v", phWrite)
+	}
+}
+
+func TestP1_8_PreWriteFailClosedAndSafeGuardBlockedEmitZeroFalseCircuitBreak(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.AlgorithmVersion = telemetry.AlgorithmVersionV2
+	cfg.Scoring.Scheduling.Mode = "auto"
+	v2 := cfg.Scoring.EffectiveV2()
+	v2.TTFTCircuitBreakConfirmTicks = 1
+	v2.TTFTCircuitBreakAvgMs = 10000
+	v2.TTFTCircuitBreakMinSamples = 2
+	v2.TTFTCircuitBreakDisableSchedulable = telemetry.BoolPtr(true)
+	v2.TTFTCircuitBreakMaxGroupDisablePct = 50
+	cfg.Scoring.V2 = &v2
+	_ = cfgStore.Save(cfg)
+
+	slowTTFT := 25000
+	fastTTFT := 400
+	repo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts: []telemetry.AccountRuntimeRow{
+			{ID: 1, Name: "stalled-1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50},
+			{ID: 2, Name: "healthy-2", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+		},
+		usageMulti: map[int64]MultiWindowUsageRow{
+			1: {
+				AccountID:            1,
+				Short:                WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT, TTFTSlowCount: 5, TTFTSlowSpanSec: 600},
+				Medium:               WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT},
+				Long:                 WindowUsageStats{SuccessCount: 5, TTFTSampleCount: 5, TTFTAvgMs: &slowTTFT, TTFTP50Ms: &slowTTFT, TTFTP95Ms: &slowTTFT},
+				BurstSuccessCount:    5,
+				BurstTTFTSampleCount: 5,
+				BurstTTFTAvgMs:       &slowTTFT,
+				BurstTTFTSlowCount:   5,
+			},
+			2: {
+				AccountID:         2,
+				Short:             WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				Medium:            WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				Long:              WindowUsageStats{SuccessCount: 20, TTFTSampleCount: 20, TTFTAvgMs: &fastTTFT, TTFTP50Ms: &fastTTFT, TTFTP95Ms: &fastTTFT},
+				BurstSuccessCount: 20,
+			},
+		},
+	}
+
+	syncClient := &recordingPlanSyncClient{}
+	svc := NewService(repo, store, cfgStore, syncClient, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	obs := &captureTickObserver{}
+	svc.SetTickObserver(obs)
+	dryFalse := false
+
+	// Case A: Step C pre-write fail-closed (rec == nil) -> 0 Sub2API writes, MUST clear PriorityAction & HysteresisStatus!
+	store.testCheckWritableHook = func() error { return syscall.ENOSPC }
+	_, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto")
+	if !errors.Is(err, ErrPersistenceUnavailable) {
+		t.Fatalf("Case A expected ErrPersistenceUnavailable, got %v", err)
+	}
+	snaps := obs.list()
+	if len(snaps) != 1 || len(snaps[0].Accounts) != 2 {
+		t.Fatalf("Case A expected 1 snapshot with 2 accounts, got %+v", snaps)
+	}
+	for _, acc := range snaps[0].Accounts {
+		if acc.CircuitBrokenByPlugin || acc.PriorityAction != "" || acc.HysteresisStatus != "" {
+			t.Fatalf("Case A (rec==nil) MUST emit zero circuit-break flags, got acc=%+v", acc)
+		}
+	}
+
+	// Case B: Disk recovers -> SafeGuard is active during probe tick, Step D strips TargetSchedulable=false
+	// (only priority demote applies, ch.NewSchedulable == nil) -> MUST NOT emit PriorityAction="circuit_break" or HysteresisStatus="circuit_broken"!
+	store.testCheckWritableHook = nil
+	recB, err := svc.ApplyScheduling(context.Background(), PriorityApplyRequest{DryRun: &dryFalse}, ForwardedAuth{AuthType: "scheduler"}, "auto")
+	if err != nil || recB == nil {
+		t.Fatalf("Case B probe recovery tick failed: rec=%+v err=%v", recB, err)
+	}
+	snaps = obs.list()
+	if len(snaps) != 2 {
+		t.Fatalf("Case B expected 2nd snapshot, got %d", len(snaps))
+	}
+	acc1 := snaps[1].Accounts[0]
+	if acc1.CircuitBrokenByPlugin || acc1.PriorityAction != "" || acc1.HysteresisStatus != "" {
+		t.Fatalf("Case B (safe-guard blocked CB) MUST emit zero circuit-break flags, got acc=%+v", acc1)
+	}
+}
+
+type toggleExactQuantilesRepo struct {
+	*mockFeatureRepo
+	fail atomic.Bool
+}
+
+func (r *toggleExactQuantilesRepo) QueryDailyModelStatsAndExactQuantiles(context.Context, []int64, time.Time, time.Time) ([]AccountModelStatsRow, []ExactUsageQuantileRow, error) {
+	if r.fail.Load() {
+		return nil, nil, &pgconn.PgError{Code: "57014", Message: "statement timeout"}
+	}
+	return []AccountModelStatsRow{}, []ExactUsageQuantileRow{}, nil
+}
+
+func TestP1_9_ExactQuantilesDegradedNeverFinalizedCachedAndAutoHeals(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Daily.DefaultTimezone = "UTC"
+	_ = cfgStore.Save(cfg)
+
+	repo := &toggleExactQuantilesRepo{
+		mockFeatureRepo: &mockFeatureRepo{
+			opsEnabled: true,
+			accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true}},
+		},
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }
+
+	// 1. Historical finalized day computed while exact quantiles time out -> MUST NOT be persisted to disk!
+	repo.fail.Store(true)
+	dr1, err := svc.GetDailyReport(context.Background(), "2026-12-20", "UTC", false)
+	if err != nil {
+		t.Fatalf("GetDailyReport degraded failed: %v", err)
+	}
+	if !dr1.ExactQuantilesDegraded || !dr1.IsFinalized {
+		t.Fatalf("expected degraded finalized historical report, got %+v", dr1)
+	}
+	if _, found, _ := store.LoadDailyReport("2026-12-20", "UTC"); found {
+		t.Fatalf("degraded historical report MUST NOT be written to disk cache")
+	}
+
+	// 2. Seed a legacy degraded finalized report on disk -> loadMatchingDailyCache MUST treat it as miss and heal it!
+	if err := store.SaveDailyReport(dr1, 90); err != nil {
+		t.Fatalf("seed legacy degraded cache: %v", err)
+	}
+	repo.fail.Store(false)
+	dr2, err := svc.GetDailyReport(context.Background(), "2026-12-20", "UTC", false)
+	if err != nil {
+		t.Fatalf("GetDailyReport heal failed: %v", err)
+	}
+	if dr2.CacheHit || dr2.ExactQuantilesDegraded {
+		t.Fatalf("legacy degraded disk cache must miss and recompute clean report, got CacheHit=%v Degraded=%v", dr2.CacheHit, dr2.ExactQuantilesDegraded)
+	}
+
+	// 3. Subsequent call hits the healed clean finalized cache!
+	dr3, err := svc.GetDailyReport(context.Background(), "2026-12-20", "UTC", false)
+	if err != nil {
+		t.Fatalf("GetDailyReport cached hit failed: %v", err)
+	}
+	if !dr3.CacheHit || dr3.ExactQuantilesDegraded {
+		t.Fatalf("expected healed finalized disk cache hit, got CacheHit=%v Degraded=%v", dr3.CacheHit, dr3.ExactQuantilesDegraded)
+	}
+}
+
+func TestP2_2_RollbackZeroMutationsDoesNotClearSafeGuard(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	if err := store.AppendAudit(PriorityAuditRecord{
+		RunID:   "apply-rb-p22",
+		Trigger: "auto",
+		DryRun:  false,
+		Changes: []PriorityApplyChange{
+			{AccountID: 1, AccountName: "a1", OldPriority: 50, NewPriority: 10, PriorityDelta: -40, Status: "applied"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upstream fails rollback PUT so len(mutatedChanges) == 0 (SaveStateIfGen is never executed).
+	failingClient := &mockAlertSyncClient{failErr: errors.New("upstream 500")}
+	failingClient.hasDefault.Store(true)
+	svc := NewService(&mockFeatureRepo{opsEnabled: true}, store, cfgStore, failingClient, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// Put persistence health in safe_guard_active (audit failure, no pendingState).
+	svc.persistHealth.RecordAuditAppendFailure(syscall.ENOSPC, time.Now().UTC())
+	if !svc.PersistenceHealth().SafeGuardActive {
+		t.Fatalf("expected SafeGuardActive=true before rollback")
+	}
+
+	dryFalse := false
+	resp, _ := svc.RollbackScheduling(context.Background(), PriorityRollbackRequest{
+		RunID:  "apply-rb-p22",
+		DryRun: &dryFalse,
+	}, ForwardedAuth{AuthType: "api_key"})
+	if resp == nil || resp.Summary.Applied != 0 || resp.Summary.PartialFailed != 0 {
+		t.Fatalf("expected 0 mutated changes, got resp=%+v", resp)
+	}
+	if !svc.PersistenceHealth().SafeGuardActive {
+		t.Fatalf("RollbackScheduling with 0 mutated changes MUST NOT clear SafeGuardActive!")
+	}
+}
+
+func TestP2_3_RecoveryProbeFailureReturnsErrorAndIncrementsSchedulerFailures(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	cfg := cfgStore.Get()
+	cfg.Scoring.Enabled = true
+	cfg.Scoring.Scheduling.Mode = "auto"
+	_ = cfgStore.Save(cfg)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	repo := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "healthy-1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 50}},
+	}
+	syncClient := NewSub2APIAdminClient(srv.URL, "bad-key")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := NewService(repo, store, cfgStore, syncClient, logger)
+	svc.SetPluginEnabled(func() bool { return true })
+	svc.SetAutoApplyFailureFiringChecker(func() bool { return true })
+	obs := &captureTickObserver{}
+	svc.SetTickObserver(obs)
+
+	sched := NewScheduler(svc, cfgStore, logger)
+	sched.SetPluginEnabled(func() bool { return true })
+
+	var warned bool
+	sched.runTickIfGated(context.Background(), &warned)
+
+	// Observer still received the probe error snapshot so alerting keeps firing.
+	snaps := obs.list()
+	if len(snaps) != 1 || snaps[0].AutoApplyError != "upstream_auth_failed_401" {
+		t.Fatalf("expected probe failure TickSnapshot, got %+v", snaps)
+	}
+	// Scheduler recorded failure instead of falsely recording success!
+	diag := sched.Diagnostics()
+	if diag.ConsecutiveFailures != 1 || diag.LastErrorCode != "upstream_auth_failed_401" || diag.LastSuccessAt != nil {
+		t.Fatalf("probe failure MUST increment Scheduler consecutiveFailures (not recordTickSuccess), got %+v", diag)
+	}
+}
+
+func TestP2_9_SetAdminAPIKeyPurgeAllRaceAndUngroupedPlatformSnapshotRefresh(t *testing.T) {
+	// Part A: SetAdminAPIKey racing with PurgeAll() while VerifyAdminAPIKey is in flight.
+	verifyEntered := make(chan struct{})
+	verifyRelease := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-verifyEntered:
+		default:
+			close(verifyEntered)
+		}
+		<-verifyRelease
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"items":[]}}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store, _ := NewStore(dir)
+	cfgStore, _ := telemetry.NewConfigStore(filepath.Join(dir, "config.json"))
+	syncClient := NewSub2APIAdminClient(srv.URL, "")
+	svc := NewService(&mockFeatureRepo{opsEnabled: true}, store, cfgStore, syncClient, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.SetAdminAPIKey(context.Background(), "racing-ui-key-9999", true)
+		errCh <- err
+	}()
+	<-verifyEntered
+	if err := svc.PurgeAll(); err != nil {
+		t.Fatalf("PurgeAll failed: %v", err)
+	}
+	close(verifyRelease)
+
+	if err := <-errCh; !errors.Is(err, ErrStorePurged) {
+		t.Fatalf("SetAdminAPIKey raced by PurgeAll must fail with ErrStorePurged, got %v", err)
+	}
+	if st := svc.GetAdminKeyStatus(); st.Configured || st.UIConfigured {
+		t.Fatalf("SetAdminAPIKey must NOT resurrect runtime key after PurgeAll, got %+v", st)
+	}
+
+	// Part B: buildAutoTickSnapshot refreshes ungrouped platform capacity counts even when groupsByID == nil.
+	now := time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC)
+	evalRes := &poolEvalResult{
+		scCfg:      telemetry.DefaultScoringConfig(),
+		opsEnabled: true,
+		groupsByID: nil, // ungrouped platform
+		alertAccounts: []AccountAlertSignal{
+			{AccountID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true},
+		},
+		alertGroups: []GroupCapacitySignal{
+			{GroupKey: "platform:anthropic", DisplayName: "Platform:anthropic", TotalActiveAccounts: 1, AvailableAccounts: 1},
+		},
+	}
+	f := false
+	rec := &PriorityAuditRecord{
+		RunID: "apply-ungrouped",
+		Summary: PriorityAuditSummary{Eligible: 1, Applied: 1},
+		Changes: []PriorityApplyChange{
+			{AccountID: 1, Status: "applied", NewSchedulable: &f},
+		},
+	}
+	snap := buildAutoTickSnapshot(now, evalRes, rec, nil, false)
+	if len(snap.Groups) != 1 || snap.Groups[0].GroupKey != "platform:anthropic" || snap.Groups[0].AvailableAccounts != 0 || snap.Groups[0].CircuitBrokenAccounts != 1 {
+		t.Fatalf("expected ungrouped platform:anthropic group counts refreshed (avail=0, cb=1), got %+v", snap.Groups)
 	}
 }
