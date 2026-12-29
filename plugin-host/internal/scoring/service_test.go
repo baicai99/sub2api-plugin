@@ -1440,3 +1440,266 @@ func TestPeriodSF_10Concurrent30dCoalesceAnd30sTTL(t *testing.T) {
 		t.Fatalf("expected CacheHit=false immediately after InvalidateCache()")
 	}
 }
+
+type formulaAwareDailyFinOpsRepo struct {
+	*mockFeatureRepo
+	mu       sync.Mutex
+	dayCalls map[string]int
+	cap      string
+	formula  string
+}
+
+func (r *formulaAwareDailyFinOpsRepo) FinOpsCapability() string  { return r.cap }
+func (r *formulaAwareDailyFinOpsRepo) FinOpsCostFormula() string { return r.formula }
+
+func (r *formulaAwareDailyFinOpsRepo) QueryDailyUsageAndFinOpsConsistent(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	dateKey := dayStart.In(loc).Format("2006-01-02")
+	r.mu.Lock()
+	if r.dayCalls == nil {
+		r.dayCalls = make(map[string]int)
+	}
+	r.dayCalls[dateKey]++
+	r.mu.Unlock()
+
+	ttft := 500
+	hourly := map[int64][]HourlyUsageRow{
+		1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "20.000000", AccountCostDec: "12.000000", HasActualCost: true, HasAccountCost: true}},
+	}
+	bd := &DailyFinOpsBreakdown{
+		Capability:         r.cap,
+		CostFormula:        r.formula,
+		PoolRequests:       50,
+		PoolActualCostDec:  "20.000000",
+		PoolAccountCostDec: "12.000000",
+		HasPoolActualCost:  true,
+		HasPoolAccountCost: true,
+		Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "20.000000", AccountCostDec: "12.000000", HasActualCost: true, HasAccountCost: true}},
+		Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "20.000000", AccountCostDec: "12.000000", HasActualCost: true, HasAccountCost: true}},
+	}
+	return hourly, bd, nil
+}
+
+func TestPeriodSF_GenPrefixIsolationOnInvalidateCache(t *testing.T) {
+	// P2-3: Verify periodSFGroup sfKey incorporates cache generation prefix so an in-flight
+	// pre-invalidation GetPeriodReport cannot coalesce with a post-InvalidateCache() call.
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var callSeq atomic.Int64
+	flight1Entered := make(chan struct{})
+	flight1Release := make(chan struct{})
+	flight2Entered := make(chan struct{})
+
+	base := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1}},
+	}
+	repo := &genTestPeriodRepo{
+		mockFeatureRepo: base,
+		onCall: func(ctx context.Context) (*DailyFinOpsBreakdown, map[int64][]HourlyUsageRow) {
+			seq := callSeq.Add(1)
+			if seq == 1 {
+				close(flight1Entered)
+				<-flight1Release
+			} else if seq == 2 {
+				close(flight2Entered)
+			}
+			ttft := 500
+			act := "10.000000"
+			if seq >= 2 {
+				act = "25.000000"
+			}
+			return &DailyFinOpsBreakdown{
+					Capability:         FinOpsCapabilityFull,
+					CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+					PoolRequests:       50,
+					PoolActualCostDec:  act,
+					PoolAccountCostDec: "7.000000",
+					HasPoolActualCost:  true,
+					HasPoolAccountCost: true,
+				}, map[int64][]HourlyUsageRow{
+					1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: act, AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+				}
+		},
+	}
+
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) }
+
+	res1Ch := make(chan *PeriodReport, 1)
+	err1Ch := make(chan error, 1)
+	go func() {
+		rep, err := svc.GetPeriodReport(context.Background(), PeriodPresetToday, "", "", "Asia/Shanghai", false)
+		res1Ch <- rep
+		err1Ch <- err
+	}()
+	<-flight1Entered
+
+	// Bump periodCache gen via InvalidateCache() while flight 1 is still running.
+	svc.InvalidateCache()
+
+	res2Ch := make(chan *PeriodReport, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		rep, err := svc.GetPeriodReport(context.Background(), PeriodPresetToday, "", "", "Asia/Shanghai", false)
+		res2Ch <- rep
+		err2Ch <- err
+	}()
+
+	// Flight 2 MUST NOT wait on flight 1's singleflight key because gen changed!
+	select {
+	case <-flight2Entered:
+	case <-time.After(2 * time.Second):
+		close(flight1Release)
+		t.Fatalf("post-invalidation GetPeriodReport coalesced onto stale gen singleflight instead of isolating by gen prefix")
+	}
+
+	if err := <-err2Ch; err != nil {
+		close(flight1Release)
+		t.Fatalf("flight 2 failed: %v", err)
+	}
+	rep2 := <-res2Ch
+	if *rep2.PoolSummary.ActualCost != 25_000_000 {
+		close(flight1Release)
+		t.Fatalf("flight 2 expected fresh $25.00, got %v", rep2.PoolSummary.ActualCost)
+	}
+
+	// Release stale flight 1: it completes without poisoning periodCache (SetIfGen rejects old gen).
+	close(flight1Release)
+	if err := <-err1Ch; err != nil {
+		t.Fatalf("flight 1 failed: %v", err)
+	}
+	<-res1Ch
+
+	if gotCalls := callSeq.Load(); gotCalls != 2 {
+		t.Fatalf("expected 2 isolated flights across gen bump, got %d", gotCalls)
+	}
+	// Subsequent cached read MUST return flight 2's $25.00, NOT stale flight 1's $10.00!
+	repCached, err := svc.GetPeriodReport(context.Background(), PeriodPresetToday, "", "", "Asia/Shanghai", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repCached.CacheHit || *repCached.PoolSummary.ActualCost != 25_000_000 {
+		t.Fatalf("expected cached post-invalidation $25.00, got hit=%v act=%v", repCached.CacheHit, repCached.PoolSummary.ActualCost)
+	}
+}
+
+type genTestPeriodRepo struct {
+	*mockFeatureRepo
+	onCall func(ctx context.Context) (*DailyFinOpsBreakdown, map[int64][]HourlyUsageRow)
+}
+
+func (r *genTestPeriodRepo) QueryDailyUsageAndFinOpsConsistent(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	bd, h := r.onCall(ctx)
+	return h, bd, nil
+}
+
+func TestPeriodRefresh_CostFormulaUpgradeInvalidatesLevel1Snapshot(t *testing.T) {
+	// P2-3: Multi-day refresh=true MUST recompute finalized snapshots whose CostFormula lags behind
+	// the repo's current formula (e.g. Level-1 total_x_multiplier -> Level-0 account_stats_or_total_x_multiplier),
+	// while reusing finalized snapshots already at Level-0.
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aqCfg := cfgStore.Get()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	nowUTC := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
+	accounts := []telemetry.AccountRuntimeRow{
+		{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+	}
+
+	seedFinalizedDay := func(dateStr, formula string) {
+		dayLocal, _ := time.ParseInLocation("2006-01-02", dateStr, loc)
+		ttft := 500
+		dr := BuildDailyReport(DailyBuildInput{
+			Date:                 dateStr,
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayLocal.UTC(),
+			DayEnd:               dayLocal.AddDate(0, 0, 1).UTC(),
+			Now:                  nowUTC,
+			OpsMonitoringEnabled: true,
+			Config:               aqCfg,
+			Accounts:             accounts,
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "10.000000", AccountCostDec: "9.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+			FinOpsBreakdown: &DailyFinOpsBreakdown{
+				Capability:         FinOpsCapabilityFull,
+				CostFormula:        formula,
+				PoolRequests:       50,
+				PoolActualCostDec:  "10.000000",
+				PoolAccountCostDec: "9.000000",
+				HasPoolActualCost:  true,
+				HasPoolAccountCost: true,
+				Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "9.000000", HasActualCost: true, HasAccountCost: true}},
+				Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "9.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+		})
+		if err := store.SaveDailyReport(dr, 90); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Day 1 is Level-1 (total_x_multiplier); Day 2 is already Level-0 (account_stats_or_total_x_multiplier).
+	seedFinalizedDay("2026-12-26", FinOpsCostFormulaTotalXMultiplier)
+	seedFinalizedDay("2026-12-27", FinOpsCostFormulaStatsOrTotalXMultiplier)
+
+	repo := &formulaAwareDailyFinOpsRepo{
+		mockFeatureRepo: &mockFeatureRepo{
+			opsEnabled: true,
+			accounts:   accounts,
+		},
+		cap:     FinOpsCapabilityFull,
+		formula: FinOpsCostFormulaStatsOrTotalXMultiplier,
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return nowUTC }
+
+	curHash := ComputeDailyPolicyHash(aqCfg)
+	// Direct verification of loadMatchingDailyCache with checkRepoCapability=true.
+	if _, ok := svc.loadMatchingDailyCache("2026-12-26", "Asia/Shanghai", curHash, 0, nowUTC, true); ok {
+		t.Fatalf("expected Level-1 snapshot to miss when checkRepoCapability=true against Level-0 repo")
+	}
+	if _, ok := svc.loadMatchingDailyCache("2026-12-27", "Asia/Shanghai", curHash, 0, nowUTC, true); !ok {
+		t.Fatalf("expected Level-0 snapshot to hit when checkRepoCapability=true against Level-0 repo")
+	}
+
+	// Multi-day refresh=true MUST recompute 2026-12-26 (upgrading to $20) while reusing 2026-12-27 ($10) from disk!
+	pr, err := svc.GetPeriodReport(context.Background(), PeriodPresetCustom, "2026-12-26", "2026-12-27", "Asia/Shanghai", true)
+	if err != nil {
+		t.Fatalf("GetPeriodReport refresh=true failed: %v", err)
+	}
+	if repo.dayCalls["2026-12-26"] != 1 || repo.dayCalls["2026-12-27"] != 0 {
+		t.Fatalf("expected 1 DB call for stale Level-1 day 2026-12-26 and 0 for current Level-0 day 2026-12-27, got %+v", repo.dayCalls)
+	}
+	if *pr.PoolSummary.ActualCost != 30_000_000 { // upgraded $20 + reused $10 = $30
+		t.Fatalf("expected combined pool actual_cost=$30.00, got %v", pr.PoolSummary.ActualCost)
+	}
+	// Upgraded disk snapshot for 2026-12-26 must now carry Level-0 formula!
+	upgraded, found, loadErr := store.LoadDailyReport("2026-12-26", "Asia/Shanghai")
+	if loadErr != nil || !found || upgraded.FinOps.CostFormula != FinOpsCostFormulaStatsOrTotalXMultiplier {
+		t.Fatalf("expected disk snapshot 2026-12-26 upgraded to Level-0 formula, got found=%v err=%v formula=%q", found, loadErr, upgraded.FinOps.CostFormula)
+	}
+}

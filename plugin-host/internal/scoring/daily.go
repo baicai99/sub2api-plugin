@@ -416,7 +416,7 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		TierCounts:    newEmptyRechargeTierCounts(),
 	}
 
-	byGroup, byModel, poolActualPtr, poolAccountPtr := applyDailyFinOpsQuantization(
+	byGroup, byModel, poolActualPtr, poolAccountPtr, quantOverflow := applyDailyFinOpsQuantization(
 		finopsCap,
 		in.FinOpsBreakdown,
 		accountReports,
@@ -470,6 +470,16 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		byModel,
 		in.FinOpsBreakdown != nil,
 	)
+	finopsWarning := finopsWarningForCapability(finopsCap)
+	if quantOverflow {
+		reconciledOK = false
+		overflowMsg := "FinOps 金额超出 MicroUSD 整数容量上限（int64 溢出），已降级跳过溢出行并标记对账未通过"
+		if finopsWarning != "" {
+			finopsWarning += "；" + overflowMsg
+		} else {
+			finopsWarning = overflowMsg
+		}
+	}
 	finopsMeta := FinOpsMetadata{
 		Capability:                  finopsCap,
 		Currency:                    "USD",
@@ -479,7 +489,7 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		ReconciliationMaxDiffMicros: maxDiffMicros,
 		HighROIPriorityCount:        highROIPriorityCount,
 		FinOpsDowngradedCount:       finopsDowngradedCount,
-		Warning:                     finopsWarningForCapability(finopsCap),
+		Warning:                     finopsWarning,
 	}
 
 	var scoreSum float64
@@ -629,6 +639,21 @@ func finopsCapabilityRank(cap string) int {
 	}
 }
 
+func finopsCostFormulaRank(formula string) int {
+	switch formula {
+	case FinOpsCostFormulaStatsOrTotalXMultiplier:
+		return 3
+	case FinOpsCostFormulaTotalXMultiplier:
+		return 2
+	case FinOpsCostFormulaActualOnly:
+		return 1
+	case FinOpsCostFormulaUnavailable:
+		return 0
+	default:
+		return -1
+	}
+}
+
 func defaultFinOpsFormulaForCapability(cap string) string {
 	switch cap {
 	case FinOpsCapabilityFull:
@@ -755,7 +780,7 @@ func applyDailyFinOpsQuantization(
 	accounts []DailyAccountReport,
 	accActualRats map[int64]*big.Rat,
 	accAccountRats map[int64]*big.Rat,
-) (byGroup []FinOpsGroupBreakdown, byModel []FinOpsModelBreakdown, poolActualPtr, poolAccountPtr *MicroUSD) {
+) (byGroup []FinOpsGroupBreakdown, byModel []FinOpsModelBreakdown, poolActualPtr, poolAccountPtr *MicroUSD, quantOverflow bool) {
 	byGroup = make([]FinOpsGroupBreakdown, 0)
 	byModel = make([]FinOpsModelBreakdown, 0)
 
@@ -771,10 +796,12 @@ func applyDailyFinOpsQuantization(
 				}
 			}
 		}
-		poolActualMicros, _ := RatToMicroUSD(dayActualRat)
-		poolActualPtr = MicroUSDPtr(poolActualMicros)
+		if poolActualMicros, err := RatToMicroUSD(dayActualRat); err != nil {
+			quantOverflow = true
+		} else {
+			poolActualPtr = MicroUSDPtr(poolActualMicros)
+		}
 
-		var poolAccountMicros MicroUSD
 		if finopsCap == FinOpsCapabilityFull {
 			dayAccountRat := new(big.Rat)
 			if bd != nil && bd.HasPoolAccountCost && strings.TrimSpace(bd.PoolAccountCostDec) != "" {
@@ -786,23 +813,33 @@ func applyDailyFinOpsQuantization(
 					}
 				}
 			}
-			poolAccountMicros, _ = RatToMicroUSD(dayAccountRat)
-			poolAccountPtr = MicroUSDPtr(poolAccountMicros)
+			if poolAccountMicros, err := RatToMicroUSD(dayAccountRat); err != nil {
+				quantOverflow = true
+			} else {
+				poolAccountPtr = MicroUSDPtr(poolAccountMicros)
+			}
 		}
 
 		// Quantize per-account buckets via Hamilton largest-remainder method.
 		if len(accounts) > 0 {
-			actualBuckets := make([]MicroBucketInput, len(accounts))
-			for i, a := range accounts {
-				actualBuckets[i] = MicroBucketInput{
-					Key: stableInt64Key(a.AccountID),
-					Rat: accActualRats[a.AccountID],
+			var quantActual, quantAccount []MicroUSD
+			if poolActualPtr != nil {
+				actualBuckets := make([]MicroBucketInput, len(accounts))
+				for i, a := range accounts {
+					actualBuckets[i] = MicroBucketInput{
+						Key: stableInt64Key(a.AccountID),
+						Rat: accActualRats[a.AccountID],
+					}
+				}
+				var err error
+				quantActual, err = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+				if err != nil {
+					quantOverflow = true
+					quantActual = nil
 				}
 			}
-			quantActual, _ := QuantizeBucketsToMicroUSD(poolActualMicros, actualBuckets)
 
-			var quantAccount []MicroUSD
-			if finopsCap == FinOpsCapabilityFull {
+			if finopsCap == FinOpsCapabilityFull && poolAccountPtr != nil {
 				accountBuckets := make([]MicroBucketInput, len(accounts))
 				for i, a := range accounts {
 					accountBuckets[i] = MicroBucketInput{
@@ -810,24 +847,27 @@ func applyDailyFinOpsQuantization(
 						Rat: accAccountRats[a.AccountID],
 					}
 				}
-				quantAccount, _ = QuantizeBucketsToMicroUSD(poolAccountMicros, accountBuckets)
+				var err error
+				quantAccount, err = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+				if err != nil {
+					quantOverflow = true
+					quantAccount = nil
+				}
 			}
 
 			for i := range accounts {
-				act := MicroUSDPtr(quantActual[i])
-				accounts[i].Totals.ActualCost = act
-				if finopsCap == FinOpsCapabilityFull {
-					cost := MicroUSDPtr(quantAccount[i])
-					accounts[i].Totals.AccountCost = cost
-					accounts[i].Totals.GrossMargin = ComputeGrossMargin(act, cost)
-					accounts[i].Totals.GrossMarginPct = ComputeMarginPct(act, cost)
-					accounts[i].Totals.ROIPct = ComputeROIPct(act, cost)
-				} else {
-					accounts[i].Totals.AccountCost = nil
-					accounts[i].Totals.GrossMargin = nil
-					accounts[i].Totals.GrossMarginPct = nil
-					accounts[i].Totals.ROIPct = nil
+				var act, cost *MicroUSD
+				if len(quantActual) == len(accounts) {
+					act = MicroUSDPtr(quantActual[i])
 				}
+				if finopsCap == FinOpsCapabilityFull && len(quantAccount) == len(accounts) {
+					cost = MicroUSDPtr(quantAccount[i])
+				}
+				accounts[i].Totals.ActualCost = act
+				accounts[i].Totals.AccountCost = cost
+				accounts[i].Totals.GrossMargin = ComputeGrossMargin(act, cost)
+				accounts[i].Totals.GrossMarginPct = ComputeMarginPct(act, cost)
+				accounts[i].Totals.ROIPct = ComputeROIPct(act, cost)
 			}
 		}
 	}
@@ -844,7 +884,12 @@ func applyDailyFinOpsQuantization(
 					Rat: parseRatOrZero(g.ActualCostDec),
 				}
 			}
-			quantActual, _ = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			var err error
+			quantActual, err = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			if err != nil {
+				quantOverflow = true
+				quantActual = nil
+			}
 			if finopsCap == FinOpsCapabilityFull && poolAccountPtr != nil {
 				accountBuckets := make([]MicroBucketInput, len(bd.Groups))
 				for i, g := range bd.Groups {
@@ -853,7 +898,11 @@ func applyDailyFinOpsQuantization(
 						Rat: parseRatOrZero(g.AccountCostDec),
 					}
 				}
-				quantAccount, _ = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+				quantAccount, err = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+				if err != nil {
+					quantOverflow = true
+					quantAccount = nil
+				}
 			}
 		}
 
@@ -907,7 +956,12 @@ func applyDailyFinOpsQuantization(
 					Rat: parseRatOrZero(m.ActualCostDec),
 				}
 			}
-			quantActual, _ = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			var err error
+			quantActual, err = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			if err != nil {
+				quantOverflow = true
+				quantActual = nil
+			}
 			if finopsCap == FinOpsCapabilityFull && poolAccountPtr != nil {
 				accountBuckets := make([]MicroBucketInput, len(bd.Models))
 				for i, m := range bd.Models {
@@ -916,7 +970,11 @@ func applyDailyFinOpsQuantization(
 						Rat: parseRatOrZero(m.AccountCostDec),
 					}
 				}
-				quantAccount, _ = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+				quantAccount, err = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+				if err != nil {
+					quantOverflow = true
+					quantAccount = nil
+				}
 			}
 		}
 
@@ -948,7 +1006,7 @@ func applyDailyFinOpsQuantization(
 		sortFinOpsModels(byModel)
 	}
 
-	return byGroup, byModel, poolActualPtr, poolAccountPtr
+	return byGroup, byModel, poolActualPtr, poolAccountPtr, quantOverflow
 }
 
 func absInt64Diff(a, b MicroUSD) int64 {
@@ -968,6 +1026,9 @@ func verifyDailyFinOpsReconciliation(
 	hasBreakdown bool,
 ) (ok bool, maxDiff int64) {
 	if finopsCap == FinOpsCapabilityUnavailable || pool.ActualCost == nil {
+		return false, 0
+	}
+	if finopsCap == FinOpsCapabilityFull && (pool.AccountCost == nil || pool.GrossMargin == nil) {
 		return false, 0
 	}
 

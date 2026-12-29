@@ -862,3 +862,157 @@ func TestQueryDailyFinOpsBreakdown_SoftDeletedAndUnassignedGroup(t *testing.T) {
 		t.Fatalf("expected synthesized Group #12 when groups table absent, got %+v", bdNoGroups.Groups)
 	}
 }
+
+func TestFinOps_Level1TotalXMultiplierFallback(t *testing.T) {
+	ctx := context.Background()
+	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	gid0 := int64(0)
+	mdl := "claude-sonnet-4-5"
+	q := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "account_stats_cost") {
+				return nil, &pgconn.PgError{Code: "42703", Message: "column account_stats_cost does not exist"}
+			}
+			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+				if !strings.Contains(sql, "total_cost * COALESCE(account_rate_multiplier, 1)") {
+					t.Fatalf("expected Level 1 total_cost * account_rate_multiplier SQL:\n%s", sql)
+				}
+				return &fakePGRows{
+					data: [][]any{
+						makeFakeHourlyUsageRow(1, 10, finopsSchemaFullMultiplier, "25.000000", "17.500000"),
+					},
+				}, nil
+			}
+			if strings.Contains(sql, "GROUPING SETS") {
+				if !strings.Contains(sql, "total_cost * COALESCE(account_rate_multiplier, 1)") {
+					t.Fatalf("expected Level 1 breakdown SQL:\n%s", sql)
+				}
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid0, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
+						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+
+	repo := &PostgresFeatureRepo{queryer: q}
+	hourly, bd, err := repo.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("Level 1 fallback failed: %v", err)
+	}
+	if repo.finopsCostSchemaLevel.Load() != finopsSchemaFullMultiplier {
+		t.Fatalf("expected finopsCostSchemaLevel=%d, got %d", finopsSchemaFullMultiplier, repo.finopsCostSchemaLevel.Load())
+	}
+	if repo.FinOpsCapability() != FinOpsCapabilityFull || repo.FinOpsCostFormula() != FinOpsCostFormulaTotalXMultiplier {
+		t.Fatalf("expected repo cap=full formula=total_x_multiplier, got cap=%q formula=%q", repo.FinOpsCapability(), repo.FinOpsCostFormula())
+	}
+	if bd.Capability != FinOpsCapabilityFull || bd.CostFormula != FinOpsCostFormulaTotalXMultiplier {
+		t.Fatalf("expected breakdown cap=full formula=total_x_multiplier, got cap=%q formula=%q", bd.Capability, bd.CostFormula)
+	}
+	if len(hourly[1]) != 1 || hourly[1][0].ActualCostDec != "25.000000" || hourly[1][0].AccountCostDec != "17.500000" {
+		t.Fatalf("unexpected Level 1 hourly row: %+v", hourly[1])
+	}
+
+	// Second call must go straight to Level 1 without re-probing account_stats_cost (exactly 2 queries).
+	qCountBefore := len(q.queries)
+	if _, _, err := repo.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd); err != nil {
+		t.Fatalf("Level 1 second call failed: %v", err)
+	}
+	secondQueries := q.queries[qCountBefore:]
+	if len(secondQueries) != 2 {
+		t.Fatalf("expected exactly 2 queries on cached Level 1, got %d", len(secondQueries))
+	}
+	for _, sql := range secondQueries {
+		if strings.Contains(sql, "account_stats_cost") {
+			t.Fatalf("cached Level 1 call must not re-probe account_stats_cost:\n%s", sql)
+		}
+	}
+}
+
+func TestQueryDailyFinOpsBreakdown_Groups0To1MinimalFallback(t *testing.T) {
+	ctx := context.Background()
+	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	gid12 := int64(12)
+	mdl := "claude-sonnet-4-5"
+	q := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "GROUPING SETS") {
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid12, (*string)(nil), int64(10), int64(1000), int64(200), int64(0), int64(0), "15.000000", "10.000000"},
+						{1, 0, (*int64)(nil), &mdl, int64(10), int64(1000), int64(200), int64(0), int64(0), "15.000000", "10.000000"},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(1000), int64(200), int64(0), int64(0), "15.000000", "10.000000"},
+					},
+				}, nil
+			}
+			if strings.Contains(sql, "FROM groups") {
+				if strings.Contains(sql, "rate_multiplier") {
+					return nil, &pgconn.PgError{Code: "42703", Message: "column rate_multiplier does not exist"}
+				}
+				return &fakePGRows{
+					data: [][]any{
+						{int64(12), "Legacy Enterprise Group"},
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+
+	repo := &PostgresFeatureRepo{queryer: q}
+	bd, err := repo.QueryDailyFinOpsBreakdownBatch(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("groups 0->1 fallback failed: %v", err)
+	}
+	if repo.finopsGroupsSchemaLevel.Load() != finopsGroupsSchemaMinimal {
+		t.Fatalf("expected finopsGroupsSchemaLevel=%d, got %d", finopsGroupsSchemaMinimal, repo.finopsGroupsSchemaLevel.Load())
+	}
+	if repo.finopsCostSchemaLevel.Load() != finopsSchemaFullStatsCost {
+		t.Fatalf("groups 42703 must not mutate finopsCostSchemaLevel, got %d", repo.finopsCostSchemaLevel.Load())
+	}
+	if len(bd.Groups) != 1 || bd.Groups[0].GroupName != "Legacy Enterprise Group" || bd.Groups[0].HasRateMultiplier {
+		t.Fatalf("expected preserved group_name with HasRateMultiplier=false, got %+v", bd.Groups)
+	}
+
+	// Verify BuildDailyReport preserves group_name and emits RateMultiplier == nil.
+	dr := BuildDailyReport(DailyBuildInput{
+		Date:                 "2026-12-28",
+		Timezone:             "UTC",
+		DayStart:             dayStart,
+		DayEnd:               dayEnd,
+		Now:                  dayEnd.Add(time.Hour),
+		OpsMonitoringEnabled: true,
+		Config:               telemetry.DefaultConfig(),
+		Accounts:             []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true}},
+		HourlyUsage: map[int64][]HourlyUsageRow{
+			1: {{AccountID: 1, HourIdx: 10, SuccessCount: 10, ActualCostDec: "15.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+		},
+		FinOpsBreakdown: bd,
+	})
+	if len(dr.ByGroup) != 1 || dr.ByGroup[0].GroupName != "Legacy Enterprise Group" || dr.ByGroup[0].RateMultiplier != nil {
+		t.Fatalf("expected DailyReport ByGroup with preserved name and nil RateMultiplier, got %+v", dr.ByGroup)
+	}
+
+	// Second call must NOT re-probe full groups SQL (only 2 queries: breakdown + minimal groups).
+	qCountBefore := len(q.queries)
+	if _, err := repo.QueryDailyFinOpsBreakdownBatch(ctx, []int64{1}, dayStart, dayEnd); err != nil {
+		t.Fatalf("groups minimal second call failed: %v", err)
+	}
+	secondQueries := q.queries[qCountBefore:]
+	if len(secondQueries) != 2 {
+		t.Fatalf("expected exactly 2 queries on cached minimal groups level, got %d", len(secondQueries))
+	}
+	for _, sql := range secondQueries {
+		if strings.Contains(sql, "FROM groups") && strings.Contains(sql, "rate_multiplier") {
+			t.Fatalf("second call must not re-probe rate_multiplier on groups:\n%s", sql)
+		}
+	}
+}

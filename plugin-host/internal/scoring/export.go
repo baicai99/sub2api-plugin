@@ -128,7 +128,7 @@ func SanitizeCSVCell(raw string) string {
 		norm = strings.ReplaceAll(norm, "\r", "\n")
 		for _, seg := range strings.Split(norm, "\n") {
 			segTrimmed := strings.TrimLeftFunc(seg, func(r rune) bool {
-				return unicode.IsSpace(r) || r == '\uFEFF' || unicode.IsControl(r)
+				return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.IsControl(r)
 			})
 			if len(segTrimmed) > 0 && isFormulaTriggerByte(segTrimmed[0]) {
 				multilineFormulaDanger = true
@@ -142,9 +142,9 @@ func SanitizeCSVCell(raw string) string {
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 
-	// Step 2: Strip all leading whitespace, UTF-8 BOM, and Unicode control characters to inspect visual first byte.
+	// Step 2: Strip all leading whitespace, Unicode format characters (Cf, incl. BOM/ZWSP), and control chars to inspect visual first byte.
 	trimmed := strings.TrimLeftFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '\uFEFF' || unicode.IsControl(r)
+		return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.IsControl(r)
 	})
 	trimmedDanger := len(trimmed) > 0 && isFormulaTriggerByte(trimmed[0])
 

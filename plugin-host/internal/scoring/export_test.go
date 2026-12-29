@@ -390,3 +390,224 @@ func TestSanitizeExportFilename_HeaderInjectionBlocked(t *testing.T) {
 		t.Fatalf("sanitizeExportFilename leaked dangerous chars: %q", got)
 	}
 }
+
+func TestSanitizeCSVCell_UnicodeFormatControlsCf(t *testing.T) {
+	// P2-5: Zero-width and Unicode format control characters (unicode.Cf) before formula triggers MUST be neutralized.
+	dangerous := []string{
+		"\u200B=1+1",
+		"\u200C+1+1",
+		"\u200D-2+3",
+		"\u2060@SUM(A1)",
+		"\uFEFF|cmd",
+		"  \u200B\u200C=CMD|' /C calc'!A0",
+		"safe\n\u200B=1+1",
+		"safe\r\n\u2060+HYPERLINK(\"http://evil\")",
+	}
+	for _, raw := range dangerous {
+		got := SanitizeCSVCell(raw)
+		if !strings.HasPrefix(got, "'") {
+			t.Fatalf("SanitizeCSVCell(%q) = %q, expected leading single quote neutralization", raw, got)
+		}
+		if strings.ContainsAny(got, "\r\n\x00") {
+			t.Fatalf("SanitizeCSVCell(%q) retained CR/LF/NUL: %q", raw, got)
+		}
+	}
+
+	// Normal safe strings must NOT be prefixed.
+	for _, safe := range []string{"Claude-Pro", "正常分组", "acct_01", "100.25"} {
+		if got := SanitizeCSVCell(safe); got != safe {
+			t.Fatalf("SanitizeCSVCell(%q) = %q, expected untouched", safe, got)
+		}
+	}
+}
+
+func TestFinOpsExport_FutureDate400RefreshUsesCacheAndDegradedModes(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fixedNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // 2026-12-28 18:00 Asia/Shanghai
+	ttft := 500
+	base := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "acct-1", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 1}},
+		hourlyUsage: map[int64][]HourlyUsageRow{
+			1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "15.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+		},
+	}
+	var finopsCalls int
+	repo := &countingFinOpsMockRepo{
+		finopsMockFeatureRepo: &finopsMockFeatureRepo{
+			mockFeatureRepo: base,
+			cap:             FinOpsCapabilityFull,
+			breakdown: &DailyFinOpsBreakdown{
+				Capability:         FinOpsCapabilityFull,
+				CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+				PoolRequests:       50,
+				PoolActualCostDec:  "15.000000",
+				PoolAccountCostDec: "10.000000",
+				HasPoolActualCost:  true,
+				HasPoolAccountCost: true,
+				Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "15.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+				Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "15.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+		},
+		onCall: func() { finopsCalls++ },
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return fixedNow }
+
+	mux := http.NewServeMux()
+	NewHandler(svc, &stubEnabledChecker{enabled: true}).RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	// 1. date > today+1d MUST return 400 INVALID_ARGUMENT; date == today+1d is allowed.
+	recFuture := httptest.NewRecorder()
+	mux.ServeHTTP(recFuture, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv&date=2026-12-30&tz=Asia/Shanghai", nil))
+	if recFuture.Code != http.StatusBadRequest {
+		t.Fatalf("date > today+1d expected 400, got %d: %s", recFuture.Code, recFuture.Body.String())
+	}
+
+	recTomorrow := httptest.NewRecorder()
+	mux.ServeHTTP(recTomorrow, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv&date=2026-12-29&tz=Asia/Shanghai", nil))
+	if recTomorrow.Code != http.StatusOK {
+		t.Fatalf("date == today+1d expected 200, got %d: %s", recTomorrow.Code, recTomorrow.Body.String())
+	}
+
+	// 2. refresh=true query param on /finops/export MUST ride cache and never penetrate DB!
+	finopsCalls = 0
+	recWarmDaily := httptest.NewRecorder()
+	mux.ServeHTTP(recWarmDaily, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv&date=2026-12-28&tz=Asia/Shanghai", nil))
+	if recWarmDaily.Code != http.StatusOK || finopsCalls != 1 {
+		t.Fatalf("daily warm export failed: code=%d calls=%d", recWarmDaily.Code, finopsCalls)
+	}
+	recDailyRefresh := httptest.NewRecorder()
+	mux.ServeHTTP(recDailyRefresh, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv&date=2026-12-28&tz=Asia/Shanghai&refresh=true", nil))
+	if recDailyRefresh.Code != http.StatusOK || finopsCalls != 1 {
+		t.Fatalf("daily export with refresh=true must hit cache without penetrating DB: code=%d calls=%d", recDailyRefresh.Code, finopsCalls)
+	}
+
+	// Same check for period export with refresh=true (rides 30s periodCache!).
+	recWarmPeriod := httptest.NewRecorder()
+	mux.ServeHTTP(recWarmPeriod, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=period&preset=today&format=csv&tz=Asia/Shanghai", nil))
+	if recWarmPeriod.Code != http.StatusOK {
+		t.Fatalf("period warm export failed: code=%d", recWarmPeriod.Code)
+	}
+	callsAfterWarmPeriod := finopsCalls
+	recPeriodRefresh := httptest.NewRecorder()
+	mux.ServeHTTP(recPeriodRefresh, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=period&preset=today&format=csv&tz=Asia/Shanghai&refresh=true", nil))
+	if recPeriodRefresh.Code != http.StatusOK || finopsCalls != callsAfterWarmPeriod {
+		t.Fatalf("period export with refresh=true must hit periodCache without penetrating DB: code=%d before=%d after=%d", recPeriodRefresh.Code, callsAfterWarmPeriod, finopsCalls)
+	}
+
+	// 3. Degraded actual_only & unavailable exports (CSV + JSON): blank CSV cells & literal JSON nulls, never "0" or "100"!
+	for _, tc := range []struct {
+		name           string
+		cap            string
+		formula        string
+		hasActual      bool
+		wantReconciled string
+	}{
+		{name: "actual_only", cap: FinOpsCapabilityActualOnly, formula: FinOpsCostFormulaActualOnly, hasActual: true, wantReconciled: "true"},
+		{name: "unavailable", cap: FinOpsCapabilityUnavailable, formula: FinOpsCostFormulaUnavailable, hasActual: false, wantReconciled: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dStore, _ := NewStore(t.TempDir())
+			dBase := &mockFeatureRepo{
+				opsEnabled: true,
+				accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "acct-1", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 1}},
+				hourlyUsage: map[int64][]HourlyUsageRow{
+					1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "15.000000", HasActualCost: tc.hasActual, HasAccountCost: false}},
+				},
+			}
+			dRepo := &finopsMockFeatureRepo{
+				mockFeatureRepo: dBase,
+				cap:             tc.cap,
+				breakdown: &DailyFinOpsBreakdown{
+					Capability:        tc.cap,
+					CostFormula:       tc.formula,
+					PoolRequests:      50,
+					PoolActualCostDec: "15.000000",
+					HasPoolActualCost: tc.hasActual,
+					Groups:            []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "15.000000", HasActualCost: tc.hasActual}},
+					Models:            []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "15.000000", HasActualCost: tc.hasActual}},
+				},
+			}
+			dSvc := NewService(dRepo, dStore, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			dSvc.nowFunc = func() time.Time { return fixedNow }
+			dMux := http.NewServeMux()
+			NewHandler(dSvc, &stubEnabledChecker{enabled: true}).RegisterRoutes(dMux, func(next http.Handler) http.Handler { return next })
+
+			// CSV accounts check
+			recCSV := httptest.NewRecorder()
+			dMux.ServeHTTP(recCSV, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv&view=accounts&date=2026-12-28&bom=0", nil))
+			if recCSV.Code != http.StatusOK {
+				t.Fatalf("%s csv expected 200, got %d: %s", tc.name, recCSV.Code, recCSV.Body.String())
+			}
+			if recCSV.Header().Get("X-FinOps-Capability") != tc.cap || recCSV.Header().Get("X-FinOps-Reconciled") != tc.wantReconciled {
+				t.Fatalf("%s csv headers cap=%q reconciled=%q", tc.name, recCSV.Header().Get("X-FinOps-Capability"), recCSV.Header().Get("X-FinOps-Reconciled"))
+			}
+			rows, rErr := csv.NewReader(bytes.NewReader(recCSV.Body.Bytes())).ReadAll()
+			if rErr != nil || len(rows) != 2 {
+				t.Fatalf("%s csv parse failed: rows=%d err=%v", tc.name, len(rows), rErr)
+			}
+			if tc.hasActual {
+				if rows[1][20] != "15.000000" {
+					t.Fatalf("actual_only actual_cost_usd = %q, want 15.000000", rows[1][20])
+				}
+			} else if rows[1][20] != "" {
+				t.Fatalf("unavailable actual_cost_usd must be empty, got %q", rows[1][20])
+			}
+			for _, idx := range []int{21, 22, 23, 24} {
+				if rows[1][idx] != "" {
+					t.Fatalf("%s csv col %d (%s) must be empty, got %q", tc.name, idx, rows[0][idx], rows[1][idx])
+				}
+			}
+
+			// JSON full check
+			recJSON := httptest.NewRecorder()
+			dMux.ServeHTTP(recJSON, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=json&view=full&date=2026-12-28", nil))
+			if recJSON.Code != http.StatusOK {
+				t.Fatalf("%s json expected 200, got %d: %s", tc.name, recJSON.Code, recJSON.Body.String())
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(recJSON.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("%s json unmarshal failed: %v", tc.name, err)
+			}
+			ps := doc["pool_summary"].(map[string]any)
+			if tc.hasActual {
+				if ps["actual_cost"] != 15.0 {
+					t.Fatalf("actual_only json actual_cost = %v, want 15", ps["actual_cost"])
+				}
+			} else if ps["actual_cost"] != nil {
+				t.Fatalf("unavailable json actual_cost must be null, got %v", ps["actual_cost"])
+			}
+			for _, k := range []string{"account_cost", "gross_margin", "gross_margin_pct", "roi_pct"} {
+				if v, ok := ps[k]; !ok || v != nil {
+					t.Fatalf("%s json pool_summary.%s must be literal null, got ok=%v v=%v", tc.name, k, ok, v)
+				}
+			}
+		})
+	}
+}
+
+type countingFinOpsMockRepo struct {
+	*finopsMockFeatureRepo
+	onCall func()
+}
+
+func (r *countingFinOpsMockRepo) QueryDailyUsageAndFinOpsConsistent(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	if r.onCall != nil {
+		r.onCall()
+	}
+	return r.finopsMockFeatureRepo.QueryDailyUsageAndFinOpsConsistent(ctx, accountIDs, dayStart, dayEnd)
+}

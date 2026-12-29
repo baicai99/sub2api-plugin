@@ -1,6 +1,9 @@
 package scoring
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // FinOps guardrail thresholds and reason/status enumerations (Blueprint §4.1–§4.2).
 const (
@@ -57,6 +60,14 @@ func prependReason(existing []string, reason string) []string {
 	return out
 }
 
+func absMicroUSD(v MicroUSD) uint64 {
+	if v < 0 {
+		// Safe for math.MinInt64 without signed overflow.
+		return uint64(-(v + 1)) + 1
+	}
+	return uint64(v)
+}
+
 // ApplyFinOpsGuardrail applies the margin/ROI recharge decision guardrail state machine (F1–F5)
 // on top of the quality-only base recommendation without mutating quality scores or rankings.
 // Shared identically by both daily (BuildDailyReport) and period (BuildPeriodReport) evaluators.
@@ -108,26 +119,31 @@ func ApplyFinOpsGuardrail(
 	cost := *accountCost
 	margin := actual - cost
 	loss := -margin
+	if margin < 0 && loss < 0 {
+		// Guard against -math.MinInt64 signed overflow when formatting loss magnitude.
+		loss = math.MaxInt64
+	}
 
-	// Pre-check 4: Monetary materiality threshold ($1.00 on either actual_cost or account_cost).
-	if actual < FinOpsGuardrailMinCostMicros && cost < FinOpsGuardrailMinCostMicros {
+	// Pre-check 4: Monetary materiality threshold ($1.00 on |actual_cost| or |account_cost|).
+	// Using unsigned magnitude handles negative actual_cost (chargebacks/adjustments) and math.MinInt64 safely.
+	if absMicroUSD(actual) < uint64(FinOpsGuardrailMinCostMicros) && absMicroUSD(cost) < uint64(FinOpsGuardrailMinCostMicros) {
 		out.FinOpsGuardrail = FinOpsGuardrailBelowCostThreshold
 		return out, stats
 	}
 
 	pct := grossMarginPct
-	if pct == nil && actual != 0 {
+	if pct == nil && actual > 0 {
 		pct = ComputeMarginPct(actualCost, accountCost)
 	}
 
-	// F1: Deep margin inversion -> mandatory stop_topup (including $0 revenue burning >= $5 cost).
-	if margin <= -FinOpsDeepInversionLossMicros && ((pct != nil && *pct < FinOpsDeepInversionPct) || actual == 0) {
+	// F1: Deep margin inversion -> mandatory stop_topup (including <= $0 revenue losing >= $5).
+	if margin <= -FinOpsDeepInversionLossMicros && ((actual > 0 && pct != nil && *pct < FinOpsDeepInversionPct) || actual <= 0) {
 		out.Tier = RechargeTierStopTopup
 		out.Label = rechargeTierChineseLabel(RechargeTierStopTopup)
 		out.FinOpsGuardrail = FinOpsGuardrailDeepInversionStop
 		out.TierChangedByFinOps = baseTier != RechargeTierStopTopup
 		var reason string
-		if pct != nil {
+		if actual > 0 && pct != nil {
 			reason = fmt.Sprintf("毛利深度倒挂（亏损 $%s，毛利率 %.2f%%），触发财务红线建议停充", FormatUSD2(loss), *pct)
 		} else {
 			reason = fmt.Sprintf("毛利深度倒挂（亏损 $%s，毛利率 N/A），触发财务红线建议停充", FormatUSD2(loss))
@@ -142,12 +158,17 @@ func ApplyFinOpsGuardrail(
 	// F2: Negative margin -> cap strong_topup & maintain to reduce_observe (preserve monotonicity).
 	if margin < 0 {
 		out.FinOpsGuardrail = FinOpsGuardrailNegativeMarginReduce
+		var reason string
 		if baseTier == RechargeTierStrongTopup || baseTier == RechargeTierMaintain {
 			out.Tier = RechargeTierReduceObserve
 			out.Label = rechargeTierChineseLabel(RechargeTierReduceObserve)
 			out.TierChangedByFinOps = true
+			reason = fmt.Sprintf("毛利为负（亏损 $%s），禁止强加仓/维持，降为降额观察", FormatUSD2(loss))
+		} else if baseTier == RechargeTierStopTopup {
+			reason = fmt.Sprintf("毛利为负（亏损 $%s），维持建议停充", FormatUSD2(loss))
+		} else {
+			reason = fmt.Sprintf("毛利为负（亏损 $%s），维持降额观察", FormatUSD2(loss))
 		}
-		reason := fmt.Sprintf("毛利为负（亏损 $%s），禁止强加仓/维持，降为降额观察", FormatUSD2(loss))
 		out.Reasons = prependReason(out.Reasons, reason)
 		stats.IsNegativeMargin = true
 		stats.Downgraded = out.TierChangedByFinOps

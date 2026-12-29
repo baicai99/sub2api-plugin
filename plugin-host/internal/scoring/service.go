@@ -1413,11 +1413,35 @@ type finOpsCapabilityReporter interface {
 	FinOpsCapability() string
 }
 
+type finOpsCostFormulaReporter interface {
+	FinOpsCostFormula() string
+}
+
 func (s *Service) currentRepoFinOpsCapability() string {
 	if rep, ok := s.repo.(finOpsCapabilityReporter); ok {
 		return rep.FinOpsCapability()
 	}
 	return ""
+}
+
+func (s *Service) currentRepoFinOpsCostFormula() string {
+	if rep, ok := s.repo.(finOpsCostFormulaReporter); ok {
+		return rep.FinOpsCostFormula()
+	}
+	return ""
+}
+
+func isCachedDailyFinOpsUpToDate(cached *DailyReport, repoCap, repoFormula string) bool {
+	if cached == nil {
+		return false
+	}
+	if repoCap != "" && finopsCapabilityRank(cached.FinOpsCapability) < finopsCapabilityRank(repoCap) {
+		return false
+	}
+	if repoFormula != "" && finopsCostFormulaRank(cached.FinOps.CostFormula) < finopsCostFormulaRank(repoFormula) {
+		return false
+	}
+	return true
 }
 
 type dailySFResult struct {
@@ -1486,9 +1510,13 @@ func (s *Service) getDailyReport(
 		}
 	}
 
-	sfKey := fmt.Sprintf("daily:%s:%s:%s", dateStr, tz, curPolicyHash)
+	gen := uint64(0)
+	if s.periodCache != nil {
+		gen = s.periodCache.Gen()
+	}
+	sfKey := fmt.Sprintf("%d:daily:%s:%s:%s", gen, dateStr, tz, curPolicyHash)
 	if refresh {
-		sfKey = fmt.Sprintf("daily-refresh:%s:%s:%s", dateStr, tz, curPolicyHash)
+		sfKey = fmt.Sprintf("%d:daily-refresh:%s:%s:%s", gen, dateStr, tz, curPolicyHash)
 	}
 
 	// Detach caller context inside singleflight so cancelling the leader request never poisons
@@ -1674,8 +1702,9 @@ func (s *Service) getDailyReport(
 		})
 		if report != nil {
 			report.CacheHit = false
-			// Persist snapshot when using default timezone so non-default queries never overwrite default snapshot.
-			if s.store != nil && tz == scCfg.Daily.DefaultTimezone {
+			// Persist snapshot when using default timezone and generation has not been invalidated mid-flight,
+			// so stale pre-invalidation flights or non-default tz queries never overwrite fresh snapshots.
+			if s.store != nil && tz == scCfg.Daily.DefaultTimezone && (s.periodCache == nil || s.periodCache.Gen() == gen) {
 				if saveErr := s.store.SaveDailyReport(report, scCfg.Daily.RetentionDays); saveErr != nil {
 					s.logger.Warn("failed to persist daily report snapshot", "date", dateStr, "error", saveErr)
 				}
@@ -1721,7 +1750,7 @@ func (s *Service) loadMatchingDailyCache(
 		return nil, false
 	}
 	if checkRepoCapability {
-		if repoCap := s.currentRepoFinOpsCapability(); repoCap != "" && cached.FinOpsCapability != repoCap {
+		if !isCachedDailyFinOpsUpToDate(cached, s.currentRepoFinOpsCapability(), s.currentRepoFinOpsCostFormula()) {
 			return nil, false
 		}
 	}
@@ -1781,9 +1810,9 @@ func (s *Service) GetPeriodReport(
 		}
 	}
 
-	sfKey := cacheKey
+	sfKey := fmt.Sprintf("%d:%s", gen, cacheKey)
 	if refresh {
-		sfKey = fmt.Sprintf("period-refresh:%s:%s:%s:%s", rng.StartDate, rng.EndDate, rng.Timezone, curPolicyHash)
+		sfKey = fmt.Sprintf("%d:period-refresh:%s:%s:%s:%s", gen, rng.StartDate, rng.EndDate, rng.Timezone, curPolicyHash)
 	}
 
 	ch := s.periodSFGroup.DoChan(sfKey, func() (any, error) {
@@ -1830,12 +1859,12 @@ func (s *Service) GetPeriodReport(
 
 		dailyReports := make([]*DailyReport, len(rng.Dates))
 		isMultiDay := len(rng.Dates) > 1
-		repoCap := s.currentRepoFinOpsCapability()
 
 		// Fast pass: serve finalized matching-policy v3 snapshots (and valid TTL snapshots when !refresh)
 		// directly from disk before touching any shared DB queries.
 		// On multi-day ranges with refresh=true, immutable finalized v3 snapshots with matching policy
-		// are still reused unless their recorded FinOpsCapability is lower than current DB capability.
+		// are still reused (todayTTLSec=0 skips unfinalized days) unless their recorded FinOpsCapability
+		// or CostFormula lags behind the current DB schema capability.
 		pendingIdx := make([]int, 0, len(rng.Dates))
 		for i, dateStr := range rng.Dates {
 			if !refresh {
@@ -1843,15 +1872,10 @@ func (s *Service) GetPeriodReport(
 					dailyReports[i] = cached
 					continue
 				}
-			} else if isMultiDay && s.store != nil {
-				if cached, found, loadErr := s.store.LoadDailyReport(dateStr, rng.Timezone); loadErr == nil && found && cached != nil &&
-					cached.IsFinalized && cached.DailyPolicyHash == curPolicyHash {
-					if repoCap == "" || finopsCapabilityRank(cached.FinOpsCapability) >= finopsCapabilityRank(repoCap) {
-						cp := *cached
-						cp.CacheHit = true
-						dailyReports[i] = &cp
-						continue
-					}
+			} else if isMultiDay {
+				if cached, ok := s.loadMatchingDailyCache(dateStr, rng.Timezone, curPolicyHash, 0, now, true); ok {
+					dailyReports[i] = cached
+					continue
 				}
 			}
 			pendingIdx = append(pendingIdx, i)

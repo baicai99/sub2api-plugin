@@ -1,6 +1,7 @@
 package scoring
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +354,228 @@ func TestFinOpsGuardrail_OrthogonalScoreRankingAndTierCountsConsistency(t *testi
 	if dr.FinOps.HighROIPriorityCount != 1 || dr.FinOps.FinOpsDowngradedCount != 1 ||
 		dr.PoolSummary.HighROIPriorityAccounts != 1 || dr.PoolSummary.DeepInversionAccounts != 1 {
 		t.Fatalf("unexpected FinOps guardrail summary counters: meta=%+v pool=%+v", dr.FinOps, dr.PoolSummary)
+	}
+}
+
+func TestFinOpsGuardrail_NegativeActualAndNonConflictingF2Copy(t *testing.T) {
+	baseRec := func(tier string) RechargeRecommendation {
+		return RechargeRecommendation{
+			Tier:       tier,
+			Label:      rechargeTierChineseLabel(tier),
+			Grade:      "A",
+			Confidence: ConfidenceHigh,
+			VolumeTier: VolumeTierRegular,
+			Reasons:    []string{"quality-baseline-reason"},
+		}
+	}
+	microPtr := func(v MicroUSD) *MicroUSD { return &v }
+	pctPtr := func(v float64) *float64 { return &v }
+
+	// 1. Chargeback / negative actual_cost = -$10, cost = $0 (even if caller passes +100% from -/-) MUST trigger F1!
+	got, out := ApplyFinOpsGuardrail(
+		baseRec(RechargeTierStrongTopup),
+		FinOpsCapabilityFull,
+		microPtr(-10_000_000),
+		microPtr(0),
+		pctPtr(100.0),
+	)
+	if got.Tier != RechargeTierStopTopup || got.FinOpsGuardrail != FinOpsGuardrailDeepInversionStop || !got.TierChangedByFinOps {
+		t.Fatalf("negative actual -$10 expected F1 stop_topup, got %+v", got)
+	}
+	if !out.IsDeepInversion || !out.IsNegativeMargin || !out.Downgraded {
+		t.Fatalf("negative actual -$10 unexpected outcome: %+v", out)
+	}
+	if len(got.Reasons) == 0 || !strings.Contains(got.Reasons[0], "毛利率 N/A") || strings.Contains(got.Reasons[0], "100.00%") {
+		t.Fatalf("negative actual -$10 F1 reason must show N/A instead of positive pct, got %v", got.Reasons)
+	}
+
+	// 2. Extreme math.MinInt64 actual_cost with cost=0 must pass Pre-check 4 without overflow and trigger F1 cleanly.
+	gotMin, outMin := ApplyFinOpsGuardrail(
+		baseRec(RechargeTierMaintain),
+		FinOpsCapabilityFull,
+		microPtr(MicroUSD(math.MinInt64)),
+		microPtr(0),
+		nil,
+	)
+	if gotMin.Tier != RechargeTierStopTopup || gotMin.FinOpsGuardrail != FinOpsGuardrailDeepInversionStop || !outMin.IsDeepInversion {
+		t.Fatalf("math.MinInt64 actual_cost expected F1 stop_topup, got %+v outcome=%+v", gotMin, outMin)
+	}
+	if len(gotMin.Reasons) == 0 || !strings.Contains(gotMin.Reasons[0], "毛利率 N/A") || strings.Contains(gotMin.Reasons[0], "$-") {
+		t.Fatalf("math.MinInt64 F1 reason malformed: %v", gotMin.Reasons)
+	}
+
+	// 3. Smaller negative actual_cost (-$3, cost=$0) triggers F2 (not skipped by Pre-check 4!).
+	gotNegF2, outNegF2 := ApplyFinOpsGuardrail(
+		baseRec(RechargeTierStrongTopup),
+		FinOpsCapabilityFull,
+		microPtr(-3_000_000),
+		microPtr(0),
+		nil,
+	)
+	if gotNegF2.Tier != RechargeTierReduceObserve || gotNegF2.FinOpsGuardrail != FinOpsGuardrailNegativeMarginReduce || !outNegF2.Downgraded {
+		t.Fatalf("negative actual -$3 expected F2 reduce_observe, got %+v outcome=%+v", gotNegF2, outNegF2)
+	}
+
+	// 4. F2 on baseTier=stop_topup preserves stop_topup and uses non-conflicting wording ("维持建议停充", NOT "降为降额观察").
+	gotStopF2, outStopF2 := ApplyFinOpsGuardrail(
+		baseRec(RechargeTierStopTopup),
+		FinOpsCapabilityFull,
+		microPtr(20_000_000),
+		microPtr(22_000_000),
+		pctPtr(-10.0),
+	)
+	if gotStopF2.Tier != RechargeTierStopTopup || gotStopF2.FinOpsGuardrail != FinOpsGuardrailNegativeMarginReduce || gotStopF2.TierChangedByFinOps || outStopF2.Downgraded {
+		t.Fatalf("stop_topup hitting F2 must stay stop_topup without downgrade flag, got %+v outcome=%+v", gotStopF2, outStopF2)
+	}
+	if len(gotStopF2.Reasons) == 0 || !strings.Contains(gotStopF2.Reasons[0], "维持建议停充") || strings.Contains(gotStopF2.Reasons[0], "降为降额观察") {
+		t.Fatalf("stop_topup hitting F2 has conflicting reason: %v", gotStopF2.Reasons)
+	}
+
+	// 5. F2 on baseTier=reduce_observe preserves reduce_observe and uses non-conflicting wording ("维持降额观察", NOT "降为降额观察").
+	gotRedF2, outRedF2 := ApplyFinOpsGuardrail(
+		baseRec(RechargeTierReduceObserve),
+		FinOpsCapabilityFull,
+		microPtr(20_000_000),
+		microPtr(22_000_000),
+		pctPtr(-10.0),
+	)
+	if gotRedF2.Tier != RechargeTierReduceObserve || gotRedF2.FinOpsGuardrail != FinOpsGuardrailNegativeMarginReduce || gotRedF2.TierChangedByFinOps || outRedF2.Downgraded {
+		t.Fatalf("reduce_observe hitting F2 must stay reduce_observe without downgrade flag, got %+v outcome=%+v", gotRedF2, outRedF2)
+	}
+	if len(gotRedF2.Reasons) == 0 || !strings.Contains(gotRedF2.Reasons[0], "维持降额观察") || strings.Contains(gotRedF2.Reasons[0], "降为降额观察") {
+		t.Fatalf("reduce_observe hitting F2 has conflicting reason: %v", gotRedF2.Reasons)
+	}
+}
+
+func TestBuildPeriodReport_FinOpsGuardrailF1ToF5AndTierCounts(t *testing.T) {
+	cfg := telemetry.DefaultConfig()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	day1Local := time.Date(2026, 12, 20, 0, 0, 0, 0, loc)
+	day2Local := day1Local.AddDate(0, 0, 1)
+	now := day2Local.AddDate(0, 0, 1).Add(2 * time.Hour).UTC()
+
+	accounts := []telemetry.AccountRuntimeRow{
+		{ID: 1, Name: "f4-high-roi", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 1},
+		{ID: 2, Name: "f5-normal-pass", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 2},
+		{ID: 3, Name: "f3-thin-margin", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 3},
+		{ID: 4, Name: "f2-neg-margin", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 4},
+		{ID: 5, Name: "f1-deep-inversion", Platform: "anthropic", Type: "oauth", Status: "active", Schedulable: true, Priority: 5},
+		{ID: 6, Name: "c0-disabled", Platform: "anthropic", Type: "oauth", Status: "disabled", Schedulable: false, Priority: 6},
+	}
+
+	ttft := 500
+	makeHourly := func(id int64, act, cost string) []HourlyUsageRow {
+		return []HourlyUsageRow{
+			{AccountID: id, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: act, AccountCostDec: cost, HasActualCost: true, HasAccountCost: true},
+			{AccountID: id, HourIdx: 14, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "0", AccountCostDec: "0", HasActualCost: true, HasAccountCost: true},
+			{AccountID: id, HourIdx: 20, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "0", AccountCostDec: "0", HasActualCost: true, HasAccountCost: true},
+		}
+	}
+
+	buildDay := func(dayStartLocal time.Time) *DailyReport {
+		dateStr := dayStartLocal.Format("2006-01-02")
+		return BuildDailyReport(DailyBuildInput{
+			Date:                 dateStr,
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayStartLocal.UTC(),
+			DayEnd:               dayStartLocal.AddDate(0, 0, 1).UTC(),
+			Now:                  now,
+			OpsMonitoringEnabled: true,
+			Config:               cfg,
+			Accounts:             accounts,
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: makeHourly(1, "50.00", "35.00"), // 2d total: 100 vs 70 -> +30% -> F4 high_roi_priority
+				2: makeHourly(2, "50.00", "45.00"), // 2d total: 100 vs 90 -> +10% -> F5 pass
+				3: makeHourly(3, "50.00", "48.50"), // 2d total: 100 vs 97 -> +3%  -> F3 thin_margin_cap_maintain (strong_topup -> maintain)
+				4: makeHourly(4, "50.00", "51.50"), // 2d total: 100 vs 103 -> -$3 (-3%) -> F2 negative_margin_reduce (strong_topup -> reduce_observe)
+				5: makeHourly(5, "20.00", "30.00"), // 2d total: 40 vs 60 -> -$20 (-50%) -> F1 deep_inversion_stop (strong_topup -> stop_topup)
+				6: makeHourly(6, "5.00", "20.00"),  // C0 excluded_disabled (still negative margin in pool ledger)
+			},
+			FinOpsCapability: FinOpsCapabilityFull,
+		})
+	}
+
+	d1 := buildDay(day1Local)
+	d2 := buildDay(day2Local)
+	pr := BuildPeriodReport(PeriodBuildInput{
+		Preset:       PeriodPresetCustom,
+		StartDate:    d1.Date,
+		EndDate:      d2.Date,
+		Dates:        []string{d1.Date, d2.Date},
+		Timezone:     "Asia/Shanghai",
+		Now:          now,
+		Config:       cfg,
+		Accounts:     accounts,
+		DailyReports: []*DailyReport{d1, d2},
+	})
+
+	byID := make(map[int64]PeriodAccountReport, len(pr.Accounts))
+	for _, a := range pr.Accounts {
+		byID[a.AccountID] = a
+	}
+
+	// Quality score & rank are strictly orthogonal across all 5 active accounts with identical quality telemetry.
+	baseScore := *byID[1].PeriodScore
+	for _, id := range []int64{1, 2, 3, 4, 5} {
+		a := byID[id]
+		if a.PeriodScore == nil || *a.PeriodScore != baseScore {
+			t.Fatalf("account %d PeriodScore=%v mutated from baseline %.2f", id, a.PeriodScore, baseScore)
+		}
+		if a.RankOverall == nil || *a.RankOverall != int(id) {
+			t.Fatalf("account %d RankOverall=%v, want %d", id, a.RankOverall, id)
+		}
+		if a.RechargeRecommendation.BaseQualityTier != RechargeTierStrongTopup {
+			t.Fatalf("account %d BaseQualityTier=%q, want strong_topup", id, a.RechargeRecommendation.BaseQualityTier)
+		}
+	}
+
+	// Assert F4, F5, F3, F2, F1, C0 outcomes.
+	if r := byID[1].RechargeRecommendation; r.Tier != RechargeTierStrongTopup || r.FinOpsGuardrail != FinOpsGuardrailHighROIPriority || r.ROIPriorityTag != ROIPriorityTagHighROI || r.TierChangedByFinOps {
+		t.Fatalf("account 1 (F4) unexpected rec: %+v", r)
+	}
+	if r := byID[2].RechargeRecommendation; r.Tier != RechargeTierStrongTopup || r.FinOpsGuardrail != FinOpsGuardrailPass || r.ROIPriorityTag != "" || r.TierChangedByFinOps {
+		t.Fatalf("account 2 (F5) unexpected rec: %+v", r)
+	}
+	if r := byID[3].RechargeRecommendation; r.Tier != RechargeTierMaintain || r.FinOpsGuardrail != FinOpsGuardrailThinMarginCap || !r.TierChangedByFinOps {
+		t.Fatalf("account 3 (F3) unexpected rec: %+v", r)
+	}
+	if r := byID[4].RechargeRecommendation; r.Tier != RechargeTierReduceObserve || r.FinOpsGuardrail != FinOpsGuardrailNegativeMarginReduce || !r.TierChangedByFinOps {
+		t.Fatalf("account 4 (F2) unexpected rec: %+v", r)
+	}
+	if r := byID[5].RechargeRecommendation; r.Tier != RechargeTierStopTopup || r.FinOpsGuardrail != FinOpsGuardrailDeepInversionStop || !r.TierChangedByFinOps {
+		t.Fatalf("account 5 (F1) unexpected rec: %+v", r)
+	}
+	if r := byID[6].RechargeRecommendation; r.Tier != RechargeTierExcludedDisabled || r.FinOpsGuardrail != FinOpsGuardrailExcludedDisabled || r.TierChangedByFinOps {
+		t.Fatalf("account 6 (C0) unexpected rec: %+v", r)
+	}
+
+	// Assert tier_counts 1:1 consistency with final post-guardrail tiers!
+	counted := newEmptyRechargeTierCounts()
+	for _, a := range pr.Accounts {
+		counted[a.RechargeRecommendation.Tier]++
+	}
+	for tier, want := range counted {
+		if pr.PoolSummary.TierCounts[tier] != want {
+			t.Fatalf("PeriodReport PoolSummary.TierCounts[%q] = %d, want %d", tier, pr.PoolSummary.TierCounts[tier], want)
+		}
+	}
+	if pr.PoolSummary.TierCounts[RechargeTierStrongTopup] != 2 ||
+		pr.PoolSummary.TierCounts[RechargeTierMaintain] != 1 ||
+		pr.PoolSummary.TierCounts[RechargeTierReduceObserve] != 1 ||
+		pr.PoolSummary.TierCounts[RechargeTierStopTopup] != 1 ||
+		pr.PoolSummary.TierCounts[RechargeTierExcludedDisabled] != 1 {
+		t.Fatalf("unexpected period tier_counts distribution: %+v", pr.PoolSummary.TierCounts)
+	}
+
+	// Assert summary counters: 1 high ROI (acc 1), 3 downgraded (acc 3, 4, 5), 3 negative margin (acc 4, 5, 6), 1 deep inversion (acc 5).
+	if pr.FinOps.HighROIPriorityCount != 1 ||
+		pr.FinOps.FinOpsDowngradedCount != 3 ||
+		pr.PoolSummary.HighROIPriorityAccounts != 1 ||
+		pr.PoolSummary.NegativeMarginAccounts != 3 ||
+		pr.PoolSummary.DeepInversionAccounts != 1 {
+		t.Fatalf("unexpected period FinOps guardrail summary counters: meta=%+v pool=%+v", pr.FinOps, pr.PoolSummary)
+	}
+	if !pr.FinOps.ReconciliationOK || pr.FinOps.ReconciliationMaxDiffMicros != 0 {
+		t.Fatalf("expected period reconciliation ok with 0 diff, got %+v", pr.FinOps)
 	}
 }

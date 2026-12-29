@@ -9775,14 +9775,29 @@ html.dark .s2p-aq-fin-export-menu {
 }
 
 .s2p-aq-fin-export-item:focus {
-  background-color: var(--s2p-fin-track-bg);
-  border-color: var(--s2p-accent-border);
+  background-color: var(--s2p-fin-roi-bg);
+  border-color: var(--s2p-accent-strong);
+  box-shadow: inset 0 0 0 1px var(--s2p-fin-roi-border);
+  outline: none;
 }
 
 .s2p-aq-fin-export-item:focus-visible {
-  outline: 2px solid var(--s2p-accent);
+  background-color: var(--s2p-fin-roi-bg);
+  border-color: var(--s2p-accent-strong);
+  box-shadow: inset 0 0 0 1px var(--s2p-fin-roi-border);
+  outline: 2px solid var(--s2p-accent-strong);
   outline-offset: -2px;
-  background-color: var(--s2p-fin-track-bg);
+}
+
+html.dark .s2p-aq-fin-export-item:focus,
+html.dark .s2p-aq-fin-export-item:focus-visible {
+  background-color: var(--s2p-fin-roi-bg);
+  border-color: var(--s2p-fin-roi-border);
+  box-shadow: inset 0 0 0 1px var(--s2p-fin-roi-border);
+}
+
+html.dark .s2p-aq-fin-export-item:focus-visible {
+  outline-color: var(--s2p-accent);
 }
 
 .s2p-aq-fin-export-item:disabled {
@@ -9924,22 +9939,6 @@ html.dark .s2p-aq-fin-export-sep {
   text-overflow: ellipsis;
 }
 
-.s2p-aq-fin-num-pos {
-  color: var(--s2p-fin-pos-num);
-}
-
-.s2p-aq-fin-num-warn {
-  color: var(--s2p-fin-warn-num);
-}
-
-.s2p-aq-fin-num-neg {
-  color: var(--s2p-fin-neg-num);
-}
-
-.s2p-aq-fin-num-muted {
-  color: var(--s2p-fin-text-muted);
-}
-
 /* Module 2: Three-View Segmented Control + Risk Filter + Sort */
 .s2p-aq-fin-viewbar {
   display: flex;
@@ -10008,7 +10007,6 @@ html.dark .s2p-aq-fin-seg-btn.s2p-aq-fin-seg-active {
 .s2p-aq-fin-seg-cnt {
   font-size: 10.5px;
   font-weight: 500;
-  opacity: 0.82;
 }
 
 .s2p-aq-fin-controls {
@@ -10124,6 +10122,11 @@ html.dark .s2p-aq-fin-seg-btn.s2p-aq-fin-seg-active {
 }
 
 .s2p-aq-fin-sort-dir:hover {
+  border-color: var(--s2p-accent-strong);
+  color: var(--s2p-accent-strong);
+}
+
+html.dark .s2p-aq-fin-sort-dir:hover {
   border-color: var(--s2p-accent);
   color: var(--s2p-accent);
 }
@@ -10317,6 +10320,13 @@ html.dark .s2p-aq-fin-seg-btn.s2p-aq-fin-seg-active {
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+}
+
+.s2p-aq-fin-tier-shift {
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--s2p-fin-text-muted);
+  white-space: nowrap;
 }
 
 .s2p-aq-fin-guard-badge {
@@ -10597,6 +10607,11 @@ html.dark .s2p-aq-fin-table td {
 }
 
 .s2p-aq-fin-reset-btn:hover {
+  border-color: var(--s2p-accent-strong);
+  color: var(--s2p-accent-strong);
+}
+
+html.dark .s2p-aq-fin-reset-btn:hover {
   border-color: var(--s2p-accent);
   color: var(--s2p-accent);
 }
@@ -10888,6 +10903,39 @@ html.dark .s2p-aq-fin-tip-foot {
   .s2p-aq-fin-sort-group {
     margin-left: auto;
   }
+}
+
+/* Semantic Financial Number Colors (High-Specificity Late Overrides for Tables & Portal Tooltip) */
+.s2p-aq-fin-num-pos,
+.s2p-aq-fin-table td.s2p-aq-fin-num-pos,
+.s2p-aq-fin-table tfoot td.s2p-aq-fin-num-pos,
+.s2p-aq-mini-table td.s2p-aq-fin-num-pos,
+.s2p-aq-fin-tip-v.s2p-aq-fin-num-pos {
+  color: var(--s2p-fin-pos-num);
+}
+
+.s2p-aq-fin-num-warn,
+.s2p-aq-fin-table td.s2p-aq-fin-num-warn,
+.s2p-aq-fin-table tfoot td.s2p-aq-fin-num-warn,
+.s2p-aq-mini-table td.s2p-aq-fin-num-warn,
+.s2p-aq-fin-tip-v.s2p-aq-fin-num-warn {
+  color: var(--s2p-fin-warn-num);
+}
+
+.s2p-aq-fin-num-neg,
+.s2p-aq-fin-table td.s2p-aq-fin-num-neg,
+.s2p-aq-fin-table tfoot td.s2p-aq-fin-num-neg,
+.s2p-aq-mini-table td.s2p-aq-fin-num-neg,
+.s2p-aq-fin-tip-v.s2p-aq-fin-num-neg {
+  color: var(--s2p-fin-neg-num);
+}
+
+.s2p-aq-fin-num-muted,
+.s2p-aq-fin-table td.s2p-aq-fin-num-muted,
+.s2p-aq-fin-table tfoot td.s2p-aq-fin-num-muted,
+.s2p-aq-mini-table td.s2p-aq-fin-num-muted,
+.s2p-aq-fin-tip-v.s2p-aq-fin-num-muted {
+  color: var(--s2p-fin-text-muted);
 }
 
 

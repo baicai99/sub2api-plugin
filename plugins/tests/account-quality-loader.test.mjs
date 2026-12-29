@@ -6838,9 +6838,25 @@ test('Scenario 38 (R4): Arch guardrail enum badges, .s2p-aq-fin-row-loss highlig
   }
 });
 
-test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv, full_json omits bom=1, Bearer auth header, zero query token, safe filename, 413/500 toast, & Escape closes menu without closing drawer)', async () => {
+test('Scenario 39 (R4): Safe Export dropdown (5 items, daily scope, custom preset, daily disables daily_csv, full_json omits bom=1, Bearer auth header, zero query token, safe filename, 401/404/413/500 & download-fail toast, tab-switch abort & concurrent export sequence guard, & Escape closes menu without closing drawer)', async () => {
   const exportCalls = [];
   let exportMode = 'ok';
+  const deferredResolvers = [];
+  const makeCsvOkRes = (fname = '../../sub2api-finops-30d-accounts.csv') => ({
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name) => {
+        const k = String(name).toLowerCase();
+        if (k === 'content-disposition') return `attachment; filename="${fname}"`;
+        if (k === 'x-finops-capability') return 'full';
+        if (k === 'x-finops-reconciled') return 'true';
+        return '';
+      }
+    },
+    blob: async () => new Blob(['\uFEFFaccount_id,gross_margin_usd\r\n201,2100.000000\r\n'], { type: 'text/csv' }),
+    text: async () => '\uFEFFaccount_id,gross_margin_usd\r\n'
+  });
   const h = createHarness({
     fetchImpl: async (url, init = {}) => {
       const u = String(url);
@@ -6848,31 +6864,34 @@ test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv,
       if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
       if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
       if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/scoring/overview')) return jsonResponse({ code: 0, data: { summary: { total_accounts: 0 }, accounts: [], groups: [] } });
       if (u.includes('/finops/export')) {
         exportCalls.push({ url: u, headers: init.headers || {}, credentials: init.credentials });
+        if (exportMode === 'deferred') {
+          return new Promise((resolve) => {
+            deferredResolvers.push(resolve);
+          });
+        }
+        if (exportMode === '401') {
+          return jsonResponse({ code: 401, message: 'unauthorized' }, 401);
+        }
+        if (exportMode === '404') {
+          return jsonResponse({ code: 404 }, 404);
+        }
         if (exportMode === '413') {
           return jsonResponse({ code: 413, reason: 'EXPORT_TOO_LARGE', message: 'export payload exceeds 16 MiB limit' }, 413);
         }
         if (exportMode === '500') {
           return jsonResponse({ code: 500, message: 'internal export failure <img src=x onerror=alert(1)>' }, 500);
         }
-        return {
-          ok: true,
-          status: 200,
-          headers: {
-            get: (name) => {
-              const k = String(name).toLowerCase();
-              if (k === 'content-disposition') return 'attachment; filename="../../sub2api-finops-30d-accounts.csv"';
-              if (k === 'x-finops-capability') return 'full';
-              if (k === 'x-finops-reconciled') return 'true';
-              return '';
-            }
-          },
-          blob: async () => new Blob(['\uFEFFaccount_id,gross_margin_usd\r\n201,2100.000000\r\n'], { type: 'text/csv' }),
-          text: async () => '\uFEFFaccount_id,gross_margin_usd\r\n'
-        };
+        return makeCsvOkRes();
       }
-      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture('full') });
+      if (u.includes('/daily')) {
+        const dRep = buildR4FinOpsPeriodFixture('full');
+        dRep.date = '2026-12-29';
+        return jsonResponse({ code: 0, data: dRep });
+      }
+      if (u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture('full') });
       return jsonResponse({ code: 0, data: {} });
     }
   });
@@ -6898,7 +6917,15 @@ test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv,
     const expSlot = drawer.querySelector('[data-s2p-fin-export-slot="1"]');
     assert.match(expSlot.innerHTML, /data-s2p-fin-export-type="daily_csv"[^>]*disabled[^>]*title="逐日趋势仅在多日周期模式可用"/, 'daily_csv disabled in single-day mode');
 
+    // 1b. Trigger accounts_csv in single-day mode -> verify scope=daily & date=2026-12-29
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+    await wait(80);
+    assert.equal(exportCalls.length, 1, 'daily export fetch sent');
+    assert.match(exportCalls[0].url, /\/finops\/export\?scope=daily&date=2026-12-29&format=csv&view=accounts&bom=1&tz=Asia%2FShanghai/, 'daily export exact query params');
+
     // 2. Escape closes export menu & restores focus to #s2p-fin-export-btn WITHOUT closing drawer!
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
     const escEvt = h.document.dispatchKeyDown('Escape');
     await wait(20);
     assert.equal(escEvt.defaultPrevented, true, 'Escape consumed by export menu');
@@ -6914,30 +6941,59 @@ test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv,
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
     await wait(80);
 
-    assert.equal(exportCalls.length, 1, 'exactly 1 export fetch sent');
-    assert.match(exportCalls[0].url, /\/finops\/export\?scope=period&preset=30d&format=csv&view=accounts&bom=1&tz=Asia%2FShanghai/, 'accounts_csv exact Arch query params');
-    assert.equal(exportCalls[0].headers.Authorization, 'Bearer test-admin-jwt', 'Authorization Bearer header mandatory');
-    assert.equal(exportCalls[0].credentials, 'same-origin', 'credentials same-origin mandatory');
-    assert.ok(!exportCalls[0].url.includes('token') && !exportCalls[0].url.includes('refresh'), 'no token or refresh in export URL');
-    assert.equal(h.blobDownloads.length, 1, 'Blob download triggered');
-    assert.equal(h.blobDownloads[0].download, 'sub2api-finops-30d-accounts.csv', 'path traversal stripped from Content-Disposition filename');
+    assert.equal(exportCalls.length, 2, '30d export fetch sent');
+    assert.match(exportCalls[1].url, /\/finops\/export\?scope=period&preset=30d&format=csv&view=accounts&bom=1&tz=Asia%2FShanghai/, 'accounts_csv exact Arch query params');
+    assert.equal(exportCalls[1].headers.Authorization, 'Bearer test-admin-jwt', 'Authorization Bearer header mandatory');
+    assert.equal(exportCalls[1].credentials, 'same-origin', 'credentials same-origin mandatory');
+    assert.ok(!exportCalls[1].url.includes('token') && !exportCalls[1].url.includes('refresh'), 'no token or refresh in export URL');
+    assert.equal(h.blobDownloads.length, 2, 'Blob download triggered');
+    assert.equal(h.blobDownloads[1].download, 'sub2api-finops-30d-accounts.csv', 'path traversal stripped from Content-Disposition filename');
+
+    // 3b. Switch to custom preset -> verify scope=period&preset=custom&start=...&end=...
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-preset': 'custom' }) });
+    await wait(120);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'groups_csv' }) });
+    await wait(80);
+    assert.equal(exportCalls.length, 3, 'custom preset export fetch sent');
+    assert.match(exportCalls[2].url, /\/finops\/export\?scope=period&preset=custom&start=2026-11-30&end=2026-12-29&format=csv&view=groups&bom=1&tz=Asia%2FShanghai/, 'custom preset exact start/end query params');
+
+    // Switch back to 30d
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-preset': '30d' }) });
+    await wait(120);
 
     // 4. full_json export MUST NOT include bom=1
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
     await wait(20);
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'full_json' }) });
     await wait(80);
-    assert.equal(exportCalls.length, 2, 'second export fetch sent');
-    assert.match(exportCalls[1].url, /format=json&view=full/, 'full_json params correct');
-    assert.ok(!exportCalls[1].url.includes('bom='), 'full_json MUST NEVER send bom=1');
+    assert.equal(exportCalls.length, 4, 'full_json export fetch sent');
+    assert.match(exportCalls[3].url, /format=json&view=full/, 'full_json params correct');
+    assert.ok(!exportCalls[3].url.includes('bom='), 'full_json MUST NEVER send bom=1');
 
-    // 5. 413 EXPORT_TOO_LARGE & 500 error -> error toast rendered with XSS escaping
+    // 5. 401 / 404 / 413 / 500 error -> error toast rendered with XSS escaping
+    const toastSlot = drawer.querySelector('[data-s2p-fin-toast-slot="1"]');
+
+    exportMode = '401';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+    await wait(80);
+    assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*管理员会话已过期/, '401 displays session expired error toast');
+
+    exportMode = '404';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+    await wait(80);
+    assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*导出接口暂不可用/, '404 displays unavailable endpoint error toast');
+
     exportMode = '413';
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
     await wait(20);
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'groups_csv' }) });
     await wait(80);
-    const toastSlot = drawer.querySelector('[data-s2p-fin-toast-slot="1"]');
     assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*16 MiB/, '413 displays 16 MiB limit error toast');
 
     exportMode = '500';
@@ -6948,15 +7004,73 @@ test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv,
     assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*&lt;img src=x onerror=alert\(1\)&gt;/, '500 error toast XSS-escaped');
     assert.ok(!toastSlot.innerHTML.includes('<img src=x'), 'no raw XSS tag in export toast');
 
+    // 6. triggerFinOpsBlobDownload returning false MUST show error toast instead of success toast
+    exportMode = 'ok';
+    const origCreateObjectURL = h.window.URL.createObjectURL;
+    h.window.URL.createObjectURL = undefined;
+    try {
+      drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+      await wait(20);
+      drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+      await wait(80);
+      assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*不支持文件下载/, 'download failure displays error toast');
+      assert.ok(!toastSlot.innerHTML.includes('已开始下载'), 'download failure MUST NOT show success toast');
+    } finally {
+      h.window.URL.createObjectURL = origCreateObjectURL;
+    }
+
+    // 7. QA P1-1 regression: tab switch aborts old export & monotonic finExportSeq blocks stale settle from unlocking new export, downloading, or re-rendering non-daily tab
+    exportMode = 'deferred';
+    const dlCountBeforeRace = h.blobDownloads.length;
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+    await wait(30);
+    assert.equal(deferredResolvers.length, 1, 'export #1 in flight');
+
+    // Switch to overview tab -> clearFinOpsTransientState increments finExportSeq & clears busy
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(60);
+    assert.ok(drawer.innerHTML.includes('s2p-aq-panel-overview') || drawer.innerHTML.includes('实时动态评分'), 'switched to overview tab');
+
+    // Switch back to daily tab and start export #2
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'daily' }) });
+    await wait(60);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'groups_csv' }) });
+    await wait(30);
+    assert.equal(deferredResolvers.length, 2, 'export #2 in flight');
+    const expSlotDuringRace = drawer.querySelector('[data-s2p-fin-export-slot="1"]');
+    assert.match(expSlotDuringRace.innerHTML, /aria-busy="true"/, 'export #2 is busy before #1 settles');
+
+    // Now settle stale export #1 -> MUST be ignored completely!
+    deferredResolvers[0](makeCsvOkRes('stale-export-1.csv'));
+    await wait(60);
+    assert.equal(h.blobDownloads.length, dlCountBeforeRace, 'stale export #1 MUST NOT trigger download');
+    assert.match(drawer.querySelector('[data-s2p-fin-export-slot="1"]').innerHTML, /aria-busy="true"/, 'stale export #1 MUST NOT unlock export #2');
+
+    // Now switch to overview tab while #2 is still in flight, then settle #2 -> MUST NOT trigger renderSchedPanel or download or leave overview tab
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(60);
+    const drawerHtmlBeforeStale2 = drawer.innerHTML;
+    deferredResolvers[1](makeCsvOkRes('stale-export-2.csv'));
+    await wait(60);
+    assert.equal(h.blobDownloads.length, dlCountBeforeRace, 'aborted export #2 MUST NOT trigger download after tab switch');
+    assert.equal(drawer.innerHTML, drawerHtmlBeforeStale2, 'aborted export #2 MUST NOT repaint non-daily tab');
+
     // Wait >1000ms to confirm URL.revokeObjectURL called
     await wait(1050);
     assert.ok(h.revokedBlobUrls.length >= 2, 'Blob object URLs revoked after 1000ms');
   } finally {
+    for (const r of deferredResolvers) {
+      try { r(makeCsvOkRes('cleanup.csv')); } catch (_) {}
+    }
     h.teardown();
   }
 });
 
-test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cleanup & XSS escapeHtml across accounts/groups/models/warnings', async () => {
+test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cleanup, tier-shift label, & XSS escapeHtml across accounts/groups/models/warnings', async () => {
   const xss = '<img src=x onerror=window.__finXss=1>';
   const fixture = buildR4FinOpsPeriodFixture('full');
   fixture.accounts[0].name = `acc-${xss}`;
@@ -6964,6 +7078,12 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   fixture.by_group[0].group_name = `grp-${xss}`;
   fixture.by_model[0].model = `mod-${xss}`;
 
+  const actualOnlyFixture = buildR4FinOpsPeriodFixture('actual_only');
+  actualOnlyFixture.finops.warning = `actual_only warning ${xss}`;
+  const unavailFixture = buildR4FinOpsPeriodFixture('unavailable');
+  unavailFixture.finops.warning = `unavailable warning ${xss}`;
+
+  let activeMode = 'full';
   const h = createHarness({
     fetchImpl: async (url) => {
       const u = String(url);
@@ -6971,7 +7091,11 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
       if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
       if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
       if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
-      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: fixture });
+      if (u.includes('/daily') || u.includes('/period')) {
+        if (activeMode === 'actual_only') return jsonResponse({ code: 0, data: actualOnlyFixture });
+        if (activeMode === 'unavailable') return jsonResponse({ code: 0, data: unavailFixture });
+        return jsonResponse({ code: 0, data: fixture });
+      }
       return jsonResponse({ code: 0, data: {} });
     }
   });
@@ -7008,7 +7132,11 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
     assert.equal(tip.style.display, 'none', 'Escape hides trend tip');
     assert.ok(h.document.querySelector('.s2p-aq-drawer-backdrop'), 'drawer stays open when Escape hides trend tip');
 
-    // 2. XSS escaping across all 3 views
+    // 1b. Guardrail tier-shift traceability labels rendered for downgraded accounts
+    assert.match(drawer.innerHTML, /class="s2p-aq-fin-tier-shift"[^>]*>原: 强加仓 →<\/span>/, 'strong_topup downgrade shows 原: 强加仓 →');
+    assert.match(drawer.innerHTML, /class="s2p-aq-fin-tier-shift"[^>]*>原: 正常维持 →<\/span>/, 'maintain downgrade shows 原: 正常维持 →');
+
+    // 2. XSS escaping across all 3 views & concise group search placeholder
     assert.ok(!drawer.innerHTML.includes(xss), 'accounts view escapes XSS');
     assert.ok(drawer.innerHTML.includes('&lt;img src=x onerror=window.__finXss=1&gt;'), 'escaped account XSS payload present');
 
@@ -7016,10 +7144,35 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'groups' }) });
     await wait(20);
     assert.ok(!resEl.innerHTML.includes(xss), 'groups view escapes XSS');
+    const dailySearchInp = drawer.querySelector('[data-s2p-sched-search="daily"]');
+    assert.equal(dailySearchInp.getAttribute('placeholder'), '按分组名 / 平台过滤...', 'group view search placeholder concise');
 
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'models' }) });
     await wait(20);
     assert.ok(!resEl.innerHTML.includes(xss), 'models view escapes XSS');
+
+    // 2b. actual_only & unavailable degraded finops.warning XSS escaping
+    activeMode = 'actual_only';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(120);
+    assert.ok(!drawer.innerHTML.includes(xss), 'actual_only warning escapes XSS');
+    assert.ok(drawer.innerHTML.includes('actual_only warning &lt;img src=x onerror=window.__finXss=1&gt;'), 'escaped actual_only warning present');
+
+    activeMode = 'unavailable';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(120);
+    assert.ok(!drawer.innerHTML.includes(xss), 'unavailable warning escapes XSS');
+    assert.ok(drawer.innerHTML.includes('unavailable warning &lt;img src=x onerror=window.__finXss=1&gt;'), 'escaped unavailable warning present');
+
+    // 2c. Alert jump tab clears Portal trend tip cleanly
+    activeMode = 'full';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(120);
+    drawer.dispatchEvent({ type: 'mouseover', target: dayBtn });
+    assert.ok(h.document.querySelector('#s2p-fin-trend-tip'), 'trend tip present before alert tab jump');
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-alert-jump-tab': '1' }) });
+    await wait(40);
+    assert.equal(h.document.querySelector('#s2p-fin-trend-tip'), null, 'alert jump tab removes #s2p-fin-trend-tip');
 
     // 3. closeSchedPanel removes #s2p-fin-trend-tip completely
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-close': '1' }) });
@@ -7080,18 +7233,38 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
     }
   }
 
+  // 3b. Zero backdrop-filter in Section 14 FinOps CSS
+  assert.ok(!/backdrop-filter/i.test(finSection), 'zero backdrop-filter allowed in Section 14 FinOps CSS');
+
   // 4. Existing R1/R2/R3/shared CSS anchors intact
   assert.ok(css.includes('.s2p-aq-eval-table {'), 'shared .s2p-aq-eval-table intact');
   assert.ok(css.includes('.s2p-aq-grp-band'), 'R3 .s2p-aq-grp-* intact');
   assert.ok(css.includes('.s2p-aq-alert-'), 'R2 .s2p-aq-alert-* intact');
   assert.ok(css.includes('.s2p-aq-audit-'), 'R1 .s2p-aq-audit-* intact');
 
-  // 5. ES5 strictness in R4 FinOps section of loader.js
-  const finJsStart = LOADER_SOURCE.indexOf('R4 FinOps Period Reconciliation Engine');
-  const finJsEnd = LOADER_SOURCE.indexOf('function renderSchedSearchMetaHtml');
-  assert.ok(finJsStart > 0 && finJsEnd > finJsStart, 'R4 FinOps JS section located');
-  const finJs = LOADER_SOURCE.slice(finJsStart, finJsEnd);
-  assert.ok(!/\b(const|let)\s+/.test(finJs), 'no ES6 const/let in R4 FinOps JS');
-  assert.ok(!/=>/.test(finJs), 'no ES6 arrow functions in R4 FinOps JS');
-  assert.ok(!/`/.test(finJs), 'no ES6 template literals in R4 FinOps JS');
+  // 5. ES5 strictness across R4 FinOps engine, apiFetchFinOpsBlob/download, & event handlers
+  const es5Slices = [
+    {
+      name: 'apiFetchFinOpsBlob & triggerFinOpsBlobDownload',
+      start: LOADER_SOURCE.indexOf('function apiFetchFinOpsBlob'),
+      end: LOADER_SOURCE.indexOf('function loadInitialConfig')
+    },
+    {
+      name: 'R4 FinOps Period Reconciliation Engine',
+      start: LOADER_SOURCE.indexOf('R4 FinOps Period Reconciliation Engine'),
+      end: LOADER_SOURCE.indexOf('function renderSchedSearchMetaHtml')
+    },
+    {
+      name: 'Sched Panel Event Handlers',
+      start: LOADER_SOURCE.indexOf('function onSchedPanelInput'),
+      end: LOADER_SOURCE.indexOf('function openConfigModal')
+    }
+  ];
+  for (const seg of es5Slices) {
+    assert.ok(seg.start > 0 && seg.end > seg.start, `ES5 slice located: ${seg.name}`);
+    const code = LOADER_SOURCE.slice(seg.start, seg.end);
+    assert.ok(!/\b(const|let)\s+/.test(code), `no ES6 const/let in ${seg.name}`);
+    assert.ok(!/=>/.test(code), `no ES6 arrow functions in ${seg.name}`);
+    assert.ok(!/`/.test(code), `no ES6 template literals in ${seg.name}`);
+  }
 });

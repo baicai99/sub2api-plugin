@@ -430,3 +430,183 @@ func TestFinOps_FourWayReconciliationZeroDrift_30d(t *testing.T) {
 	checkEq("by_group", grpAct, grpCost, grpMargin)
 	checkEq("accounts", accAct, accCost, accMargin)
 }
+
+func TestFinOpsMoney_DecimalLiteralBoundsAndFormatUSD2(t *testing.T) {
+	// P2-2: Length bound (<= 128) and scientific exponent bound (|exp| <= 300).
+	exact128 := strings.Repeat("1", 128)
+	if !isValidDecimalLiteral(exact128) {
+		t.Fatalf("expected 128-char decimal literal to be accepted")
+	}
+	if _, err := ParseDecimalToRat(exact128); err != nil {
+		t.Fatalf("ParseDecimalToRat(128 chars) unexpected error: %v", err)
+	}
+	over128 := strings.Repeat("1", 129)
+	if isValidDecimalLiteral(over128) {
+		t.Fatalf("expected 129-char decimal literal to be rejected")
+	}
+	if _, err := ParseDecimalToRat(over128); err == nil {
+		t.Fatalf("expected ParseDecimalToRat(129 chars) to fail")
+	}
+
+	for _, okExp := range []string{"1e300", "1E-300", "1.5e+300", "1e00000300", "-2.5e-299"} {
+		if !isValidDecimalLiteral(okExp) {
+			t.Fatalf("expected %q to pass isValidDecimalLiteral", okExp)
+		}
+		if _, err := ParseDecimalToRat(okExp); err != nil {
+			t.Fatalf("expected ParseDecimalToRat(%q) to succeed, got %v", okExp, err)
+		}
+	}
+	for _, badExp := range []string{"1e301", "1e-301", "1e500", "1E+500", "1e9999999", "-1e-9999999", "1e"} {
+		if isValidDecimalLiteral(badExp) {
+			t.Fatalf("expected extreme/invalid exponent %q to be rejected", badExp)
+		}
+		if _, err := ParseDecimalToRat(badExp); err == nil {
+			t.Fatalf("expected ParseDecimalToRat(%q) to fail", badExp)
+		}
+	}
+
+	// P2-2: FormatUSD2 must never emit "-0.00" for sub-half-cent negatives.
+	formatCases := []struct {
+		in   MicroUSD
+		want string
+	}{
+		{MicroUSD(-1), "0.00"},
+		{MicroUSD(-4_999), "0.00"},
+		{MicroUSD(-5_000), "-0.01"},
+		{MicroUSD(0), "0.00"},
+		{MicroUSD(4_999), "0.00"},
+		{MicroUSD(5_000), "0.01"},
+		{MicroUSD(-5_000_000), "-5.00"},
+		{MicroUSD(12_345_000), "12.35"},
+	}
+	for _, tc := range formatCases {
+		if got := FormatUSD2(tc.in); got != tc.want {
+			t.Fatalf("FormatUSD2(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDailyFinOpsQuantization_OverflowGuardAndReconciliationFalse(t *testing.T) {
+	cfg := telemetry.DefaultConfig()
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	dayStart := time.Date(2026, 12, 20, 0, 0, 0, 0, loc).UTC()
+	dayEnd := dayStart.Add(24 * time.Hour)
+	now := dayEnd.Add(2 * time.Hour)
+	ttft := 500
+
+	accounts := []telemetry.AccountRuntimeRow{
+		{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+		{ID: 2, Name: "a2", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 2},
+	}
+
+	// 1. Account bucket overflow with net-zero pool total (pool=0 fits int64, per-account +/-9999999999999 overflows):
+	//    MUST NOT panic on quantActual[i] and MUST report reconciliation_ok=false with warning!
+	t.Run("accounts_bucket_overflow_no_panic_and_reconcile_false", func(t *testing.T) {
+		dr := BuildDailyReport(DailyBuildInput{
+			Date:                 "2026-12-20",
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayStart,
+			DayEnd:               dayEnd,
+			Now:                  now,
+			OpsMonitoringEnabled: true,
+			Config:               cfg,
+			Accounts:             accounts,
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "9999999999999.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+				2: {{AccountID: 2, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "-9999999999999.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+			FinOpsBreakdown: &DailyFinOpsBreakdown{
+				Capability:         FinOpsCapabilityFull,
+				CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+				PoolRequests:       100,
+				PoolActualCostDec:  "0.000000",
+				PoolAccountCostDec: "20.000000",
+				HasPoolActualCost:  true,
+				HasPoolAccountCost: true,
+				Groups: []DailyFinOpsGroupRow{
+					{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 100, ActualCostDec: "0.000000", AccountCostDec: "20.000000", HasActualCost: true, HasAccountCost: true},
+				},
+				Models: []DailyFinOpsModelRow{
+					{Model: "claude-sonnet-4-5", Requests: 100, ActualCostDec: "0.000000", AccountCostDec: "20.000000", HasActualCost: true, HasAccountCost: true},
+				},
+			},
+		})
+		if dr.FinOps.ReconciliationOK {
+			t.Fatalf("expected ReconciliationOK=false after accounts quantization overflow")
+		}
+		if dr.FinOps.Warning == "" {
+			t.Fatalf("expected non-empty FinOps.Warning on quantization overflow")
+		}
+		for _, a := range dr.Accounts {
+			if a.Totals.ActualCost != nil {
+				t.Fatalf("expected overflowed account %d ActualCost=nil, got %v", a.AccountID, *a.Totals.ActualCost)
+			}
+		}
+	})
+
+	// 2. Pool total overflow (exceeds int64 MicroUSD): must not panic and must mark reconciliation_ok=false.
+	t.Run("pool_total_overflow_reconcile_false", func(t *testing.T) {
+		dr := BuildDailyReport(DailyBuildInput{
+			Date:                 "2026-12-20",
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayStart,
+			DayEnd:               dayEnd,
+			Now:                  now,
+			OpsMonitoringEnabled: true,
+			Config:               cfg,
+			Accounts:             accounts[:1],
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "99999999999999.000000", AccountCostDec: "10.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+			FinOpsCapability: FinOpsCapabilityFull,
+		})
+		if dr.FinOps.ReconciliationOK {
+			t.Fatalf("expected ReconciliationOK=false when pool total overflows")
+		}
+		if dr.PoolSummary.ActualCost != nil {
+			t.Fatalf("expected PoolSummary.ActualCost=nil on overflow, got %v", *dr.PoolSummary.ActualCost)
+		}
+		if dr.FinOps.Warning == "" {
+			t.Fatalf("expected non-empty FinOps.Warning on pool overflow")
+		}
+	})
+
+	// 3. by_group bucket overflow while pool actual_cost is 0: must still mark reconciliation_ok=false!
+	t.Run("by_group_overflow_reconcile_false", func(t *testing.T) {
+		dr := BuildDailyReport(DailyBuildInput{
+			Date:                 "2026-12-20",
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayStart,
+			DayEnd:               dayEnd,
+			Now:                  now,
+			OpsMonitoringEnabled: true,
+			Config:               cfg,
+			Accounts:             accounts[:1],
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "0.000000", AccountCostDec: "0.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+			FinOpsBreakdown: &DailyFinOpsBreakdown{
+				Capability:         FinOpsCapabilityFull,
+				CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+				PoolRequests:       50,
+				PoolActualCostDec:  "0.000000",
+				PoolAccountCostDec: "0.000000",
+				HasPoolActualCost:  true,
+				HasPoolAccountCost: true,
+				Groups: []DailyFinOpsGroupRow{
+					{GroupID: 1, GroupName: "G1", Status: "active", Requests: 25, ActualCostDec: "9999999999999.000000", AccountCostDec: "0.000000", HasActualCost: true, HasAccountCost: true},
+					{GroupID: 2, GroupName: "G2", Status: "active", Requests: 25, ActualCostDec: "-9999999999999.000000", AccountCostDec: "0.000000", HasActualCost: true, HasAccountCost: true},
+				},
+				Models: []DailyFinOpsModelRow{
+					{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "0.000000", AccountCostDec: "0.000000", HasActualCost: true, HasAccountCost: true},
+				},
+			},
+		})
+		if dr.FinOps.ReconciliationOK {
+			t.Fatalf("expected ReconciliationOK=false when by_group bucket overflows even with zero pool")
+		}
+		if dr.FinOps.Warning == "" {
+			t.Fatalf("expected non-empty FinOps.Warning on by_group overflow")
+		}
+	})
+}

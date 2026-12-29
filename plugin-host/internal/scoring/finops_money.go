@@ -14,6 +14,11 @@ import (
 const (
 	// MicrosPerUSD is the exact fixed-point scale factor (1e-6 USD = 1 micro-dollar).
 	MicrosPerUSD int64 = 1_000_000
+
+	// maxDecimalLiteralLen and maxDecimalExponent bound decimal parsing against memory DoS
+	// from pathological scientific literals such as "1e9999999".
+	maxDecimalLiteralLen = 128
+	maxDecimalExponent   = 300
 )
 
 var (
@@ -112,9 +117,10 @@ func (m *MicroUSD) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// isValidDecimalLiteral validates strict decimal/scientific numeric syntax (rejects fractions like "1/3", NaN, Inf).
+// isValidDecimalLiteral validates strict decimal/scientific numeric syntax (rejects fractions like "1/3", NaN, Inf)
+// and enforces safe input length (<= 128) and scientific exponent magnitude (|exp| <= 300).
 func isValidDecimalLiteral(s string) bool {
-	if len(s) == 0 {
+	if len(s) == 0 || len(s) > maxDecimalLiteralLen {
 		return false
 	}
 	i := 0
@@ -145,11 +151,15 @@ func isValidDecimalLiteral(s string) bool {
 			i++
 		}
 		expDigits := 0
+		expAbs := 0
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 			expDigits++
+			if expAbs <= maxDecimalExponent {
+				expAbs = expAbs*10 + int(s[i]-'0')
+			}
 			i++
 		}
-		if expDigits == 0 {
+		if expDigits == 0 || expAbs > maxDecimalExponent {
 			return false
 		}
 	}
@@ -323,7 +333,7 @@ func FormatUSD2(m MicroUSD) string {
 	cents := (abs + 5_000) / 10_000
 	dollars := cents / 100
 	remCents := cents % 100
-	if neg {
+	if neg && cents > 0 {
 		return fmt.Sprintf("-%d.%02d", dollars, remCents)
 	}
 	return fmt.Sprintf("%d.%02d", dollars, remCents)

@@ -135,6 +135,14 @@ func (r *PostgresFeatureRepo) FinOpsCapability() string {
 	return finopsCapabilityFromLevel(r.finopsCostSchemaLevel.Load())
 }
 
+// FinOpsCostFormula returns the current expected usage_logs FinOps cost formula for the detected schema level.
+func (r *PostgresFeatureRepo) FinOpsCostFormula() string {
+	if r == nil {
+		return FinOpsCostFormulaUnavailable
+	}
+	return finopsCostFormulaFromLevel(r.finopsCostSchemaLevel.Load())
+}
+
 // NewPostgresFeatureRepo wraps an existing read-only telemetry.PostgresRepo.
 func NewPostgresFeatureRepo(base *telemetry.PostgresRepo) *PostgresFeatureRepo {
 	var pool *pgxpool.Pool

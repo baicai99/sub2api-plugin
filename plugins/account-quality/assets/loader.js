@@ -5550,6 +5550,7 @@
       finExportOpen: false,
       finExportBusy: false,
       finExportAbortController: null,
+      finExportSeq: 0,
       finToast: null,
       finToastTimer: null,
       finTrendTipEl: null,
@@ -5586,6 +5587,7 @@
       sched.finExportOpen = false;
       hideFinTrendTip(!!opts.removeTip);
       if (!opts.keepExport) {
+        sched.finExportSeq += 1;
         if (sched.finExportAbortController) {
           try { sched.finExportAbortController.abort(); } catch (_) {}
           sched.finExportAbortController = null;
@@ -9721,7 +9723,7 @@
     }
 
     function updateFinExportUIInPlace() {
-      if (!sched.el) return;
+      if (!sched.el || sched.tab !== 'daily') return;
       var wrap = sched.el.querySelector('[data-s2p-fin-export-slot="1"]');
       if (!wrap) {
         renderSchedPanel();
@@ -9753,6 +9755,7 @@
       var spec = buildFinOpsExportSpec(exportType);
       if (!spec) return;
 
+      var exportSeq = ++sched.finExportSeq;
       sched.finExportOpen = false;
       sched.finExportBusy = true;
       if (sched.finExportAbortController) {
@@ -9767,15 +9770,21 @@
         timeoutMs: 30000,
         fallbackFilename: spec.fallbackFilename
       }).then(function (res) {
+        if (exportSeq !== sched.finExportSeq) return;
         if (sched.finExportAbortController === ctrl) {
           sched.finExportAbortController = null;
         }
         sched.finExportBusy = false;
         if (!state.mounted || !sched.open) return;
-        triggerFinOpsBlobDownload(res.blob, res.filename);
+        var downloaded = triggerFinOpsBlobDownload(res.blob, res.filename);
         updateFinExportUIInPlace();
-        showFinToast('ok', '已开始下载 ' + res.filename);
+        if (downloaded) {
+          showFinToast('ok', '已开始下载 ' + res.filename);
+        } else {
+          showFinToast('err', '导出失败：当前浏览器环境不支持文件下载');
+        }
       }).catch(function (err) {
+        if (exportSeq !== sched.finExportSeq) return;
         if (sched.finExportAbortController === ctrl) {
           sched.finExportAbortController = null;
         }
@@ -10380,7 +10389,7 @@
 
     function getFinDailySearchCopy() {
       if (sched.finView === 'groups') {
-        return { placeholder: '按分组名 / 平台 / #ID 过滤...', unit: '个分组' };
+        return { placeholder: '按分组名 / 平台过滤...', unit: '个分组' };
       }
       if (sched.finView === 'models') {
         return { placeholder: '按模型 ID 过滤...', unit: '个模型' };
@@ -10918,6 +10927,13 @@
                   escapeHtml(guardMeta.label) +
                 '</span>'
               : '';
+            var tierShiftHtml = '';
+            if (rec.tier_changed_by_finops && rec.base_quality_tier && rec.base_quality_tier !== rec.tier) {
+              var baseTierMeta = getRechargeTierMeta(rec.base_quality_tier);
+              var baseShortLabel = rec.base_quality_tier === 'strong_topup' ? '强加仓' : baseTierMeta.short;
+              var shiftTip = '财务护栏降档：原质量建议「' + baseTierMeta.label + '」→ 当前「' + (rec.label || tierMeta.label) + '」';
+              tierShiftHtml = '<span class="s2p-aq-fin-tier-shift" title="' + escapeHtml(shiftTip) + '">原: ' + escapeHtml(baseShortLabel) + ' →</span>';
+            }
 
             var dTot = Number(tot.cache_total_input_tokens) || 0;
             var dRead = Number(tot.cache_read_tokens) || 0;
@@ -11063,6 +11079,7 @@
                 '<div class="s2p-aq-fin-decision-stack">' +
                   '<span class="s2p-aq-tier-badge ' + tierMeta.cls + '" title="' + escapeHtml(reasonsTip) + '">' + escapeHtml(rec.label || tierMeta.label) + '</span>' +
                   guardBadgeHtml +
+                  tierShiftHtml +
                 '</div>' +
               '</td>' +
             '</tr>' + subrowHtml;
@@ -12197,6 +12214,7 @@
         return;
       }
       if (target.closest('[data-s2p-alert-jump-tab]')) {
+        clearFinOpsTransientState({ removeTip: true });
         sched.tab = 'alerts';
         sched.confirmApplyLive = false;
         renderSchedPanel();
