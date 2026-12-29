@@ -8738,7 +8738,7 @@ test('Scenario 57 (R6): runtime micro badge preserves the third row and multilin
   await h.preview('manual_drain');
   h.edit('itv-reason-input', 'error\nsk-proj-1234567890abcdef auth\rBearer user:secret cfg\tapi_key=example note\u0085eyJheader.payload.sig  排\u0081查\u200b\u0081Bearer user:secret');
   h.click('itv-submit');
-  assert.equal(h.live[0].reason, 'error ***REDACTED*** auth ***REDACTED*** cfg ***REDACTED*** note ***REDACTED*** 排 查 ***REDACTED***');
+  assert.equal(h.live[0].reason, 'error ***REDACTED*** auth ***REDACTED*** cfg ***REDACTED*** note ***REDACTED*** 排查 ***REDACTED***');
 });
 
 test('Scenario 58 (R6): Tab 2 four verbs and recovery previews ignore stale blackout flags', async t => {
@@ -8774,7 +8774,7 @@ test('Scenario 58 (R6): Tab 2 four verbs and recovery previews ignore stale blac
 test('Scenario 59 (R6): malformed live replies require fresh preview, HTML gateway failures retry, auth and precondition failures stop', async t => {
   for (const status of [200, 502, 412, 401]) {
     const replies = [() => null, d => ({ ...d, account_id: 99 }), d => ({ ...d, action: 'manual_undrain' }),
-      d => ({ ...d, dry_run: true }), d => ({ ...d, group_impacts: [null] }), d => ({ ...d, status: 'unknown' }), d => ({ ...d, after: null }),
+      d => ({ ...d, dry_run: true }), d => ({ ...d, group_impacts: [null] }), d => ({ ...d, status: 'unknown' }), d => ({ ...d, status: 'failed' }), d => ({ ...d, status: 'partial_failed' }), d => ({ ...d, after: null }),
       d => ({ ...d, before: { schedulable: true } }), d => ({ ...d, persistence_warnings: 'invalid' })];
     const h = await interventionHarness(t, {}, (url, d) => {
       if (url.includes('/audit')) return Promise.reject(null);
@@ -8804,4 +8804,42 @@ test('Scenario 59 (R6): malformed live replies require fresh preview, HTML gatew
     } while (replies.length);
     h.teardown();
   }
+});
+
+test('Scenario 60 (R6): reason controls keep only line and tab boundaries and never expose split credentials in the POST', async t => {
+  const h = await interventionHarness(t);
+  for (const [raw, expected] of [
+    ['a\u0080b', 'ab'], ['a\u0085b', 'a b'], ['a\r\n\tb', 'a b'],
+    ['a\u0000\u000b\u007f\u009f\u200b\u2060b', 'ab'],
+    ['note\u0081Bearer user:secret', 'note ***REDACTED***'],
+    ['note\u000bsk-proj-1234\u0080567890abcdef', 'note ***REDACTED***'],
+    ['note\u0081api_\u0080key=exam\u000bple', 'note ***REDACTED***'],
+    ['note\u0080eyJheader.pay\u200bload.sig', 'note ***REDACTED***'],
+    ['note\u0080Bea\u0080rer\u000buser:secret', 'note ***REDACTED***'],
+    ['note\u0080Bearer\u000buser:secret', 'note ***REDACTED***']
+  ]) {
+    await h.preview('manual_drain');
+    h.edit('itv-reason-input', raw);
+    assert.equal(h.control('itv-submit').disabled, false);
+    const n = h.live.length;
+    h.click('itv-submit');
+    assert.equal(h.live.length, n + 1);
+    assert.equal(h.live[n].reason, expected);
+    await wait(15);
+    assert.equal(h.modal(), null);
+  }
+});
+
+test('Scenario 61 (R6): a replayed partial failure is terminal and keeps its rollback link', async t => {
+  const h = await interventionHarness(t, {}, (_, d) => {
+    if (d && !d.dry_run) return itvOk({ ...d, idempotent_replay: true, status: 'partial_failed',
+      run_id: 'itv-replayed', error_code: 'INTERVENTION_PARTIAL_FAILED', after: { priority: 150, schedulable: true } });
+  });
+  await h.preview('manual_drain');
+  h.click('itv-submit');
+  await wait(15);
+  assert.match(h.modal().innerHTML, /INTERVENTION_PARTIAL_FAILED.*itv-replayed.*回滚此批次/);
+  assert.doesNotMatch(h.modal().innerHTML, /原幂等键重试|data-s2p-itv-submit/);
+  h.click('itv-rollback');
+  assert.equal(h.calls.find(c => c.url.endsWith('/rollback')).body.run_id, 'itv-replayed');
 });

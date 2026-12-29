@@ -5553,6 +5553,7 @@
 
     // Keep pasted credentials separated from the preceding word before redaction.
     var itvSecrets = /\bbearer\s+[^\s&;,"']+|[a-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd)["']?\s*[:=]\s*["']?[^\s&;,"']+|\bsk-[a-z0-9_-]{8,}|(?:\/bot|\b(?:bot)?)\d{6,}:[a-z0-9_-]{16,}|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+/gi;
+    var itvSecretStart = new RegExp('^(?:' + itvSecrets.source + ')', 'i');
     var itvInvisible = /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
     var itvGraphic = /[^\s]/;
     try {
@@ -5561,8 +5562,16 @@
     } catch (_) { /* Older engines use the ES5 ranges above. */ }
 
     function itvCleanReason(s) {
-      var clean = s.reason.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').replace(itvInvisible, '').replace(/\s+/g, ' ').trim()
-        .replace(itvSecrets, '***REDACTED***');
+      // Join split keys and values before masking. Preserve a boundary only
+      // where removing an invisible separator would hide a credential.
+      var parts = s.reason.replace(/[\r\n\t\u0085]+/g, ' ').split(itvInvisible);
+      var clean = parts.pop();
+      while (parts.length) {
+        var left = parts.pop();
+        var boundary = itvSecretStart.test(clean) || /bearer$/i.test(parts.join('') + left);
+        clean = left + (boundary ? ' ' : '') + clean;
+      }
+      clean = clean.replace(/\s+/g, ' ').trim().replace(itvSecrets, '***REDACTED***');
       // Redaction may expand short secrets. Keep whole markers within the wire limit.
       var chars = itvChars(clean);
       if (chars.length <= 200) return clean;
@@ -5743,7 +5752,8 @@
         if (!d || Number(d.account_id) !== s.accountId || d.action !== s.action || d.dry_run !== preview ||
             !validLists(d) || !d.before || !d.after || typeof d.before.schedulable !== 'boolean' ||
             typeof d.after.schedulable !== 'boolean' || !itvValidPriority(d.before.priority) || !itvValidPriority(d.after.priority) ||
-            (!preview && ['applied', 'noop', 'partial_failed', 'failed'].indexOf(d.status) < 0)) return invalidResponse();
+            (!preview && d.status !== 'applied' && d.status !== 'noop' &&
+              !(d.status === 'partial_failed' && d.run_id && d.idempotent_replay === true))) return invalidResponse();
         if (preview && (d.status === 'preview' || d.status === 'noop') && !itvBlocked(d)) {
           // The server snapshot may disagree with a cached drawer. Preview again with the exact live option.
           var show = s.action === 'clear_auth_lock' && d.before.schedulable === false;
