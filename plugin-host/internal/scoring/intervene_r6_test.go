@@ -26,12 +26,14 @@ import (
 type r6Repo struct {
 	*groupedMockRepo
 	authAt, slowAt   time.Time
+	queries          atomic.Int32
 	models           atomic.Int32
 	block            atomic.Bool
 	started, release chan struct{}
 }
 
 func (m *r6Repo) QueryAllActiveAccounts(ctx context.Context) ([]telemetry.AccountRuntimeRow, error) {
+	m.queries.Add(1)
 	a, err := m.mockFeatureRepo.QueryAllActiveAccounts(ctx)
 	if m.block.CompareAndSwap(true, false) {
 		close(m.started)
@@ -80,11 +82,12 @@ func (m *r6Repo) QueryAccountModelStatsBatchWithWatermarks(ctx context.Context, 
 
 type r6Harness struct {
 	*Service
-	m     *r6Repo
-	now   time.Time
-	mu    sync.Mutex
-	calls []string
-	fail  map[int]string
+	m           *r6Repo
+	now         time.Time
+	mu          sync.Mutex
+	calls       []string
+	fail        map[int]string
+	beforeReply func(int)
 }
 
 func newR6(t *testing.T) *r6Harness {
@@ -116,6 +119,9 @@ func newR6(t *testing.T) *r6Harness {
 		defer h.mu.Unlock()
 		h.calls = append(h.calls, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))
 		w.Header().Set("Content-Type", "application/json")
+		if h.beforeReply != nil {
+			h.beforeReply(len(h.calls))
+		}
 		if resp := h.fail[len(h.calls)]; resp != "" {
 			if resp == "500" {
 				w.WriteHeader(500)
@@ -418,7 +424,8 @@ func TestSyncClient_WriteResponseStrictValidation_64KiBAndCodeCheck(t *testing.T
 		ct, body string
 		ok       bool
 	}{
-		{200, "", "", true}, {204, "application/json", "", true}, {200, "application/json", `{"code":0}`, true}, {200, "application/problem+json", `{"id":1}`, true},
+		{200, "", "", true}, {204, "application/json", "", true}, {200, "application/json", `{"code":0}`, true}, {200, "application/vnd.api+json", `{"id":1}`, true},
+		{200, "application/problem+json", `{"id":1}`, false}, {200, "application/+json", `{"code":0}`, false},
 		{401, "", "", false}, {500, "", "", false}, {200, "text/html", "", false}, {200, "", "<!DOCTYPE html>", false}, {200, "application/json", `{"code":500}`, false}, {200, "application/json", "", false}, {200, "application/json", strings.Repeat(" ", 65537), false}, {200, "application/json", `{"code":"0"}`, false}, {200, "application/json", `{"code":0}{}`, false},
 	} {
 		_, err := validateSyncWriteResponse(tc.status, tc.ct, strings.NewReader(tc.body))
@@ -669,7 +676,7 @@ func TestAudit_PinLogging_AccountFilter_And_RollbackInteraction(t *testing.T) {
 		}
 	}
 	st := AccountScoringState{LastAuthErrorAt: &h.now, AuthResetAt: &h.now, TTFTCBResetAt: &h.now}
-	resetStateForRollback(&st, PriorityApplyChange{NewPriority: 50}, &PriorityAuditRecord{InterventionAction: "clear_auth_lock"}, h.cfgStore.Get().EffectiveScoring(), h.now)
+	resetStateForRollback(&st, PriorityApplyChange{NewPriority: 50}, PriorityApplyChange{Status: "applied"}, &PriorityAuditRecord{InterventionAction: "clear_auth_lock"}, h.cfgStore.Get().EffectiveScoring(), h.now)
 	if st.LastAuthErrorAt != nil || st.AuthResetAt != nil || st.TTFTCBResetAt == nil {
 		t.Fatal(st)
 	}
@@ -902,7 +909,7 @@ func TestIntervene_GuardBetweenPutAndPost(t *testing.T) {
 		}
 		return ""
 	})
-	if err != nil || len(changes) != 1 || changes[0].Reason != "pinned_mid_flight; priority_compensated" || h.m.accounts[0].Priority != 50 || strings.Contains(h.writes(), "POST") {
+	if err != nil || len(changes) != 1 || changes[0].Status != "skipped" || changes[0].Reason != "pinned_mid_flight; priority_compensated" || h.m.accounts[0].Priority != 50 || strings.Contains(h.writes(), "POST") {
 		t.Fatal(changes, err, h.writes())
 	}
 }

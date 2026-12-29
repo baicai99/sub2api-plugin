@@ -124,7 +124,12 @@ func (h *Handler) handleApplyScheduling(w http.ResponseWriter, r *http.Request) 
 	forwarded := extractForwardedAuth(r)
 	rec, err := h.service.ApplyScheduling(r.Context(), req, forwarded, "manual")
 	if err != nil {
+		var guardErr *interventionError
 		switch {
+		case errors.As(err, &guardErr):
+			httpx.WriteError(w, guardErr.status, guardErr.code, guardErr.msg)
+		case errors.Is(err, errPluginDisabled):
+			httpx.WriteError(w, 404, "PLUGIN_DISABLED", "插件已停用")
 		case errors.Is(err, telemetry.ErrInvalidArgument):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		case errors.Is(err, ErrAdminCredentialRequired):
@@ -168,6 +173,8 @@ func (h *Handler) handleRollbackScheduling(w http.ResponseWriter, r *http.Reques
 		var conflictErr *RollbackConflictError
 		var guardErr *interventionError
 		switch {
+		case errors.Is(err, ErrStorePurged):
+			httpx.WriteError(w, 404, "PLUGIN_DISABLED", "插件已停用")
 		case errors.As(err, &guardErr):
 			httpx.WriteError(w, guardErr.status, guardErr.code, guardErr.msg)
 		case errors.Is(err, telemetry.ErrInvalidArgument):
@@ -365,7 +372,8 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 		Trigger: trigger,
 	})
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "AUDIT_READ_FAILED", err.Error())
+		slog.Error("failed to read priority audit", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "AUDIT_READ_FAILED", "无法读取审计日志")
 		return
 	}
 	if res.Entries == nil {
@@ -464,6 +472,12 @@ func (h *Handler) handleGetLatencySamples(w http.ResponseWriter, r *http.Request
 }
 
 func extractForwardedAuth(r *http.Request) ForwardedAuth {
+	if strings.TrimSpace(r.Header.Get("X-Plugin-Ctl-Token")) != "" {
+		return ForwardedAuth{
+			AuthType: "ctl_token",
+		}
+	}
+
 	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
 		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
 			if tok := strings.TrimSpace(authHeader[7:]); tok != "" {
@@ -478,11 +492,6 @@ func extractForwardedAuth(r *http.Request) ForwardedAuth {
 		return ForwardedAuth{
 			AuthType: "api_key",
 			APIKey:   apiKey,
-		}
-	}
-	if strings.TrimSpace(r.Header.Get("X-Plugin-Ctl-Token")) != "" {
-		return ForwardedAuth{
-			AuthType: "ctl_token",
 		}
 	}
 	return ForwardedAuth{}

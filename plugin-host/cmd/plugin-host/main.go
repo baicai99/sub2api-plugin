@@ -476,7 +476,7 @@ type alertBlackoutBridge struct {
 }
 
 func (b alertBlackoutBridge) ObserveBlackoutOverride(ev scoring.BlackoutOverrideEvent) {
-	if !b.enabled(telemetry.PluginIDAccountQuality) {
+	if b.engine == nil || b.enabled == nil || !b.enabled(telemetry.PluginIDAccountQuality) {
 		return
 	}
 	sig := alerting.BlackoutOverrideSignal{ObservedAt: ev.ObservedAt, RunID: ev.RunID, AccountID: ev.AccountID, AccountName: ev.AccountName, ActorAuthType: ev.ActorAuthType, Reason: ev.Reason}

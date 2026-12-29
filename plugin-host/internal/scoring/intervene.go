@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"sub2api-plugin-host/internal/redact"
 	"sub2api-plugin-host/internal/telemetry"
 )
 
@@ -115,20 +116,37 @@ func watermarkTime(t *time.Time) *string {
 }
 
 var interventionKey = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
-var reasonSecrets = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]+|\b(x-api-key|api[_-]?key|access[_-]?token|token|secret|password|passwd)["']?\s*[:=]\s*["']?[^\s&;,"']+|\bsk-[a-z0-9_-]{8,}|/bot\d+:[a-z0-9_-]{16,}|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+`)
 
 func sanitizeInterventionReason(raw string) string {
-	raw = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
+	clean := strings.Join(strings.Fields(redact.Credentials(raw)), " ")
+	// Never count a truncated redaction marker as operator input.
+	var b strings.Builder
+	for n := 0; clean != "" && n < 200; {
+		if strings.HasPrefix(clean, redact.Placeholder) {
+			if n+len(redact.Placeholder) > 200 {
+				break
+			}
+			b.WriteString(redact.Placeholder)
+			n += len(redact.Placeholder)
+			clean = clean[len(redact.Placeholder):]
+			continue
 		}
-		return r
-	}, raw)
-	clean := reasonSecrets.ReplaceAllString(strings.Join(strings.Fields(raw), " "), "***REDACTED***")
-	if utf8.RuneCountInString(clean) > 200 {
-		return string([]rune(clean)[:200])
+		r, size := utf8.DecodeRuneInString(clean)
+		b.WriteRune(r)
+		n++
+		clean = clean[size:]
 	}
-	return clean
+	return strings.TrimSpace(b.String())
+}
+
+func meaningfulReasonRunes(clean string) int {
+	n := 0
+	for _, r := range strings.ReplaceAll(clean, redact.Placeholder, "") {
+		if unicode.IsGraphic(r) && !unicode.IsSpace(r) {
+			n++
+		}
+	}
+	return n
 }
 
 type interventionError struct {
@@ -146,6 +164,9 @@ func (q AccountInterventionRequest) validate() error {
 	default:
 		return reject(400, "INVALID_ARGUMENT", "invalid action")
 	}
+	if q.AcknowledgeBlackoutRisk && q.Action != "manual_drain" {
+		return reject(400, "INVALID_ARGUMENT", "blackout acknowledgement requires manual_drain")
+	}
 	if q.AccountID <= 0 ||
 		q.TargetPriority != nil && (*q.TargetPriority < 1 || *q.TargetPriority > 1000) ||
 		utf8.RuneCountInString(strings.TrimSpace(q.Reason)) > 200 ||
@@ -159,6 +180,8 @@ func (q AccountInterventionRequest) fingerprint() string {
 	q.Reason = ""
 	q.IdempotencyKey = ""
 	q.DryRun = nil
+	// The wire field is optional, but the operation has only two meanings.
+	q.EnableSchedulable = boolPtr(q.EnableSchedulable != nil && *q.EnableSchedulable)
 	data, _ := json.Marshal(q)
 	return string(data)
 }
@@ -229,7 +252,9 @@ func (s *Service) replayLocked(q AccountInterventionRequest, now time.Time) (*Ac
 	if rec == nil {
 		return nil, nil
 	}
-	if rec.InterventionFingerprint != q.fingerprint() {
+	// Older records may have serialized the default false as null.
+	fingerprint := strings.Replace(rec.InterventionFingerprint, `"enable_schedulable":null`, `"enable_schedulable":false`, 1)
+	if fingerprint != q.fingerprint() {
 		return nil, reject(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于不同的请求")
 	}
 	out := cloneInterventionResult(rec.InterventionResult)
@@ -286,6 +311,9 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 				err = s.store.SaveStateIfGen(gen, *pending)
 			}
 			if err != nil {
+				if errors.Is(err, ErrStorePurged) {
+					return nil, reject(404, "PLUGIN_DISABLED", "插件已停用")
+				}
 				s.persistHealth.RecordStateSaveFailure(err, now, nil, gen)
 				return nil, reject(503, "PERSISTENCE_UNAVAILABLE", "无法保存待写状态")
 			}
@@ -297,7 +325,11 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 	if s.store != nil {
 		loaded := s.store.LoadStateDetailed()
 		if loaded.Degraded && !dry {
-			s.persistHealth.RecordStateLoadDegraded(firstNonNilErr(loaded.PrimaryErr, loaded.BackupErr), now)
+			cause := loaded.PrimaryErr
+			if cause == nil || errors.Is(cause, os.ErrNotExist) {
+				cause = firstNonNilErr(loaded.BackupErr, cause)
+			}
+			s.persistHealth.RecordStateLoadDegraded(cause, now)
 			return nil, reject(503, "STATE_LOAD_DEGRADED", "状态文件受损")
 		}
 		state = loaded.State
@@ -322,6 +354,9 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		return r, reject(409, "ACCOUNT_PINNED", "请先取消 Pin 固定")
 	}
 	if err := s.store.CheckWritableIfGen(gen); err != nil {
+		if errors.Is(err, ErrStorePurged) {
+			return nil, reject(404, "PLUGIN_DISABLED", "插件已停用")
+		}
 		s.persistHealth.RecordPrecheckFailure(err, now)
 		return nil, reject(503, "PERSISTENCE_UNAVAILABLE", "持久层不可写")
 	}
@@ -578,9 +613,9 @@ func previewIntervention(q AccountInterventionRequest, pool *poolEvalResult, st 
 		return r, st, false, reject(409, "NOT_CIRCUIT_BROKEN", "当前账号未熔断")
 	case q.Action == "manual_drain" && (pool.topologyUnknown || len(r.GroupImpacts) != len(target.GroupKeys)):
 		return r, st, false, reject(503, "TOPOLOGY_UNAVAILABLE", "无法核实分组余量")
-	case !dry && r.BlackoutRisk && (!q.AcknowledgeBlackoutRisk || utf8.RuneCountInString(q.Reason) < 4):
+	case !dry && r.BlackoutRisk && (!q.AcknowledgeBlackoutRisk || meaningfulReasonRunes(q.Reason) < 4):
 		return r, st, false, reject(409, "GROUP_BLACKOUT_GUARD", "摘流将导致分组无可用账号，请确认风险并填写至少 4 字原因")
-	case !dry && q.AcknowledgeBlackoutRisk && utf8.RuneCountInString(q.Reason) < 4:
+	case !dry && q.AcknowledgeBlackoutRisk && meaningfulReasonRunes(q.Reason) < 4:
 		return r, st, false, reject(400, "INVALID_ARGUMENT", "请填写至少 4 字原因")
 	}
 	r.ForcedBlackoutOverride = !dry && r.BlackoutRisk && q.AcknowledgeBlackoutRisk
@@ -739,10 +774,18 @@ func (s *Service) executeIntervention(ctx context.Context, r *AccountInterventio
 		if ch.Status == "skipped" {
 			r.Status = "failed"
 			r.After = r.unchangedAfter()
-			if ch.Reason == "pinned_mid_flight" {
-				return ch, reject(409, "ACCOUNT_PINNED", "请先取消 Pin 固定")
+			r.CompensationAttempted = strings.HasSuffix(ch.Reason, "; priority_compensated")
+			r.CompensationSucceeded = r.CompensationAttempted
+			status := 404
+			r.ErrorCode, r.ErrorMessage = "PLUGIN_DISABLED", "插件已停用"
+			if strings.HasPrefix(ch.Reason, "pinned_mid_flight") {
+				status = 409
+				r.ErrorCode, r.ErrorMessage = "ACCOUNT_PINNED", "请先取消 Pin 固定"
 			}
-			return ch, reject(404, "PLUGIN_DISABLED", "插件已停用")
+			if r.CompensationSucceeded {
+				r.ErrorMessage += "，已恢复原优先级"
+			}
+			return ch, reject(status, r.ErrorCode, r.ErrorMessage)
 		}
 		if ch.Status == "applied" && err == nil {
 			return ch, nil

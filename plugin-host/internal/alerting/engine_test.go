@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1862,22 +1863,48 @@ func TestEngine_CancelPurgedJobsClearsInflightAndRefundsQuota(t *testing.T) {
 }
 
 func TestEmitGroupCapacityRiskOverride_TargetedAndResolves(t *testing.T) {
-	store, err := NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	e, err := NewEngine(store, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	enabled := true
-	if _, err = e.UpdatePolicy(PolicyUpdateRequest{Enabled: &enabled}); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
+	cap := &capturedWebhook{}
+	e, disp, store, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		cap.add(raw)
+		w.WriteHeader(http.StatusOK)
+	}, &now)
 	other := GroupSignal{GroupKey: "group:2", TotalActiveAccounts: 1}
 	e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now, Groups: []GroupSignal{other}})
-	e.EmitGroupCapacityRiskOverride(BlackoutOverrideSignal{ObservedAt: now.Add(time.Second), AccountID: 101, Groups: []BlackoutOverrideGroupSignal{{GroupKey: "group:1", TotalActiveAccounts: 1}, {GroupKey: "group:3", TotalActiveAccounts: 2, AvailableAccountsAfter: 1}}})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("initial dispatch timeout")
+	}
+	const token = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+	const jwt = "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+	e.EmitGroupCapacityRiskOverride(BlackoutOverrideSignal{ObservedAt: now.Add(time.Second), AccountID: 101, AccountName: "alpha sk-proj-1234567890abcdef " + token, Reason: "urgent " + jwt + " db_password=secret123 Bearer user:secret", Groups: []BlackoutOverrideGroupSignal{{GroupKey: "group:1", DisplayName: "East admin_api_key=secret456", TotalActiveAccounts: 1}, {GroupKey: "group:3", TotalActiveAccounts: 2, AvailableAccountsAfter: 1}}})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("override dispatch timeout")
+	}
+	payload, err := json.Marshal(cap.last())
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := os.ReadFile(store.HistoryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{string(payload), string(history)} {
+		if !strings.Contains(text, "group:1") || !strings.Contains(text, "***REDACTED***") {
+			t.Fatalf("missing redacted override: %s", text)
+		}
+		for _, secret := range []string{token, "AAHdqTcv", "1234567890abcdef", jwt, "secret123", "secret456", ":secret"} {
+			if strings.Contains(text, secret) {
+				t.Fatal("credential leak")
+			}
+		}
+	}
+	if !strings.Contains(string(payload), "forced_blackout_override") || !strings.Contains(string(payload), "urgent") {
+		t.Fatalf("wrong webhook %s", payload)
+	}
 	if !e.IsEntityFiring(EventGroupCapacityRisk, "group:2") || !e.IsEntityFiring(EventGroupCapacityRisk, "group:1") || e.IsEntityFiring(EventGroupCapacityRisk, "group:3") {
 		t.Fatal("targeted override swept unrelated groups")
 	}
@@ -1887,5 +1914,13 @@ func TestEmitGroupCapacityRiskOverride_TargetedAndResolves(t *testing.T) {
 	e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now.Add(2 * time.Second), Groups: []GroupSignal{other, {GroupKey: "group:1", TotalActiveAccounts: 1, AvailableAccounts: 1}}})
 	if e.IsEntityFiring(EventGroupCapacityRisk, "group:1") {
 		t.Fatal("recovery failed")
+	}
+}
+
+func TestR2SanitizeTextBareCredentials(t *testing.T) {
+	for _, s := range []string{"Bearer user:pass", "sk-project-secret123", "eyJfixture.payload.sig", "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", "api_key=example", "token=example", "secret=example", "password=example", "bot_token=example", "admin_api_key=example", "db_password=example", "refresh_token=example", "client_secret=example"} {
+		if got := SanitizeText("note\n" + s); got != "note ***REDACTED***" {
+			t.Error(got)
+		}
 	}
 }

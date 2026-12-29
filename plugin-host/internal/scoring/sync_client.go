@@ -636,6 +636,10 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlanWithGuard(ctx context.Context, p
 
 					if compErr == nil && compStatus >= 200 && compStatus < 300 {
 						changes[i].Status = "failed"
+						// A veto with no net mutation is not an upstream failure.
+						if stopped != "" {
+							changes[i].Status = "skipped"
+						}
 						changes[i].PriorityApplied = boolPtr(false)
 						changes[i].SchedulableApplied = boolPtr(false)
 						changes[i].Reason = step2Reason + "; priority_compensated"
@@ -868,7 +872,7 @@ func validateSyncWriteResponse(status int, ct string, body io.Reader) (string, e
 	}
 	if ct != "" {
 		mt, _, err := mime.ParseMediaType(ct)
-		if err != nil || !(mt == "application/json" || strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json")) {
+		if err != nil || mt == "application/problem+json" || mt == "application/+json" || !(mt == "application/json" || strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json")) {
 			return fail("upstream_non_json_response")
 		}
 	}

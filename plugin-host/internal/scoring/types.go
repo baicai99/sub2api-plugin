@@ -1841,6 +1841,7 @@ type AccountAlertSignal struct {
 	GroupKeys                    []string
 	GroupNames                   []string
 	HealthState                  string
+	RawHealthState               string
 	AssignedTier                 string
 	DynamicScore                 float64
 	ConfirmedAuthDead            bool

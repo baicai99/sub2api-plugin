@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -1045,6 +1046,19 @@ func (sc ScoringConfig) DimensionProfile() string {
 	default:
 		return "custom"
 	}
+}
+
+// SchedulingControlDigest binds live writes to the evaluated settings. Pins
+// are checked per account. Daily reporting does not control live scheduling.
+func (sc ScoringConfig) SchedulingControlDigest() string {
+	sc.Scheduling.PinnedAccountIDs = nil
+	sc.Daily = DailyReportCfg{}
+	data, err := json.Marshal(sc)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(append(data, sc.ScoringProfileHash()...))
+	return hex.EncodeToString(sum[:])
 }
 
 // ScoringProfileHash returns a deterministic 12-hex-char SHA-256 fingerprint of the active

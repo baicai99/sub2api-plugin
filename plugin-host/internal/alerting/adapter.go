@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"sub2api-plugin-host/internal/redact"
 )
 
 const (
@@ -29,7 +31,6 @@ const (
 var (
 	reTelegramBotToken = regexp.MustCompile(`(?i)/bot[0-9]+:[A-Za-z0-9_-]+`)
 	reQuerySecretParam = regexp.MustCompile(`(?i)((?:[?&]|\\u0026)(?:access_token|token|sign|secret|key|api_key|apikey|auth|password|passwd|sig|signature|webhook_key)=)[^&\s"'\\]+`)
-	reBearerToken      = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
 	reTelegramChatID   = regexp.MustCompile(`^(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$`)
 )
 
@@ -144,7 +145,7 @@ func ChannelTargetMasked(ch Channel) string {
 	return MaskWebhookURL(ch.WebhookURL)
 }
 
-// SanitizeText redacts Telegram bot tokens, URL query secrets, Bearer tokens, and explicit channel secrets.
+// SanitizeText redacts operator credentials, URL query secrets and channel secrets.
 func SanitizeText(msg string, channelSecrets ...string) string {
 	if msg == "" {
 		return ""
@@ -161,8 +162,7 @@ func SanitizeText(msg string, channelSecrets ...string) string {
 	}
 	out = reTelegramBotToken.ReplaceAllString(out, "/bot***REDACTED***")
 	out = reQuerySecretParam.ReplaceAllString(out, "${1}***REDACTED***")
-	out = reBearerToken.ReplaceAllString(out, "${1}***REDACTED***")
-	return out
+	return redact.Credentials(out)
 }
 
 // SanitizeError strips *url.Error.URL (which embeds Telegram /bot<TOKEN>!) and redacts all secrets.

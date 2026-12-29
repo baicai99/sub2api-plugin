@@ -649,7 +649,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			Reasons:                  mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
 		}
 
-		setControls(&items[i], p.prevState, p.evalOut.Health.ConfirmedAuthDead, scCfg, now)
+		setControls(&items[i], p.afterEvalState, p.evalOut.Health.ConfirmedAuthDead, scCfg, now)
 		var cbResumeCopy *time.Time
 		if finalState.CircuitBreakResumeAt != nil {
 			t := finalState.CircuitBreakResumeAt.UTC()
@@ -670,6 +670,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			GroupKeys:                    append([]string(nil), p.groupKeys...),
 			GroupNames:                   append([]string(nil), accGroupNames...),
 			HealthState:                  displayHealthState,
+			RawHealthState:               p.evalOut.Health.State,
 			AssignedTier:                 displayTier,
 			DynamicScore:                 p.evalOut.Eval.DynamicScore,
 			ConfirmedAuthDead:            p.evalOut.Health.ConfirmedAuthDead,

@@ -347,3 +347,8 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 		t.Fatalf("expected alerting clean after purge, got %+v", env.Data.Alerting)
 	}
 }
+
+func TestR2BlackoutBridgeNilEngine(t *testing.T) {
+	bridge := alertBlackoutBridge{enabled: func(string) bool { return true }}
+	bridge.ObserveBlackoutOverride(scoring.BlackoutOverrideEvent{})
+}

@@ -2,6 +2,7 @@ package scoring
 
 import (
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -1270,19 +1271,10 @@ func engWeightedProbeLatencyMs(samples []ScheduledTestSample, latestMs int64, no
 	return num / den
 }
 
+var authProbeFailure = regexp.MustCompile(authProbeErrorSQLPattern)
+
 func engIsAuthProbeFailure(status, errMsg string) bool {
-	haystack := strings.ToLower(status + " " + errMsg)
-	for _, kw := range []string{
-		"401", "403", "unauthorized", "forbidden",
-		"invalid_api_key", "invalid api key", "authentication",
-		"permission_error", "permission denied", "account_auth",
-		"token expired", "oauth", "revoked", "credential",
-	} {
-		if strings.Contains(haystack, kw) {
-			return true
-		}
-	}
-	return false
+	return authProbeFailure.MatchString(strings.ToLower(status + " " + errMsg))
 }
 
 // engConsecutiveRecentProbeFailures counts consecutive non-success probe samples from newest

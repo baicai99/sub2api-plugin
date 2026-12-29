@@ -991,6 +991,9 @@ func (s *Service) applySchedulingLocked(
 			} else {
 				if wErr := s.store.CheckWritableIfGen(storeGen); wErr != nil {
 					if errors.Is(wErr, ErrStorePurged) {
+						if trigger == "manual" {
+							return nil, nil, errPluginDisabled, false, now
+						}
 						return nil, nil, nil, false, time.Time{}
 					}
 					s.persistHealth.RecordStateSaveFailure(wErr, now, nil, storeGen)
@@ -1003,6 +1006,9 @@ func (s *Service) applySchedulingLocked(
 				}
 				if flushErr := s.store.SaveStateIfGen(storeGen, *pending); flushErr != nil {
 					if errors.Is(flushErr, ErrStorePurged) {
+						if trigger == "manual" {
+							return nil, nil, errPluginDisabled, false, now
+						}
 						return nil, nil, nil, false, time.Time{}
 					}
 					s.persistHealth.RecordStateSaveFailure(flushErr, now, nil, storeGen)
@@ -1039,13 +1045,19 @@ func (s *Service) applySchedulingLocked(
 	}
 
 	latest := s.cfgStore.Get().EffectiveScoring()
-	profile := evalRes.scCfg.ScoringProfileHash()
+	digest := evalRes.scCfg.SchedulingControlDigest()
 	invalidated := func(cfg telemetry.ScoringConfig) bool {
 		return s.store != nil && storeGen != s.store.PurgeGen() ||
-			cfg.ScoringProfileHash() != profile ||
+			digest == "" || cfg.SchedulingControlDigest() != digest ||
 			trigger == "auto" && (!cfg.Enabled || cfg.Scheduling.Mode != "auto" || !s.syncClient.HasDefaultAPIKey())
 	}
 	if !dryRun && invalidated(latest) {
+		if trigger == "manual" && s.store != nil && storeGen != s.store.PurgeGen() {
+			return nil, nil, errPluginDisabled, false, now
+		}
+		if trigger == "manual" {
+			return nil, nil, reject(409, "CONFIG_CHANGED", "调度配置已变化，请重新预演后重试"), false, now
+		}
 		return nil, nil, nil, false, now
 	}
 	// Step C: Pre-write Fail-Closed persistence gates (strictly BEFORE ExecutePriorityPlan).
@@ -1061,6 +1073,9 @@ func (s *Service) applySchedulingLocked(
 		}
 		if wErr := s.store.CheckWritableIfGen(storeGen); wErr != nil {
 			if errors.Is(wErr, ErrStorePurged) {
+				if trigger == "manual" {
+					return nil, nil, errPluginDisabled, false, now
+				}
 				return nil, nil, nil, false, time.Time{}
 			}
 			s.persistHealth.RecordPrecheckFailure(wErr, now)
@@ -1329,6 +1344,7 @@ func (s *Service) RollbackScheduling(
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
+	storeGen := s.store.PurgeGen()
 	rbState, err := s.store.GetRollbackState(targetRunID)
 	if err != nil {
 		return nil, fmt.Errorf("load audit rollback state: %w", err)
@@ -1437,7 +1453,6 @@ func (s *Service) RollbackScheduling(
 		execErr             error
 		aborted             bool
 		abortReason         string
-		storeGen            uint64
 		baseState           ScoringStateFile
 		persistenceWarnings []string
 		guardrailWarnings   []string
@@ -1451,7 +1466,6 @@ func (s *Service) RollbackScheduling(
 			changes = buildDryRunChangesFallback(plans, true)
 		}
 	} else {
-		storeGen = s.store.PurgeGen()
 		// Pre-write Step A: flush pendingState if present and same generation.
 		// Fail-closed on any non-purge error and preserve the held pendingState intact.
 		if pending, pGen, hasPending := s.persistHealth.PendingState(); hasPending {
@@ -1524,32 +1538,52 @@ func (s *Service) RollbackScheduling(
 			}
 		}
 
-		// A reversal of an intervention can itself remove a group's last
-		// account. Re-evaluate that risk while still holding the writer lock.
-		if target.Trigger == "intervention" {
-			for _, plan := range plans {
-				if plan.SkipReason != "" {
-					continue
+		// Reserve all capacity reductions before the first write. Never count a
+		// planned recovery as a peer: its upstream write might still fail.
+		guard := func(id int64) string {
+			if !s.isPluginEnabled() || s.store.PurgeGen() != storeGen {
+				return "plugin_disabled"
+			}
+			if target.Trigger == "intervention" && toPinnedSet(s.cfgStore.Get().EffectiveScoring().Scheduling.PinnedAccountIDs)[id] {
+				return "pinned_mid_flight"
+			}
+			return ""
+		}
+		var pool *poolEvalResult
+		for _, plan := range plans {
+			if plan.SkipReason != "" {
+				continue
+			}
+			switch guard(plan.AccountID) {
+			case "plugin_disabled":
+				return nil, reject(404, "PLUGIN_DISABLED", "插件已停用")
+			case "pinned_mid_flight":
+				return nil, reject(409, "ACCOUNT_PINNED", "请先取消 Pin 固定")
+			}
+			if plan.TargetSchedulable == nil || *plan.TargetSchedulable {
+				continue
+			}
+			if pool == nil {
+				pool, err = s.evaluatePool(telemetry.WithPGClass(ctx, telemetry.PGClassRealTime), now, false, false)
+				if err != nil || pool.stateLoadDegraded {
+					return nil, reject(503, "TOPOLOGY_UNAVAILABLE", "无法核实分组余量")
 				}
-				if !s.isPluginEnabled() {
-					return nil, reject(404, "PLUGIN_DISABLED", "插件已停用")
-				}
-				if toPinnedSet(s.cfgStore.Get().EffectiveScoring().Scheduling.PinnedAccountIDs)[plan.AccountID] {
-					return nil, reject(409, "ACCOUNT_PINNED", "请先取消 Pin 固定")
-				}
-				if plan.TargetSchedulable != nil && !*plan.TargetSchedulable {
-					pool, err := s.evaluatePool(telemetry.WithPGClass(ctx, telemetry.PGClassRealTime), now, false, false)
-					if err != nil || pool.stateLoadDegraded {
-						return nil, reject(503, "TOPOLOGY_UNAVAILABLE", "无法核实分组余量")
-					}
-					q := AccountInterventionRequest{Action: "manual_drain", AccountID: plan.AccountID}
-					if _, _, _, err := previewIntervention(q, pool, baseState.Accounts[strconv.FormatInt(plan.AccountID, 10)], now, false); err != nil {
-						return nil, err
+			}
+			q := AccountInterventionRequest{Action: "manual_drain", AccountID: plan.AccountID}
+			preview, _, _, err := previewIntervention(q, pool, baseState.Accounts[strconv.FormatInt(plan.AccountID, 10)], now, false)
+			if err != nil {
+				return nil, err
+			}
+			for _, impact := range preview.GroupImpacts {
+				for i := range pool.groups {
+					if pool.groups[i].GroupKey == impact.GroupKey {
+						pool.groups[i].AvailableAccounts = impact.AvailableAfter
+						pool.groups[i].AvailableConcurrency = impact.AvailableConcurrencyAfter
 					}
 				}
 			}
 		}
-		changes, aborted, abortReason, execErr = s.executeRollbackSequential(ctx, plans, auth)
+		changes, aborted, abortReason, execErr = s.executeRollbackSequential(ctx, plans, auth, guard)
 	}
 	if changes == nil {
 		changes = []PriorityApplyChange{}
@@ -1588,7 +1622,7 @@ func (s *Service) RollbackScheduling(
 				key := strconv.FormatInt(ch.AccountID, 10)
 				st := baseState.Accounts[key]
 				if ch.Status == "applied" {
-					resetStateForRollback(&st, ch, target, scCfg, now)
+					resetStateForRollback(&st, ch, appliedByID[ch.AccountID], target, scCfg, now)
 				} else if isPriorityApplied(ch) {
 					newPrio := ch.NewPriority
 					ts := now.UTC()
@@ -1939,7 +1973,7 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 func (s *Service) executeRollbackSequential(
 	ctx context.Context,
 	plans []PriorityChangePlan,
-	auth ForwardedAuth,
+	auth ForwardedAuth, guard func(int64) string,
 ) (changes []PriorityApplyChange, aborted bool, abortReason string, execErr error) {
 	changes = make([]PriorityApplyChange, len(plans))
 	if s.syncClient == nil {
@@ -1977,7 +2011,19 @@ func (s *Service) executeRollbackSequential(
 			continue
 		}
 
-		subChanges, err := s.syncClient.ExecutePriorityPlan(ctx, []PriorityChangePlan{item}, auth, false)
+		var subChanges []PriorityApplyChange
+		var err error
+		if client, ok := s.syncClient.(*Sub2APIAdminClient); ok {
+			subChanges, err = client.ExecutePriorityPlanWithGuard(ctx, []PriorityChangePlan{item}, auth, false, guard)
+		} else if stopped := guard(item.AccountID); stopped != "" {
+			ch := newBaseApplyChange(item)
+			ch.Status = "skipped"
+			ch.Reason = stopped
+			changes[i] = ch
+			continue
+		} else {
+			subChanges, err = s.syncClient.ExecutePriorityPlan(ctx, []PriorityChangePlan{item}, auth, false)
+		}
 		if len(subChanges) > 0 {
 			changes[i] = subChanges[0]
 		} else {
@@ -2042,13 +2088,40 @@ func buildReverseRollbackPlan(orig PriorityApplyChange) PriorityChangePlan {
 	return plan
 }
 
-func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, target *PriorityAuditRecord, scCfg telemetry.ScoringConfig, now time.Time) {
+func resetStateForRollback(st *AccountScoringState, ch, orig PriorityApplyChange, target *PriorityAuditRecord, scCfg telemetry.ScoringConfig, now time.Time) {
 	if st == nil {
 		return
 	}
 	newPrio := ch.NewPriority
 	ts := now.UTC()
 
+	st.LastAppliedPriority = &newPrio
+	st.LastProjectedPriority = newPrio
+	if scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
+		v2Cfg := scCfg.EffectiveV2()
+		inferredTier := v2InferTierFromPriority(newPrio, v2Cfg.Tiers)
+		st.AssignedTier = inferredTier
+		st.LastHeadTierIndex = v2HeadTierIndex(inferredTier)
+		if orig.Status != "partial_failed" && st.HealthState == HealthStateQuarantined {
+			st.HealthState = ""
+		}
+		if newPrio < v2Cfg.Tiers.Quarantine {
+			st.DemotedSince = nil
+		}
+	} else {
+		st.LastHeadTierIndex = headTierIndex(newPrio, scCfg.Curve)
+		tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
+		if tailThresh <= 0 {
+			tailThresh = 500
+		}
+		if newPrio < tailThresh {
+			st.DemotedSince = nil
+		}
+	}
+	// Compensation failed only for priority. No control transition was committed.
+	if orig.Status == "partial_failed" {
+		return
+	}
 	enabled := ch.NewSchedulable != nil && *ch.NewSchedulable
 	if enabled {
 		clearDrain(st)
@@ -2057,14 +2130,20 @@ func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, targ
 	if scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
 		dead = scCfg.EffectiveV2().Tiers.Dead
 	}
-	if enabled || newPrio < dead {
+	if (target == nil || target.InterventionAction != "manual_drain") && (enabled || newPrio < dead) {
 		st.LastAuthErrorAt = nil
 	}
-	if target != nil && target.Summary.PartialFailed == 0 && (target.InterventionResult == nil || target.InterventionResult.Status == "applied") {
+	if target != nil {
 		switch target.InterventionAction {
 		case "manual_drain":
 			clearDrain(st)
 		case "manual_undrain":
+			if sliceContainsString(target.WatermarksSet, "auth") {
+				st.AuthResetAt = nil
+			}
+			if sliceContainsString(target.WatermarksSet, "ttft_cb") {
+				st.TTFTCBResetAt = nil
+			}
 			if ch.NewSchedulable != nil && !*ch.NewSchedulable {
 				st.ManualDrainedAt = &ts
 				st.ManualDrainReason = "rollback of manual_undrain"
@@ -2077,11 +2156,9 @@ func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, targ
 		}
 	}
 	st.AccountID = ch.AccountID
-	st.LastAppliedPriority = &newPrio
 	st.LastAppliedScore = nil
 	st.LastAppliedAt = &ts
 	st.LastPriorityChangeAt = &ts
-	st.LastProjectedPriority = newPrio
 	st.LastSeenActiveAt = &ts
 
 	// Clear dwell, canary, cold-start explore, and circuit-break fields so no stale state lingers.
@@ -2107,28 +2184,6 @@ func resetStateForRollback(st *AccountScoringState, ch PriorityApplyChange, targ
 
 	st.ProbeTriggeredAt = nil
 	st.LastProbeRecommended = nil
-
-	if scCfg.EffectiveAlgorithmVersion() == telemetry.AlgorithmVersionV2 {
-		v2Cfg := scCfg.EffectiveV2()
-		inferredTier := v2InferTierFromPriority(newPrio, v2Cfg.Tiers)
-		st.AssignedTier = inferredTier
-		st.LastHeadTierIndex = v2HeadTierIndex(inferredTier)
-		if st.HealthState == HealthStateQuarantined {
-			st.HealthState = ""
-		}
-		if newPrio < v2Cfg.Tiers.Quarantine {
-			st.DemotedSince = nil
-		}
-	} else {
-		st.LastHeadTierIndex = headTierIndex(newPrio, scCfg.Curve)
-		tailThresh := scCfg.AntiStarvation.DemotedPriorityThreshold
-		if tailThresh <= 0 {
-			tailThresh = 500
-		}
-		if newPrio < tailThresh {
-			st.DemotedSince = nil
-		}
-	}
 }
 
 func normalizeRollbackAccountIDs(raw []int64) ([]int64, error) {
@@ -3710,7 +3765,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			v1Health = HealthStateQuarantined
 		}
 		v1Item.HealthState = v1Health
-		setControls(&v1Item, prevState, v1AuthDead, scCfg, now)
+		setControls(&v1Item, afterEvalState, v1AuthDead, scCfg, now)
 		items = append(items, v1Item)
 		v2Cfg := scCfg.EffectiveV2()
 		confirmTicks := v2Cfg.TTFTCircuitBreakConfirmTicks
@@ -3728,6 +3783,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 			GroupKeys:                    append([]string(nil), gKeys...),
 			GroupNames:                   append([]string(nil), accGroupNames...),
 			HealthState:                  v1Health,
+			RawHealthState:               v1Health,
 			DynamicScore:                 evalOut.DynamicScore,
 			ConfirmedAuthDead:            v1AuthDead,
 			IsBalanceExhausted:           evalOut.IsBalanceExhausted,
@@ -3850,7 +3906,11 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int
 		if stNorm == "disabled" {
 			continue
 		}
-		isAvail := IsAccountTrulyAvailable(stNorm, acc.HealthState, acc.Schedulable, acc.CircuitBrokenByPlugin, acc.IsTempUnschedNow, acc.IsRateLimitedNow, acc.IsOverloadedNow, acc.ManualDrained)
+		health := acc.RawHealthState
+		if health == "" {
+			health = acc.HealthState
+		}
+		isAvail := IsAccountTrulyAvailable(stNorm, health, acc.Schedulable, acc.CircuitBrokenByPlugin, acc.IsTempUnschedNow, acc.IsRateLimitedNow, acc.IsOverloadedNow, acc.ManualDrained)
 		var targets []*accBucket
 		if len(acc.GroupIDs) > 0 {
 			for _, gid := range acc.GroupIDs {
@@ -3878,10 +3938,10 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int
 			} else {
 				b.unavailable = append(b.unavailable, acc.AccountID)
 			}
-			if acc.HealthState == HealthStateDead {
+			if health == HealthStateDead {
 				b.dead++
 			}
-			if acc.HealthState == HealthStateQuarantined {
+			if health == HealthStateQuarantined {
 				b.quarantined++
 			}
 			if acc.CircuitBrokenByPlugin {
@@ -4464,6 +4524,14 @@ func mergeLatencySignal(
 		pgRow.RecentSamples = kept
 		if pgRow.LatestCreatedAt != nil && stale(*pgRow.LatestCreatedAt, pgRow.LatestStatus, pgRow.LatestErrorMessage) {
 			pgRow.LatestCreatedAt = nil
+			for _, sample := range kept {
+				if pgRow.LatestCreatedAt == nil || sample.CreatedAt.After(*pgRow.LatestCreatedAt) {
+					pgRow.LatestCreatedAt = &sample.CreatedAt
+					pgRow.LatestLatencyMs = &sample.LatencyMs
+					pgRow.LatestStatus = sample.Status
+					pgRow.LatestErrorMessage = sample.ErrorMessage
+				}
+			}
 		}
 	}
 	sig := LatencySignal{
