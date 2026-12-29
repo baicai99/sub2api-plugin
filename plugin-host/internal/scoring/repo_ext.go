@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -57,14 +58,81 @@ func pgErrorCode(err error) string {
 	return ""
 }
 
+const (
+	// FinOps usage_logs cost schema probe levels (strictly monotonic CAS on PG 42703 only).
+	finopsSchemaFullStatsCost  int32 = 0 // actual_cost + COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)
+	finopsSchemaFullMultiplier int32 = 1 // actual_cost + total_cost * COALESCE(account_rate_multiplier, 1)
+	finopsSchemaActualOnly     int32 = 2 // actual_cost only
+	finopsSchemaUnavailable    int32 = 3 // no cost columns at all
+
+	// FinOps historical groups ledger schema probe levels (strictly monotonic CAS on PG 42703 / 42P01).
+	finopsGroupsSchemaFull    int32 = 0 // SELECT id, name, platform, rate_multiplier::TEXT, (deleted_at IS NOT NULL), status FROM groups
+	finopsGroupsSchemaMinimal int32 = 1 // SELECT id, name FROM groups
+	finopsGroupsSchemaNone    int32 = 2 // skip groups table, synthesize "Group #<id>"
+)
+
+type pgxTxQueryer struct {
+	tx pgx.Tx
+}
+
+func (q pgxTxQueryer) Query(ctx context.Context, sql string, args ...any) (pgRows, error) {
+	return q.tx.Query(ctx, sql, args...)
+}
+
+func advanceAtomicLevel(dst *atomic.Int32, target int32) (prev int32, changed bool) {
+	for {
+		cur := dst.Load()
+		if cur >= target {
+			return cur, false
+		}
+		if dst.CompareAndSwap(cur, target) {
+			return cur, true
+		}
+	}
+}
+
+func finopsCapabilityFromLevel(level int32) string {
+	switch {
+	case level <= finopsSchemaFullMultiplier:
+		return FinOpsCapabilityFull
+	case level == finopsSchemaActualOnly:
+		return FinOpsCapabilityActualOnly
+	default:
+		return FinOpsCapabilityUnavailable
+	}
+}
+
+func finopsCostFormulaFromLevel(level int32) string {
+	switch level {
+	case finopsSchemaFullStatsCost:
+		return FinOpsCostFormulaStatsOrTotalXMultiplier
+	case finopsSchemaFullMultiplier:
+		return FinOpsCostFormulaTotalXMultiplier
+	case finopsSchemaActualOnly:
+		return FinOpsCostFormulaActualOnly
+	default:
+		return FinOpsCostFormulaUnavailable
+	}
+}
+
 // PostgresFeatureRepo executes strictly read-only feature extraction SQL queries
 // against Sub2API's PostgreSQL database via the shared read-only pgxpool.
 type PostgresFeatureRepo struct {
 	*telemetry.PostgresRepo
-	pool                  *pgxpool.Pool
-	queryer               pgQueryer    // optional test override
-	groupsMetaSchemaLevel atomic.Int32 // 0=full, 1=minimal_groups, 2=account_groups_only
-	noConcurrencyCol      atomic.Bool  // true after PG 42703 on accounts.concurrency
+	pool                    *pgxpool.Pool
+	queryer                 pgQueryer    // optional test override
+	groupsMetaSchemaLevel   atomic.Int32 // 0=full, 1=minimal_groups, 2=account_groups_only
+	finopsCostSchemaLevel   atomic.Int32 // 0=full(stats_cost), 1=full(multiplier), 2=actual_only, 3=unavailable
+	finopsGroupsSchemaLevel atomic.Int32 // 0=full, 1=minimal, 2=none
+	noConcurrencyCol        atomic.Bool  // true after PG 42703 on accounts.concurrency
+}
+
+// FinOpsCapability returns the current detected usage_logs FinOps capability ("full" | "actual_only" | "unavailable").
+func (r *PostgresFeatureRepo) FinOpsCapability() string {
+	if r == nil {
+		return FinOpsCapabilityUnavailable
+	}
+	return finopsCapabilityFromLevel(r.finopsCostSchemaLevel.Load())
 }
 
 // NewPostgresFeatureRepo wraps an existing read-only telemetry.PostgresRepo.
@@ -813,22 +881,26 @@ GROUP BY account_id`
 	return out, rows.Err()
 }
 
-// QueryHourlyUsageBatch extracts 24 hourly usage buckets per account in a single index scan.
-// Caller computes exact UTC dayStart/dayEnd for the target timezone so created_at stays sargable.
-func (r *PostgresFeatureRepo) QueryHourlyUsageBatch(
-	ctx context.Context,
-	accountIDs []int64,
-	dayStart, dayEnd time.Time,
-) (map[int64][]HourlyUsageRow, error) {
-	out := make(map[int64][]HourlyUsageRow, len(accountIDs))
-	if len(accountIDs) == 0 {
-		return out, nil
+func hourlyUsageSQLForLevel(level int32) string {
+	costCols := ""
+	switch level {
+	case finopsSchemaFullStatsCost:
+		costCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+	case finopsSchemaFullMultiplier:
+		costCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(total_cost * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+	case finopsSchemaActualOnly:
+		costCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec`
 	}
 
-	const q = `
+	return `
 SELECT
   account_id,
-  FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT AS hour_idx,
+  LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT, 0), 23) AS hour_idx,
   COUNT(*) AS success_count,
   COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
   ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
@@ -848,14 +920,23 @@ SELECT
   COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
   COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
   COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `) AS cache_eligible_requests,
-  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens` + costCols + `
 FROM usage_logs
 WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id, hour_idx
 ORDER BY account_id ASC, hour_idx ASC`
+}
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, dayStart, dayEnd)
+func queryHourlyUsageAtLevel(
+	ctx context.Context,
+	q pgQueryer,
+	level int32,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, error) {
+	out := make(map[int64][]HourlyUsageRow, len(accountIDs))
+	rows, err := q.Query(ctx, hourlyUsageSQLForLevel(level), accountIDs, dayStart, dayEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -863,38 +944,639 @@ ORDER BY account_id ASC, hour_idx ASC`
 
 	for rows.Next() {
 		var row HourlyUsageRow
-		if err := rows.Scan(
-			&row.AccountID,
-			&row.HourIdx,
-			&row.SuccessCount,
-			&row.TTFTSampleCount,
-			&row.TTFTAvgMs,
-			&row.TTFTP50Ms,
-			&row.TTFTP95Ms,
-			&row.DurationP50Ms,
-			&row.DurationP95Ms,
-			&row.OutputTokens,
-			&row.TPSSampleCount,
-			&row.TPSP50,
-			&row.TPSOutputTokens,
-			&row.TPSDecodeMs,
-			&row.E2ETPSSampleCount,
-			&row.E2ETPSOutputTokens,
-			&row.E2ETPSDurationMs,
-			&row.InputTokens,
-			&row.CacheReadTokens,
-			&row.CacheCreationTokens,
-			&row.CacheEligibleRequests,
-			&row.CacheEligibleInputTokens,
-		); err != nil {
-			return nil, err
+		var scanErr error
+		switch level {
+		case finopsSchemaFullStatsCost, finopsSchemaFullMultiplier:
+			scanErr = rows.Scan(
+				&row.AccountID,
+				&row.HourIdx,
+				&row.SuccessCount,
+				&row.TTFTSampleCount,
+				&row.TTFTAvgMs,
+				&row.TTFTP50Ms,
+				&row.TTFTP95Ms,
+				&row.DurationP50Ms,
+				&row.DurationP95Ms,
+				&row.OutputTokens,
+				&row.TPSSampleCount,
+				&row.TPSP50,
+				&row.TPSOutputTokens,
+				&row.TPSDecodeMs,
+				&row.E2ETPSSampleCount,
+				&row.E2ETPSOutputTokens,
+				&row.E2ETPSDurationMs,
+				&row.InputTokens,
+				&row.CacheReadTokens,
+				&row.CacheCreationTokens,
+				&row.CacheEligibleRequests,
+				&row.CacheEligibleInputTokens,
+				&row.ActualCostDec,
+				&row.AccountCostDec,
+			)
+			row.HasActualCost = true
+			row.HasAccountCost = true
+		case finopsSchemaActualOnly:
+			scanErr = rows.Scan(
+				&row.AccountID,
+				&row.HourIdx,
+				&row.SuccessCount,
+				&row.TTFTSampleCount,
+				&row.TTFTAvgMs,
+				&row.TTFTP50Ms,
+				&row.TTFTP95Ms,
+				&row.DurationP50Ms,
+				&row.DurationP95Ms,
+				&row.OutputTokens,
+				&row.TPSSampleCount,
+				&row.TPSP50,
+				&row.TPSOutputTokens,
+				&row.TPSDecodeMs,
+				&row.E2ETPSSampleCount,
+				&row.E2ETPSOutputTokens,
+				&row.E2ETPSDurationMs,
+				&row.InputTokens,
+				&row.CacheReadTokens,
+				&row.CacheCreationTokens,
+				&row.CacheEligibleRequests,
+				&row.CacheEligibleInputTokens,
+				&row.ActualCostDec,
+			)
+			row.HasActualCost = true
+		default:
+			scanErr = rows.Scan(
+				&row.AccountID,
+				&row.HourIdx,
+				&row.SuccessCount,
+				&row.TTFTSampleCount,
+				&row.TTFTAvgMs,
+				&row.TTFTP50Ms,
+				&row.TTFTP95Ms,
+				&row.DurationP50Ms,
+				&row.DurationP95Ms,
+				&row.OutputTokens,
+				&row.TPSSampleCount,
+				&row.TPSP50,
+				&row.TPSOutputTokens,
+				&row.TPSDecodeMs,
+				&row.E2ETPSSampleCount,
+				&row.E2ETPSOutputTokens,
+				&row.E2ETPSDurationMs,
+				&row.InputTokens,
+				&row.CacheReadTokens,
+				&row.CacheCreationTokens,
+				&row.CacheEligibleRequests,
+				&row.CacheEligibleInputTokens,
+			)
 		}
-		if row.HourIdx < 0 || row.HourIdx >= 24 {
-			continue
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		// Clamp hour_idx into [0, 23] so 25-hour DST fall-back days never drop the 25th hour.
+		if row.HourIdx < 0 {
+			row.HourIdx = 0
+		} else if row.HourIdx >= 24 {
+			row.HourIdx = 23
 		}
 		out[row.AccountID] = append(out[row.AccountID], row)
 	}
 	return out, rows.Err()
+}
+
+// QueryHourlyUsageBatch extracts 24 hourly usage buckets (plus exact NUMERIC::TEXT FinOps costs)
+// per account in a single index scan, with monotonic CAS fail-open on PG 42703.
+func (r *PostgresFeatureRepo) QueryHourlyUsageBatch(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, error) {
+	out := make(map[int64][]HourlyUsageRow, len(accountIDs))
+	q := r.activeQueryer()
+	if len(accountIDs) == 0 || q == nil {
+		return out, nil
+	}
+
+	level := r.finopsCostSchemaLevel.Load()
+	for {
+		res, err := queryHourlyUsageAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
+		if err == nil {
+			return res, nil
+		}
+		if pgErrorCode(err) == "42703" && level < finopsSchemaUnavailable {
+			next := level + 1
+			prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+			slog.Info("finops usage_logs cost schema fallback on hourly usage",
+				"pg_code", "42703",
+				"prev_level", prev,
+				"next_level", next,
+			)
+			level = r.finopsCostSchemaLevel.Load()
+			continue
+		}
+		return nil, err
+	}
+}
+
+func dailyFinOpsBreakdownSQLForLevel(level int32) string {
+	outerCostCols := ""
+	innerCostCols := ""
+	switch level {
+	case finopsSchemaFullStatsCost:
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+		innerCostCols = `,
+    actual_cost, total_cost, account_stats_cost, account_rate_multiplier`
+	case finopsSchemaFullMultiplier:
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(total_cost * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+		innerCostCols = `,
+    actual_cost, total_cost, account_rate_multiplier`
+	case finopsSchemaActualOnly:
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec`
+		innerCostCols = `,
+    actual_cost`
+	}
+
+	return `
+SELECT
+  GROUPING(group_key) AS g_group,
+  GROUPING(model_key) AS g_model,
+  group_key,
+  model_key,
+  COUNT(*)::BIGINT AS requests,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens` + outerCostCols + `
+FROM (
+  SELECT
+    COALESCE(group_id, 0)::BIGINT AS group_key,
+    COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model_key,
+    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens` + innerCostCols + `
+  FROM usage_logs
+  WHERE account_id = ANY($1)
+    AND created_at >= $2 AND created_at < $3
+) base
+GROUP BY GROUPING SETS ((group_key), (model_key), ())`
+}
+
+func queryDailyFinOpsBreakdownAtLevel(
+	ctx context.Context,
+	q pgQueryer,
+	level int32,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (*DailyFinOpsBreakdown, error) {
+	rows, err := q.Query(ctx, dailyFinOpsBreakdownSQLForLevel(level), accountIDs, dayStart, dayEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	bd := &DailyFinOpsBreakdown{
+		Capability:  finopsCapabilityFromLevel(level),
+		CostFormula: finopsCostFormulaFromLevel(level),
+		Groups:      []DailyFinOpsGroupRow{},
+		Models:      []DailyFinOpsModelRow{},
+	}
+
+	hasActual := level <= finopsSchemaActualOnly
+	hasAccount := level <= finopsSchemaFullMultiplier
+
+	for rows.Next() {
+		var (
+			gGroup, gModel int
+			groupKeyPtr    *int64
+			modelKeyPtr    *string
+			reqs           int64
+			inTok, outTok  int64
+			cRead, cCreate int64
+			actualDec      string
+			accountDec     string
+			scanErr        error
+		)
+		switch level {
+		case finopsSchemaFullStatsCost, finopsSchemaFullMultiplier:
+			scanErr = rows.Scan(&gGroup, &gModel, &groupKeyPtr, &modelKeyPtr, &reqs, &inTok, &outTok, &cRead, &cCreate, &actualDec, &accountDec)
+		case finopsSchemaActualOnly:
+			scanErr = rows.Scan(&gGroup, &gModel, &groupKeyPtr, &modelKeyPtr, &reqs, &inTok, &outTok, &cRead, &cCreate, &actualDec)
+		default:
+			scanErr = rows.Scan(&gGroup, &gModel, &groupKeyPtr, &modelKeyPtr, &reqs, &inTok, &outTok, &cRead, &cCreate)
+		}
+		if scanErr != nil {
+			return nil, scanErr
+		}
+
+		switch {
+		case gGroup == 0 && gModel == 1:
+			var gid int64
+			if groupKeyPtr != nil {
+				gid = *groupKeyPtr
+			}
+			bd.Groups = append(bd.Groups, DailyFinOpsGroupRow{
+				GroupID:             gid,
+				Requests:            reqs,
+				InputTokens:         inTok,
+				OutputTokens:        outTok,
+				CacheReadTokens:     cRead,
+				CacheCreationTokens: cCreate,
+				ActualCostDec:       actualDec,
+				AccountCostDec:      accountDec,
+				HasActualCost:       hasActual,
+				HasAccountCost:      hasAccount,
+			})
+		case gGroup == 1 && gModel == 0:
+			model := "unknown"
+			if modelKeyPtr != nil && strings.TrimSpace(*modelKeyPtr) != "" {
+				model = strings.TrimSpace(*modelKeyPtr)
+			}
+			bd.Models = append(bd.Models, DailyFinOpsModelRow{
+				Model:               model,
+				Requests:            reqs,
+				InputTokens:         inTok,
+				OutputTokens:        outTok,
+				CacheReadTokens:     cRead,
+				CacheCreationTokens: cCreate,
+				ActualCostDec:       actualDec,
+				AccountCostDec:      accountDec,
+				HasActualCost:       hasActual,
+				HasAccountCost:      hasAccount,
+			})
+		case gGroup == 1 && gModel == 1:
+			bd.PoolRequests = reqs
+			bd.PoolActualCostDec = actualDec
+			bd.PoolAccountCostDec = accountDec
+			bd.HasPoolActualCost = hasActual
+			bd.HasPoolAccountCost = hasAccount
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return bd, nil
+}
+
+type groupLedgerMetaRow struct {
+	ID                int64
+	Name              string
+	Platform          string
+	RateMultiplierDec string
+	HasRateMultiplier bool
+	IsDeleted         bool
+	Status            string
+}
+
+// queryGroupsLedgerMeta performs a primary-key lookup on groups WITHOUT filtering out
+// deleted_at IS NOT NULL or status != 'active', preserving 100% historical ledger fidelity.
+func (r *PostgresFeatureRepo) queryGroupsLedgerMeta(
+	ctx context.Context,
+	q pgQueryer,
+	groupIDs []int64,
+) (map[int64]groupLedgerMetaRow, bool, error) {
+	out := make(map[int64]groupLedgerMetaRow, len(groupIDs))
+	if len(groupIDs) == 0 || q == nil {
+		return out, false, nil
+	}
+
+	level := r.finopsGroupsSchemaLevel.Load()
+	if level == finopsGroupsSchemaFull {
+		const sqlFull = `
+SELECT
+  id,
+  COALESCE(NULLIF(BTRIM(name), ''), '') AS name,
+  COALESCE(NULLIF(BTRIM(platform), ''), '') AS platform,
+  rate_multiplier::TEXT AS rate_multiplier_dec,
+  (deleted_at IS NOT NULL) AS is_deleted,
+  COALESCE(NULLIF(BTRIM(status), ''), 'active') AS status
+FROM groups
+WHERE id = ANY($1)
+ORDER BY id ASC`
+		rows, err := q.Query(ctx, sqlFull, groupIDs)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					row     groupLedgerMetaRow
+					ratePtr *string
+				)
+				if scanErr := rows.Scan(&row.ID, &row.Name, &row.Platform, &ratePtr, &row.IsDeleted, &row.Status); scanErr != nil {
+					return nil, false, scanErr
+				}
+				if ratePtr != nil && strings.TrimSpace(*ratePtr) != "" {
+					row.RateMultiplierDec = strings.TrimSpace(*ratePtr)
+					row.HasRateMultiplier = true
+				}
+				out[row.ID] = row
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				return nil, false, rowsErr
+			}
+			return out, false, nil
+		}
+		switch pgErrorCode(err) {
+		case "42703":
+			prev, _ := advanceAtomicLevel(&r.finopsGroupsSchemaLevel, finopsGroupsSchemaMinimal)
+			slog.Info("finops groups ledger fallback to minimal columns",
+				"pg_code", "42703", "prev_level", prev, "next_level", finopsGroupsSchemaMinimal)
+			level = finopsGroupsSchemaMinimal
+		case "42P01":
+			prev, _ := advanceAtomicLevel(&r.finopsGroupsSchemaLevel, finopsGroupsSchemaNone)
+			slog.Info("finops groups table missing; synthesizing group labels",
+				"pg_code", "42P01", "prev_level", prev, "next_level", finopsGroupsSchemaNone)
+			return out, true, nil
+		default:
+			return nil, false, err
+		}
+	}
+
+	if level == finopsGroupsSchemaMinimal {
+		const sqlMinimal = `
+SELECT
+  id,
+  COALESCE(NULLIF(BTRIM(name), ''), '') AS name
+FROM groups
+WHERE id = ANY($1)
+ORDER BY id ASC`
+		rows, err := q.Query(ctx, sqlMinimal, groupIDs)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var row groupLedgerMetaRow
+				if scanErr := rows.Scan(&row.ID, &row.Name); scanErr != nil {
+					return nil, false, scanErr
+				}
+				row.Status = "active"
+				out[row.ID] = row
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				return nil, false, rowsErr
+			}
+			return out, false, nil
+		}
+		switch pgErrorCode(err) {
+		case "42703", "42P01":
+			prev, _ := advanceAtomicLevel(&r.finopsGroupsSchemaLevel, finopsGroupsSchemaNone)
+			slog.Info("finops groups minimal query unsupported; synthesizing group labels",
+				"pg_code", pgErrorCode(err), "prev_level", prev, "next_level", finopsGroupsSchemaNone)
+			return out, true, nil
+		default:
+			return nil, false, err
+		}
+	}
+
+	return out, true, nil
+}
+
+func (r *PostgresFeatureRepo) enrichFinOpsGroupMeta(ctx context.Context, q pgQueryer, bd *DailyFinOpsBreakdown) error {
+	if bd == nil || len(bd.Groups) == 0 {
+		return nil
+	}
+
+	seen := make(map[int64]struct{}, len(bd.Groups))
+	posIDs := make([]int64, 0, len(bd.Groups))
+	for _, g := range bd.Groups {
+		if g.GroupID > 0 {
+			if _, ok := seen[g.GroupID]; !ok {
+				seen[g.GroupID] = struct{}{}
+				posIDs = append(posIDs, g.GroupID)
+			}
+		}
+	}
+	sort.Slice(posIDs, func(i, j int) bool { return posIDs[i] < posIDs[j] })
+
+	var (
+		metaMap     map[int64]groupLedgerMetaRow
+		tableAbsent bool
+		err         error
+	)
+	if len(posIDs) > 0 {
+		metaMap, tableAbsent, err = r.queryGroupsLedgerMeta(ctx, q, posIDs)
+		if err != nil {
+			return err
+		}
+	}
+
+	for i := range bd.Groups {
+		g := &bd.Groups[i]
+		if g.GroupID <= 0 {
+			g.GroupID = 0
+			g.GroupName = "未归属分组"
+			g.Platform = ""
+			g.Status = "unassigned"
+			g.IsUnassigned = true
+			g.IsDeleted = false
+			g.HasRateMultiplier = false
+			g.RateMultiplierDec = ""
+			continue
+		}
+		if meta, ok := metaMap[g.GroupID]; ok {
+			name := strings.TrimSpace(meta.Name)
+			if name == "" {
+				name = fmt.Sprintf("Group #%d", g.GroupID)
+			}
+			g.GroupName = name
+			g.Platform = strings.TrimSpace(meta.Platform)
+			g.IsDeleted = meta.IsDeleted
+			if meta.IsDeleted {
+				g.Status = "deleted"
+			} else if strings.TrimSpace(meta.Status) != "" {
+				g.Status = strings.TrimSpace(meta.Status)
+			} else {
+				g.Status = "active"
+			}
+			g.RateMultiplierDec = meta.RateMultiplierDec
+			g.HasRateMultiplier = meta.HasRateMultiplier
+			continue
+		}
+		if tableAbsent {
+			g.GroupName = fmt.Sprintf("Group #%d", g.GroupID)
+			g.Status = "unknown"
+			g.IsDeleted = false
+			g.HasRateMultiplier = false
+			continue
+		}
+		// Hard-deleted group: synthesize label while retaining 100% of historical financial amounts.
+		g.GroupName = fmt.Sprintf("Group #%d (已删除)", g.GroupID)
+		g.Status = "deleted"
+		g.IsDeleted = true
+		g.HasRateMultiplier = false
+	}
+	return nil
+}
+
+// QueryDailyFinOpsBreakdownBatch executes a single GROUPING SETS scan over usage_logs to obtain
+// group, model, and pool-wide exact NUMERIC::TEXT financial totals, then enriches group metadata.
+func (r *PostgresFeatureRepo) QueryDailyFinOpsBreakdownBatch(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (*DailyFinOpsBreakdown, error) {
+	q := r.activeQueryer()
+	if q == nil {
+		return &DailyFinOpsBreakdown{
+			Capability:  FinOpsCapabilityUnavailable,
+			CostFormula: FinOpsCostFormulaUnavailable,
+			Groups:      []DailyFinOpsGroupRow{},
+			Models:      []DailyFinOpsModelRow{},
+		}, nil
+	}
+	if len(accountIDs) == 0 {
+		lvl := r.finopsCostSchemaLevel.Load()
+		return &DailyFinOpsBreakdown{
+			Capability:  finopsCapabilityFromLevel(lvl),
+			CostFormula: finopsCostFormulaFromLevel(lvl),
+			Groups:      []DailyFinOpsGroupRow{},
+			Models:      []DailyFinOpsModelRow{},
+		}, nil
+	}
+
+	level := r.finopsCostSchemaLevel.Load()
+	var bd *DailyFinOpsBreakdown
+	for {
+		res, err := queryDailyFinOpsBreakdownAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
+		if err == nil {
+			bd = res
+			break
+		}
+		if pgErrorCode(err) == "42703" && level < finopsSchemaUnavailable {
+			next := level + 1
+			prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+			slog.Info("finops usage_logs cost schema fallback on breakdown",
+				"pg_code", "42703",
+				"prev_level", prev,
+				"next_level", next,
+			)
+			level = r.finopsCostSchemaLevel.Load()
+			continue
+		}
+		return nil, err
+	}
+
+	if err := r.enrichFinOpsGroupMeta(ctx, q, bd); err != nil {
+		return nil, err
+	}
+	return bd, nil
+}
+
+// QueryDailyUsageAndFinOpsConsistent executes QueryHourlyUsageBatch and QueryDailyFinOpsBreakdownBatch
+// under a single PostgreSQL REPEATABLE READ READ ONLY transaction (one MVCC snapshot, one connection)
+// so live partial-day writes can never tear sum(accounts) vs sum(by_group)/sum(by_model).
+// In unit-test mock mode (r.queryer != nil), executes both statements via r.activeQueryer().
+func (r *PostgresFeatureRepo) QueryDailyUsageAndFinOpsConsistent(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	if len(accountIDs) == 0 {
+		lvl := finopsSchemaUnavailable
+		if r != nil && (r.pool != nil || r.queryer != nil) {
+			lvl = r.finopsCostSchemaLevel.Load()
+		}
+		return map[int64][]HourlyUsageRow{}, &DailyFinOpsBreakdown{
+			Capability:  finopsCapabilityFromLevel(lvl),
+			CostFormula: finopsCostFormulaFromLevel(lvl),
+			Groups:      []DailyFinOpsGroupRow{},
+			Models:      []DailyFinOpsModelRow{},
+		}, nil
+	}
+	if r == nil || (r.pool == nil && r.queryer == nil) {
+		return map[int64][]HourlyUsageRow{}, &DailyFinOpsBreakdown{
+			Capability:  FinOpsCapabilityUnavailable,
+			CostFormula: FinOpsCostFormulaUnavailable,
+			Groups:      []DailyFinOpsGroupRow{},
+			Models:      []DailyFinOpsModelRow{},
+		}, nil
+	}
+
+	// Real PG pool path: execute both usage_logs queries inside ONE REPEATABLE READ READ ONLY tx.
+	if r.pool != nil && r.queryer == nil {
+		level := r.finopsCostSchemaLevel.Load()
+		for {
+			tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
+				IsoLevel:   pgx.RepeatableRead,
+				AccessMode: pgx.ReadOnly,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			txQ := pgxTxQueryer{tx: tx}
+
+			hourly, hErr := queryHourlyUsageAtLevel(ctx, txQ, level, accountIDs, dayStart, dayEnd)
+			if hErr != nil {
+				_ = tx.Rollback(ctx)
+				if pgErrorCode(hErr) == "42703" && level < finopsSchemaUnavailable {
+					next := level + 1
+					prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+					slog.Info("finops repeatable-read tx fallback on hourly usage",
+						"pg_code", "42703", "prev_level", prev, "next_level", next)
+					level = r.finopsCostSchemaLevel.Load()
+					continue
+				}
+				return nil, nil, hErr
+			}
+
+			bd, bErr := queryDailyFinOpsBreakdownAtLevel(ctx, txQ, level, accountIDs, dayStart, dayEnd)
+			if bErr != nil {
+				_ = tx.Rollback(ctx)
+				if pgErrorCode(bErr) == "42703" && level < finopsSchemaUnavailable {
+					next := level + 1
+					prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+					slog.Info("finops repeatable-read tx fallback on breakdown",
+						"pg_code", "42703", "prev_level", prev, "next_level", next)
+					level = r.finopsCostSchemaLevel.Load()
+					continue
+				}
+				return nil, nil, bErr
+			}
+
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return nil, nil, commitErr
+			}
+
+			if metaErr := r.enrichFinOpsGroupMeta(ctx, pgxPoolQueryer{pool: r.pool}, bd); metaErr != nil {
+				return nil, nil, metaErr
+			}
+			return hourly, bd, nil
+		}
+	}
+
+	// Unit-test mock queryer path: execute both queries at the same probed schema level.
+	q := r.activeQueryer()
+	level := r.finopsCostSchemaLevel.Load()
+	for {
+		hourly, hErr := queryHourlyUsageAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
+		if hErr != nil {
+			if pgErrorCode(hErr) == "42703" && level < finopsSchemaUnavailable {
+				next := level + 1
+				prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+				slog.Info("finops mock queryer fallback on hourly usage",
+					"pg_code", "42703", "prev_level", prev, "next_level", next)
+				level = r.finopsCostSchemaLevel.Load()
+				continue
+			}
+			return nil, nil, hErr
+		}
+
+		bd, bErr := queryDailyFinOpsBreakdownAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
+		if bErr != nil {
+			if pgErrorCode(bErr) == "42703" && level < finopsSchemaUnavailable {
+				next := level + 1
+				prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
+				slog.Info("finops mock queryer fallback on breakdown",
+					"pg_code", "42703", "prev_level", prev, "next_level", next)
+				level = r.finopsCostSchemaLevel.Load()
+				continue
+			}
+			return nil, nil, bErr
+		}
+
+		if metaErr := r.enrichFinOpsGroupMeta(ctx, q, bd); metaErr != nil {
+			return nil, nil, metaErr
+		}
+		return hourly, bd, nil
+	}
 }
 
 // QueryHourlyErrorsBatch extracts 24 hourly MECE error buckets per account in a single pass,

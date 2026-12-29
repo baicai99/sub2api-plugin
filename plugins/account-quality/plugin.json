@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "account-quality",
   "name": "账号质量监控 (Account Quality)",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "在账号管理页面实时展示各账号 TTFT、错误率、健康等级、动态评分与优先级投影，提供智能调度/每日充值评估面板与系统设置曲线调参。",
   "author": "sub2api-plugin-team",
   "compatible_sub2api": ">=0.2.0",

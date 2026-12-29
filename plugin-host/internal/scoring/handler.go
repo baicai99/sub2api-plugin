@@ -51,6 +51,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("GET /api/plugins/account-quality/daily", guard(h.handleDailyReport))
 	mux.Handle("GET /api/plugins/account-quality/daily/dates", guard(h.handleDailyDates))
 	mux.Handle("GET /api/plugins/account-quality/period", guard(h.handlePeriodReport))
+	mux.Handle("GET /api/plugins/account-quality/finops/export", guard(h.handleFinOpsExport))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/audit", guard(h.handleSchedulingAudit))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/admin-key", guard(h.handleGetAdminKey))
 	mux.Handle("PUT /api/plugins/account-quality/scheduling/admin-key", guard(h.handlePutAdminKey))

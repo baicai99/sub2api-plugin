@@ -2,11 +2,20 @@ package scoring
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1043,5 +1052,391 @@ func TestService_ReadOnlyOverviewAndAnchorProgression(t *testing.T) {
 					a.DynamicScore, a.TargetPriorityRaw)
 			}
 		}
+	}
+}
+
+func TestDailySnapshot_V2UpgradeAndV130RollbackRoundtrip(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aqCfg := cfgStore.Get()
+
+	// 1. Seed a real legacy v2 daily snapshot JSON on disk.
+	dateStr := "2026-12-20"
+	v2Path, err := store.DailyPath(dateStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Payload := `{
+  "schema_version": 2,
+  "date": "2026-12-20",
+  "timezone": "Asia/Shanghai",
+  "is_finalized": true,
+  "daily_policy_hash": "oldv2hash123",
+  "pool_summary": {"total_accounts": 1, "total_requests": 50},
+  "accounts": []
+}`
+	if err := os.WriteFile(v2Path, []byte(v2Payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store.LoadDailyReport MUST treat v2 != 3 as clean cache miss (zero error).
+	if cached, found, loadErr := store.LoadDailyReport(dateStr, "Asia/Shanghai"); loadErr != nil || found || cached != nil {
+		t.Fatalf("expected v2 snapshot to miss cleanly on v1.4.0, got found=%v err=%v", found, loadErr)
+	}
+
+	// Calling GetDailyReport lazily recomputes and atomically upgrades the disk snapshot to v3!
+	ttft := 600
+	base := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   []telemetry.AccountRuntimeRow{{ID: 101, Name: "a101", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 10}},
+		hourlyUsage: map[int64][]HourlyUsageRow{
+			101: {{AccountID: 101, HourIdx: 10, SuccessCount: 100, TTFTSampleCount: 100, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "25.000000", AccountCostDec: "15.000000", HasActualCost: true, HasAccountCost: true}},
+		},
+	}
+	repo := &finopsMockFeatureRepo{
+		mockFeatureRepo: base,
+		cap:             FinOpsCapabilityFull,
+		breakdown: &DailyFinOpsBreakdown{
+			Capability:         FinOpsCapabilityFull,
+			CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+			PoolRequests:       100,
+			PoolActualCostDec:  "25.000000",
+			PoolAccountCostDec: "15.000000",
+			HasPoolActualCost:  true,
+			HasPoolAccountCost: true,
+			Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 100, ActualCostDec: "25.000000", AccountCostDec: "15.000000", HasActualCost: true, HasAccountCost: true}},
+			Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 100, ActualCostDec: "25.000000", AccountCostDec: "15.000000", HasActualCost: true, HasAccountCost: true}},
+		},
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) }
+
+	rep, err := svc.GetDailyReport(context.Background(), dateStr, "Asia/Shanghai", false)
+	if err != nil {
+		t.Fatalf("GetDailyReport v2->v3 upgrade failed: %v", err)
+	}
+	if rep.SchemaVersion != 3 || !rep.FinOps.ReconciliationOK {
+		t.Fatalf("expected upgraded v3 report, got schema=%d recon=%v", rep.SchemaVersion, rep.FinOps.ReconciliationOK)
+	}
+
+	// 2. Simulate emergency rollback to v1.3.0:
+	//    a) Unmarshal v3 JSON file into a v1.3.0-equivalent struct (without any R4 FinOps fields) -> 0 parse errors.
+	//    b) Compare v1.3.0 DailyPolicyHash (v=2|eval=7) against v3 DailyPolicyHash (v=3|eval=8) -> guaranteed mismatch -> clean auto-recompute!
+	rawV3, err := os.ReadFile(v2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type v130DailySnapshot struct {
+		SchemaVersion   int    `json:"schema_version"`
+		Date            string `json:"date"`
+		Timezone        string `json:"timezone"`
+		IsFinalized     bool   `json:"is_finalized"`
+		DailyPolicyHash string `json:"daily_policy_hash"`
+		PoolSummary     struct {
+			TotalAccounts int   `json:"total_accounts"`
+			TotalRequests int64 `json:"total_requests"`
+		} `json:"pool_summary"`
+	}
+	var v130Parsed v130DailySnapshot
+	if err := json.Unmarshal(rawV3, &v130Parsed); err != nil {
+		t.Fatalf("v1.3.0 rollback unmarshal of v3 snapshot MUST succeed with 0 errors, got: %v", err)
+	}
+	if v130Parsed.SchemaVersion != 3 || v130Parsed.PoolSummary.TotalRequests != 100 {
+		t.Fatalf("unexpected v1.3.0 parsed fields: %+v", v130Parsed)
+	}
+
+	sc := aqCfg.EffectiveScoring()
+	exempt := sc.Reliability.EffectiveExemptNonUpstream()
+	wAuth, wTimeout, w5xx, w429, w4xx, wOther, recFactor := sc.Reliability.EffectiveWeights()
+	v130Canonical := fmt.Sprintf(
+		"v=%d|eval=%d|exempt=%t|w=%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f|rec=%t|auth_imm=%t|thr=%d,%d,%.4f,%.4f|lat=%d,%d,%d,%d|daily=%d,%d,%d",
+		2, 7, exempt, wAuth, wTimeout, w5xx, w429, w4xx, wOther, recFactor,
+		aqCfg.IncludeRecoveredFailovers, aqCfg.AuthErrorImmediateUnhealthy,
+		aqCfg.Thresholds.TTFTP95GoodMs, aqCfg.Thresholds.TTFTP95WarnMs,
+		aqCfg.Thresholds.ErrorRateGoodPct, aqCfg.Thresholds.ErrorRateWarnPct,
+		sc.Latency.GoodMs, sc.Latency.WarnMs, sc.Latency.DurationGoodMs, sc.Latency.DurationWarnMs,
+		sc.Daily.MinRequestsForDecision, sc.Daily.StrongTopupMinRequests, sc.Daily.PeakMinRequests,
+	)
+	v130Sum := sha256.Sum256([]byte(v130Canonical))
+	v130PolicyHash := hex.EncodeToString(v130Sum[:])[:12]
+	if v130Parsed.DailyPolicyHash == v130PolicyHash {
+		t.Fatalf("v3 DailyPolicyHash (%s) MUST mismatch v1.3.0 hash (%s) for seamless rollback!", v130Parsed.DailyPolicyHash, v130PolicyHash)
+	}
+}
+
+type gatedDailyFinOpsRepo struct {
+	*mockFeatureRepo
+	mu          sync.Mutex
+	dayCalls    map[string]int
+	totalCalls  atomic.Int64
+	enteredOnce sync.Once
+	entered     chan struct{}
+	gate        chan struct{}
+}
+
+func (g *gatedDailyFinOpsRepo) QueryDailyUsageAndFinOpsConsistent(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	g.totalCalls.Add(1)
+	g.mu.Lock()
+	if g.dayCalls == nil {
+		g.dayCalls = make(map[string]int)
+	}
+	g.dayCalls[dayStart.UTC().Format("2006-01-02")]++
+	g.mu.Unlock()
+
+	if g.entered != nil {
+		g.enteredOnce.Do(func() { close(g.entered) })
+	}
+	if g.gate != nil {
+		select {
+		case <-g.gate:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+
+	ttft := 500
+	hourly := map[int64][]HourlyUsageRow{
+		1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+	}
+	bd := &DailyFinOpsBreakdown{
+		Capability:         FinOpsCapabilityFull,
+		CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+		PoolRequests:       50,
+		PoolActualCostDec:  "10.000000",
+		PoolAccountCostDec: "7.000000",
+		HasPoolActualCost:  true,
+		HasPoolAccountCost: true,
+		Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+		Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+	}
+	return hourly, bd, nil
+}
+
+func TestDailyAndPeriodSF_FirstCallerCancelIsolation(t *testing.T) {
+	// AC3: When leader caller A cancels its context while in-flight, A receives context.Canceled,
+	// while coalesced peers B & C MUST 100% succeed (for BOTH GetDailyReport and GetPeriodReport)!
+	runCase := func(t *testing.T, mode string) {
+		tmpDir := t.TempDir()
+		cfgStore, _ := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+		store, _ := NewStore(tmpDir)
+		base := &mockFeatureRepo{
+			opsEnabled: true,
+			accounts:   []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1}},
+		}
+		repo := &gatedDailyFinOpsRepo{
+			mockFeatureRepo: base,
+			entered:         make(chan struct{}),
+			gate:            make(chan struct{}),
+		}
+		svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		svc.nowFunc = func() time.Time { return time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) }
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errA := make(chan error, 1)
+		errB := make(chan error, 1)
+		errC := make(chan error, 1)
+
+		invoke := func(ctx context.Context) error {
+			if mode == "daily" {
+				rep, err := svc.GetDailyReport(ctx, "2026-12-28", "Asia/Shanghai", false)
+				if err != nil {
+					return err
+				}
+				if rep == nil || rep.SchemaVersion != 3 {
+					return fmt.Errorf("unexpected daily report: %+v", rep)
+				}
+				return nil
+			}
+			rep, err := svc.GetPeriodReport(ctx, PeriodPresetToday, "", "", "Asia/Shanghai", false)
+			if err != nil {
+				return err
+			}
+			if rep == nil || rep.SchemaVersion != 3 {
+				return fmt.Errorf("unexpected period report: %+v", rep)
+			}
+			return nil
+		}
+
+		go func() { errA <- invoke(ctxA) }()
+		<-repo.entered
+		go func() { errB <- invoke(context.Background()) }()
+		go func() { errC <- invoke(context.Background()) }()
+		time.Sleep(30 * time.Millisecond)
+
+		// Cancel leader A while B and C are coalesced!
+		cancelA()
+		if gotA := <-errA; !errors.Is(gotA, context.Canceled) {
+			t.Fatalf("%s: expected leader A to receive context.Canceled, got %v", mode, gotA)
+		}
+
+		// Release DB gate: peers B and C must both succeed!
+		close(repo.gate)
+		if gotB := <-errB; gotB != nil {
+			t.Fatalf("%s: coalesced waiter B failed after leader A cancelled: %v", mode, gotB)
+		}
+		if gotC := <-errC; gotC != nil {
+			t.Fatalf("%s: coalesced waiter C failed after leader A cancelled: %v", mode, gotC)
+		}
+		if calls := repo.totalCalls.Load(); calls != 1 {
+			t.Fatalf("%s: expected singleflight to coalesce into 1 DB call, got %d", mode, calls)
+		}
+	}
+
+	t.Run("daily", func(t *testing.T) { runCase(t, "daily") })
+	t.Run("period", func(t *testing.T) { runCase(t, "period") })
+}
+
+func TestPeriodSF_10Concurrent30dCoalesceAnd30sTTL(t *testing.T) {
+	// AC3: Pre-seed 29 finalized v3 historical days on disk, leave today (day 30) unfinalized.
+	// Launch 10 concurrent goroutines calling GetPeriodReport("30d") + /finops/export?scope=period&preset=30d&format=csv:
+	//   - Cold-start underlying today DB query count MUST == 1
+	//   - Finalized v3 historical day DB queries MUST == 0
+	//   - Subsequent repeat call within 30s TTL MUST issue == 0 DB queries (CacheHit == true)
+	//   - InvalidateCache() clears periodCache
+	tmpDir := t.TempDir()
+	cfgStore, err := telemetry.NewConfigStore(filepath.Join(tmpDir, "account-quality.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aqCfg := cfgStore.Get()
+
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	nowUTC := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC) // 2026-12-28 14:00 CST
+	todayLocal := time.Date(2026, 12, 28, 0, 0, 0, 0, loc)
+	accounts := []telemetry.AccountRuntimeRow{
+		{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true, Priority: 1},
+	}
+
+	// Pre-seed 29 finalized v3 historical snapshots (2026-11-29 .. 2026-12-27).
+	ttft := 500
+	for d := 29; d >= 1; d-- {
+		dayLocal := todayLocal.AddDate(0, 0, -d)
+		dateStr := dayLocal.Format("2006-01-02")
+		dr := BuildDailyReport(DailyBuildInput{
+			Date:                 dateStr,
+			Timezone:             "Asia/Shanghai",
+			DayStart:             dayLocal.UTC(),
+			DayEnd:               dayLocal.AddDate(0, 0, 1).UTC(),
+			Now:                  nowUTC,
+			OpsMonitoringEnabled: true,
+			Config:               aqCfg,
+			Accounts:             accounts,
+			HourlyUsage: map[int64][]HourlyUsageRow{
+				1: {{AccountID: 1, HourIdx: 10, SuccessCount: 50, TTFTSampleCount: 50, TTFTAvgMs: &ttft, TTFTP50Ms: &ttft, TTFTP95Ms: &ttft, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+			FinOpsBreakdown: &DailyFinOpsBreakdown{
+				Capability:         FinOpsCapabilityFull,
+				CostFormula:        FinOpsCostFormulaStatsOrTotalXMultiplier,
+				PoolRequests:       50,
+				PoolActualCostDec:  "10.000000",
+				PoolAccountCostDec: "7.000000",
+				HasPoolActualCost:  true,
+				HasPoolAccountCost: true,
+				Groups:             []DailyFinOpsGroupRow{{GroupID: 0, GroupName: "未归属分组", Status: "unassigned", IsUnassigned: true, Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+				Models:             []DailyFinOpsModelRow{{Model: "claude-sonnet-4-5", Requests: 50, ActualCostDec: "10.000000", AccountCostDec: "7.000000", HasActualCost: true, HasAccountCost: true}},
+			},
+		})
+		if !dr.IsFinalized {
+			t.Fatalf("expected historical day %s to be finalized", dateStr)
+		}
+		if err := store.SaveDailyReport(dr, 90); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := &mockFeatureRepo{
+		opsEnabled: true,
+		accounts:   accounts,
+	}
+	repo := &gatedDailyFinOpsRepo{
+		mockFeatureRepo: base,
+		entered:         make(chan struct{}),
+		gate:            make(chan struct{}),
+	}
+	svc := NewService(repo, store, cfgStore, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.nowFunc = func() time.Time { return nowUTC }
+
+	mux := http.NewServeMux()
+	NewHandler(svc, &stubEnabledChecker{enabled: true}).RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	// Launch 10 concurrent goroutines (5 GetPeriodReport + 5 HTTP /finops/export).
+	const workers = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		idx := i
+		go func() {
+			defer wg.Done()
+			if idx%2 == 0 {
+				rep, err := svc.GetPeriodReport(context.Background(), PeriodPreset30D, "", "", "Asia/Shanghai", false)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if rep.DaysCount != 30 || !rep.FinOps.ReconciliationOK || *rep.PoolSummary.ActualCost != 300_000_000 {
+					errs <- fmt.Errorf("unexpected 30d period report: days=%d recon=%v act=%v", rep.DaysCount, rep.FinOps.ReconciliationOK, rep.PoolSummary.ActualCost)
+				}
+			} else {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/finops/export?scope=period&preset=30d&format=csv&view=accounts&tz=Asia/Shanghai", nil))
+				if rec.Code != http.StatusOK {
+					errs <- fmt.Errorf("export status %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+		}()
+	}
+
+	<-repo.entered
+	time.Sleep(40 * time.Millisecond)
+	close(repo.gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	if calls := repo.totalCalls.Load(); calls != 1 {
+		t.Fatalf("expected 10 concurrent 30d requests + exports to issue strictly 1 DB query (today only), got %d", calls)
+	}
+	if activeCalls := base.activeQueryCalls; activeCalls != 1 {
+		t.Fatalf("expected strictly 1 QueryAllActiveAccounts call via periodSFGroup, got %d", activeCalls)
+	}
+
+	// Repeat request within 30s TTL must hit periodCache with 0 DB queries!
+	rep2, err := svc.GetPeriodReport(context.Background(), PeriodPresetCustom, "2026-11-29", "2026-12-28", "Asia/Shanghai", false)
+	if err != nil {
+		t.Fatalf("cached repeat GetPeriodReport failed: %v", err)
+	}
+	if !rep2.CacheHit || rep2.Preset != PeriodPresetCustom {
+		t.Fatalf("expected periodCache hit with backfilled Preset=custom, got CacheHit=%v Preset=%q", rep2.CacheHit, rep2.Preset)
+	}
+	if repo.totalCalls.Load() != 1 || base.activeQueryCalls != 1 {
+		t.Fatalf("repeat call within 30s TTL must hit 0 DB queries, got finops=%d accounts=%d", repo.totalCalls.Load(), base.activeQueryCalls)
+	}
+
+	// InvalidateCache() clears periodCache so next call re-evaluates.
+	svc.InvalidateCache()
+	rep3, err := svc.GetPeriodReport(context.Background(), PeriodPreset30D, "", "", "Asia/Shanghai", false)
+	if err != nil {
+		t.Fatalf("post-invalidation GetPeriodReport failed: %v", err)
+	}
+	if rep3.CacheHit {
+		t.Fatalf("expected CacheHit=false immediately after InvalidateCache()")
 	}
 }

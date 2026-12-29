@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.3.0';
+  var PLUGIN_VERSION = '1.4.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
 
@@ -2038,6 +2038,184 @@
 
     function apiFetch(path, opts) {
       return apiFetchRaw(API_BASE + path, opts);
+    }
+
+    function parseSafeExportFilename(contentDisposition, fallbackName) {
+      var fallback = String(fallbackName || 'sub2api-finops-export.csv')
+        .replace(/[^A-Za-z0-9._-]/g, '_')
+        .slice(0, 120) || 'sub2api-finops-export.csv';
+      if (!contentDisposition) return fallback;
+      var raw = String(contentDisposition);
+      var extracted = '';
+      var starM = raw.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+      if (starM && starM[1]) {
+        try {
+          extracted = decodeURIComponent(starM[1].trim());
+        } catch (_) {
+          extracted = starM[1].trim();
+        }
+      }
+      if (!extracted) {
+        var plainM = raw.match(/filename\s*=\s*"([^"\r\n]+)"/i) || raw.match(/filename\s*=\s*([^;\r\n]+)/i);
+        if (plainM && plainM[1]) extracted = plainM[1].trim();
+      }
+      if (!extracted) return fallback;
+      extracted = extracted.replace(/[\x00-\x1f\x7f]/g, '');
+      extracted = extracted.replace(/^.*[\/\\]/, '');
+      extracted = extracted.replace(/\.\./g, '');
+      extracted = extracted.replace(/[^A-Za-z0-9._-]/g, '_');
+      if (!extracted || extracted === '.' || extracted === '..') return fallback;
+      return extracted.slice(0, 120);
+    }
+
+    function apiFetchFinOpsBlob(path, opts) {
+      opts = opts || {};
+      var fullUrl = API_BASE + path;
+      var headers = getAuthHeaders(false);
+      headers.Accept = '*/*';
+      var fetchOpts = {
+        method: 'GET',
+        headers: headers,
+        credentials: 'same-origin'
+      };
+
+      var timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 30000;
+      var internalCtrl = (timeoutMs > 0 && typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timeoutId = null;
+      var timedOut = false;
+      var extSignal = opts.signal;
+      var onExtAbort = null;
+
+      if (internalCtrl) {
+        fetchOpts.signal = internalCtrl.signal;
+        if (extSignal) {
+          if (extSignal.aborted) {
+            try { internalCtrl.abort(); } catch (_) {}
+          } else {
+            onExtAbort = function () {
+              try { internalCtrl.abort(); } catch (_) {}
+            };
+            extSignal.addEventListener('abort', onExtAbort, { once: true });
+          }
+        }
+        timeoutId = window.setTimeout(function () {
+          timedOut = true;
+          try { internalCtrl.abort(); } catch (_) {}
+        }, timeoutMs);
+      } else if (extSignal) {
+        fetchOpts.signal = extSignal;
+      }
+
+      function cleanupSignal() {
+        if (timeoutId) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (extSignal && onExtAbort) {
+          extSignal.removeEventListener('abort', onExtAbort);
+          onExtAbort = null;
+        }
+      }
+
+      function readHeader(res, name) {
+        if (!res || !res.headers) return '';
+        if (typeof res.headers.get === 'function') return res.headers.get(name) || '';
+        var lower = name.toLowerCase();
+        var keys = Object.keys(res.headers);
+        for (var i = 0; i < keys.length; i++) {
+          if (keys[i].toLowerCase() === lower) return res.headers[keys[i]] || '';
+        }
+        return '';
+      }
+
+      return window.fetch(fullUrl, fetchOpts).then(function (res) {
+        if (res.status === 401 || res.status === 403) {
+          var errAuth = new Error('管理员会话已过期，请刷新页面重新登录');
+          errAuth.code = res.status;
+          throw errAuth;
+        }
+        if (!res.ok) {
+          var readText = typeof res.text === 'function' ? res.text() : Promise.resolve('');
+          return readText.then(function (txt) {
+            var parsed = null;
+            if (txt) {
+              try { parsed = JSON.parse(txt); } catch (_) { parsed = null; }
+            }
+            var msg = '';
+            if (res.status === 413) {
+              msg = '导出文件超过 16 MiB 上限，请缩短周期范围后重试';
+            } else if (parsed && parsed.message) {
+              msg = parsed.message;
+            } else if (res.status === 404) {
+              msg = '导出接口暂不可用（插件未启用或后端版本不支持）';
+            } else {
+              msg = 'HTTP ' + res.status;
+            }
+            var errHttp = new Error(msg);
+            errHttp.code = res.status;
+            if (parsed && parsed.reason) errHttp.reason = parsed.reason;
+            throw errHttp;
+          });
+        }
+        var disp = readHeader(res, 'Content-Disposition');
+        var filename = parseSafeExportFilename(disp, opts.fallbackFilename);
+        var capHdr = readHeader(res, 'X-FinOps-Capability');
+        var recHdr = readHeader(res, 'X-FinOps-Reconciled');
+        var readBlob = typeof res.blob === 'function'
+          ? res.blob()
+          : (typeof res.text === 'function'
+            ? res.text().then(function (t) {
+                return typeof Blob !== 'undefined' ? new Blob([t], { type: 'application/octet-stream' }) : { size: t.length, _text: t };
+              })
+            : Promise.resolve(null));
+        return readBlob.then(function (blob) {
+          return {
+            blob: blob,
+            filename: filename,
+            capability: capHdr,
+            reconciled: recHdr
+          };
+        });
+      }).catch(function (err) {
+        if (timedOut) {
+          var errTimeout = new Error('导出请求超时（30s），请缩短周期范围或稍后重试');
+          errTimeout.code = 'TIMEOUT';
+          errTimeout.isTimeout = true;
+          throw errTimeout;
+        }
+        throw err;
+      }).then(function (val) {
+        cleanupSignal();
+        return val;
+      }, function (err) {
+        cleanupSignal();
+        throw err;
+      });
+    }
+
+    function triggerFinOpsBlobDownload(blob, filename) {
+      if (!blob || typeof window.URL === 'undefined' || typeof window.URL.createObjectURL !== 'function') {
+        return false;
+      }
+      var objUrl = window.URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = objUrl;
+      a.setAttribute('download', filename || 'sub2api-finops-export.csv');
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      try {
+        if (typeof a.click === 'function') a.click();
+      } finally {
+        a.remove();
+        window.setTimeout(function () {
+          try {
+            if (typeof window.URL.revokeObjectURL === 'function') {
+              window.URL.revokeObjectURL(objUrl);
+            }
+          } catch (_) {}
+        }, 1000);
+      }
+      return true;
     }
 
     function loadInitialConfig() {
@@ -5363,7 +5541,19 @@
       groupBandFlashing: false,
       toolbarOverviewAbortController: null,
       toolbarOverviewSeq: 0,
-      pendingScrollToTopology: false
+      pendingScrollToTopology: false,
+      // R4 FinOps Period Reconciliation state (Item 52)
+      finView: 'accounts', // 'accounts' | 'groups' | 'models'
+      finRiskOnly: false,
+      finSortBy: { accounts: 'score', groups: 'gross_margin', models: 'gross_margin' },
+      finSortDir: { accounts: 'desc', groups: 'desc', models: 'desc' },
+      finExportOpen: false,
+      finExportBusy: false,
+      finExportAbortController: null,
+      finToast: null,
+      finToastTimer: null,
+      finTrendTipEl: null,
+      finTrendTipDate: ''
     };
 
     function clearGroupTopologyTimers() {
@@ -5377,6 +5567,38 @@
       }
       sched.pinToast = null;
       sched.groupBandFlashing = false;
+    }
+
+    function hideFinTrendTip(removeNode) {
+      sched.finTrendTipDate = '';
+      if (sched.finTrendTipEl) {
+        if (removeNode) {
+          try { sched.finTrendTipEl.remove(); } catch (_) {}
+          sched.finTrendTipEl = null;
+        } else {
+          sched.finTrendTipEl.style.display = 'none';
+        }
+      }
+    }
+
+    function clearFinOpsTransientState(opts) {
+      opts = opts || {};
+      sched.finExportOpen = false;
+      hideFinTrendTip(!!opts.removeTip);
+      if (!opts.keepExport) {
+        if (sched.finExportAbortController) {
+          try { sched.finExportAbortController.abort(); } catch (_) {}
+          sched.finExportAbortController = null;
+        }
+        sched.finExportBusy = false;
+      }
+      if (!opts.keepToast) {
+        if (sched.finToastTimer) {
+          window.clearTimeout(sched.finToastTimer);
+          sched.finToastTimer = null;
+        }
+        sched.finToast = null;
+      }
     }
 
     function clearSchedLoadingFlags() {
@@ -5408,6 +5630,7 @@
       sched.periodError = null;
       sched.overviewError = null;
       sched.auditError = null;
+      clearFinOpsTransientState({ keepExport: true, keepToast: true, removeTip: false });
       if (sched.open) {
         if (sched.tab === 'daily') {
           loadActiveEvalReport(false);
@@ -7828,6 +8051,7 @@
       if (!settings.mounted) stopAlertTimers();
       clearAuditTimers();
       clearGroupTopologyTimers();
+      clearFinOpsTransientState({ removeTip: true });
       sched.pendingScrollToTopology = false;
       sched.auditCopiedRunId = '';
       sched.auditHighlightedRunId = '';
@@ -9138,24 +9362,1052 @@
       return sum;
     }
 
-    function renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount) {
+    /* -------------------- R4 FinOps Period Reconciliation Engine & Renderers (Item 52) -------------------- */
+
+    var FIN_ACC_TABLE_COLSPAN = 7;
+    var FIN_LOW_MARGIN_DEFAULT_PCT = 15.0;
+
+    var FIN_GUARDRAIL_META = {
+      deep_inversion_stop: { key: 'deep_inversion_stop', label: '深度倒挂停充', cls: 's2p-aq-fin-guard-deep', tagCls: '', isLoss: true, isRisk: true },
+      negative_margin_reduce: { key: 'negative_margin_reduce', label: '负毛利拦截', cls: 's2p-aq-fin-guard-neg', tagCls: '', isLoss: true, isRisk: true },
+      thin_margin_cap_maintain: { key: 'thin_margin_cap_maintain', label: '低毛利警示', cls: 's2p-aq-fin-guard-warn', tagCls: ' s2p-aq-fin-attr-tag-warn', isLoss: false, isRisk: true },
+      high_roi_priority: { key: 'high_roi_priority', label: '高 ROI 优先', cls: 's2p-aq-fin-guard-roi', tagCls: ' s2p-aq-fin-attr-tag-roi', isLoss: false, isRisk: false },
+      // Legacy UIUX enum fallback aliases
+      deep_loss_stop: { key: 'deep_inversion_stop', label: '深度倒挂停充', cls: 's2p-aq-fin-guard-deep', tagCls: '', isLoss: true, isRisk: true },
+      negative_margin_block: { key: 'negative_margin_reduce', label: '负毛利拦截', cls: 's2p-aq-fin-guard-neg', tagCls: '', isLoss: true, isRisk: true },
+      low_margin_warn: { key: 'thin_margin_cap_maintain', label: '低毛利警示', cls: 's2p-aq-fin-guard-warn', tagCls: ' s2p-aq-fin-attr-tag-warn', isLoss: false, isRisk: true }
+    };
+
+    var FIN_EXPORT_ITEMS = [
+      { key: 'accounts_csv', title: '账号明细 CSV', sub: '评分、实际/成本、净毛利与财务护栏', fmt: 'CSV', isCsv: true, view: 'accounts' },
+      { key: 'groups_csv', title: '分组盈亏 CSV', sub: '分组倍率、请求、净毛利与毛利占比', fmt: 'CSV', isCsv: true, view: 'groups' },
+      { key: 'models_csv', title: '模型盈亏 CSV', sub: '模型请求、净毛利与每千请求毛利', fmt: 'CSV', isCsv: true, view: 'models' },
+      { key: 'daily_csv', title: '逐日趋势 CSV', sub: '按自然天汇总实收、成本与毛利率', fmt: 'CSV', isCsv: true, view: 'daily_trend', periodOnly: true },
+      { key: 'full_json', title: '完整对账 JSON', sub: '全量周期对账快照与能力元数据', fmt: 'JSON', isCsv: false, view: 'full', sepBefore: true }
+    ];
+
+    function finNum(val) {
+      if (val === null || val === undefined || val === '') return null;
+      var n = Number(val);
+      return isFinite(n) ? n : null;
+    }
+
+    function getFinOpsCapability(rep) {
+      if (!rep || typeof rep !== 'object') return 'unavailable';
+      var raw = rep.finops_capability || (rep.finops && rep.finops.capability) || '';
+      var norm = String(raw).toLowerCase();
+      if (norm === 'full' || norm === 'actual_only' || norm === 'unavailable') return norm;
+      return 'unavailable';
+    }
+
+    function getFinLowMarginThreshold(rep) {
+      var v = rep && rep.finops && finNum(rep.finops.low_margin_threshold_pct);
+      return (v !== null && v > 0 && v < 100) ? v : FIN_LOW_MARGIN_DEFAULT_PCT;
+    }
+
+    function getFinActualCost(obj) {
+      return obj ? finNum(obj.actual_cost) : null;
+    }
+
+    function getFinAccountCost(obj) {
+      return obj ? finNum(obj.account_cost) : null;
+    }
+
+    function getFinGrossMargin(obj) {
+      if (!obj) return null;
+      var gm = finNum(obj.gross_margin);
+      if (gm !== null) return gm;
+      return finNum(obj.net_margin);
+    }
+
+    function getFinGrossMarginPct(obj) {
+      if (!obj) return null;
+      var gp = finNum(obj.gross_margin_pct);
+      if (gp !== null) return gp;
+      return finNum(obj.margin_pct);
+    }
+
+    function getFinRoiPct(obj) {
+      return obj ? finNum(obj.roi_pct) : null;
+    }
+
+    function formatFinCommas(absNum, decimals) {
+      var fixed = Math.abs(absNum).toFixed(decimals);
+      var parts = fixed.split('.');
+      parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      return parts.length > 1 ? (parts[0] + '.' + parts[1]) : parts[0];
+    }
+
+    function formatFinUsd(val, opts) {
+      opts = opts || {};
+      var n = finNum(val);
+      if (n === null) return '—';
+      if (Math.abs(n) < 0.00005) n = 0;
+      if (opts.exact4) {
+        var s4 = n < 0 ? '-' : (opts.signed && n > 0 ? '+' : '');
+        return s4 + '$' + formatFinCommas(n, 4);
+      }
+      if (n !== 0 && Math.abs(n) < 0.005) {
+        if (n > 0) return opts.signed ? '+<$0.01' : '<$0.01';
+        return '<-$0.01';
+      }
+      var sign = n < 0 ? '-' : (opts.signed && n > 0 ? '+' : '');
+      return sign + '$' + formatFinCommas(n, 2);
+    }
+
+    function formatFinPct(val, exact4) {
+      var n = finNum(val);
+      if (n === null) return '—';
+      if (Math.abs(n) < 0.00005) n = 0;
+      return (exact4 ? n.toFixed(4) : n.toFixed(1)) + '%';
+    }
+
+    function getFinMarginPctTone(pct, threshold) {
+      var n = finNum(pct);
+      if (n === null) return 'muted';
+      if (n < 0) return 'neg';
+      if (n < (threshold != null ? threshold : FIN_LOW_MARGIN_DEFAULT_PCT)) return 'warn';
+      return 'pos';
+    }
+
+    function getFinMarginValTone(margin) {
+      var n = finNum(margin);
+      if (n === null) return 'muted';
+      if (n < -0.00005) return 'neg';
+      if (n > 0.00005) return 'pos';
+      return 'zero';
+    }
+
+    function resolveAccountFinGuardrail(a) {
+      var rec = (a && a.recharge_recommendation) || {};
+      var raw = rec.finops_guardrail || (a && a.finops && a.finops.guardrail) || '';
+      if (raw && Object.prototype.hasOwnProperty.call(FIN_GUARDRAIL_META, raw)) {
+        return FIN_GUARDRAIL_META[raw];
+      }
+      if (rec.roi_priority_tag === 'high_roi_priority') {
+        return FIN_GUARDRAIL_META.high_roi_priority;
+      }
+      return null;
+    }
+
+    function extractAccountFinReason(a, guardMeta) {
+      if (!a) return '';
+      if (a.finops && a.finops.primary_reason) return String(a.finops.primary_reason);
+      if (a.finops && Array.isArray(a.finops.reasons) && a.finops.reasons.length > 0 && a.finops.reasons[0]) {
+        return String(a.finops.reasons[0]);
+      }
+      var rec = a.recharge_recommendation || {};
+      var reasons = Array.isArray(rec.reasons) ? rec.reasons : [];
+      var finRe = /毛利|倒挂|财务|亏损|ROI|成本|盈利|实收/i;
+      for (var i = 0; i < reasons.length; i++) {
+        if (reasons[i] && finRe.test(String(reasons[i]))) {
+          return String(reasons[i]);
+        }
+      }
+      if (rec.tier_changed_by_finops && reasons.length > 0 && reasons[0]) {
+        return String(reasons[0]);
+      }
+      if (guardMeta && reasons.length > 0 && reasons[0]) {
+        return String(reasons[0]);
+      }
+      return '';
+    }
+
+    function isFinRowRisk(margin, pct, cap, threshold, guardMeta) {
+      if (cap !== 'full') return false;
+      if (guardMeta && guardMeta.isRisk) return true;
+      var m = finNum(margin);
+      if (m !== null && m < -0.00005) return true;
+      var p = finNum(pct);
+      if (p !== null && p < (threshold != null ? threshold : FIN_LOW_MARGIN_DEFAULT_PCT)) return true;
+      return false;
+    }
+
+    function matchesFinGroupSearch(g, query) {
+      var q = String(query || '').trim().toLowerCase();
+      if (!q) return true;
+      var tokens = q.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) return true;
+      var gName = (g && (g.is_unassigned || Number(g.group_id) === 0)) ? '未分组 未归属分组' : String((g && g.group_name) || '');
+      var hay = (
+        gName + ' ' +
+        String((g && g.group_name) || '') + ' ' +
+        String((g && g.platform) || '') + ' ' +
+        '#' + String((g && g.group_id != null) ? g.group_id : '')
+      ).toLowerCase();
+      for (var i = 0; i < tokens.length; i++) {
+        if (hay.indexOf(tokens[i]) === -1) return false;
+      }
+      return true;
+    }
+
+    function matchesFinModelSearch(m, query) {
+      var q = String(query || '').trim().toLowerCase();
+      if (!q) return true;
+      var tokens = q.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) return true;
+      var mName = (!m || !m.model || m.model === 'unknown') ? '未知模型 unknown' : String(m.model);
+      var hay = (mName + ' ' + String((m && m.model) || '')).toLowerCase();
+      for (var i = 0; i < tokens.length; i++) {
+        if (hay.indexOf(tokens[i]) === -1) return false;
+      }
+      return true;
+    }
+
+    function compareFinNullable(va, vb, dir) {
+      var a = finNum(va);
+      var b = finNum(vb);
+      var aNull = a === null;
+      var bNull = b === null;
+      if (aNull && bNull) return 0;
+      if (aNull) return 1; // Nulls ALWAYS sink to bottom
+      if (bNull) return -1;
+      if (a === b) return 0;
+      return dir === 'asc' ? (a < b ? -1 : 1) : (a > b ? -1 : 1);
+    }
+
+    function sortFinAccounts(rows, sortBy, sortDir, isPeriod, cap) {
+      var arr = rows.slice();
+      var key = sortBy || 'score';
+      var dir = sortDir === 'asc' ? 'asc' : 'desc';
+      arr.sort(function (a, b) {
+        var cmp = 0;
+        var ta = (a && a.totals) || {};
+        var tb = (b && b.totals) || {};
+        if (key === 'gross_margin' || key === 'net_margin') {
+          cmp = compareFinNullable(cap === 'full' ? getFinGrossMargin(ta) : null, cap === 'full' ? getFinGrossMargin(tb) : null, dir);
+        } else if (key === 'gross_margin_pct' || key === 'margin_pct') {
+          cmp = compareFinNullable(cap === 'full' ? getFinGrossMarginPct(ta) : null, cap === 'full' ? getFinGrossMarginPct(tb) : null, dir);
+        } else if (key === 'actual_cost') {
+          cmp = compareFinNullable(cap !== 'unavailable' ? getFinActualCost(ta) : null, cap !== 'unavailable' ? getFinActualCost(tb) : null, dir);
+        } else {
+          var sa = isPeriod ? finNum(a && a.period_score) : finNum(a && a.daily_score);
+          var sb = isPeriod ? finNum(b && b.period_score) : finNum(b && b.daily_score);
+          cmp = compareFinNullable(sa, sb, dir);
+        }
+        if (cmp !== 0) return cmp;
+        var ra = finNum(a && a.rank_overall);
+        var rb = finNum(b && b.rank_overall);
+        var rCmp = compareFinNullable(ra, rb, 'asc');
+        if (rCmp !== 0) return rCmp;
+        return (Number(a && a.account_id) || 0) - (Number(b && b.account_id) || 0);
+      });
+      return arr;
+    }
+
+    function sortFinRows(rows, sortBy, sortDir, cap, tieKey) {
+      var arr = rows.slice();
+      var key = sortBy || 'gross_margin';
+      var dir = sortDir === 'asc' ? 'asc' : 'desc';
+      arr.sort(function (a, b) {
+        var cmp = 0;
+        if (key === 'gross_margin_pct' || key === 'margin_pct') {
+          cmp = compareFinNullable(cap === 'full' ? getFinGrossMarginPct(a) : null, cap === 'full' ? getFinGrossMarginPct(b) : null, dir);
+        } else if (key === 'actual_cost') {
+          cmp = compareFinNullable(cap !== 'unavailable' ? getFinActualCost(a) : null, cap !== 'unavailable' ? getFinActualCost(b) : null, dir);
+        } else {
+          cmp = compareFinNullable(cap === 'full' ? getFinGrossMargin(a) : null, cap === 'full' ? getFinGrossMargin(b) : null, dir);
+        }
+        if (cmp !== 0) return cmp;
+        var actCmp = compareFinNullable(getFinActualCost(a), getFinActualCost(b), 'desc');
+        if (actCmp !== 0) return actCmp;
+        var na = String((a && a[tieKey]) || '');
+        var nb = String((b && b[tieKey]) || '');
+        return na < nb ? -1 : (na > nb ? 1 : 0);
+      });
+      return arr;
+    }
+
+    function showFinToast(type, text) {
+      if (sched.finToastTimer) {
+        window.clearTimeout(sched.finToastTimer);
+        sched.finToastTimer = null;
+      }
+      sched.finToast = { type: type === 'err' ? 'err' : 'ok', text: String(text || '') };
+      var duration = type === 'err' ? 5000 : 3500;
+      sched.finToastTimer = window.setTimeout(function () {
+        sched.finToastTimer = null;
+        sched.finToast = null;
+        if (sched.open) renderFinToastInPlace();
+      }, duration);
+      if (sched.open) renderFinToastInPlace();
+    }
+
+    function dismissFinToast() {
+      if (sched.finToastTimer) {
+        window.clearTimeout(sched.finToastTimer);
+        sched.finToastTimer = null;
+      }
+      sched.finToast = null;
+      if (sched.open) renderFinToastInPlace();
+    }
+
+    function renderFinToastHtml() {
+      if (!sched.finToast || !sched.finToast.text) return '';
+      var isErr = sched.finToast.type === 'err';
+      var cls = isErr ? 's2p-aq-fin-toast-err' : 's2p-aq-fin-toast-ok';
+      var roleAttr = isErr ? 'role="alert" aria-live="assertive"' : 'role="status" aria-live="polite"';
+      return '<div class="s2p-aq-fin-toast ' + cls + '" data-s2p-fin-toast="1" ' + roleAttr + '>' +
+        '<span class="s2p-aq-fin-toast-msg">' + escapeHtml(sched.finToast.text) + '</span>' +
+        '<button type="button" class="s2p-aq-fin-toast-close" data-s2p-fin-toast-close="1" aria-label="关闭提示" title="关闭">×</button>' +
+      '</div>';
+    }
+
+    function renderFinToastInPlace() {
+      if (!sched.el) return;
+      var slot = sched.el.querySelector('[data-s2p-fin-toast-slot="1"]');
+      if (slot) {
+        slot.innerHTML = renderFinToastHtml();
+      } else {
+        renderSchedPanel();
+      }
+    }
+
+    function buildFinOpsExportSpec(exportType) {
+      var item = null;
+      for (var i = 0; i < FIN_EXPORT_ITEMS.length; i++) {
+        if (FIN_EXPORT_ITEMS[i].key === exportType) {
+          item = FIN_EXPORT_ITEMS[i];
+          break;
+        }
+      }
+      if (!item) return null;
+
+      var isPeriod = sched.periodPreset !== 'single';
+      if (!isPeriod && item.periodOnly) return null;
+
+      var rep = isPeriod ? sched.periodData : sched.dailyData;
+      var qs = [];
+      if (isPeriod) {
+        qs.push('scope=period');
+        qs.push('preset=' + encodeURIComponent(sched.periodPreset));
+        if (sched.periodPreset === 'custom') {
+          var sd = String(sched.periodStartDate || (rep && rep.start_date) || '').trim();
+          var ed = String(sched.periodEndDate || (rep && rep.end_date) || '').trim();
+          if (sd) qs.push('start=' + encodeURIComponent(sd));
+          if (ed) qs.push('end=' + encodeURIComponent(ed));
+        }
+      } else {
+        qs.push('scope=daily');
+        var curDate = String(sched.dailyDate || (rep && rep.date) || '').trim();
+        if (curDate && /^\d{4}-\d{2}-\d{2}$/.test(curDate)) {
+          qs.push('date=' + encodeURIComponent(curDate));
+        }
+      }
+
+      if (item.isCsv) {
+        qs.push('format=csv');
+        qs.push('view=' + encodeURIComponent(item.view));
+        qs.push('bom=1');
+      } else {
+        qs.push('format=json');
+        qs.push('view=' + encodeURIComponent(item.view));
+      }
+
+      var tz = (rep && rep.timezone) || (state.config && state.config.scoring && state.config.scoring.daily && state.config.scoring.daily.default_timezone) || '';
+      if (tz) qs.push('tz=' + encodeURIComponent(tz));
+
+      var rangeLabel = isPeriod
+        ? ((rep && rep.start_date && rep.end_date) ? (rep.start_date + '_to_' + rep.end_date) : sched.periodPreset)
+        : ((rep && rep.date) || sched.dailyDate || 'daily');
+      var ext = item.isCsv ? 'csv' : 'json';
+      var fallbackFilename = 'sub2api-finops-' + (isPeriod ? 'period' : 'daily') + '-' + rangeLabel + '-' + item.view + '.' + ext;
+
+      return {
+        item: item,
+        path: '/finops/export?' + qs.join('&'),
+        fallbackFilename: fallbackFilename
+      };
+    }
+
+    function updateFinExportUIInPlace() {
+      if (!sched.el) return;
+      var wrap = sched.el.querySelector('[data-s2p-fin-export-slot="1"]');
+      if (!wrap) {
+        renderSchedPanel();
+        return;
+      }
+      var isPeriod = sched.periodPreset !== 'single';
+      var rep = isPeriod ? sched.periodData : sched.dailyData;
+      var cap = getFinOpsCapability(rep);
+      wrap.innerHTML = renderFinExportControlInnerHtml(cap, isPeriod);
+    }
+
+    function focusFirstFinExportItem() {
+      if (!sched.el) return;
+      try {
+        var menu = sched.el.querySelector('#s2p-fin-export-menu');
+        if (!menu) return;
+        var items = menu.querySelectorAll('[role="menuitem"]');
+        for (var i = 0; i < items.length; i++) {
+          if (!items[i].disabled && typeof items[i].focus === 'function') {
+            items[i].focus();
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+
+    function runFinOpsExport(exportType) {
+      if (!state.mounted || !sched.open || sched.finExportBusy) return;
+      var spec = buildFinOpsExportSpec(exportType);
+      if (!spec) return;
+
+      sched.finExportOpen = false;
+      sched.finExportBusy = true;
+      if (sched.finExportAbortController) {
+        try { sched.finExportAbortController.abort(); } catch (_) {}
+      }
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.finExportAbortController = ctrl;
+      updateFinExportUIInPlace();
+
+      apiFetchFinOpsBlob(spec.path, {
+        signal: ctrl ? ctrl.signal : undefined,
+        timeoutMs: 30000,
+        fallbackFilename: spec.fallbackFilename
+      }).then(function (res) {
+        if (sched.finExportAbortController === ctrl) {
+          sched.finExportAbortController = null;
+        }
+        sched.finExportBusy = false;
+        if (!state.mounted || !sched.open) return;
+        triggerFinOpsBlobDownload(res.blob, res.filename);
+        updateFinExportUIInPlace();
+        showFinToast('ok', '已开始下载 ' + res.filename);
+      }).catch(function (err) {
+        if (sched.finExportAbortController === ctrl) {
+          sched.finExportAbortController = null;
+        }
+        sched.finExportBusy = false;
+        if (!state.mounted || !sched.open) return;
+        updateFinExportUIInPlace();
+        if (err && err.name === 'AbortError' && !err.isTimeout) return;
+        var msg = (err && err.message) ? err.message : '导出失败，请稍后重试';
+        showFinToast('err', '导出失败：' + msg);
+      });
+    }
+
+    function showFinTrendTip(targetEl, dateStr) {
+      if (!state.mounted || !sched.open || !targetEl || !dateStr) return;
+      var rep = sched.periodData;
+      if (!rep || !Array.isArray(rep.daily_trend)) return;
+      var day = null;
+      for (var i = 0; i < rep.daily_trend.length; i++) {
+        if (rep.daily_trend[i] && rep.daily_trend[i].date === dateStr) {
+          day = rep.daily_trend[i];
+          break;
+        }
+      }
+      if (!day) return;
+
+      var cap = getFinOpsCapability(rep);
+      var lowTh = getFinLowMarginThreshold(rep);
+      var scoreVal = finNum(day.avg_daily_score);
+      var actVal = cap !== 'unavailable' ? getFinActualCost(day) : null;
+      var costVal = cap === 'full' ? getFinAccountCost(day) : null;
+      var marginVal = cap === 'full' ? getFinGrossMargin(day) : null;
+      var pctVal = cap === 'full' ? getFinGrossMarginPct(day) : null;
+
+      var marginTone = getFinMarginValTone(marginVal);
+      var marginCls = marginTone === 'pos' ? ' s2p-aq-fin-num-pos' : (marginTone === 'neg' ? ' s2p-aq-fin-num-neg' : (marginTone === 'muted' ? ' s2p-aq-fin-num-muted' : ''));
+      var pctTone = getFinMarginPctTone(pctVal, lowTh);
+      var pctCls = pctTone === 'pos' ? ' s2p-aq-fin-num-pos' : (pctTone === 'warn' ? ' s2p-aq-fin-num-warn' : (pctTone === 'neg' ? ' s2p-aq-fin-num-neg' : ' s2p-aq-fin-num-muted'));
+
+      var portal = ensurePortal();
+      if (!sched.finTrendTipEl || !sched.finTrendTipEl.isConnected) {
+        sched.finTrendTipEl = document.createElement('div');
+        sched.finTrendTipEl.id = 's2p-fin-trend-tip';
+        sched.finTrendTipEl.className = 's2p-aq-fin-trend-tip';
+        sched.finTrendTipEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        sched.finTrendTipEl.setAttribute('role', 'tooltip');
+        portal.appendChild(sched.finTrendTipEl);
+      }
+
+      var footText = '请求 ' + formatCompactCount(day.total_requests || 0) + ' · 扣分错 ' + formatRate(day.error_rate_pct, false) + ' · ' +
+        (cap === 'full' ? '点击查看单日' : '成本暂不可用');
+
+      sched.finTrendTipEl.innerHTML =
+        '<div class="s2p-aq-fin-tip-head">' +
+          '<span class="s2p-aq-fin-tip-date-wrap">' +
+            '<span class="s2p-aq-fin-tip-date">' + escapeHtml(day.date || '—') + '</span>' +
+            (day.is_partial_day ? '<span class="s2p-aq-fin-tip-partial">今日实时</span>' : '') +
+          '</span>' +
+          '<span class="s2p-aq-fin-tip-score">均分 ' + escapeHtml(scoreVal !== null ? scoreVal.toFixed(1) : '—') + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-fin-tip-grid">' +
+          '<span class="s2p-aq-fin-tip-k">实际收入</span><span class="s2p-aq-fin-tip-v">' + escapeHtml(formatFinUsd(actVal)) + '</span>' +
+          '<span class="s2p-aq-fin-tip-k">上游成本</span><span class="s2p-aq-fin-tip-v">' + escapeHtml(formatFinUsd(costVal)) + '</span>' +
+          '<span class="s2p-aq-fin-tip-k">当日净毛利</span><span class="s2p-aq-fin-tip-v' + marginCls + '">' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</span>' +
+          '<span class="s2p-aq-fin-tip-k">当日毛利率</span><span class="s2p-aq-fin-tip-v' + pctCls + '">' + escapeHtml(formatFinPct(pctVal)) + '</span>' +
+        '</div>' +
+        '<div class="s2p-aq-fin-tip-foot">' + escapeHtml(footText) + '</div>';
+
+      sched.finTrendTipEl.style.display = 'flex';
+      sched.finTrendTipDate = dateStr;
+
+      try {
+        var rect = targetEl.getBoundingClientRect();
+        var tipW = sched.finTrendTipEl.offsetWidth || 240;
+        var tipH = sched.finTrendTipEl.offsetHeight || 148;
+        var winW = window.innerWidth || 1440;
+        var left = Math.round(rect.left + (rect.width / 2) - (tipW / 2));
+        if (left < 10) left = 10;
+        if (left + tipW > winW - 10) left = Math.max(10, winW - tipW - 10);
+        var top = Math.round(rect.top - tipH - 8);
+        if (top < 12) {
+          top = Math.round(rect.bottom + 8);
+        }
+        sched.finTrendTipEl.style.left = left + 'px';
+        sched.finTrendTipEl.style.top = top + 'px';
+      } catch (_) {}
+    }
+
+    function renderFinExportControlInnerHtml(cap, isPeriod) {
+      var busy = !!sched.finExportBusy;
+      var open = !!sched.finExportOpen && !busy;
+      var iconHtml = busy
+        ? '<span class="s2p-aq-fin-spin" aria-hidden="true"></span>'
+        : '<svg class="s2p-aq-fin-export-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M5 7.5L8 10.5l3-3"/><path d="M2.5 12.5h11"/></svg>';
+      var btnHtml =
+        '<button type="button" id="s2p-fin-export-btn" class="s2p-aq-fin-export-btn" data-s2p-fin-export-toggle="1" ' +
+          'aria-haspopup="menu" aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="s2p-fin-export-menu"' +
+          (busy ? ' disabled aria-busy="true"' : '') + '>' +
+          iconHtml +
+          '<span>' + (busy ? '导出中…' : '导出对账单') + '</span>' +
+          '<span class="s2p-aq-fin-export-caret" aria-hidden="true">▾</span>' +
+        '</button>';
+
+      if (!open) return btnHtml;
+
+      var menuItemsHtml = FIN_EXPORT_ITEMS.map(function (it) {
+        var sep = it.sepBefore ? '<div class="s2p-aq-fin-export-sep" role="separator"></div>' : '';
+        var disabledReason = '';
+        if (it.periodOnly && !isPeriod) {
+          disabledReason = '逐日趋势仅在多日周期模式可用';
+        } else if (it.isCsv && cap === 'unavailable') {
+          disabledReason = '当前后端成本列不可用，暂不支持导出明细 CSV';
+        }
+        var isDisabled = !!disabledReason;
+        return sep +
+          '<button type="button" role="menuitem" class="s2p-aq-fin-export-item" data-s2p-fin-export-type="' + escapeHtml(it.key) + '"' +
+            (isDisabled ? ' disabled title="' + escapeHtml(disabledReason) + '"' : '') + '>' +
+            '<span class="s2p-aq-fin-export-item-main">' +
+              '<span class="s2p-aq-fin-export-item-title">' + escapeHtml(it.title) + '</span>' +
+              '<span class="s2p-aq-fin-export-item-sub">' + escapeHtml(disabledReason || it.sub) + '</span>' +
+            '</span>' +
+            '<span class="s2p-aq-fin-export-fmt">' + escapeHtml(it.fmt) + '</span>' +
+          '</button>';
+      }).join('');
+
+      return btnHtml +
+        '<div id="s2p-fin-export-menu" class="s2p-aq-fin-export-menu" role="menu" aria-labelledby="s2p-fin-export-btn">' +
+          menuItemsHtml +
+        '</div>';
+    }
+
+    function renderFinOverviewStripHtml(rep, isPeriod) {
+      var cap = getFinOpsCapability(rep);
+      var lowTh = getFinLowMarginThreshold(rep);
+      var ps = (rep && rep.pool_summary) || {};
+      var finMeta = (rep && rep.finops) || {};
+
+      var actVal = cap !== 'unavailable' ? getFinActualCost(ps) : null;
+      var costVal = cap === 'full' ? getFinAccountCost(ps) : null;
+      var marginVal = cap === 'full' ? getFinGrossMargin(ps) : null;
+      var pctVal = cap === 'full' ? getFinGrossMarginPct(ps) : null;
+
+      var allAccs = Array.isArray(rep && rep.accounts) ? rep.accounts : [];
+      var negAccCnt = ps.negative_margin_accounts != null ? Number(ps.negative_margin_accounts) : 0;
+      var lowAccCnt = 0;
+      if (cap === 'full') {
+        var computedNeg = 0;
+        for (var i = 0; i < allAccs.length; i++) {
+          var at = (allAccs[i] && allAccs[i].totals) || {};
+          var am = getFinGrossMargin(at);
+          var ap = getFinGrossMarginPct(at);
+          if (am !== null && am < -0.00005) computedNeg += 1;
+          else if (ap !== null && ap >= 0 && ap < lowTh) lowAccCnt += 1;
+        }
+        if (ps.negative_margin_accounts == null) negAccCnt = computedNeg;
+      }
+
+      var scopeNote = isPeriod ? '全池周期汇总' : '全池单日汇总';
+      if (rep && (rep.includes_partial_today === true || rep.is_partial_day === true)) {
+        scopeNote += ' · 含今日实时';
+      }
+
+      var degradedHtml = '';
+      if (cap === 'actual_only') {
+        var warnMsg = finMeta.warning
+          ? String(finMeta.warning)
+          : '当前数据库缺少上游成本倍率列（account_rate_multiplier），仅展示实际收入（actual_cost），上游成本、净毛利与毛利率诚实置空为 —，护栏与风险筛选已自动暂停。';
+        degradedHtml =
+          '<div class="s2p-aq-fin-degraded-banner s2p-aq-fin-degraded-warn" data-s2p-fin-degraded="actual_only" role="status">' +
+            '<span class="s2p-aq-fin-degraded-ico" aria-hidden="true">⚠</span>' +
+            '<span>' + escapeHtml(warnMsg) + '</span>' +
+          '</div>';
+      } else if (cap === 'unavailable') {
+        var unavailMsg = finMeta.warning
+          ? String(finMeta.warning)
+          : '当前数据库 usage_logs 缺少成本列或后端暂未返回 FinOps 字段，财务指标已诚实置空为 —（不伪造 $0.00 或 100%）。';
+        degradedHtml =
+          '<div class="s2p-aq-fin-degraded-banner s2p-aq-fin-degraded-neutral" data-s2p-fin-degraded="unavailable" role="status">' +
+            '<span class="s2p-aq-fin-degraded-ico" aria-hidden="true">ℹ</span>' +
+            '<span>' + escapeHtml(unavailMsg) + '</span>' +
+          '</div>';
+      }
+
+      var marginTone = getFinMarginValTone(marginVal);
+      var marginCardCls = marginTone === 'pos' ? ' s2p-aq-fin-kpi-pos' : (marginTone === 'neg' ? ' s2p-aq-fin-kpi-neg' : '');
+      var marginValCls = marginTone === 'pos' ? ' s2p-aq-fin-num-pos' : (marginTone === 'neg' ? ' s2p-aq-fin-num-neg' : (marginTone === 'muted' ? ' s2p-aq-fin-num-muted' : ''));
+      var marginSub = '成本缺失，暂不核算';
+      if (cap === 'full' && marginVal !== null) {
+        if (marginTone === 'pos') marginSub = '盈利 · 实际 − 成本';
+        else if (marginTone === 'neg') marginSub = '倒挂亏损 · 需排查定价/倍率';
+        else marginSub = '本周期无产生费用';
+      }
+
+      var pctTone = getFinMarginPctTone(pctVal, lowTh);
+      var pctValCls = pctTone === 'pos' ? ' s2p-aq-fin-num-pos' : (pctTone === 'warn' ? ' s2p-aq-fin-num-warn' : (pctTone === 'neg' ? ' s2p-aq-fin-num-neg' : ' s2p-aq-fin-num-muted'));
+      var pctSub = '成本缺失，暂不计算';
+      if (cap === 'full') {
+        if (pctVal === null) {
+          pctSub = '实收为 0 暂不计算';
+        } else if (negAccCnt > 0 || lowAccCnt > 0) {
+          pctSub = '倒挂 ' + negAccCnt + ' · 低毛利 ' + lowAccCnt + ' 个账号';
+        } else {
+          pctSub = '高于 ' + Math.round(lowTh) + '% 健康线';
+        }
+      }
+
+      var actTitle = actVal !== null ? ('实际收入 (actual_cost): ' + formatFinUsd(actVal, { exact4: true })) : '实际收入暂不可用';
+      var costTitle = costVal !== null ? ('上游成本 (account_cost): ' + formatFinUsd(costVal, { exact4: true })) : '上游成本暂不可用';
+      var marginTitle = marginVal !== null ? ('净毛利 (actual - account): ' + formatFinUsd(marginVal, { signed: true, exact4: true })) : '净毛利暂不可用';
+      var pctTitle = pctVal !== null ? ('毛利率: ' + formatFinPct(pctVal, true) + '（净毛利 / 实际收入）') : '实收为 0 或成本缺失，暂不计算毛利率';
+
+      return '<section id="s2p-fin-overview" class="s2p-aq-fin-overview" data-s2p-fin-capability="' + escapeHtml(cap) + '">' +
+        '<div class="s2p-aq-fin-head">' +
+          '<div class="s2p-aq-fin-head-left">' +
+            '<span class="s2p-aq-fin-title">FinOps 周期对账</span>' +
+            '<span class="s2p-aq-fin-calibre-badge" title="严格按实际收费 (actual_cost) − 上游成本 (account_cost) 核算，不使用用户标价 (cost) 或账户余额">实际 − 成本</span>' +
+            '<span class="s2p-aq-fin-scope-note">' + escapeHtml(scopeNote) + '</span>' +
+          '</div>' +
+          '<div class="s2p-aq-fin-export-wrap" data-s2p-fin-export-slot="1">' +
+            renderFinExportControlInnerHtml(cap, isPeriod) +
+          '</div>' +
+        '</div>' +
+        degradedHtml +
+        '<div class="s2p-aq-fin-kpi-grid">' +
+          '<div class="s2p-aq-fin-kpi-card" data-s2p-fin-kpi="actual">' +
+            '<span class="s2p-aq-fin-kpi-label">实际收入</span>' +
+            '<span class="s2p-aq-fin-kpi-val' + (actVal === null ? ' s2p-aq-fin-num-muted' : '') + '" title="' + escapeHtml(actTitle) + '">' + escapeHtml(formatFinUsd(actVal)) + '</span>' +
+            '<span class="s2p-aq-fin-kpi-sub">USD · 实收 actual_cost</span>' +
+          '</div>' +
+          '<div class="s2p-aq-fin-kpi-card" data-s2p-fin-kpi="cost">' +
+            '<span class="s2p-aq-fin-kpi-label">上游成本</span>' +
+            '<span class="s2p-aq-fin-kpi-val' + (costVal === null ? ' s2p-aq-fin-num-muted' : '') + '" title="' + escapeHtml(costTitle) + '">' + escapeHtml(formatFinUsd(costVal)) + '</span>' +
+            '<span class="s2p-aq-fin-kpi-sub">USD · 成本 account_cost</span>' +
+          '</div>' +
+          '<div class="s2p-aq-fin-kpi-card' + marginCardCls + '" data-s2p-fin-kpi="margin">' +
+            '<span class="s2p-aq-fin-kpi-label">净毛利</span>' +
+            '<span class="s2p-aq-fin-kpi-val' + marginValCls + '" title="' + escapeHtml(marginTitle) + '">' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</span>' +
+            '<span class="s2p-aq-fin-kpi-sub">' + escapeHtml(marginSub) + '</span>' +
+          '</div>' +
+          '<div class="s2p-aq-fin-kpi-card" data-s2p-fin-kpi="margin_pct">' +
+            '<span class="s2p-aq-fin-kpi-label">整体毛利率</span>' +
+            '<span class="s2p-aq-fin-kpi-val' + pctValCls + '" title="' + escapeHtml(pctTitle) + '">' + escapeHtml(formatFinPct(pctVal)) + '</span>' +
+            '<span class="s2p-aq-fin-kpi-sub">' + escapeHtml(pctSub) + '</span>' +
+          '</div>' +
+        '</div>' +
+      '</section>';
+    }
+
+    function countFinRiskItems(rep, view) {
+      var cap = getFinOpsCapability(rep);
+      if (cap !== 'full') return null;
+      var lowTh = getFinLowMarginThreshold(rep);
+      var count = 0;
+      if (view === 'groups') {
+        var gs = Array.isArray(rep && rep.by_group) ? rep.by_group : [];
+        for (var i = 0; i < gs.length; i++) {
+          if (isFinRowRisk(getFinGrossMargin(gs[i]), getFinGrossMarginPct(gs[i]), cap, lowTh, null)) count += 1;
+        }
+      } else if (view === 'models') {
+        var ms = Array.isArray(rep && rep.by_model) ? rep.by_model : [];
+        for (var j = 0; j < ms.length; j++) {
+          if (isFinRowRisk(getFinGrossMargin(ms[j]), getFinGrossMarginPct(ms[j]), cap, lowTh, null)) count += 1;
+        }
+      } else {
+        var accs = Array.isArray(rep && rep.accounts) ? rep.accounts : [];
+        for (var k = 0; k < accs.length; k++) {
+          var a = accs[k];
+          var t = (a && a.totals) || {};
+          var gm = resolveAccountFinGuardrail(a);
+          if (isFinRowRisk(getFinGrossMargin(t), getFinGrossMarginPct(t), cap, lowTh, gm)) count += 1;
+        }
+      }
+      return count;
+    }
+
+    function renderFinViewbarHtml(rep) {
+      var cap = getFinOpsCapability(rep);
+      var view = sched.finView || 'accounts';
+      var accCnt = Array.isArray(rep && rep.accounts) ? rep.accounts.length : 0;
+      var grpCnt = Array.isArray(rep && rep.by_group) ? rep.by_group.length : 0;
+      var modCnt = Array.isArray(rep && rep.by_model) ? rep.by_model.length : 0;
+      var riskCnt = countFinRiskItems(rep, view);
+
+      var views = [
+        { k: 'accounts', label: '账号充值决策', cnt: accCnt },
+        { k: 'groups', label: '分组盈亏对账', cnt: grpCnt },
+        { k: 'models', label: '模型盈亏对账', cnt: modCnt }
+      ];
+      var segBtnsHtml = views.map(function (v) {
+        var active = view === v.k;
+        return '<button type="button" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" class="s2p-aq-fin-seg-btn' + (active ? ' s2p-aq-fin-seg-active' : '') + '" data-s2p-fin-view="' + v.k + '">' +
+          '<span>' + escapeHtml(v.label) + '</span>' +
+          '<span class="s2p-aq-fin-seg-cnt">(' + escapeHtml(v.cnt) + ')</span>' +
+        '</button>';
+      }).join('');
+
+      var riskDisabled = cap !== 'full';
+      var riskActive = !riskDisabled && !!sched.finRiskOnly;
+      var riskPillHtml =
+        '<button type="button" class="s2p-aq-fin-filter-pill' + (riskActive ? ' s2p-aq-fin-filter-active' : '') + '" ' +
+          'data-s2p-fin-risk-only="1" aria-pressed="' + (riskActive ? 'true' : 'false') + '"' +
+          (riskDisabled ? ' disabled title="成本数据不可用，暂无法按毛利风险筛选"' : ' title="筛选净毛利 < 0 或低毛利警示记录"') + '>' +
+          '<span class="s2p-aq-fin-filter-dot" aria-hidden="true"></span>' +
+          '<span>仅看负毛利/低毛利</span>' +
+          '<span class="s2p-aq-fin-filter-cnt">(' + escapeHtml(riskDisabled ? '—' : riskCnt) + ')</span>' +
+        '</button>';
+
+      var curSort = (sched.finSortBy && sched.finSortBy[view]) || (view === 'accounts' ? 'score' : 'gross_margin');
+      if (view !== 'accounts' && curSort === 'score') curSort = 'gross_margin';
+      var curDir = (sched.finSortDir && sched.finSortDir[view]) === 'asc' ? 'asc' : 'desc';
+
+      var sortOpts = [];
+      if (view === 'accounts') sortOpts.push({ v: 'score', l: '综合评分' });
+      sortOpts.push({ v: 'gross_margin', l: '净毛利' });
+      sortOpts.push({ v: 'gross_margin_pct', l: '毛利率' });
+      sortOpts.push({ v: 'actual_cost', l: '实际收入' });
+
+      var optsHtml = sortOpts.map(function (o) {
+        return '<option value="' + o.v + '"' + (curSort === o.v ? ' selected' : '') + '>' + escapeHtml(o.l) + '</option>';
+      }).join('');
+
+      return '<div class="s2p-aq-fin-viewbar" data-s2p-fin-viewbar="1">' +
+        '<div class="s2p-aq-fin-seg" role="tablist" aria-label="周期对账视角">' + segBtnsHtml + '</div>' +
+        '<div class="s2p-aq-fin-controls">' +
+          riskPillHtml +
+          '<div class="s2p-aq-fin-sort-group">' +
+            '<label class="s2p-aq-fin-sort-lbl" for="s2p-fin-sort-select">排序</label>' +
+            '<select id="s2p-fin-sort-select" class="s2p-aq-fin-sort-select" data-s2p-fin-sort="1" aria-label="排序字段">' + optsHtml + '</select>' +
+            '<button type="button" class="s2p-aq-fin-sort-dir" data-s2p-fin-sort-dir="1" aria-label="切换升降序" title="' + (curDir === 'asc' ? '当前升序（点击切换降序）' : '当前降序（点击切换升序）') + '">' + (curDir === 'asc' ? '↑' : '↓') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderFinPctChipHtml(pctVal, lowTh) {
+      var tone = getFinMarginPctTone(pctVal, lowTh);
+      var txt = formatFinPct(pctVal);
+      var tip = pctVal !== null ? ('毛利率: ' + formatFinPct(pctVal, true) + '（净毛利 / 实际收入）') : '实收为 0 或成本缺失，暂不计算毛利率';
+      return '<span class="s2p-aq-fin-pct-chip s2p-aq-fin-pct-' + tone + '" title="' + escapeHtml(tip) + '">' + escapeHtml(txt) + '</span>';
+    }
+
+    function renderFinGroupsViewHtml(rep, allGroups, searchedGroups) {
+      var cap = getFinOpsCapability(rep);
+      var lowTh = getFinLowMarginThreshold(rep);
+      var ps = (rep && rep.pool_summary) || {};
+      var poolGrossMargin = cap === 'full' ? getFinGrossMargin(ps) : null;
+
+      if (cap === 'unavailable') {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="unavailable">' +
+          '<div class="s2p-aq-fin-empty-title">暂无法展示分组盈亏对账</div>' +
+          '<div class="s2p-aq-fin-empty-sub">当前后端 usage_logs 缺少成本字段，已诚实停用分组盈亏视图；升级数据库迁移后将自动启用。</div>' +
+        '</div>';
+      }
+
+      if (allGroups.length === 0) {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="no_spend">' +
+          '<div class="s2p-aq-fin-empty-title">当前周期暂无产生费用的分组</div>' +
+          '<div class="s2p-aq-fin-empty-sub">尝试切换至近 7 天 / 近 30 天等更长统计周期。</div>' +
+        '</div>';
+      }
+
+      var filtered = searchedGroups.filter(function (g) {
+        if (!sched.finRiskOnly || cap !== 'full') return true;
+        return isFinRowRisk(getFinGrossMargin(g), getFinGrossMarginPct(g), cap, lowTh, null);
+      });
+
+      if (filtered.length === 0) {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="filtered">' +
+          '<div class="s2p-aq-fin-empty-title">当前筛选条件下无匹配分组</div>' +
+          '<div class="s2p-aq-fin-empty-sub">可以清空搜索关键词或关闭「仅看负毛利/低毛利」筛选后重新查看。</div>' +
+          '<button type="button" class="s2p-aq-fin-reset-btn" data-s2p-fin-reset-filters="1">重置筛选</button>' +
+        '</div>';
+      }
+
+      var sortBy = (sched.finSortBy && sched.finSortBy.groups) || 'gross_margin';
+      var sortDir = (sched.finSortDir && sched.finSortDir.groups) || 'desc';
+      var sorted = sortFinRows(filtered, sortBy, sortDir, cap, 'group_name');
+
+      var sumReqs = 0;
+      var sumAct = 0;
+      var hasAnyAct = false;
+      var sumCost = 0;
+      var hasAnyCost = false;
+      var sumMargin = 0;
+      var hasAnyMargin = false;
+
+      var rowsHtml = sorted.map(function (g) {
+        var isUnassigned = !!(g.is_unassigned || Number(g.group_id) === 0);
+        var isDeleted = !!g.is_deleted;
+        var st = String(g.status || '').toLowerCase();
+        var isDisabled = !isUnassigned && !isDeleted && st && st !== 'active';
+
+        var gNameRaw = String(g.group_name || (g.group_id != null ? ('Group #' + g.group_id) : '未归属分组'));
+        var nameCellInner = isUnassigned
+          ? '<span class="s2p-aq-fin-tag-ungrouped" title="历史请求未绑定路由分组 (group_id = 0)">未分组</span>'
+          : ('<span class="s2p-aq-fin-group-name" title="' + escapeHtml(gNameRaw) + '">' + escapeHtml(gNameRaw) + '</span>' +
+            (isDeleted ? '<span class="s2p-aq-fin-tag-disabled">已删除</span>' : (isDisabled ? '<span class="s2p-aq-fin-tag-disabled">已停用</span>' : '')));
+
+        var platStr = String(g.platform || '').trim();
+        var platHtml = platStr
+          ? '<span class="s2p-aq-fin-plat-chip" title="' + escapeHtml(platStr) + '">' + escapeHtml(platStr) + '</span>'
+          : '<span class="s2p-aq-fin-num-muted">—</span>';
+
+        var rateStr = (!isUnassigned && g.rate_multiplier != null) ? formatGroupRateMultiplier(g.rate_multiplier) : '';
+        var reqCnt = Number(g.requests) || 0;
+        sumReqs += reqCnt;
+
+        var actVal = getFinActualCost(g);
+        var costVal = cap === 'full' ? getFinAccountCost(g) : null;
+        var marginVal = cap === 'full' ? getFinGrossMargin(g) : null;
+        var pctVal = cap === 'full' ? getFinGrossMarginPct(g) : null;
+
+        if (actVal !== null) { sumAct += actVal; hasAnyAct = true; }
+        if (costVal !== null) { sumCost += costVal; hasAnyCost = true; }
+        if (marginVal !== null) { sumMargin += marginVal; hasAnyMargin = true; }
+
+        var sharePct = (cap === 'full' && poolGrossMargin !== null && poolGrossMargin > 0 && marginVal !== null)
+          ? (marginVal / poolGrossMargin) * 100
+          : null;
+        var shareTitle = sharePct !== null
+          ? ('毛利占比: ' + formatFinPct(sharePct, true) + '（分组净毛利 / 全池净毛利）')
+          : '整体净毛利 ≤ 0 或成本缺失时不计算占比';
+        var shareBarW = sharePct !== null && sharePct > 0 ? Math.max(2, Math.min(100, Math.round(sharePct))) : 0;
+        var shareHtml = sharePct !== null
+          ? '<div class="s2p-aq-fin-share-cell" title="' + escapeHtml(shareTitle) + '">' +
+              '<span>' + escapeHtml(formatFinPct(sharePct)) + '</span>' +
+              (shareBarW > 0 ? '<span class="s2p-aq-fin-share-bar"><span class="s2p-aq-fin-share-fill" style="width:' + shareBarW + '%"></span></span>' : '') +
+            '</div>'
+          : '<span class="s2p-aq-fin-num-muted" title="' + escapeHtml(shareTitle) + '">—</span>';
+
+        var mTone = getFinMarginValTone(marginVal);
+        var mCls = mTone === 'pos' ? 's2p-aq-fin-num-pos' : (mTone === 'neg' ? 's2p-aq-fin-num-neg' : (mTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+        var isLossRow = cap === 'full' && marginVal !== null && marginVal < -0.00005;
+
+        return '<tr' + (isLossRow ? ' class="s2p-aq-fin-row-loss"' : '') + '>' +
+          '<td><div class="s2p-aq-fin-group-cell">' + nameCellInner + '</div></td>' +
+          '<td>' + platHtml + '</td>' +
+          '<td class="s2p-aq-fin-num">' + escapeHtml(rateStr || '—') + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(formatFinCommas(reqCnt, 0) + ' 次') + '">' + escapeHtml(formatCompactCount(reqCnt)) + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(actVal !== null ? ('实际收入: ' + formatFinUsd(actVal, { exact4: true })) : '—') + '">' + escapeHtml(formatFinUsd(actVal)) + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(costVal !== null ? ('上游成本: ' + formatFinUsd(costVal, { exact4: true })) : '—') + '">' + escapeHtml(formatFinUsd(costVal)) + '</td>' +
+          '<td class="s2p-aq-fin-num ' + mCls + '" title="' + escapeHtml(marginVal !== null ? ('净毛利: ' + formatFinUsd(marginVal, { signed: true, exact4: true })) : '—') + '"><strong>' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</strong></td>' +
+          '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(pctVal, lowTh) + '</td>' +
+          '<td class="s2p-aq-fin-num">' + shareHtml + '</td>' +
+        '</tr>';
+      }).join('');
+
+      var totAct = hasAnyAct ? sumAct : null;
+      var totCost = (cap === 'full' && hasAnyCost) ? sumCost : null;
+      var totMargin = (cap === 'full' && hasAnyMargin) ? sumMargin : null;
+      var totPct = (totMargin !== null && totAct !== null && totAct > 0) ? (totMargin / totAct) * 100 : null;
+      var totShare = (cap === 'full' && poolGrossMargin !== null && poolGrossMargin > 0 && totMargin !== null)
+        ? (totMargin / poolGrossMargin) * 100
+        : null;
+      var totTone = getFinMarginValTone(totMargin);
+      var totMCls = totTone === 'pos' ? 's2p-aq-fin-num-pos' : (totTone === 'neg' ? 's2p-aq-fin-num-neg' : (totTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+
+      return '<div class="s2p-aq-fin-table-wrap" data-s2p-fin-view-panel="groups">' +
+        '<table class="s2p-aq-fin-table s2p-aq-fin-groups-table">' +
+          '<thead><tr>' +
+            '<th class="s2p-aq-fin-g-name">分组</th>' +
+            '<th class="s2p-aq-fin-g-plat">平台</th>' +
+            '<th class="s2p-aq-fin-g-rate s2p-aq-fin-num">倍率</th>' +
+            '<th class="s2p-aq-fin-g-req s2p-aq-fin-num">请求数</th>' +
+            '<th class="s2p-aq-fin-g-act s2p-aq-fin-num">实际收入</th>' +
+            '<th class="s2p-aq-fin-g-cost s2p-aq-fin-num">上游成本</th>' +
+            '<th class="s2p-aq-fin-g-margin s2p-aq-fin-num">净毛利</th>' +
+            '<th class="s2p-aq-fin-g-pct s2p-aq-fin-num">毛利率</th>' +
+            '<th class="s2p-aq-fin-g-share s2p-aq-fin-num">毛利占比</th>' +
+          '</tr></thead>' +
+          '<tbody>' + rowsHtml + '</tbody>' +
+          '<tfoot><tr>' +
+            '<td colspan="3">合计（' + escapeHtml(sorted.length) + ' 个分组）</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatCompactCount(sumReqs)) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatFinUsd(totAct)) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatFinUsd(totCost)) + '</td>' +
+            '<td class="s2p-aq-fin-num ' + totMCls + '">' + escapeHtml(formatFinUsd(totMargin, { signed: true })) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(totPct, lowTh) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatFinPct(totShare)) + '</td>' +
+          '</tr></tfoot>' +
+        '</table>' +
+      '</div>';
+    }
+
+    function renderFinModelsViewHtml(rep, allModels, searchedModels) {
+      var cap = getFinOpsCapability(rep);
+      var lowTh = getFinLowMarginThreshold(rep);
+
+      if (cap === 'unavailable') {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="unavailable">' +
+          '<div class="s2p-aq-fin-empty-title">暂无法展示模型盈亏对账</div>' +
+          '<div class="s2p-aq-fin-empty-sub">当前后端 usage_logs 缺少成本字段，已诚实停用模型盈亏视图；升级数据库迁移后将自动启用。</div>' +
+        '</div>';
+      }
+
+      if (allModels.length === 0) {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="no_spend">' +
+          '<div class="s2p-aq-fin-empty-title">当前周期暂无产生费用的模型</div>' +
+          '<div class="s2p-aq-fin-empty-sub">尝试切换至近 7 天 / 近 30 天等更长统计周期。</div>' +
+        '</div>';
+      }
+
+      var filtered = searchedModels.filter(function (m) {
+        if (!sched.finRiskOnly || cap !== 'full') return true;
+        return isFinRowRisk(getFinGrossMargin(m), getFinGrossMarginPct(m), cap, lowTh, null);
+      });
+
+      if (filtered.length === 0) {
+        return '<div class="s2p-aq-fin-empty" data-s2p-fin-empty="filtered">' +
+          '<div class="s2p-aq-fin-empty-title">当前筛选条件下无匹配模型</div>' +
+          '<div class="s2p-aq-fin-empty-sub">可以清空搜索关键词或关闭「仅看负毛利/低毛利」筛选后重新查看。</div>' +
+          '<button type="button" class="s2p-aq-fin-reset-btn" data-s2p-fin-reset-filters="1">重置筛选</button>' +
+        '</div>';
+      }
+
+      var sortBy = (sched.finSortBy && sched.finSortBy.models) || 'gross_margin';
+      var sortDir = (sched.finSortDir && sched.finSortDir.models) || 'desc';
+      var sorted = sortFinRows(filtered, sortBy, sortDir, cap, 'model');
+
+      var sumReqs = 0;
+      var sumAct = 0;
+      var hasAnyAct = false;
+      var sumCost = 0;
+      var hasAnyCost = false;
+      var sumMargin = 0;
+      var hasAnyMargin = false;
+
+      var rowsHtml = sorted.map(function (m) {
+        var rawModel = String((m && m.model) || '').trim();
+        var isUnknown = !rawModel || rawModel.toLowerCase() === 'unknown';
+        var modelCellHtml = isUnknown
+          ? '<span class="s2p-aq-fin-model-unknown" title="原始模型字段为空或 unknown">未知模型</span>'
+          : '<span class="s2p-aq-fin-model-id" title="' + escapeHtml(rawModel) + '">' + escapeHtml(rawModel) + '</span>';
+
+        var reqCnt = Number(m.requests) || 0;
+        sumReqs += reqCnt;
+
+        var actVal = getFinActualCost(m);
+        var costVal = cap === 'full' ? getFinAccountCost(m) : null;
+        var marginVal = cap === 'full' ? getFinGrossMargin(m) : null;
+        var pctVal = cap === 'full' ? getFinGrossMarginPct(m) : null;
+
+        if (actVal !== null) { sumAct += actVal; hasAnyAct = true; }
+        if (costVal !== null) { sumCost += costVal; hasAnyCost = true; }
+        if (marginVal !== null) { sumMargin += marginVal; hasAnyMargin = true; }
+
+        var per1k = (cap === 'full' && reqCnt > 0 && marginVal !== null) ? (marginVal / reqCnt) * 1000 : null;
+        var per1kTone = getFinMarginValTone(per1k);
+        var per1kCls = per1kTone === 'pos' ? 's2p-aq-fin-num-pos' : (per1kTone === 'neg' ? 's2p-aq-fin-num-neg' : (per1kTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+        var per1kTitle = per1k !== null
+          ? ('每千请求毛利: ' + formatFinUsd(per1k, { signed: true, exact4: true }) + '（净毛利 / 请求数 × 1000）')
+          : '请求数为 0 或成本缺失，暂不计算每千请求毛利';
+
+        var mTone = getFinMarginValTone(marginVal);
+        var mCls = mTone === 'pos' ? 's2p-aq-fin-num-pos' : (mTone === 'neg' ? 's2p-aq-fin-num-neg' : (mTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+        var isLossRow = cap === 'full' && marginVal !== null && marginVal < -0.00005;
+
+        return '<tr' + (isLossRow ? ' class="s2p-aq-fin-row-loss"' : '') + '>' +
+          '<td>' + modelCellHtml + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(formatFinCommas(reqCnt, 0) + ' 次请求') + '">' + escapeHtml(formatCompactCount(reqCnt)) + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(actVal !== null ? ('实际收入: ' + formatFinUsd(actVal, { exact4: true })) : '—') + '">' + escapeHtml(formatFinUsd(actVal)) + '</td>' +
+          '<td class="s2p-aq-fin-num" title="' + escapeHtml(costVal !== null ? ('上游成本: ' + formatFinUsd(costVal, { exact4: true })) : '—') + '">' + escapeHtml(formatFinUsd(costVal)) + '</td>' +
+          '<td class="s2p-aq-fin-num ' + mCls + '" title="' + escapeHtml(marginVal !== null ? ('净毛利: ' + formatFinUsd(marginVal, { signed: true, exact4: true })) : '—') + '"><strong>' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</strong></td>' +
+          '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(pctVal, lowTh) + '</td>' +
+          '<td class="s2p-aq-fin-num ' + per1kCls + '" title="' + escapeHtml(per1kTitle) + '"><strong>' + escapeHtml(formatFinUsd(per1k, { signed: true })) + '</strong></td>' +
+        '</tr>';
+      }).join('');
+
+      var totAct = hasAnyAct ? sumAct : null;
+      var totCost = (cap === 'full' && hasAnyCost) ? sumCost : null;
+      var totMargin = (cap === 'full' && hasAnyMargin) ? sumMargin : null;
+      var totPct = (totMargin !== null && totAct !== null && totAct > 0) ? (totMargin / totAct) * 100 : null;
+      var totPer1k = (cap === 'full' && sumReqs > 0 && totMargin !== null) ? (totMargin / sumReqs) * 1000 : null;
+      var totTone = getFinMarginValTone(totMargin);
+      var totMCls = totTone === 'pos' ? 's2p-aq-fin-num-pos' : (totTone === 'neg' ? 's2p-aq-fin-num-neg' : (totTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+      var totPer1kTone = getFinMarginValTone(totPer1k);
+      var totPer1kCls = totPer1kTone === 'pos' ? 's2p-aq-fin-num-pos' : (totPer1kTone === 'neg' ? 's2p-aq-fin-num-neg' : (totPer1kTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+
+      return '<div class="s2p-aq-fin-table-wrap" data-s2p-fin-view-panel="models">' +
+        '<table class="s2p-aq-fin-table s2p-aq-fin-models-table">' +
+          '<thead><tr>' +
+            '<th class="s2p-aq-fin-m-name">模型</th>' +
+            '<th class="s2p-aq-fin-m-req s2p-aq-fin-num">请求数</th>' +
+            '<th class="s2p-aq-fin-m-act s2p-aq-fin-num">实际收入</th>' +
+            '<th class="s2p-aq-fin-m-cost s2p-aq-fin-num">上游成本</th>' +
+            '<th class="s2p-aq-fin-m-margin s2p-aq-fin-num">净毛利</th>' +
+            '<th class="s2p-aq-fin-m-pct s2p-aq-fin-num">毛利率</th>' +
+            '<th class="s2p-aq-fin-m-per1k s2p-aq-fin-num">每千请求毛利</th>' +
+          '</tr></thead>' +
+          '<tbody>' + rowsHtml + '</tbody>' +
+          '<tfoot><tr>' +
+            '<td>合计（' + escapeHtml(sorted.length) + ' 个模型）</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatCompactCount(sumReqs)) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatFinUsd(totAct)) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + escapeHtml(formatFinUsd(totCost)) + '</td>' +
+            '<td class="s2p-aq-fin-num ' + totMCls + '">' + escapeHtml(formatFinUsd(totMargin, { signed: true })) + '</td>' +
+            '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(totPct, lowTh) + '</td>' +
+            '<td class="s2p-aq-fin-num ' + totPer1kCls + '">' + escapeHtml(formatFinUsd(totPer1k, { signed: true })) + '</td>' +
+          '</tr></tfoot>' +
+        '</table>' +
+      '</div>';
+    }
+
+    function getFinDailySearchCopy() {
+      if (sched.finView === 'groups') {
+        return { placeholder: '按分组名 / 平台 / #ID 过滤...', unit: '个分组' };
+      }
+      if (sched.finView === 'models') {
+        return { placeholder: '按模型 ID 过滤...', unit: '个模型' };
+      }
+      return { placeholder: '按账号名 / 平台 / #ID 过滤...', unit: '个账号' };
+    }
+
+    function renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount, unitLabel) {
       var hasQuery = String(query || '').trim().length > 0;
       if (!hasQuery) return '';
+      var unit = unitLabel || '个账号';
       return '<button type="button" class="s2p-aq-search-clear" data-s2p-sched-search-clear="' + tabKey + '" title="清除过滤" aria-label="清除过滤">×</button>' +
         '<span class="s2p-aq-filter-badge" data-s2p-filter-badge="' + tabKey + '">' +
-          '筛选命中 <strong>' + escapeHtml(matchedCount) + '</strong> / ' + escapeHtml(totalCount) + ' 个账号' +
+          '筛选命中 <strong>' + escapeHtml(matchedCount) + '</strong> / ' + escapeHtml(totalCount) + ' ' + escapeHtml(unit) +
           '<button type="button" class="s2p-aq-filter-reset" data-s2p-sched-search-clear="' + tabKey + '">重置</button>' +
         '</span>';
     }
 
-    function renderSchedSearchBarHtml(tabKey, query, matchedCount, totalCount) {
+    function renderSchedSearchBarHtml(tabKey, query, matchedCount, totalCount, placeholder, unitLabel) {
+      var ph = placeholder || '按账号名 / 平台 / #ID 过滤...';
       return '<div class="s2p-aq-search-bar" data-s2p-sched-search-bar="' + tabKey + '">' +
         '<div class="s2p-aq-search-input-wrap">' +
           '<span class="s2p-aq-search-ico" aria-hidden="true">⌕</span>' +
-          '<input type="text" class="s2p-aq-search-input" data-s2p-sched-search="' + tabKey + '" autocomplete="off" spellcheck="false" placeholder="按账号名 / 平台 / #ID 过滤..." value="' + escapeHtml(query || '') + '" />' +
+          '<input type="text" class="s2p-aq-search-input" data-s2p-sched-search="' + tabKey + '" autocomplete="off" spellcheck="false" placeholder="' + escapeHtml(ph) + '" value="' + escapeHtml(query || '') + '" />' +
         '</div>' +
         '<div class="s2p-aq-search-meta" data-s2p-search-meta="' + tabKey + '">' +
-          renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount) +
+          renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount, unitLabel) +
         '</div>' +
       '</div>';
     }
@@ -9170,6 +10422,12 @@
         sched.el.addEventListener('click', onSchedPanelClick);
         sched.el.addEventListener('change', onSchedPanelChange);
         sched.el.addEventListener('input', onSchedPanelInput);
+        sched.el.addEventListener('keydown', onSchedPanelKeyDown);
+        sched.el.addEventListener('mouseover', onSchedPanelMouseOver);
+        sched.el.addEventListener('mouseout', onSchedPanelMouseOut);
+        sched.el.addEventListener('focusin', onSchedPanelFocusIn);
+        sched.el.addEventListener('focusout', onSchedPanelFocusOut);
+        sched.el.addEventListener('scroll', onSchedPanelScroll, true);
         portal.appendChild(sched.el);
       }
 
@@ -9184,7 +10442,7 @@
         if (prevBodyEl && typeof prevBodyEl.scrollTop === 'number') {
           prevBodyScrollTop = prevBodyEl.scrollTop;
         }
-        var prevTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap');
+        var prevTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap') || sched.el.querySelector('.s2p-aq-fin-table-wrap');
         if (prevTableWrap && typeof prevTableWrap.scrollLeft === 'number') {
           prevTableScrollLeft = prevTableWrap.scrollLeft;
         }
@@ -9232,6 +10490,7 @@
           '</div>' +
           '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
           renderGroupPinToastHtml() +
+          '<div data-s2p-fin-toast-slot="1">' + renderFinToastHtml() + '</div>' +
         '</div>';
 
       try {
@@ -9240,7 +10499,7 @@
           if (nextBodyEl) nextBodyEl.scrollTop = prevBodyScrollTop;
         }
         if (prevTableScrollLeft > 0) {
-          var nextTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap');
+          var nextTableWrap = sched.el.querySelector('.s2p-aq-eval-table-wrap') || sched.el.querySelector('.s2p-aq-fin-table-wrap');
           if (nextTableWrap) nextTableWrap.scrollLeft = prevTableScrollLeft;
         }
       } catch (_) {}
@@ -9279,12 +10538,39 @@
         var isPeriod = sched.periodPreset !== 'single';
         var rep = isPeriod ? sched.periodData : sched.dailyData;
         if (!rep) return;
-        var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
-        var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
-        if (metaEl) {
-          metaEl.innerHTML = renderSchedSearchMetaHtml('daily', sched.dailySearch, nameFiltered.length, allAccounts.length);
+        hideFinTrendTip(false);
+        var viewbarSlot = sched.el.querySelector('[data-s2p-fin-viewbar-slot="1"]');
+        if (viewbarSlot) {
+          viewbarSlot.innerHTML = renderFinViewbarHtml(rep);
         }
-        resultsEl.innerHTML = renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered);
+        var searchCopy = getFinDailySearchCopy();
+        var searchInp = sched.el.querySelector('[data-s2p-sched-search="daily"]');
+        if (searchInp && typeof searchInp.setAttribute === 'function') {
+          searchInp.setAttribute('placeholder', searchCopy.placeholder);
+        }
+        var view = sched.finView || 'accounts';
+        if (view === 'groups') {
+          var allGroups = Array.isArray(rep.by_group) ? rep.by_group : [];
+          var searchedGroups = allGroups.filter(function (g) { return matchesFinGroupSearch(g, sched.dailySearch); });
+          if (metaEl) {
+            metaEl.innerHTML = renderSchedSearchMetaHtml('daily', sched.dailySearch, searchedGroups.length, allGroups.length, searchCopy.unit);
+          }
+          resultsEl.innerHTML = renderFinGroupsViewHtml(rep, allGroups, searchedGroups);
+        } else if (view === 'models') {
+          var allModels = Array.isArray(rep.by_model) ? rep.by_model : [];
+          var searchedModels = allModels.filter(function (m) { return matchesFinModelSearch(m, sched.dailySearch); });
+          if (metaEl) {
+            metaEl.innerHTML = renderSchedSearchMetaHtml('daily', sched.dailySearch, searchedModels.length, allModels.length, searchCopy.unit);
+          }
+          resultsEl.innerHTML = renderFinModelsViewHtml(rep, allModels, searchedModels);
+        } else {
+          var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
+          var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
+          if (metaEl) {
+            metaEl.innerHTML = renderSchedSearchMetaHtml('daily', sched.dailySearch, nameFiltered.length, allAccounts.length, searchCopy.unit);
+          }
+          resultsEl.innerHTML = renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered);
+        }
       } else if (tabKey === 'overview') {
         var ov = sched.overviewData;
         if (!ov) return;
@@ -9300,9 +10586,10 @@
       }
     }
 
-    function renderPeriodPoolTrendStripHtml(dailyTrend) {
+    function renderPeriodPoolTrendStripHtml(dailyTrend, rep) {
       var days = Array.isArray(dailyTrend) ? dailyTrend : [];
       if (days.length === 0) return '';
+      var cap = getFinOpsCapability(rep);
 
       var barsHtml = days.map(function (d) {
         var scoreVal = d.avg_daily_score != null && isFinite(Number(d.avg_daily_score)) ? Number(d.avg_daily_score) : null;
@@ -9319,19 +10606,39 @@
           'TTFT P95: ' + formatLatency(d.ttft_p95_ms),
           '活跃账号: ' + (d.active_accounts || 0)
         ];
+        var dotHtml = '';
+        if (cap === 'full') {
+          var dAct = getFinActualCost(d);
+          var dCost = getFinAccountCost(d);
+          var dMargin = getFinGrossMargin(d);
+          var dPct = getFinGrossMarginPct(d);
+          tipLines.push('实收: ' + formatFinUsd(dAct));
+          tipLines.push('成本: ' + formatFinUsd(dCost));
+          tipLines.push('净毛利: ' + formatFinUsd(dMargin, { signed: true }));
+          tipLines.push('毛利率: ' + formatFinPct(dPct));
+          if ((dAct !== null && dAct > 0) || (dCost !== null && dCost > 0)) {
+            var dTone = getFinMarginValTone(dMargin);
+            var dDotCls = dTone === 'pos' ? 's2p-aq-fin-trend-dot-pos' : (dTone === 'neg' ? 's2p-aq-fin-trend-dot-neg' : 's2p-aq-fin-trend-dot-zero');
+            dotHtml = '<span class="s2p-aq-fin-trend-dot ' + dDotCls + '" aria-hidden="true"></span>';
+          }
+        } else if (cap === 'actual_only') {
+          tipLines.push('实收: ' + formatFinUsd(getFinActualCost(d)));
+          tipLines.push('成本/毛利: 暂不可用');
+        }
         var scoreLabel = scoreVal != null ? String(Math.round(scoreVal)) : '—';
         return '<button type="button" class="s2p-aq-trend-day' + (d.is_partial_day ? ' s2p-aq-trend-day-partial' : '') + '" data-s2p-jump-date="' + escapeHtml(d.date || '') + '" title="' + escapeHtml(tipLines.join(' | ')) + '">' +
           '<span class="s2p-aq-trend-score" style="color:' + barCol + '">' + escapeHtml(scoreLabel) + '</span>' +
           '<span class="s2p-aq-trend-bar-track"><span class="s2p-aq-trend-bar-fill" style="height:' + barH + 'px;background:' + barCol + '"></span></span>' +
           '<span class="s2p-aq-trend-date">' + escapeHtml(shortDate) + '</span>' +
           '<span class="s2p-aq-trend-reqs">' + escapeHtml(formatCompactCount(d.total_requests || 0)) + '</span>' +
+          dotHtml +
         '</button>';
       }).join('');
 
       return '<div class="s2p-aq-trend-strip-box" data-s2p-pool-trend="1">' +
         '<div class="s2p-aq-trend-strip-head">' +
           '<span class="s2p-aq-trend-strip-title">按自然天聚合走势（共 ' + escapeHtml(days.length) + ' 天）</span>' +
-          '<span class="s2p-aq-trend-strip-hint">点击任意日期柱跳转至单日详情</span>' +
+          '<span class="s2p-aq-trend-strip-hint">悬停查看当日盈亏 · 点击任意日期柱跳转至单日详情</span>' +
         '</div>' +
         '<div class="s2p-aq-trend-bars">' + barsHtml + '</div>' +
       '</div>';
@@ -9351,9 +10658,11 @@
       return '<span class="s2p-aq-trend-badge s2p-aq-trend-flat" title="' + escapeHtml('周期走势平稳' + (deltaStr ? ' (' + deltaStr + ')' : '')) + '">→</span>';
     }
 
-    function renderAccountDailySeriesSubrowHtml(a, cacheTh) {
+    function renderAccountDailySeriesSubrowHtml(a, cacheTh, finCap) {
       var series = Array.isArray(a.daily_series) ? a.daily_series : [];
       var stab = a.cross_day_stability || {};
+      var showFinCol = finCap === 'full';
+      var seriesColspan = showFinCol ? 10 : 9;
       var metaBits = [];
       if (stab.stability_score != null && isFinite(Number(stab.stability_score))) {
         metaBits.push('稳定分 ' + Number(stab.stability_score).toFixed(1));
@@ -9369,7 +10678,7 @@
       }
 
       var rowsHtml = series.length === 0
-        ? '<tr><td colspan="9" style="text-align:center;color:var(--s2p-text-muted);padding:10px">暂无逐日明细数据</td></tr>'
+        ? '<tr><td colspan="' + seriesColspan + '" style="text-align:center;color:var(--s2p-text-muted);padding:10px">暂无逐日明细数据</td></tr>'
         : series.map(function (pt) {
             var dScore = pt.daily_score != null && isFinite(Number(pt.daily_score)) ? Number(pt.daily_score) : null;
             var dCol = getScoreColor(dScore);
@@ -9383,6 +10692,18 @@
             var errCell = formatRate(pt.error_rate_pct, false) + err429Str;
             var gradeTag = pt.daily_grade ? (' <span class="s2p-aq-day-grade">' + escapeHtml(pt.daily_grade) + '</span>') : '';
             var cCls = cRate != null ? getCacheRateColorClassRaw(cRate, cacheTh.min_input_tokens, cacheTh) : 's2p-aq-val-muted';
+            var finTdHtml = '';
+            if (showFinCol) {
+              var ptM = getFinGrossMargin(pt);
+              var ptP = getFinGrossMarginPct(pt);
+              var ptTone = getFinMarginValTone(ptM);
+              var ptCls = ptTone === 'pos' ? 's2p-aq-fin-num-pos' : (ptTone === 'neg' ? 's2p-aq-fin-num-neg' : 's2p-aq-fin-num-muted');
+              var ptTip = '实收 ' + formatFinUsd(getFinActualCost(pt), { exact4: true }) + ' · 成本 ' + formatFinUsd(getFinAccountCost(pt), { exact4: true });
+              finTdHtml = '<td class="s2p-aq-num ' + ptCls + '" title="' + escapeHtml(ptTip) + '">' +
+                escapeHtml(formatFinUsd(ptM, { signed: true })) +
+                (ptP !== null ? (' <span class="s2p-aq-val-muted">(' + escapeHtml(formatFinPct(ptP)) + ')</span>') : '') +
+              '</td>';
+            }
             return '<tr>' +
               '<td><button type="button" class="s2p-aq-day-jump-btn" data-s2p-jump-date="' + escapeHtml(pt.date || '') + '" title="点击跳转至 ' + escapeHtml(pt.date || '') + ' 单日评估">' + escapeHtml(pt.date || '—') + ' →</button></td>' +
               '<td><strong style="color:' + dCol + '">' + escapeHtml(dScore != null ? dScore.toFixed(1) : '—') + '</strong>' + gradeTag + '</td>' +
@@ -9393,18 +10714,19 @@
               '<td class="s2p-aq-num ' + dTpsCls + '">' + escapeHtml(dTps != null ? dTps.toFixed(1) : '—') + '</td>' +
               '<td class="s2p-aq-num ' + cCls + '">' + escapeHtml(cRate != null ? (cRate.toFixed(1) + '%') : '—') + '</td>' +
               '<td><span class="s2p-aq-tier-badge ' + dTier.cls + '">' + escapeHtml(dTier.short) + '</span></td>' +
+              finTdHtml +
             '</tr>';
           }).join('');
 
       return '<tr class="s2p-aq-period-subrow" data-s2p-period-subrow="' + escapeHtml(a.account_id) + '">' +
-        '<td colspan="6">' +
+        '<td colspan="' + FIN_ACC_TABLE_COLSPAN + '">' +
           '<div class="s2p-aq-subrow-box">' +
             '<div class="s2p-aq-subrow-head">' +
               '<span class="s2p-aq-subrow-title">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + ' · 逐日明细走势</span>' +
               (metaBits.length ? '<span class="s2p-aq-subrow-meta">' + escapeHtml(metaBits.join(' · ')) + '</span>' : '') +
             '</div>' +
             '<table class="s2p-aq-mini-table s2p-aq-series-table">' +
-              '<thead><tr><th>日期</th><th>日分 / 等级</th><th class="s2p-aq-num">请求</th><th class="s2p-aq-num">扣分错率 / 429</th><th class="s2p-aq-num">已豁免错</th><th class="s2p-aq-num">TTFT P95</th><th class="s2p-aq-num">TPS</th><th class="s2p-aq-num">缓存率</th><th>当日建议</th></tr></thead>' +
+              '<thead><tr><th>日期</th><th>日分 / 等级</th><th class="s2p-aq-num">请求</th><th class="s2p-aq-num">扣分错率 / 429</th><th class="s2p-aq-num">已豁免错</th><th class="s2p-aq-num">TTFT P95</th><th class="s2p-aq-num">TPS</th><th class="s2p-aq-num">缓存率</th><th>当日建议</th>' + (showFinCol ? '<th class="s2p-aq-num">净毛利 / 毛利率</th>' : '') + '</tr></thead>' +
               '<tbody>' + rowsHtml + '</tbody>' +
             '</table>' +
           '</div>' +
@@ -9489,7 +10811,7 @@
       // Strip: single-day shows 4-period pool stability strip; multi-day shows Pool Daily Trend Strip
       var middleStripHtml = '';
       if (isPeriod) {
-        middleStripHtml = renderPeriodPoolTrendStripHtml(rep.daily_trend);
+        middleStripHtml = renderPeriodPoolTrendStripHtml(rep.daily_trend, rep);
       } else {
         var periods = Array.isArray(rep.period_summary) ? rep.period_summary : [];
         if (periods.length > 0) {
@@ -9504,13 +10826,33 @@
         }
       }
 
+      var finCap = getFinOpsCapability(rep);
+      var finLowTh = getFinLowMarginThreshold(rep);
+
       var filtered = nameFiltered.filter(function (a) {
-        if (sched.dailyTierFilter === 'all') return true;
-        return a.recharge_recommendation && a.recharge_recommendation.tier === sched.dailyTierFilter;
+        if (sched.dailyTierFilter !== 'all') {
+          if (!a.recharge_recommendation || a.recharge_recommendation.tier !== sched.dailyTierFilter) return false;
+        }
+        if (sched.finRiskOnly && finCap === 'full') {
+          var t = (a && a.totals) || {};
+          var gm = resolveAccountFinGuardrail(a);
+          if (!isFinRowRisk(getFinGrossMargin(t), getFinGrossMarginPct(t), finCap, finLowTh, gm)) return false;
+        }
+        return true;
       });
 
+      var accSortBy = (sched.finSortBy && sched.finSortBy.accounts) || 'score';
+      var accSortDir = (sched.finSortDir && sched.finSortDir.accounts) || 'desc';
+      if (accSortBy !== 'score' || accSortDir !== 'desc') {
+        filtered = sortFinAccounts(filtered, accSortBy, accSortDir, isPeriod, finCap);
+      }
+
       var rowsHtml = filtered.length === 0
-        ? '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">当前筛选条件下无账号记录</td></tr>'
+        ? '<tr><td colspan="' + FIN_ACC_TABLE_COLSPAN + '" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">当前筛选条件下无账号记录' +
+            ((sched.finRiskOnly || sched.dailySearch || sched.dailyTierFilter !== 'all')
+              ? ' <button type="button" class="s2p-aq-fin-reset-btn" style="margin-left:8px;margin-top:0" data-s2p-fin-reset-filters="1">重置筛选</button>'
+              : '') +
+          '</td></tr>'
         : filtered.map(function (a) {
             var rec = a.recharge_recommendation || {};
             var tierMeta = getRechargeTierMeta(rec.tier);
@@ -9526,6 +10868,56 @@
             var reasonsTip = Array.isArray(rec.reasons) && rec.reasons.length > 0
               ? rec.reasons.join('；')
               : (attr.summary || '');
+
+            // R4 FinOps account money cell, guardrail, & financial attribution
+            var actVal = finCap !== 'unavailable' ? getFinActualCost(tot) : null;
+            var costVal = finCap === 'full' ? getFinAccountCost(tot) : null;
+            var marginVal = finCap === 'full' ? getFinGrossMargin(tot) : null;
+            var pctVal = finCap === 'full' ? getFinGrossMarginPct(tot) : null;
+            var guardMeta = finCap === 'full' ? resolveAccountFinGuardrail(a) : null;
+            var isLossRow = finCap === 'full' && (
+              (marginVal !== null && marginVal < -0.00005) ||
+              (guardMeta && guardMeta.isLoss)
+            );
+
+            var moneyPairTitle = (actVal !== null ? ('实收: ' + formatFinUsd(actVal, { exact4: true })) : '实收: —') +
+              ' | ' + (costVal !== null ? ('成本: ' + formatFinUsd(costVal, { exact4: true })) : '成本: —');
+            var marginTone = getFinMarginValTone(marginVal);
+            var marginNumCls = marginTone === 'pos' ? 's2p-aq-fin-num-pos' : (marginTone === 'neg' ? 's2p-aq-fin-num-neg' : (marginTone === 'muted' ? 's2p-aq-fin-num-muted' : ''));
+            var moneyCellHtml =
+              '<div class="s2p-aq-fin-cell" data-s2p-fin-acc-money="' + escapeHtml(a.account_id) + '">' +
+                '<div class="s2p-aq-fin-cell-pair" title="' + escapeHtml(moneyPairTitle) + '">实 ' + escapeHtml(formatFinUsd(actVal)) + ' / 本 ' + escapeHtml(formatFinUsd(costVal)) + '</div>' +
+                '<div class="s2p-aq-fin-cell-margin">' +
+                  '<span class="' + marginNumCls + '" title="' + escapeHtml(marginVal !== null ? ('净毛利: ' + formatFinUsd(marginVal, { signed: true, exact4: true })) : '净毛利暂不可用') + '">' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</span>' +
+                  renderFinPctChipHtml(pctVal, finLowTh) +
+                '</div>' +
+              '</div>';
+
+            var finReason = (finCap === 'full' && (rec.tier_changed_by_finops || guardMeta))
+              ? extractAccountFinReason(a, guardMeta)
+              : '';
+            var attrCellHtml = '';
+            if (finReason) {
+              var tagCls = guardMeta ? guardMeta.tagCls : '';
+              var techSummary = attr.summary || '';
+              attrCellHtml =
+                '<div class="s2p-aq-fin-attr-wrap">' +
+                  '<div class="s2p-aq-fin-attr-row" title="' + escapeHtml(finReason) + '">' +
+                    '<span class="s2p-aq-fin-attr-tag' + tagCls + '">财务</span>' +
+                    '<span class="s2p-aq-fin-attr-msg">' + escapeHtml(finReason) + '</span>' +
+                  '</div>' +
+                  (techSummary ? '<div class="s2p-aq-fin-attr-tech-one" title="' + escapeHtml(techSummary) + '">' + escapeHtml(techSummary) + '</div>' : '') +
+                '</div>';
+            } else {
+              attrCellHtml = '<div class="s2p-aq-attr-text" title="' + escapeHtml(attr.summary || '') + '">' + escapeHtml(attr.summary || '运行稳定') + '</div>';
+            }
+
+            var guardBadgeHtml = guardMeta
+              ? '<span class="s2p-aq-fin-guard-badge ' + guardMeta.cls + '" data-s2p-fin-guard="' + escapeHtml(guardMeta.key) + '" title="' + escapeHtml(finReason || reasonsTip || guardMeta.label) + '">' +
+                  '<span class="s2p-aq-fin-guard-dot" aria-hidden="true"></span>' +
+                  escapeHtml(guardMeta.label) +
+                '</span>'
+              : '';
 
             var dTot = Number(tot.cache_total_input_tokens) || 0;
             var dRead = Number(tot.cache_read_tokens) || 0;
@@ -9624,7 +11016,7 @@
               var isExpanded = !!sched.periodExpandedIds[String(a.account_id)];
               expandBtnHtml = '<button type="button" class="s2p-aq-expand-btn' + (isExpanded ? ' s2p-aq-expanded' : '') + '" data-s2p-period-expand="' + escapeHtml(a.account_id) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '" title="' + (isExpanded ? '收起逐日明细' : '展开逐日明细走势') + '">' + (isExpanded ? '▾' : '▸') + '</button>';
               if (isExpanded) {
-                subrowHtml = renderAccountDailySeriesSubrowHtml(a, dailyCacheTh);
+                subrowHtml = renderAccountDailySeriesSubrowHtml(a, dailyCacheTh, finCap);
               }
             } else {
               metricsHtml =
@@ -9649,7 +11041,7 @@
             var accNameElHtml = isDeletedAcc
               ? '<span class="s2p-aq-acc-name-deleted" style="font-weight:600;color:var(--s2p-text-muted);cursor:default" title="该账号已软删除，无法查看实时详情">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</span>'
               : '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '" title="' + escapeHtml(a.name || ('#' + a.account_id)) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>';
-            return '<tr>' +
+            return '<tr' + (isLossRow ? ' class="s2p-aq-fin-row-loss"' : '') + '>' +
               '<td>' +
                 '<div class="s2p-aq-acc-cell-row">' +
                   expandBtnHtml +
@@ -9659,28 +11051,38 @@
                   '</div>' +
                 '</div>' +
               '</td>' +
-              '<td>' +
+              '<td class="s2p-aq-fin-td-score">' +
                 '<div style="font-weight:700;font-size:13px;color:' + scoreCol + '">' + escapeHtml(scoreText) + '</div>' +
                 '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(rankText) + '</div>' +
               '</td>' +
+              '<td>' + moneyCellHtml + '</td>' +
               '<td>' + metricsHtml + '</td>' +
               '<td>' + col4Html + '</td>' +
-              '<td><div class="s2p-aq-attr-text" title="' + escapeHtml(attr.summary || '') + '">' + escapeHtml(attr.summary || '运行稳定') + '</div></td>' +
+              '<td>' + attrCellHtml + '</td>' +
               '<td>' +
-                '<span class="s2p-aq-tier-badge ' + tierMeta.cls + '" title="' + escapeHtml(reasonsTip) + '">' + escapeHtml(rec.label || tierMeta.label) + '</span>' +
+                '<div class="s2p-aq-fin-decision-stack">' +
+                  '<span class="s2p-aq-tier-badge ' + tierMeta.cls + '" title="' + escapeHtml(reasonsTip) + '">' + escapeHtml(rec.label || tierMeta.label) + '</span>' +
+                  guardBadgeHtml +
+                '</div>' +
               '</td>' +
             '</tr>' + subrowHtml;
           }).join('');
 
-      var thCol2 = isPeriod ? '综合分 / 排名' : '日分 / 排名';
-      var thCol3 = isPeriod ? '核心指标（扣分错率 · 429/硬错 · TTFT · 缓存）' : '核心指标';
-      var thCol4 = isPeriod ? '跨天稳定度 / 逐日走势' : '4时段';
-      var thCol6 = isPeriod ? '长期充值建议' : '充值决策建议';
+      var thCol2 = isPeriod ? '评分 / 排名' : '日分 / 排名';
+      var thCol4 = isPeriod ? '跨天走势' : '4时段';
 
       return kpiHtml + pillsHtml + middleStripHtml +
-        '<div class="s2p-aq-eval-table-wrap">' +
-          '<table class="s2p-aq-eval-table">' +
-            '<thead><tr><th>账号 / 平台</th><th>' + thCol2 + '</th><th>' + thCol3 + '</th><th>' + thCol4 + '</th><th>主要异常归因</th><th>' + thCol6 + '</th></tr></thead>' +
+        '<div class="s2p-aq-eval-table-wrap" data-s2p-fin-view-panel="accounts">' +
+          '<table class="s2p-aq-eval-table s2p-aq-fin-acc-table">' +
+            '<thead><tr>' +
+              '<th class="s2p-aq-fin-col-acc">账号 / 平台</th>' +
+              '<th class="s2p-aq-fin-col-score">' + thCol2 + '</th>' +
+              '<th class="s2p-aq-fin-col-money">实际 / 成本 &amp; 毛利</th>' +
+              '<th class="s2p-aq-fin-col-metrics">核心指标</th>' +
+              '<th class="s2p-aq-fin-col-trend">' + thCol4 + '</th>' +
+              '<th class="s2p-aq-fin-col-attr">异常 / 财务归因</th>' +
+              '<th class="s2p-aq-fin-col-decision">充值决策 / 护栏</th>' +
+            '</tr></thead>' +
             '<tbody>' + rowsHtml + '</tbody>' +
           '</table>' +
         '</div>';
@@ -9761,27 +11163,56 @@
       var topControlsHtml = scopeBannerHtml + presetBarHtml + dateControlHtml;
 
       if (isLoading && !rep) {
-        return topControlsHtml + '<div class="s2p-aq-empty-box">' + (isPeriod
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">' + (isPeriod
           ? '正在聚合周期内逐日指标、跨天稳定度与长期充值建议...'
-          : '正在聚合当日 24 小时分桶、4 时段稳定性与充值决策...') + '</div>';
+          : '正在聚合当日 24 小时分桶、4 时段稳定性与充值决策...') + '</div></div>';
       }
       if (errMsg && !rep) {
-        return topControlsHtml + '<div class="s2p-aq-empty-box">' + escapeHtml(errMsg) + '</div>';
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">' + escapeHtml(errMsg) + '</div></div>';
       }
       if (!rep) {
-        return topControlsHtml + '<div class="s2p-aq-empty-box">暂无周期评估数据</div>';
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">暂无周期评估数据</div></div>';
       }
 
-      var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
-      var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
       var errInlineHtml = errMsg ? '<div class="s2p-aq-form-err">' + escapeHtml(errMsg) + '</div>' : '';
+      var finOverviewHtml = renderFinOverviewStripHtml(rep, isPeriod);
+      var finViewbarHtml = '<div data-s2p-fin-viewbar-slot="1">' + renderFinViewbarHtml(rep) + '</div>';
+      var searchCopy = getFinDailySearchCopy();
+      var view = sched.finView || 'accounts';
 
-      return topControlsHtml +
+      var matchedCount = 0;
+      var totalCount = 0;
+      var resultsHtml = '';
+      if (view === 'groups') {
+        var allGroups = Array.isArray(rep.by_group) ? rep.by_group : [];
+        var searchedGroups = allGroups.filter(function (g) { return matchesFinGroupSearch(g, sched.dailySearch); });
+        matchedCount = searchedGroups.length;
+        totalCount = allGroups.length;
+        resultsHtml = renderFinGroupsViewHtml(rep, allGroups, searchedGroups);
+      } else if (view === 'models') {
+        var allModels = Array.isArray(rep.by_model) ? rep.by_model : [];
+        var searchedModels = allModels.filter(function (m) { return matchesFinModelSearch(m, sched.dailySearch); });
+        matchedCount = searchedModels.length;
+        totalCount = allModels.length;
+        resultsHtml = renderFinModelsViewHtml(rep, allModels, searchedModels);
+      } else {
+        var allAccounts = Array.isArray(rep.accounts) ? rep.accounts : [];
+        var nameFiltered = allAccounts.filter(function (a) { return matchesAccountSearch(a, sched.dailySearch); });
+        matchedCount = nameFiltered.length;
+        totalCount = allAccounts.length;
+        resultsHtml = renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered);
+      }
+
+      return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' +
+        topControlsHtml +
         errInlineHtml +
-        renderSchedSearchBarHtml('daily', sched.dailySearch, nameFiltered.length, allAccounts.length) +
+        finOverviewHtml +
+        finViewbarHtml +
+        renderSchedSearchBarHtml('daily', sched.dailySearch, matchedCount, totalCount, searchCopy.placeholder, searchCopy.unit) +
         '<div class="s2p-aq-sched-results" data-s2p-sched-results="daily">' +
-          renderSchedEvalResultsHtml(rep, isPeriod, allAccounts, nameFiltered) +
-        '</div>';
+          resultsHtml +
+        '</div>' +
+      '</div>';
     }
 
     function renderGroupTopologyCardHtml(g, isV1, selectedCan) {
@@ -10563,11 +11994,144 @@
       }
     }
 
+    function onSchedPanelKeyDown(e) {
+      if (!sched.open || !sched.finExportOpen) return;
+      var menu = sched.el && sched.el.querySelector('#s2p-fin-export-menu');
+      if (!menu) return;
+      var k = e.key;
+      if (k === 'Tab') {
+        sched.finExportOpen = false;
+        updateFinExportUIInPlace();
+        return;
+      }
+      if (k !== 'ArrowDown' && k !== 'ArrowUp' && k !== 'Home' && k !== 'End') return;
+      var allItems = menu.querySelectorAll('[role="menuitem"]');
+      var enabled = [];
+      for (var i = 0; i < allItems.length; i++) {
+        if (!allItems[i].disabled) enabled.push(allItems[i]);
+      }
+      if (enabled.length === 0) return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      var curIdx = enabled.indexOf(document.activeElement);
+      var nextIdx = 0;
+      if (k === 'Home') nextIdx = 0;
+      else if (k === 'End') nextIdx = enabled.length - 1;
+      else if (k === 'ArrowDown') nextIdx = curIdx >= 0 ? ((curIdx + 1) % enabled.length) : 0;
+      else if (k === 'ArrowUp') nextIdx = curIdx >= 0 ? ((curIdx - 1 + enabled.length) % enabled.length) : (enabled.length - 1);
+      if (enabled[nextIdx] && typeof enabled[nextIdx].focus === 'function') {
+        enabled[nextIdx].focus();
+      }
+    }
+
+    function onSchedPanelMouseOver(e) {
+      if (!sched.open || sched.tab !== 'daily' || sched.periodPreset === 'single') return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var dayBtn = target.closest('.s2p-aq-trend-day[data-s2p-jump-date]');
+      if (!dayBtn) return;
+      var dt = dayBtn.getAttribute('data-s2p-jump-date');
+      if (dt && dt !== sched.finTrendTipDate) {
+        showFinTrendTip(dayBtn, dt);
+      }
+    }
+
+    function onSchedPanelMouseOut(e) {
+      if (!sched.finTrendTipDate) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var dayBtn = target.closest('.s2p-aq-trend-day[data-s2p-jump-date]');
+      if (!dayBtn) return;
+      var rel = e.relatedTarget;
+      if (rel && typeof dayBtn.contains === 'function' && dayBtn.contains(rel)) return;
+      hideFinTrendTip(false);
+    }
+
+    function onSchedPanelFocusIn(e) {
+      if (!sched.open || sched.tab !== 'daily' || sched.periodPreset === 'single') return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var dayBtn = target.closest('.s2p-aq-trend-day[data-s2p-jump-date]');
+      if (!dayBtn) return;
+      var dt = dayBtn.getAttribute('data-s2p-jump-date');
+      if (dt) showFinTrendTip(dayBtn, dt);
+    }
+
+    function onSchedPanelFocusOut(e) {
+      if (!sched.finTrendTipDate) return;
+      var target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      var dayBtn = target.closest('.s2p-aq-trend-day[data-s2p-jump-date]');
+      if (!dayBtn) return;
+      hideFinTrendTip(false);
+    }
+
+    function onSchedPanelScroll() {
+      if (sched.finTrendTipDate) hideFinTrendTip(false);
+    }
+
     function onSchedPanelClick(e) {
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
       if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
         closeSchedPanel();
+        return;
+      }
+      if (sched.finExportOpen && !target.closest('.s2p-aq-fin-export-wrap')) {
+        sched.finExportOpen = false;
+        updateFinExportUIInPlace();
+      }
+      if (target.closest('[data-s2p-fin-toast-close]')) {
+        dismissFinToast();
+        return;
+      }
+      var finExpToggle = target.closest('[data-s2p-fin-export-toggle]');
+      if (finExpToggle) {
+        if (!finExpToggle.disabled && !sched.finExportBusy) {
+          sched.finExportOpen = !sched.finExportOpen;
+          updateFinExportUIInPlace();
+          if (sched.finExportOpen) focusFirstFinExportItem();
+        }
+        return;
+      }
+      var finExpItem = target.closest('[data-s2p-fin-export-type]');
+      if (finExpItem) {
+        if (!finExpItem.disabled) {
+          runFinOpsExport(finExpItem.getAttribute('data-s2p-fin-export-type'));
+        }
+        return;
+      }
+      var finViewBtn = target.closest('[data-s2p-fin-view]');
+      if (finViewBtn) {
+        var nextFinView = finViewBtn.getAttribute('data-s2p-fin-view');
+        if (nextFinView && (nextFinView === 'accounts' || nextFinView === 'groups' || nextFinView === 'models') && nextFinView !== sched.finView) {
+          sched.finView = nextFinView;
+          updateSchedResultsInPlace('daily');
+        }
+        return;
+      }
+      var finRiskBtn = target.closest('[data-s2p-fin-risk-only]');
+      if (finRiskBtn) {
+        if (!finRiskBtn.disabled) {
+          sched.finRiskOnly = !sched.finRiskOnly;
+          updateSchedResultsInPlace('daily');
+        }
+        return;
+      }
+      var finSortDirBtn = target.closest('[data-s2p-fin-sort-dir]');
+      if (finSortDirBtn) {
+        var fv = sched.finView || 'accounts';
+        if (!sched.finSortDir) sched.finSortDir = { accounts: 'desc', groups: 'desc', models: 'desc' };
+        sched.finSortDir[fv] = sched.finSortDir[fv] === 'asc' ? 'desc' : 'asc';
+        updateSchedResultsInPlace('daily');
+        return;
+      }
+      if (target.closest('[data-s2p-fin-reset-filters]')) {
+        sched.finRiskOnly = false;
+        sched.dailySearch = '';
+        sched.dailyTierFilter = 'all';
+        var dInp = sched.el && sched.el.querySelector('[data-s2p-sched-search="daily"]');
+        if (dInp) dInp.value = '';
+        updateSchedResultsInPlace('daily');
         return;
       }
       if (target.closest('[data-s2p-grp-toast-close]')) {
@@ -10705,6 +12269,7 @@
             alerts.histAbortController = null;
           }
           clearSchedLoadingFlags();
+          clearFinOpsTransientState({ removeTip: true });
           alerts.histLoading = false;
           alerts.histLoadingMore = false;
           sched.tab = nextTab;
@@ -10825,6 +12390,8 @@
       if (presetBtn) {
         var nextPreset = presetBtn.getAttribute('data-s2p-period-preset');
         if (nextPreset && nextPreset !== sched.periodPreset) {
+          hideFinTrendTip(false);
+          sched.finExportOpen = false;
           sched.periodPreset = nextPreset;
           sched.periodError = null;
           sched.periodExpandedIds = Object.create(null);
@@ -10872,6 +12439,8 @@
       if (jumpBtn) {
         var jumpDate = jumpBtn.getAttribute('data-s2p-jump-date');
         if (jumpDate && /^\d{4}-\d{2}-\d{2}$/.test(jumpDate)) {
+          hideFinTrendTip(false);
+          sched.finExportOpen = false;
           sched.periodPreset = 'single';
           sched.dailyDate = jumpDate;
           loadDailyDatesAndReport(false);
@@ -10961,6 +12530,14 @@
       }
       if (target.getAttribute('data-s2p-period-end-input') === '1') {
         sched.periodEndDate = target.value || '';
+        return;
+      }
+      if (target.getAttribute('data-s2p-fin-sort') === '1') {
+        var nextSort = target.value || 'gross_margin';
+        var curView = sched.finView || 'accounts';
+        if (!sched.finSortBy) sched.finSortBy = { accounts: 'score', groups: 'gross_margin', models: 'gross_margin' };
+        sched.finSortBy[curView] = nextSort;
+        updateSchedResultsInPlace('daily');
         return;
       }
       if (target.getAttribute('data-s2p-alert-h-event') === '1') {
@@ -11219,6 +12796,12 @@
         return;
       }
 
+      // Close FinOps export menu on outside click
+      if (sched.open && sched.finExportOpen && !target.closest('.s2p-aq-fin-export-wrap')) {
+        sched.finExportOpen = false;
+        updateFinExportUIInPlace();
+      }
+
       // Close ranking popover on outside click
       if (state.popoverOpen && state.popoverEl && !state.popoverEl.contains(target)) {
         var rankBtn = state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking"]');
@@ -11282,6 +12865,17 @@
         closeConfigModal();
       } else if (state.drawerAccountId) {
         closeDiagnosticDrawer();
+      } else if (sched.open && sched.finExportOpen) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        sched.finExportOpen = false;
+        updateFinExportUIInPlace();
+        try {
+          var expBtn = sched.el && sched.el.querySelector('#s2p-fin-export-btn');
+          if (expBtn && typeof expBtn.focus === 'function') expBtn.focus();
+        } catch (_) {}
+      } else if (sched.open && sched.finTrendTipDate) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        hideFinTrendTip(false);
       } else if (sched.open) {
         closeSchedPanel();
       } else if (state.popoverOpen) {
@@ -11292,6 +12886,7 @@
     function onWindowResize() {
       if (!state.mounted) return;
       hideTooltip();
+      hideFinTrendTip(false);
       if (state.popoverOpen) closePopover();
       scheduleSync();
     }
@@ -14036,7 +15631,12 @@
         sched.toolbarOverviewSeq += 1;
         clearAuditTimers();
         clearGroupTopologyTimers();
+        clearFinOpsTransientState({ removeTip: true });
         clearSchedLoadingFlags();
+        sched.finView = 'accounts';
+        sched.finRiskOnly = false;
+        sched.finSortBy = { accounts: 'score', groups: 'gross_margin', models: 'gross_margin' };
+        sched.finSortDir = { accounts: 'desc', groups: 'desc', models: 'desc' };
         sched.open = false;
         sched.el = null;
         sched.confirmApplyLive = false;

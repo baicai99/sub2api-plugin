@@ -324,11 +324,20 @@ func (s *Store) LoadDailyReport(date, tz string) (*DailyReport, bool, error) {
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return nil, false, fmt.Errorf("parse daily report %s: %w", date, err)
 	}
-	if rep.SchemaVersion < dailyReportSchemaVersion {
+	if rep.SchemaVersion != dailyReportSchemaVersion {
 		return nil, false, nil
 	}
 	if tz != "" && rep.Timezone != "" && rep.Timezone != tz {
 		return nil, false, nil
+	}
+	if rep.ByGroup == nil {
+		rep.ByGroup = []FinOpsGroupBreakdown{}
+	}
+	if rep.ByModel == nil {
+		rep.ByModel = []FinOpsModelBreakdown{}
+	}
+	if rep.Accounts == nil {
+		rep.Accounts = []DailyAccountReport{}
 	}
 	return &rep, true, nil
 }

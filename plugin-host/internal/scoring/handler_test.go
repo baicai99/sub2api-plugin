@@ -40,6 +40,7 @@ func TestHandler_PluginDisabledGuardOnAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/plugins/account-quality/daily", ""},
 		{http.MethodGet, "/api/plugins/account-quality/daily/dates", ""},
 		{http.MethodGet, "/api/plugins/account-quality/period", ""},
+		{http.MethodGet, "/api/plugins/account-quality/finops/export?scope=daily&format=csv", ""},
 		{http.MethodGet, "/api/plugins/account-quality/scheduling/audit", ""},
 		{http.MethodGet, "/api/plugins/account-quality/scheduling/admin-key", ""},
 		{http.MethodPut, "/api/plugins/account-quality/scheduling/admin-key", `{"api_key":"test"}`},

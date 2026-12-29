@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -13,8 +14,8 @@ import (
 )
 
 const (
-	dailyReportSchemaVersion = 2
-	dailyEvalRuleVersion     = 7
+	dailyReportSchemaVersion = 3
+	dailyEvalRuleVersion     = 8
 
 	dailyTPSBlockStrongTopup   = 25.0
 	dailyTPSReduceObserve      = 18.0
@@ -285,6 +286,10 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 	modelBaselines := ComputeModelPeerBaselines(in.ModelStats)
 	accountReports := make([]DailyAccountReport, 0, len(in.Accounts))
 
+	finopsCap, finopsFormula := resolveDailyFinOpsCapability(in)
+	accActualRats := make(map[int64]*big.Rat, len(in.Accounts))
+	accAccountRats := make(map[int64]*big.Rat, len(in.Accounts))
+
 	// Index exact SQL quantiles (per-account full day, per-account 4-period, pool 4-period, pool full day).
 	accDayExact := make(map[int64]ExactUsageQuantileRow, len(in.Accounts))
 	accPeriodExact := make(map[int64]map[int]ExactUsageQuantileRow, len(in.Accounts))
@@ -340,12 +345,16 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 			exactDay = &cp
 		}
 		rep, pTTFTWeights, pTPSOut, pTPSMs := buildAccountDailyReport(acc, in, sc, modelBaselines, exactDay, accPeriodExact[acc.ID], isPartial, tz, now)
+		accActualRat, accAccountRat := sumHourlyAccountCostRats(in.HourlyUsage[acc.ID])
+		hasCostActivity := (accActualRat != nil && accActualRat.Sign() != 0) || (accAccountRat != nil && accAccountRat.Sign() != 0)
 		// Do not pollute single-day snapshots with soft-deleted accounts that had zero activity on this day
 		// (e.g. when GetPeriodReport shares a multi-day account list across daily builders).
 		if (acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted")) &&
-			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 {
+			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 && !hasCostActivity {
 			continue
 		}
+		accActualRats[acc.ID] = accActualRat
+		accAccountRats[acc.ID] = accAccountRat
 		accountReports = append(accountReports, rep)
 
 		for i := range dailyPeriods {
@@ -401,10 +410,76 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		)
 	})
 
-	// Build pool summary.
+	// Build pool summary & quantize FinOps ledgers with zero micro-dollar drift.
 	poolSummary := DailyPoolSummary{
 		TotalAccounts: len(accountReports),
 		TierCounts:    newEmptyRechargeTierCounts(),
+	}
+
+	byGroup, byModel, poolActualPtr, poolAccountPtr := applyDailyFinOpsQuantization(
+		finopsCap,
+		in.FinOpsBreakdown,
+		accountReports,
+		accActualRats,
+		accAccountRats,
+	)
+	poolSummary.ActualCost = poolActualPtr
+	poolSummary.AccountCost = poolAccountPtr
+	poolSummary.GrossMargin = ComputeGrossMargin(poolActualPtr, poolAccountPtr)
+	poolSummary.GrossMarginPct = ComputeMarginPct(poolActualPtr, poolAccountPtr)
+	poolSummary.ROIPct = ComputeROIPct(poolActualPtr, poolAccountPtr)
+
+	// Apply FinOps margin/ROI recharge guardrails orthogonally after quality scoring & ranking.
+	var (
+		highROIPriorityCount  int
+		finopsDowngradedCount int
+		negativeMarginCount   int
+		deepInversionCount    int
+	)
+	for i := range accountReports {
+		rec, outcome := ApplyFinOpsGuardrail(
+			accountReports[i].RechargeRecommendation,
+			finopsCap,
+			accountReports[i].Totals.ActualCost,
+			accountReports[i].Totals.AccountCost,
+			accountReports[i].Totals.GrossMarginPct,
+		)
+		accountReports[i].RechargeRecommendation = rec
+		if outcome.IsHighROIPriority {
+			highROIPriorityCount++
+		}
+		if outcome.Downgraded {
+			finopsDowngradedCount++
+		}
+		if outcome.IsNegativeMargin {
+			negativeMarginCount++
+		}
+		if outcome.IsDeepInversion {
+			deepInversionCount++
+		}
+	}
+	poolSummary.HighROIPriorityAccounts = highROIPriorityCount
+	poolSummary.NegativeMarginAccounts = negativeMarginCount
+	poolSummary.DeepInversionAccounts = deepInversionCount
+
+	reconciledOK, maxDiffMicros := verifyDailyFinOpsReconciliation(
+		finopsCap,
+		poolSummary,
+		accountReports,
+		byGroup,
+		byModel,
+		in.FinOpsBreakdown != nil,
+	)
+	finopsMeta := FinOpsMetadata{
+		Capability:                  finopsCap,
+		Currency:                    "USD",
+		PrecisionMicros:             MicrosPerUSD,
+		CostFormula:                 finopsFormula,
+		ReconciliationOK:            reconciledOK,
+		ReconciliationMaxDiffMicros: maxDiffMicros,
+		HighROIPriorityCount:        highROIPriorityCount,
+		FinOpsDowngradedCount:       finopsDowngradedCount,
+		Warning:                     finopsWarningForCapability(finopsCap),
 	}
 
 	var scoreSum float64
@@ -530,11 +605,447 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		ActiveDimensions:    []string{"reliability", "ttft", "latency", "stability", "period_stability", "tps_guardrail", "model_cache"},
 		RealtimeProfileHash: sc.ScoringProfileHash(),
 		DailyPolicyHash:     ComputeDailyPolicyHash(in.Config),
+		FinOpsCapability:    finopsCap,
+		FinOps:              finopsMeta,
 		DataCompleteness:    completeness,
 		PoolSummary:         poolSummary,
 		PeriodSummary:       periodSummary,
+		ByGroup:             byGroup,
+		ByModel:             byModel,
 		Accounts:            accountReports,
 	}
+}
+
+func finopsCapabilityRank(cap string) int {
+	switch cap {
+	case FinOpsCapabilityFull:
+		return 2
+	case FinOpsCapabilityActualOnly:
+		return 1
+	case FinOpsCapabilityUnavailable:
+		return 0
+	default:
+		return -1
+	}
+}
+
+func defaultFinOpsFormulaForCapability(cap string) string {
+	switch cap {
+	case FinOpsCapabilityFull:
+		return FinOpsCostFormulaStatsOrTotalXMultiplier
+	case FinOpsCapabilityActualOnly:
+		return FinOpsCostFormulaActualOnly
+	default:
+		return FinOpsCostFormulaUnavailable
+	}
+}
+
+func finopsWarningForCapability(cap string) string {
+	switch cap {
+	case FinOpsCapabilityActualOnly:
+		return "usage_logs 缺少 account_rate_multiplier/total_cost 列，仅展示实际收入（actual_cost），上游成本与毛利指标暂不可用"
+	case FinOpsCapabilityUnavailable:
+		return "usage_logs 缺少成本列（actual_cost），FinOps 财务指标暂不可用"
+	default:
+		return ""
+	}
+}
+
+func resolveDailyFinOpsCapability(in DailyBuildInput) (capability, formula string) {
+	if in.FinOpsBreakdown != nil && in.FinOpsBreakdown.Capability != "" {
+		capability = in.FinOpsBreakdown.Capability
+		formula = in.FinOpsBreakdown.CostFormula
+		if formula == "" {
+			formula = defaultFinOpsFormulaForCapability(capability)
+		}
+		return capability, formula
+	}
+	if in.FinOpsCapability != "" {
+		capability = in.FinOpsCapability
+		formula = in.FinOpsFormula
+		if formula == "" {
+			formula = defaultFinOpsFormulaForCapability(capability)
+		}
+		return capability, formula
+	}
+	hasActual := false
+	hasAccount := false
+	for _, rows := range in.HourlyUsage {
+		for _, r := range rows {
+			if r.HasAccountCost {
+				hasAccount = true
+			}
+			if r.HasActualCost {
+				hasActual = true
+			}
+		}
+	}
+	switch {
+	case hasAccount:
+		return FinOpsCapabilityFull, FinOpsCostFormulaStatsOrTotalXMultiplier
+	case hasActual:
+		return FinOpsCapabilityActualOnly, FinOpsCostFormulaActualOnly
+	default:
+		return FinOpsCapabilityUnavailable, FinOpsCostFormulaUnavailable
+	}
+}
+
+func sumHourlyAccountCostRats(rows []HourlyUsageRow) (actualRat, accountRat *big.Rat) {
+	actualRat = new(big.Rat)
+	accountRat = new(big.Rat)
+	for _, r := range rows {
+		if r.HasActualCost && strings.TrimSpace(r.ActualCostDec) != "" {
+			if v, err := ParseDecimalToRat(r.ActualCostDec); err == nil {
+				actualRat.Add(actualRat, v)
+			}
+		}
+		if r.HasAccountCost && strings.TrimSpace(r.AccountCostDec) != "" {
+			if v, err := ParseDecimalToRat(r.AccountCostDec); err == nil {
+				accountRat.Add(accountRat, v)
+			}
+		}
+	}
+	return actualRat, accountRat
+}
+
+func parseRatOrZero(raw string) *big.Rat {
+	if strings.TrimSpace(raw) == "" {
+		return new(big.Rat)
+	}
+	r, err := ParseDecimalToRat(raw)
+	if err != nil {
+		return new(big.Rat)
+	}
+	return r
+}
+
+func stableInt64Key(v int64) string {
+	return fmt.Sprintf("%+021d", v)
+}
+
+func sortFinOpsGroups(groups []FinOpsGroupBreakdown) {
+	sort.SliceStable(groups, func(i, j int) bool {
+		ai, aj := groups[i].ActualCost, groups[j].ActualCost
+		if ai != nil && aj != nil && *ai != *aj {
+			return *ai > *aj
+		}
+		if groups[i].Requests != groups[j].Requests {
+			return groups[i].Requests > groups[j].Requests
+		}
+		return groups[i].GroupID < groups[j].GroupID
+	})
+}
+
+func sortFinOpsModels(models []FinOpsModelBreakdown) {
+	sort.SliceStable(models, func(i, j int) bool {
+		ai, aj := models[i].ActualCost, models[j].ActualCost
+		if ai != nil && aj != nil && *ai != *aj {
+			return *ai > *aj
+		}
+		if models[i].Requests != models[j].Requests {
+			return models[i].Requests > models[j].Requests
+		}
+		return models[i].Model < models[j].Model
+	})
+}
+
+func applyDailyFinOpsQuantization(
+	finopsCap string,
+	bd *DailyFinOpsBreakdown,
+	accounts []DailyAccountReport,
+	accActualRats map[int64]*big.Rat,
+	accAccountRats map[int64]*big.Rat,
+) (byGroup []FinOpsGroupBreakdown, byModel []FinOpsModelBreakdown, poolActualPtr, poolAccountPtr *MicroUSD) {
+	byGroup = make([]FinOpsGroupBreakdown, 0)
+	byModel = make([]FinOpsModelBreakdown, 0)
+
+	if finopsCap != FinOpsCapabilityUnavailable {
+		// Determine authoritative unrounded day pool actual_cost.
+		dayActualRat := new(big.Rat)
+		if bd != nil && bd.HasPoolActualCost && strings.TrimSpace(bd.PoolActualCostDec) != "" {
+			dayActualRat = parseRatOrZero(bd.PoolActualCostDec)
+		} else {
+			for _, a := range accounts {
+				if r := accActualRats[a.AccountID]; r != nil {
+					dayActualRat.Add(dayActualRat, r)
+				}
+			}
+		}
+		poolActualMicros, _ := RatToMicroUSD(dayActualRat)
+		poolActualPtr = MicroUSDPtr(poolActualMicros)
+
+		var poolAccountMicros MicroUSD
+		if finopsCap == FinOpsCapabilityFull {
+			dayAccountRat := new(big.Rat)
+			if bd != nil && bd.HasPoolAccountCost && strings.TrimSpace(bd.PoolAccountCostDec) != "" {
+				dayAccountRat = parseRatOrZero(bd.PoolAccountCostDec)
+			} else {
+				for _, a := range accounts {
+					if r := accAccountRats[a.AccountID]; r != nil {
+						dayAccountRat.Add(dayAccountRat, r)
+					}
+				}
+			}
+			poolAccountMicros, _ = RatToMicroUSD(dayAccountRat)
+			poolAccountPtr = MicroUSDPtr(poolAccountMicros)
+		}
+
+		// Quantize per-account buckets via Hamilton largest-remainder method.
+		if len(accounts) > 0 {
+			actualBuckets := make([]MicroBucketInput, len(accounts))
+			for i, a := range accounts {
+				actualBuckets[i] = MicroBucketInput{
+					Key: stableInt64Key(a.AccountID),
+					Rat: accActualRats[a.AccountID],
+				}
+			}
+			quantActual, _ := QuantizeBucketsToMicroUSD(poolActualMicros, actualBuckets)
+
+			var quantAccount []MicroUSD
+			if finopsCap == FinOpsCapabilityFull {
+				accountBuckets := make([]MicroBucketInput, len(accounts))
+				for i, a := range accounts {
+					accountBuckets[i] = MicroBucketInput{
+						Key: stableInt64Key(a.AccountID),
+						Rat: accAccountRats[a.AccountID],
+					}
+				}
+				quantAccount, _ = QuantizeBucketsToMicroUSD(poolAccountMicros, accountBuckets)
+			}
+
+			for i := range accounts {
+				act := MicroUSDPtr(quantActual[i])
+				accounts[i].Totals.ActualCost = act
+				if finopsCap == FinOpsCapabilityFull {
+					cost := MicroUSDPtr(quantAccount[i])
+					accounts[i].Totals.AccountCost = cost
+					accounts[i].Totals.GrossMargin = ComputeGrossMargin(act, cost)
+					accounts[i].Totals.GrossMarginPct = ComputeMarginPct(act, cost)
+					accounts[i].Totals.ROIPct = ComputeROIPct(act, cost)
+				} else {
+					accounts[i].Totals.AccountCost = nil
+					accounts[i].Totals.GrossMargin = nil
+					accounts[i].Totals.GrossMarginPct = nil
+					accounts[i].Totals.ROIPct = nil
+				}
+			}
+		}
+	}
+
+	// Build by_group breakdown (always non-nil slice; costs quantized when capability allows).
+	if bd != nil && len(bd.Groups) > 0 {
+		byGroup = make([]FinOpsGroupBreakdown, len(bd.Groups))
+		var quantActual, quantAccount []MicroUSD
+		if finopsCap != FinOpsCapabilityUnavailable && poolActualPtr != nil {
+			actualBuckets := make([]MicroBucketInput, len(bd.Groups))
+			for i, g := range bd.Groups {
+				actualBuckets[i] = MicroBucketInput{
+					Key: stableInt64Key(g.GroupID),
+					Rat: parseRatOrZero(g.ActualCostDec),
+				}
+			}
+			quantActual, _ = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			if finopsCap == FinOpsCapabilityFull && poolAccountPtr != nil {
+				accountBuckets := make([]MicroBucketInput, len(bd.Groups))
+				for i, g := range bd.Groups {
+					accountBuckets[i] = MicroBucketInput{
+						Key: stableInt64Key(g.GroupID),
+						Rat: parseRatOrZero(g.AccountCostDec),
+					}
+				}
+				quantAccount, _ = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+			}
+		}
+
+		for i, g := range bd.Groups {
+			var rateMult *float64
+			if g.HasRateMultiplier {
+				rateMult = ParseRateMultiplierFloat(g.RateMultiplierDec)
+			}
+			row := FinOpsGroupBreakdown{
+				GroupID:             g.GroupID,
+				GroupName:           g.GroupName,
+				Platform:            g.Platform,
+				Status:              g.Status,
+				IsDeleted:           g.IsDeleted,
+				IsUnassigned:        g.IsUnassigned,
+				RateMultiplier:      rateMult,
+				Requests:            g.Requests,
+				TotalTokens:         g.InputTokens + g.OutputTokens + g.CacheReadTokens + g.CacheCreationTokens,
+				InputTokens:         g.InputTokens,
+				OutputTokens:        g.OutputTokens,
+				CacheReadTokens:     g.CacheReadTokens,
+				CacheCreationTokens: g.CacheCreationTokens,
+			}
+			if finopsCap != FinOpsCapabilityUnavailable && len(quantActual) == len(bd.Groups) {
+				act := MicroUSDPtr(quantActual[i])
+				row.ActualCost = act
+				row.RevenueSharePct = ComputeSharePct(act, poolActualPtr)
+				if finopsCap == FinOpsCapabilityFull && len(quantAccount) == len(bd.Groups) {
+					cost := MicroUSDPtr(quantAccount[i])
+					row.AccountCost = cost
+					row.GrossMargin = ComputeGrossMargin(act, cost)
+					row.GrossMarginPct = ComputeMarginPct(act, cost)
+					row.ROIPct = ComputeROIPct(act, cost)
+					row.CostSharePct = ComputeSharePct(cost, poolAccountPtr)
+				}
+			}
+			byGroup[i] = row
+		}
+		sortFinOpsGroups(byGroup)
+	}
+
+	// Build by_model breakdown (always non-nil slice; costs quantized when capability allows).
+	if bd != nil && len(bd.Models) > 0 {
+		byModel = make([]FinOpsModelBreakdown, len(bd.Models))
+		var quantActual, quantAccount []MicroUSD
+		if finopsCap != FinOpsCapabilityUnavailable && poolActualPtr != nil {
+			actualBuckets := make([]MicroBucketInput, len(bd.Models))
+			for i, m := range bd.Models {
+				actualBuckets[i] = MicroBucketInput{
+					Key: m.Model,
+					Rat: parseRatOrZero(m.ActualCostDec),
+				}
+			}
+			quantActual, _ = QuantizeBucketsToMicroUSD(*poolActualPtr, actualBuckets)
+			if finopsCap == FinOpsCapabilityFull && poolAccountPtr != nil {
+				accountBuckets := make([]MicroBucketInput, len(bd.Models))
+				for i, m := range bd.Models {
+					accountBuckets[i] = MicroBucketInput{
+						Key: m.Model,
+						Rat: parseRatOrZero(m.AccountCostDec),
+					}
+				}
+				quantAccount, _ = QuantizeBucketsToMicroUSD(*poolAccountPtr, accountBuckets)
+			}
+		}
+
+		for i, m := range bd.Models {
+			row := FinOpsModelBreakdown{
+				Model:               m.Model,
+				Requests:            m.Requests,
+				TotalTokens:         m.InputTokens + m.OutputTokens + m.CacheReadTokens + m.CacheCreationTokens,
+				InputTokens:         m.InputTokens,
+				OutputTokens:        m.OutputTokens,
+				CacheReadTokens:     m.CacheReadTokens,
+				CacheCreationTokens: m.CacheCreationTokens,
+			}
+			if finopsCap != FinOpsCapabilityUnavailable && len(quantActual) == len(bd.Models) {
+				act := MicroUSDPtr(quantActual[i])
+				row.ActualCost = act
+				row.RevenueSharePct = ComputeSharePct(act, poolActualPtr)
+				if finopsCap == FinOpsCapabilityFull && len(quantAccount) == len(bd.Models) {
+					cost := MicroUSDPtr(quantAccount[i])
+					row.AccountCost = cost
+					row.GrossMargin = ComputeGrossMargin(act, cost)
+					row.GrossMarginPct = ComputeMarginPct(act, cost)
+					row.ROIPct = ComputeROIPct(act, cost)
+					row.CostSharePct = ComputeSharePct(cost, poolAccountPtr)
+				}
+			}
+			byModel[i] = row
+		}
+		sortFinOpsModels(byModel)
+	}
+
+	return byGroup, byModel, poolActualPtr, poolAccountPtr
+}
+
+func absInt64Diff(a, b MicroUSD) int64 {
+	d := int64(a) - int64(b)
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func verifyDailyFinOpsReconciliation(
+	finopsCap string,
+	pool DailyPoolSummary,
+	accounts []DailyAccountReport,
+	byGroup []FinOpsGroupBreakdown,
+	byModel []FinOpsModelBreakdown,
+	hasBreakdown bool,
+) (ok bool, maxDiff int64) {
+	if finopsCap == FinOpsCapabilityUnavailable || pool.ActualCost == nil {
+		return false, 0
+	}
+
+	var accAct, accCost, accMargin MicroUSD
+	for _, a := range accounts {
+		if a.Totals.ActualCost != nil {
+			accAct += *a.Totals.ActualCost
+		}
+		if a.Totals.AccountCost != nil {
+			accCost += *a.Totals.AccountCost
+		}
+		if a.Totals.GrossMargin != nil {
+			accMargin += *a.Totals.GrossMargin
+		}
+	}
+	if d := absInt64Diff(accAct, *pool.ActualCost); d > maxDiff {
+		maxDiff = d
+	}
+	if finopsCap == FinOpsCapabilityFull && pool.AccountCost != nil && pool.GrossMargin != nil {
+		if d := absInt64Diff(accCost, *pool.AccountCost); d > maxDiff {
+			maxDiff = d
+		}
+		if d := absInt64Diff(accMargin, *pool.GrossMargin); d > maxDiff {
+			maxDiff = d
+		}
+	}
+
+	if hasBreakdown {
+		var grpAct, grpCost, grpMargin MicroUSD
+		for _, g := range byGroup {
+			if g.ActualCost != nil {
+				grpAct += *g.ActualCost
+			}
+			if g.AccountCost != nil {
+				grpCost += *g.AccountCost
+			}
+			if g.GrossMargin != nil {
+				grpMargin += *g.GrossMargin
+			}
+		}
+		if d := absInt64Diff(grpAct, *pool.ActualCost); d > maxDiff {
+			maxDiff = d
+		}
+		if finopsCap == FinOpsCapabilityFull && pool.AccountCost != nil && pool.GrossMargin != nil {
+			if d := absInt64Diff(grpCost, *pool.AccountCost); d > maxDiff {
+				maxDiff = d
+			}
+			if d := absInt64Diff(grpMargin, *pool.GrossMargin); d > maxDiff {
+				maxDiff = d
+			}
+		}
+
+		var mdlAct, mdlCost, mdlMargin MicroUSD
+		for _, m := range byModel {
+			if m.ActualCost != nil {
+				mdlAct += *m.ActualCost
+			}
+			if m.AccountCost != nil {
+				mdlCost += *m.AccountCost
+			}
+			if m.GrossMargin != nil {
+				mdlMargin += *m.GrossMargin
+			}
+		}
+		if d := absInt64Diff(mdlAct, *pool.ActualCost); d > maxDiff {
+			maxDiff = d
+		}
+		if finopsCap == FinOpsCapabilityFull && pool.AccountCost != nil && pool.GrossMargin != nil {
+			if d := absInt64Diff(mdlCost, *pool.AccountCost); d > maxDiff {
+				maxDiff = d
+			}
+			if d := absInt64Diff(mdlMargin, *pool.GrossMargin); d > maxDiff {
+				maxDiff = d
+			}
+		}
+	}
+
+	return maxDiff == 0, maxDiff
 }
 
 type weightedLatencyAgg struct {

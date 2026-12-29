@@ -2,6 +2,7 @@ package scoring
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -540,4 +541,324 @@ func TestPostgresFeatureRepo_LiveReadOnlySQLVerification(t *testing.T) {
 	}
 
 	t.Logf("Verified all 8 read-only feature SQL queries against live PostgreSQL (%d active accounts)", len(accounts))
+}
+
+func makeFakeHourlyUsageRow(accountID int64, hourIdx int, level int32, act, cost string) []any {
+	ttft := 500
+	tps := 42.5
+	base := []any{
+		accountID,
+		hourIdx,
+		int64(10),
+		int64(10),
+		&ttft,
+		&ttft,
+		&ttft,
+		&ttft,
+		&ttft,
+		int64(1000),
+		int64(10),
+		&tps,
+		int64(1000),
+		int64(25000),
+		int64(10),
+		int64(1000),
+		int64(30000),
+		int64(2000),
+		int64(500),
+		int64(100),
+		int64(10),
+		int64(2600),
+	}
+	switch level {
+	case finopsSchemaFullStatsCost, finopsSchemaFullMultiplier:
+		return append(base, act, cost)
+	case finopsSchemaActualOnly:
+		return append(base, act)
+	default:
+		return base
+	}
+}
+
+func TestFinOps_42703MonotonicCascadeAndNon42703Isolation(t *testing.T) {
+	ctx := context.Background()
+	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	// 1. Verify Level 0 SQL formula, DST hour_idx clamping, and 25th hour (hour_idx=24 -> 23) retention.
+	q0 := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+				if !strings.Contains(sql, "COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)") {
+					t.Fatalf("Level 0 hourly SQL missing official upstream cost formula:\n%s", sql)
+				}
+				if !strings.Contains(sql, "LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT, 0), 23)") {
+					t.Fatalf("Level 0 hourly SQL missing DST [0,23] hour_idx clamp:\n%s", sql)
+				}
+				return &fakePGRows{
+					data: [][]any{
+						makeFakeHourlyUsageRow(1, 24, finopsSchemaFullStatsCost, "12.500000", "9.000000"), // DST 25th hour
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+	repo0 := &PostgresFeatureRepo{queryer: q0}
+	hourly0, err := repo0.QueryHourlyUsageBatch(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("Level 0 QueryHourlyUsageBatch failed: %v", err)
+	}
+	if len(hourly0[1]) != 1 || hourly0[1][0].HourIdx != 23 || hourly0[1][0].ActualCostDec != "12.500000" {
+		t.Fatalf("DST 25th hour must be clamped to hour_idx=23 and retained, got %+v", hourly0[1])
+	}
+
+	// 2. Non-42703 errors (57014 statement_timeout, context.Canceled, network error) MUST NOT mutate finopsCostSchemaLevel.
+	for _, nonSchemaErr := range []error{
+		&pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"},
+		context.Canceled,
+		errors.New("dial tcp: connection refused"),
+	} {
+		repoNoDeg := &PostgresFeatureRepo{
+			queryer: &fakePGQueryer{fn: func(string, ...any) (pgRows, error) { return nil, nonSchemaErr }},
+		}
+		if _, _, err := repoNoDeg.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd); err == nil {
+			t.Fatalf("expected error %v to propagate", nonSchemaErr)
+		}
+		if got := repoNoDeg.finopsCostSchemaLevel.Load(); got != finopsSchemaFullStatsCost {
+			t.Fatalf("non-42703 error %v mutated finopsCostSchemaLevel to %d!", nonSchemaErr, got)
+		}
+	}
+
+	// 3. Strict 0 -> 1 -> 2 cascade on 42703 ("actual_only"), zero redundant probes on second call,
+	//    and literal JSON `null` (never 0 or 100) for account_cost / gross_margin / gross_margin_pct / roi_pct!
+	qActualOnly := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "account_stats_cost") || strings.Contains(sql, "account_rate_multiplier") {
+				return nil, &pgconn.PgError{Code: "42703", Message: "column does not exist"}
+			}
+			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+				return &fakePGRows{
+					data: [][]any{
+						makeFakeHourlyUsageRow(1, 10, finopsSchemaActualOnly, "18.250000", ""),
+					},
+				}, nil
+			}
+			if strings.Contains(sql, "GROUPING SETS") {
+				gid := int64(0)
+				mdl := "claude-sonnet-4-5"
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
+						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+	repoActualOnly := &PostgresFeatureRepo{queryer: qActualOnly}
+	hActual, bdActual, err := repoActualOnly.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("actual_only cascade failed: %v", err)
+	}
+	if repoActualOnly.finopsCostSchemaLevel.Load() != finopsSchemaActualOnly || bdActual.Capability != FinOpsCapabilityActualOnly {
+		t.Fatalf("expected level=2 actual_only, got level=%d cap=%q", repoActualOnly.finopsCostSchemaLevel.Load(), bdActual.Capability)
+	}
+	firstCallQueries := len(qActualOnly.queries)
+	// Second call must go straight to level 2 with 0 extra 42703 probes (only 2 queries: hourly + breakdown).
+	if _, _, err := repoActualOnly.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd); err != nil {
+		t.Fatalf("actual_only second call failed: %v", err)
+	}
+	if len(qActualOnly.queries)-firstCallQueries != 2 {
+		t.Fatalf("expected exactly 2 queries on cached level 2, got %d", len(qActualOnly.queries)-firstCallQueries)
+	}
+
+	drActual := BuildDailyReport(DailyBuildInput{
+		Date:                 "2026-12-28",
+		Timezone:             "UTC",
+		DayStart:             dayStart,
+		DayEnd:               dayEnd,
+		Now:                  dayEnd.Add(time.Hour),
+		OpsMonitoringEnabled: true,
+		Config:               telemetry.DefaultConfig(),
+		Accounts:             []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true}},
+		HourlyUsage:          hActual,
+		FinOpsBreakdown:      bdActual,
+	})
+	rawActual, _ := json.Marshal(drActual)
+	var actualObj map[string]any
+	_ = json.Unmarshal(rawActual, &actualObj)
+	psActual := actualObj["pool_summary"].(map[string]any)
+	if psActual["actual_cost"] != 18.25 {
+		t.Fatalf("actual_only pool actual_cost = %v, want 18.25", psActual["actual_cost"])
+	}
+	for _, nilKey := range []string{"account_cost", "gross_margin", "gross_margin_pct", "roi_pct"} {
+		v, exists := psActual[nilKey]
+		if !exists || v != nil {
+			t.Fatalf("actual_only pool_summary.%s must be literal JSON null (never 0 or 100), got exists=%v val=%v", nilKey, exists, v)
+		}
+	}
+
+	// 4. Full 0 -> 1 -> 2 -> 3 cascade on 42703 ("unavailable"): ALL 5 financial fields must be literal JSON null!
+	qUnavail := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "actual_cost") {
+				return nil, &pgconn.PgError{Code: "42703", Message: "column actual_cost does not exist"}
+			}
+			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+				return &fakePGRows{
+					data: [][]any{
+						makeFakeHourlyUsageRow(1, 10, finopsSchemaUnavailable, "", ""),
+					},
+				}, nil
+			}
+			if strings.Contains(sql, "GROUPING SETS") {
+				gid := int64(0)
+				mdl := "claude-sonnet-4-5"
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100)},
+						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100)},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100)},
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+	repoUnavail := &PostgresFeatureRepo{queryer: qUnavail}
+	hUnavail, bdUnavail, err := repoUnavail.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("unavailable cascade failed: %v", err)
+	}
+	if repoUnavail.finopsCostSchemaLevel.Load() != finopsSchemaUnavailable || bdUnavail.Capability != FinOpsCapabilityUnavailable {
+		t.Fatalf("expected level=3 unavailable, got level=%d cap=%q", repoUnavail.finopsCostSchemaLevel.Load(), bdUnavail.Capability)
+	}
+	drUnavail := BuildDailyReport(DailyBuildInput{
+		Date:                 "2026-12-28",
+		Timezone:             "UTC",
+		DayStart:             dayStart,
+		DayEnd:               dayEnd,
+		Now:                  dayEnd.Add(time.Hour),
+		OpsMonitoringEnabled: true,
+		Config:               telemetry.DefaultConfig(),
+		Accounts:             []telemetry.AccountRuntimeRow{{ID: 1, Name: "a1", Platform: "anthropic", Status: "active", Schedulable: true}},
+		HourlyUsage:          hUnavail,
+		FinOpsBreakdown:      bdUnavail,
+	})
+	rawUnavail, _ := json.Marshal(drUnavail)
+	var unavailObj map[string]any
+	_ = json.Unmarshal(rawUnavail, &unavailObj)
+	psUnavail := unavailObj["pool_summary"].(map[string]any)
+	for _, nilKey := range []string{"actual_cost", "account_cost", "gross_margin", "gross_margin_pct", "roi_pct"} {
+		v, exists := psUnavail[nilKey]
+		if !exists || v != nil {
+			t.Fatalf("unavailable pool_summary.%s must be literal JSON null, got exists=%v val=%v", nilKey, exists, v)
+		}
+	}
+}
+
+func TestQueryDailyFinOpsBreakdown_SoftDeletedAndUnassignedGroup(t *testing.T) {
+	ctx := context.Background()
+	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	gid0 := int64(0)
+	gid12 := int64(12)
+	gid77 := int64(77) // soft-deleted in groups table
+	gid99 := int64(99) // hard-deleted (absent from groups table)
+	mdl := "claude-sonnet-4-5"
+	rate12 := "1.2000"
+	rate77 := "1.5000"
+
+	q := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "GROUPING SETS") {
+				if !strings.Contains(sql, "COALESCE(group_id, 0)") ||
+					!strings.Contains(sql, "COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)") {
+					t.Fatalf("breakdown SQL missing COALESCE(group_id, 0) or official cost formula:\n%s", sql)
+				}
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid0, (*string)(nil), int64(5), int64(500), int64(100), int64(0), int64(0), "1.250000", "0.950000"},
+						{0, 1, &gid12, (*string)(nil), int64(50), int64(5000), int64(1000), int64(200), int64(50), "50.000000", "35.000000"},
+						{0, 1, &gid77, (*string)(nil), int64(20), int64(2000), int64(400), int64(0), int64(0), "20.000000", "18.000000"},
+						{0, 1, &gid99, (*string)(nil), int64(10), int64(1000), int64(200), int64(0), int64(0), "10.000000", "8.000000"},
+						{1, 0, (*int64)(nil), &mdl, int64(85), int64(8500), int64(1700), int64(200), int64(50), "81.250000", "61.950000"},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(85), int64(8500), int64(1700), int64(200), int64(50), "81.250000", "61.950000"},
+					},
+				}, nil
+			}
+			if strings.Contains(sql, "FROM groups") {
+				// CRITICAL LEDGER INVARIANT: FinOps groups lookup MUST NOT filter deleted_at IS NULL or status = 'active'!
+				if strings.Contains(sql, "deleted_at IS NULL") || strings.Contains(sql, "status") && strings.Contains(sql, "'active'") && strings.Contains(sql, "= 'active'") {
+					t.Fatalf("FinOps groups ledger query MUST NOT filter deleted_at IS NULL or status = 'active':\n%s", sql)
+				}
+				return &fakePGRows{
+					data: [][]any{
+						{int64(12), "Claude 企业组", "anthropic", &rate12, false, "active"},
+						{int64(77), "旧版停用组", "anthropic", &rate77, true, "disabled"},
+						// group 99 intentionally omitted (hard-deleted)
+					},
+				}, nil
+			}
+			return &fakePGRows{}, nil
+		},
+	}
+
+	repo := &PostgresFeatureRepo{queryer: q}
+	bd, err := repo.QueryDailyFinOpsBreakdownBatch(ctx, []int64{1, 2}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("QueryDailyFinOpsBreakdownBatch failed: %v", err)
+	}
+	if len(bd.Groups) != 4 {
+		t.Fatalf("expected 4 groups (0, 12, 77, 99), got %d", len(bd.Groups))
+	}
+
+	byID := map[int64]DailyFinOpsGroupRow{}
+	for _, g := range bd.Groups {
+		byID[g.GroupID] = g
+	}
+	if !byID[0].IsUnassigned || byID[0].GroupName != "未归属分组" || byID[0].Status != "unassigned" || byID[0].HasRateMultiplier {
+		t.Fatalf("unexpected unassigned group 0: %+v", byID[0])
+	}
+	if byID[12].GroupName != "Claude 企业组" || byID[12].IsDeleted || byID[12].RateMultiplierDec != "1.2000" {
+		t.Fatalf("unexpected active group 12: %+v", byID[12])
+	}
+	if byID[77].GroupName != "旧版停用组" || !byID[77].IsDeleted || byID[77].Status != "deleted" {
+		t.Fatalf("unexpected soft-deleted group 77: %+v", byID[77])
+	}
+	if byID[99].GroupName != "Group #99 (已删除)" || !byID[99].IsDeleted || byID[99].Status != "deleted" || byID[99].HasRateMultiplier {
+		t.Fatalf("unexpected hard-deleted group 99: %+v", byID[99])
+	}
+
+	// Verify groups table 42P01 degrades ONLY finopsGroupsSchemaLevel (never finopsCostSchemaLevel).
+	qNoGroupsTable := &fakePGQueryer{
+		fn: func(sql string, _ ...any) (pgRows, error) {
+			if strings.Contains(sql, "GROUPING SETS") {
+				return &fakePGRows{
+					data: [][]any{
+						{0, 1, &gid12, (*string)(nil), int64(5), int64(500), int64(100), int64(0), int64(0), "5.000000", "3.000000"},
+						{1, 1, (*int64)(nil), (*string)(nil), int64(5), int64(500), int64(100), int64(0), int64(0), "5.000000", "3.000000"},
+					},
+				}, nil
+			}
+			return nil, &pgconn.PgError{Code: "42P01", Message: "relation groups does not exist"}
+		},
+	}
+	repoNoGroups := &PostgresFeatureRepo{queryer: qNoGroupsTable}
+	bdNoGroups, err := repoNoGroups.QueryDailyFinOpsBreakdownBatch(ctx, []int64{1}, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("groups 42P01 fallback failed: %v", err)
+	}
+	if repoNoGroups.finopsGroupsSchemaLevel.Load() != finopsGroupsSchemaNone ||
+		repoNoGroups.finopsCostSchemaLevel.Load() != finopsSchemaFullStatsCost {
+		t.Fatalf("expected groups level=2 and cost level unchanged=0, got groups=%d cost=%d",
+			repoNoGroups.finopsGroupsSchemaLevel.Load(), repoNoGroups.finopsCostSchemaLevel.Load())
+	}
+	if len(bdNoGroups.Groups) != 1 || bdNoGroups.Groups[0].GroupName != "Group #12" {
+		t.Fatalf("expected synthesized Group #12 when groups table absent, got %+v", bdNoGroups.Groups)
+	}
 }

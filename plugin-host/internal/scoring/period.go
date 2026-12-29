@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	periodReportSchemaVersion = 2
+	periodReportSchemaVersion = 3
 	maxCustomPeriodDays       = 62
 )
 
@@ -180,9 +180,10 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		}
 	}
 
-	// Determine ops monitoring completeness & partial-today flag across loaded daily reports.
+	// Determine ops monitoring completeness, partial-today flag, and conservative FinOps capability across loaded days.
 	opsEnabled := true
 	includesPartialToday := false
+	finopsCap, finopsFormula, anyDayHasBreakdown := resolvePeriodFinOpsCapability(dates, dayByDate)
 	for _, d := range dates {
 		dr := dayByDate[d]
 		if dr == nil {
@@ -206,7 +207,7 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 	// Build Pool Daily Trend strip (one entry per calendar day, zero-filled if missing).
 	dailyTrend := make([]PeriodPoolDayBucket, 0, len(dates))
 	for _, d := range dates {
-		dailyTrend = append(dailyTrend, buildPeriodPoolDayBucket(d, dayByDate[d]))
+		dailyTrend = append(dailyTrend, buildPeriodPoolDayBucket(d, dayByDate[d], finopsCap))
 	}
 
 	// Build account index: start from in.Accounts and merge any historical (e.g. soft-deleted)
@@ -280,9 +281,11 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 			cp := q
 			exactRow = &cp
 		}
-		rep := buildAccountPeriodReport(acc, dates, dayByDate, accDayMap, exactRow, opsEnabled, in.Config, sc, now)
+		rep := buildAccountPeriodReport(acc, dates, dayByDate, accDayMap, exactRow, opsEnabled, finopsCap, in.Config, sc, now)
+		hasCostActivity := (rep.Totals.ActualCost != nil && *rep.Totals.ActualCost != 0) ||
+			(rep.Totals.AccountCost != nil && *rep.Totals.AccountCost != 0)
 		if (acc.IsDeleted || strings.EqualFold(strings.TrimSpace(acc.Status), "deleted")) &&
-			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 {
+			rep.Totals.TotalRequests == 0 && rep.Totals.ExemptErrorCount == 0 && !hasCostActivity {
 			continue
 		}
 		accountReports = append(accountReports, rep)
@@ -302,11 +305,66 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		)
 	})
 
+	// Apply FinOps margin/ROI recharge guardrails orthogonally after quality scoring & ranking.
+	var (
+		highROIPriorityCount  int
+		finopsDowngradedCount int
+		negativeMarginCount   int
+		deepInversionCount    int
+	)
+	for i := range accountReports {
+		rec, outcome := ApplyFinOpsGuardrail(
+			accountReports[i].RechargeRecommendation,
+			finopsCap,
+			accountReports[i].Totals.ActualCost,
+			accountReports[i].Totals.AccountCost,
+			accountReports[i].Totals.GrossMarginPct,
+		)
+		accountReports[i].RechargeRecommendation = rec
+		if outcome.IsHighROIPriority {
+			highROIPriorityCount++
+		}
+		if outcome.Downgraded {
+			finopsDowngradedCount++
+		}
+		if outcome.IsNegativeMargin {
+			negativeMarginCount++
+		}
+		if outcome.IsDeepInversion {
+			deepInversionCount++
+		}
+	}
+
 	// Build PeriodPoolSummary.
 	poolSummary := PeriodPoolSummary{
-		TotalAccounts: len(accountReports),
-		TierCounts:    newEmptyRechargeTierCounts(),
+		TotalAccounts:           len(accountReports),
+		TierCounts:              newEmptyRechargeTierCounts(),
+		HighROIPriorityAccounts: highROIPriorityCount,
+		NegativeMarginAccounts:  negativeMarginCount,
+		DeepInversionAccounts:   deepInversionCount,
 	}
+
+	// Pure int64 MicroUSD summation across daily_trend for exact pool totals.
+	if finopsCap != FinOpsCapabilityUnavailable {
+		var poolAct, poolCost MicroUSD
+		for _, dt := range dailyTrend {
+			if dt.ActualCost != nil {
+				poolAct += *dt.ActualCost
+			}
+			if dt.AccountCost != nil {
+				poolCost += *dt.AccountCost
+			}
+		}
+		poolSummary.ActualCost = MicroUSDPtr(poolAct)
+		if finopsCap == FinOpsCapabilityFull {
+			poolSummary.AccountCost = MicroUSDPtr(poolCost)
+			poolSummary.GrossMargin = ComputeGrossMargin(poolSummary.ActualCost, poolSummary.AccountCost)
+			poolSummary.GrossMarginPct = ComputeMarginPct(poolSummary.ActualCost, poolSummary.AccountCost)
+			poolSummary.ROIPct = ComputeROIPct(poolSummary.ActualCost, poolSummary.AccountCost)
+		}
+	}
+
+	byGroup, byModel := aggregatePeriodFinOpsBreakdowns(dates, dayByDate, finopsCap, poolSummary.ActualCost, poolSummary.AccountCost)
 
 	var scoreSum float64
 	var scoreCount int
@@ -376,6 +434,27 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		poolSummary.AvgPeriodScore = dailyFloatPtr(round2(scoreSum / float64(scoreCount)))
 	}
 
+	reconciledOK, maxDiffMicros := verifyPeriodFinOpsReconciliation(
+		finopsCap,
+		poolSummary,
+		dailyTrend,
+		accountReports,
+		byGroup,
+		byModel,
+		anyDayHasBreakdown,
+	)
+	finopsMeta := FinOpsMetadata{
+		Capability:                  finopsCap,
+		Currency:                    "USD",
+		PrecisionMicros:             MicrosPerUSD,
+		CostFormula:                 finopsFormula,
+		ReconciliationOK:            reconciledOK,
+		ReconciliationMaxDiffMicros: maxDiffMicros,
+		HighROIPriorityCount:        highROIPriorityCount,
+		FinOpsDowngradedCount:       finopsDowngradedCount,
+		Warning:                     finopsWarningForCapability(finopsCap),
+	}
+
 	return &PeriodReport{
 		SchemaVersion:        periodReportSchemaVersion,
 		Preset:               preset,
@@ -385,20 +464,302 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		Timezone:             tz,
 		GeneratedAt:          now.Format(time.RFC3339),
 		IncludesPartialToday: includesPartialToday,
+		CacheHit:             false,
 		ScoringScope:         "full_period_baseline",
 		ActiveDimensions:     []string{"reliability", "ttft", "latency", "stability", "cross_day_stability", "tps_guardrail"},
+		FinOpsCapability:     finopsCap,
+		FinOps:               finopsMeta,
 		DataCompleteness:     completeness,
 		PoolSummary:          poolSummary,
 		DailyTrend:           dailyTrend,
+		ByGroup:              byGroup,
+		ByModel:              byModel,
 		Accounts:             accountReports,
 	}
 }
 
-func buildPeriodPoolDayBucket(date string, dr *DailyReport) PeriodPoolDayBucket {
+func resolvePeriodFinOpsCapability(dates []string, dayByDate map[string]*DailyReport) (cap string, formula string, anyBreakdown bool) {
+	lowestRank := 99
+	for _, d := range dates {
+		dr := dayByDate[d]
+		if dr == nil {
+			continue
+		}
+		if len(dr.ByGroup) > 0 || len(dr.ByModel) > 0 {
+			anyBreakdown = true
+		}
+		dayCap := dr.FinOpsCapability
+		if dayCap == "" {
+			dayCap = dr.FinOps.Capability
+		}
+		if dayCap == "" {
+			if dr.PoolSummary.AccountCost != nil {
+				dayCap = FinOpsCapabilityFull
+			} else if dr.PoolSummary.ActualCost != nil {
+				dayCap = FinOpsCapabilityActualOnly
+			} else {
+				dayCap = FinOpsCapabilityUnavailable
+			}
+		}
+		r := finopsCapabilityRank(dayCap)
+		if r < lowestRank {
+			lowestRank = r
+			cap = dayCap
+		}
+		if formula == "" && dr.FinOps.CostFormula != "" {
+			formula = dr.FinOps.CostFormula
+		}
+	}
+	if lowestRank == 99 || cap == "" {
+		cap = FinOpsCapabilityUnavailable
+	}
+	if cap != FinOpsCapabilityFull {
+		formula = defaultFinOpsFormulaForCapability(cap)
+	} else if formula == "" {
+		formula = FinOpsCostFormulaStatsOrTotalXMultiplier
+	}
+	return cap, formula, anyBreakdown
+}
+
+func aggregatePeriodFinOpsBreakdowns(
+	dates []string,
+	dayByDate map[string]*DailyReport,
+	finopsCap string,
+	poolActual, poolAccount *MicroUSD,
+) ([]FinOpsGroupBreakdown, []FinOpsModelBreakdown) {
+	type groupAcc struct {
+		item       FinOpsGroupBreakdown
+		actualSum  MicroUSD
+		accountSum MicroUSD
+	}
+	type modelAcc struct {
+		item       FinOpsModelBreakdown
+		actualSum  MicroUSD
+		accountSum MicroUSD
+	}
+
+	groupsByID := make(map[int64]*groupAcc)
+	modelsByName := make(map[string]*modelAcc)
+
+	for _, d := range dates {
+		dr := dayByDate[d]
+		if dr == nil {
+			continue
+		}
+		for _, g := range dr.ByGroup {
+			acc, ok := groupsByID[g.GroupID]
+			if !ok {
+				acc = &groupAcc{
+					item: FinOpsGroupBreakdown{
+						GroupID:        g.GroupID,
+						GroupName:      g.GroupName,
+						Platform:       g.Platform,
+						Status:         g.Status,
+						IsDeleted:      g.IsDeleted,
+						IsUnassigned:   g.IsUnassigned,
+						RateMultiplier: copyFloat64Ptr(g.RateMultiplier),
+					},
+				}
+				groupsByID[g.GroupID] = acc
+			} else {
+				// Chronological order: latest day's group metadata wins.
+				if g.GroupName != "" {
+					acc.item.GroupName = g.GroupName
+				}
+				if g.Platform != "" {
+					acc.item.Platform = g.Platform
+				}
+				if g.Status != "" {
+					acc.item.Status = g.Status
+				}
+				acc.item.IsDeleted = g.IsDeleted
+				acc.item.IsUnassigned = g.IsUnassigned
+				if g.RateMultiplier != nil {
+					acc.item.RateMultiplier = copyFloat64Ptr(g.RateMultiplier)
+				}
+			}
+			acc.item.Requests += g.Requests
+			acc.item.InputTokens += g.InputTokens
+			acc.item.OutputTokens += g.OutputTokens
+			acc.item.CacheReadTokens += g.CacheReadTokens
+			acc.item.CacheCreationTokens += g.CacheCreationTokens
+			if g.ActualCost != nil {
+				acc.actualSum += *g.ActualCost
+			}
+			if g.AccountCost != nil {
+				acc.accountSum += *g.AccountCost
+			}
+		}
+
+		for _, m := range dr.ByModel {
+			acc, ok := modelsByName[m.Model]
+			if !ok {
+				acc = &modelAcc{
+					item: FinOpsModelBreakdown{
+						Model: m.Model,
+					},
+				}
+				modelsByName[m.Model] = acc
+			}
+			acc.item.Requests += m.Requests
+			acc.item.InputTokens += m.InputTokens
+			acc.item.OutputTokens += m.OutputTokens
+			acc.item.CacheReadTokens += m.CacheReadTokens
+			acc.item.CacheCreationTokens += m.CacheCreationTokens
+			if m.ActualCost != nil {
+				acc.actualSum += *m.ActualCost
+			}
+			if m.AccountCost != nil {
+				acc.accountSum += *m.AccountCost
+			}
+		}
+	}
+
+	byGroup := make([]FinOpsGroupBreakdown, 0, len(groupsByID))
+	for _, acc := range groupsByID {
+		row := acc.item
+		row.TotalTokens = row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheCreationTokens
+		if finopsCap != FinOpsCapabilityUnavailable {
+			act := MicroUSDPtr(acc.actualSum)
+			row.ActualCost = act
+			row.RevenueSharePct = ComputeSharePct(act, poolActual)
+			if finopsCap == FinOpsCapabilityFull {
+				cost := MicroUSDPtr(acc.accountSum)
+				row.AccountCost = cost
+				row.GrossMargin = ComputeGrossMargin(act, cost)
+				row.GrossMarginPct = ComputeMarginPct(act, cost)
+				row.ROIPct = ComputeROIPct(act, cost)
+				row.CostSharePct = ComputeSharePct(cost, poolAccount)
+			}
+		}
+		byGroup = append(byGroup, row)
+	}
+	sortFinOpsGroups(byGroup)
+
+	byModel := make([]FinOpsModelBreakdown, 0, len(modelsByName))
+	for _, acc := range modelsByName {
+		row := acc.item
+		row.TotalTokens = row.InputTokens + row.OutputTokens + row.CacheReadTokens + row.CacheCreationTokens
+		if finopsCap != FinOpsCapabilityUnavailable {
+			act := MicroUSDPtr(acc.actualSum)
+			row.ActualCost = act
+			row.RevenueSharePct = ComputeSharePct(act, poolActual)
+			if finopsCap == FinOpsCapabilityFull {
+				cost := MicroUSDPtr(acc.accountSum)
+				row.AccountCost = cost
+				row.GrossMargin = ComputeGrossMargin(act, cost)
+				row.GrossMarginPct = ComputeMarginPct(act, cost)
+				row.ROIPct = ComputeROIPct(act, cost)
+				row.CostSharePct = ComputeSharePct(cost, poolAccount)
+			}
+		}
+		byModel = append(byModel, row)
+	}
+	sortFinOpsModels(byModel)
+
+	return byGroup, byModel
+}
+
+func verifyPeriodFinOpsReconciliation(
+	finopsCap string,
+	pool PeriodPoolSummary,
+	dailyTrend []PeriodPoolDayBucket,
+	accounts []PeriodAccountReport,
+	byGroup []FinOpsGroupBreakdown,
+	byModel []FinOpsModelBreakdown,
+	hasBreakdown bool,
+) (ok bool, maxDiff int64) {
+	if finopsCap == FinOpsCapabilityUnavailable || pool.ActualCost == nil {
+		return false, 0
+	}
+
+	checkSum := func(act, cost, margin MicroUSD) {
+		if d := absInt64Diff(act, *pool.ActualCost); d > maxDiff {
+			maxDiff = d
+		}
+		if finopsCap == FinOpsCapabilityFull && pool.AccountCost != nil && pool.GrossMargin != nil {
+			if d := absInt64Diff(cost, *pool.AccountCost); d > maxDiff {
+				maxDiff = d
+			}
+			if d := absInt64Diff(margin, *pool.GrossMargin); d > maxDiff {
+				maxDiff = d
+			}
+		}
+	}
+
+	var dtAct, dtCost, dtMargin MicroUSD
+	for _, dt := range dailyTrend {
+		if dt.ActualCost != nil {
+			dtAct += *dt.ActualCost
+		}
+		if dt.AccountCost != nil {
+			dtCost += *dt.AccountCost
+		}
+		if dt.GrossMargin != nil {
+			dtMargin += *dt.GrossMargin
+		}
+	}
+	checkSum(dtAct, dtCost, dtMargin)
+
+	var accAct, accCost, accMargin MicroUSD
+	for _, a := range accounts {
+		if a.Totals.ActualCost != nil {
+			accAct += *a.Totals.ActualCost
+		}
+		if a.Totals.AccountCost != nil {
+			accCost += *a.Totals.AccountCost
+		}
+		if a.Totals.GrossMargin != nil {
+			accMargin += *a.Totals.GrossMargin
+		}
+	}
+	checkSum(accAct, accCost, accMargin)
+
+	if hasBreakdown {
+		var grpAct, grpCost, grpMargin MicroUSD
+		for _, g := range byGroup {
+			if g.ActualCost != nil {
+				grpAct += *g.ActualCost
+			}
+			if g.AccountCost != nil {
+				grpCost += *g.AccountCost
+			}
+			if g.GrossMargin != nil {
+				grpMargin += *g.GrossMargin
+			}
+		}
+		checkSum(grpAct, grpCost, grpMargin)
+
+		var mdlAct, mdlCost, mdlMargin MicroUSD
+		for _, m := range byModel {
+			if m.ActualCost != nil {
+				mdlAct += *m.ActualCost
+			}
+			if m.AccountCost != nil {
+				mdlCost += *m.AccountCost
+			}
+			if m.GrossMargin != nil {
+				mdlMargin += *m.GrossMargin
+			}
+		}
+		checkSum(mdlAct, mdlCost, mdlMargin)
+	}
+
+	return maxDiff == 0, maxDiff
+}
+
+func buildPeriodPoolDayBucket(date string, dr *DailyReport, finopsCap string) PeriodPoolDayBucket {
 	b := PeriodPoolDayBucket{
 		Date: date,
 	}
 	if dr == nil {
+		if finopsCap != FinOpsCapabilityUnavailable {
+			b.ActualCost = MicroUSDPtr(0)
+			if finopsCap == FinOpsCapabilityFull {
+				b.AccountCost = MicroUSDPtr(0)
+				b.GrossMargin = MicroUSDPtr(0)
+			}
+		}
 		return b
 	}
 
@@ -411,6 +772,23 @@ func buildPeriodPoolDayBucket(date string, dr *DailyReport) PeriodPoolDayBucket 
 	b.CacheHitRatePct = copyFloat64Ptr(dr.PoolSummary.OverallCacheHitRatePct)
 	b.TPSAvg = copyFloat64Ptr(dr.PoolSummary.OverallTPSAvg)
 	b.AvgDailyScore = copyFloat64Ptr(dr.PoolSummary.AvgDailyScore)
+	if finopsCap != FinOpsCapabilityUnavailable {
+		if dr.PoolSummary.ActualCost != nil {
+			b.ActualCost = CopyMicroUSDPtr(dr.PoolSummary.ActualCost)
+		} else {
+			b.ActualCost = MicroUSDPtr(0)
+		}
+		if finopsCap == FinOpsCapabilityFull {
+			if dr.PoolSummary.AccountCost != nil {
+				b.AccountCost = CopyMicroUSDPtr(dr.PoolSummary.AccountCost)
+			} else {
+				b.AccountCost = MicroUSDPtr(0)
+			}
+			b.GrossMargin = ComputeGrossMargin(b.ActualCost, b.AccountCost)
+			b.GrossMarginPct = ComputeMarginPct(b.ActualCost, b.AccountCost)
+			b.ROIPct = ComputeROIPct(b.ActualCost, b.AccountCost)
+		}
+	}
 
 	var (
 		exemptSum   int64
@@ -505,6 +883,7 @@ func buildAccountPeriodReport(
 	accDayMap map[string]map[int64]*DailyAccountReport,
 	exactRow *ExactUsageQuantileRow,
 	opsEnabled bool,
+	finopsCap string,
 	aqCfg telemetry.AccountQualityConfig,
 	sc telemetry.ScoringConfig,
 	now time.Time,
@@ -528,6 +907,8 @@ func buildAccountPeriodReport(
 		hasLastDailyStab bool
 		scoredDays       []scoredDayEntry
 		fallbackDays     []scoredDayEntry
+		accActualSum     MicroUSD
+		accAccountSum    MicroUSD
 	)
 
 	dailyMinReqs := int64(sc.Daily.MinRequestsForDecision)
@@ -544,11 +925,19 @@ func buildAccountPeriodReport(
 			da = m[acc.ID]
 		}
 		if da == nil {
-			dailySeries = append(dailySeries, PeriodAccountDayPoint{
+			pt := PeriodAccountDayPoint{
 				Date:       d,
 				DailyGrade: "NA",
 				Tier:       RechargeTierInsufficientData,
-			})
+			}
+			if finopsCap != FinOpsCapabilityUnavailable {
+				pt.ActualCost = MicroUSDPtr(0)
+				if finopsCap == FinOpsCapabilityFull {
+					pt.AccountCost = MicroUSDPtr(0)
+					pt.GrossMargin = MicroUSDPtr(0)
+				}
+			}
+			dailySeries = append(dailySeries, pt)
 			continue
 		}
 
@@ -699,6 +1088,28 @@ func buildAccountPeriodReport(
 			}
 		}
 
+		var dayActPtr, dayCostPtr, dayMarginPtr *MicroUSD
+		var dayMarginPct, dayROIPct *float64
+		if finopsCap != FinOpsCapabilityUnavailable {
+			var dayAct MicroUSD
+			if t.ActualCost != nil {
+				dayAct = *t.ActualCost
+			}
+			accActualSum += dayAct
+			dayActPtr = MicroUSDPtr(dayAct)
+			if finopsCap == FinOpsCapabilityFull {
+				var dayCost MicroUSD
+				if t.AccountCost != nil {
+					dayCost = *t.AccountCost
+				}
+				accAccountSum += dayCost
+				dayCostPtr = MicroUSDPtr(dayCost)
+				dayMarginPtr = ComputeGrossMargin(dayActPtr, dayCostPtr)
+				dayMarginPct = ComputeMarginPct(dayActPtr, dayCostPtr)
+				dayROIPct = ComputeROIPct(dayActPtr, dayCostPtr)
+			}
+		}
+
 		dailySeries = append(dailySeries, PeriodAccountDayPoint{
 			Date:             d,
 			TotalRequests:    t.TotalRequests,
@@ -716,6 +1127,11 @@ func buildAccountPeriodReport(
 			DailyGrade:       da.DailyGrade,
 			Tier:             da.RechargeRecommendation.Tier,
 			TopErrorCategory: att.PrimaryCategory,
+			ActualCost:       dayActPtr,
+			AccountCost:      dayCostPtr,
+			GrossMargin:      dayMarginPtr,
+			GrossMarginPct:   dayMarginPct,
+			ROIPct:           dayROIPct,
 		})
 	}
 
@@ -815,6 +1231,15 @@ func buildAccountPeriodReport(
 	}
 	if testTotal > 0 {
 		totals.TestPassRatePct = dailyFloatPtr(round2(float64(testPass) / float64(testTotal) * 100.0))
+	}
+	if finopsCap != FinOpsCapabilityUnavailable {
+		totals.ActualCost = MicroUSDPtr(accActualSum)
+		if finopsCap == FinOpsCapabilityFull {
+			totals.AccountCost = MicroUSDPtr(accAccountSum)
+			totals.GrossMargin = ComputeGrossMargin(totals.ActualCost, totals.AccountCost)
+			totals.GrossMarginPct = ComputeMarginPct(totals.ActualCost, totals.AccountCost)
+			totals.ROIPct = ComputeROIPct(totals.ActualCost, totals.AccountCost)
+		}
 	}
 
 	if len(scoredDays) < 2 && len(fallbackDays) > 0 {

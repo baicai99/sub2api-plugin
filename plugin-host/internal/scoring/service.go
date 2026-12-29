@@ -24,6 +24,9 @@ import (
 const (
 	overviewCacheTTL            = 10 * time.Second
 	overviewSingleflightTimeout = 15 * time.Second
+	dailySingleflightTimeout    = 12 * time.Second
+	periodCacheTTL              = 30 * time.Second
+	periodSingleflightTimeout   = 30 * time.Second
 	overviewCacheKeyFull        = "full"
 	maxApplyAccountIDs     = 200
 	maxManualSampleBatch   = 200
@@ -98,8 +101,10 @@ type Service struct {
 	logger     *slog.Logger
 
 	overviewCache *telemetry.TTLCache[*ScoringOverviewResponse]
+	periodCache   *telemetry.TTLCache[*PeriodReport]
 	sfGroup       singleflight.Group
 	dailySFGroup  singleflight.Group
+	periodSFGroup singleflight.Group
 	nowFunc       func() time.Time
 
 	applyMu           sync.Mutex
@@ -126,6 +131,7 @@ func NewService(
 		syncClient:    syncClient,
 		logger:        logger,
 		overviewCache: telemetry.NewTTLCache[*ScoringOverviewResponse](16),
+		periodCache:   telemetry.NewTTLCache[*PeriodReport](32),
 		nowFunc:       func() time.Time { return time.Now().UTC() },
 	}
 	if store != nil {
@@ -178,6 +184,20 @@ func (s *Service) notifyPriorityApplied() {
 // under lock so in-flight evaluations cannot write stale snapshots back via SetIfGen.
 func (s *Service) InvalidateCache() {
 	s.overviewCache.Clear()
+	if s.periodCache != nil {
+		s.periodCache.Clear()
+	}
+}
+
+// DefaultReportTimezone returns the configured default timezone for daily/period reports.
+func (s *Service) DefaultReportTimezone() string {
+	sc := s.cfgStore.Get().EffectiveScoring()
+	return resolveReportTimezone("", sc.Daily.DefaultTimezone)
+}
+
+// NowUTC returns the service's current UTC timestamp (respecting test nowFunc overrides).
+func (s *Service) NowUTC() time.Time {
+	return s.nowFunc().UTC().Truncate(time.Second)
 }
 
 // AutoApplyReady reports whether both opt-in gates for background priority sync are satisfied:
@@ -1381,6 +1401,34 @@ func (s *Service) GetDailyReport(ctx context.Context, dateStr, tzStr string, ref
 	return s.getDailyReport(ctx, aqCfg, scCfg, dateStr, tzStr, refresh, now, nil)
 }
 
+type dailyUsageFinOpsProvider interface {
+	QueryDailyUsageAndFinOpsConsistent(
+		ctx context.Context,
+		accountIDs []int64,
+		dayStart, dayEnd time.Time,
+	) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error)
+}
+
+type finOpsCapabilityReporter interface {
+	FinOpsCapability() string
+}
+
+func (s *Service) currentRepoFinOpsCapability() string {
+	if rep, ok := s.repo.(finOpsCapabilityReporter); ok {
+		return rep.FinOpsCapability()
+	}
+	return ""
+}
+
+type dailySFResult struct {
+	report *DailyReport
+}
+
+type periodSFResult struct {
+	report    *PeriodReport
+	fromCache bool
+}
+
 func (s *Service) getDailyReport(
 	ctx context.Context,
 	aqCfg telemetry.AccountQualityConfig,
@@ -1390,6 +1438,13 @@ func (s *Service) getDailyReport(
 	now time.Time,
 	shared *sharedDailyContext,
 ) (*DailyReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	tz := strings.TrimSpace(tzStr)
 	if tz == "" {
 		tz = scCfg.Daily.DefaultTimezone
@@ -1424,20 +1479,29 @@ func (s *Service) getDailyReport(
 
 	curPolicyHash := ComputeDailyPolicyHash(aqCfg)
 
-	// Check local snapshot cache unless refresh=true
+	// Check local snapshot cache unless refresh=true.
 	if !refresh {
-		if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
+		if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now, false); ok {
 			return cached, nil
 		}
 	}
 
-	sfKey := fmt.Sprintf("daily:%s:%s:%s:%t", dateStr, tz, curPolicyHash, refresh)
-	val, sfErr, _ := s.dailySFGroup.Do(sfKey, func() (any, error) {
+	sfKey := fmt.Sprintf("daily:%s:%s:%s", dateStr, tz, curPolicyHash)
+	if refresh {
+		sfKey = fmt.Sprintf("daily-refresh:%s:%s:%s", dateStr, tz, curPolicyHash)
+	}
+
+	// Detach caller context inside singleflight so cancelling the leader request never poisons
+	// coalesced peers, while allowing cancelled waiters to return immediately via select.
+	ch := s.dailySFGroup.DoChan(sfKey, func() (any, error) {
 		if !refresh {
-			if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
-				return cached, nil
+			if cached, ok := s.loadMatchingDailyCache(dateStr, tz, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now, false); ok {
+				return dailySFResult{report: cached}, nil
 			}
 		}
+
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dailySingleflightTimeout)
+		defer cancel()
 
 		dayStartUTC := dayStartLocal.UTC()
 		dayEndUTC := dayEndLocal.UTC()
@@ -1451,19 +1515,19 @@ func (s *Service) getDailyReport(
 			type windowAccountsProvider interface {
 				QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error)
 			}
-			var err error
+			var accErr error
 			if wp, ok := s.repo.(windowAccountsProvider); ok {
-				accounts, err = wp.QueryAccountsForWindow(ctx, dayStartUTC, dayEndUTC)
-				if err != nil {
+				accounts, accErr = wp.QueryAccountsForWindow(workCtx, dayStartUTC, dayEndUTC)
+				if accErr != nil {
 					// Fail-open: never return HTTP 500 if soft-deleted window discovery times out.
-					s.logger.Warn("failed to load window accounts for daily report; falling back to active accounts", "date", dateStr, "error", err)
-					accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+					s.logger.Warn("failed to load window accounts for daily report; falling back to active accounts", "date", dateStr, "error", accErr)
+					accounts, accErr = s.repo.QueryAllActiveAccounts(workCtx)
 				}
 			} else {
-				accounts, err = s.repo.QueryAllActiveAccounts(ctx)
+				accounts, accErr = s.repo.QueryAllActiveAccounts(workCtx)
 			}
-			if err != nil {
-				return nil, err
+			if accErr != nil {
+				return nil, accErr
 			}
 			accountIDs = make([]int64, 0, len(accounts))
 			for _, a := range accounts {
@@ -1474,13 +1538,14 @@ func (s *Service) getDailyReport(
 		exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 
 		var (
-			opsEnabled     bool
-			hourlyUsage    map[int64][]HourlyUsageRow
-			hourlyErrors   map[int64][]HourlyErrorRow
-			schedTests     map[int64]ScheduledTestAggRow
-			modelStats     []AccountModelStatsRow
-			exactQuantiles []ExactUsageQuantileRow
-			manualFile     LatencySamplesFile
+			opsEnabled      bool
+			hourlyUsage     map[int64][]HourlyUsageRow
+			finopsBreakdown *DailyFinOpsBreakdown
+			hourlyErrors    map[int64][]HourlyErrorRow
+			schedTests      map[int64]ScheduledTestAggRow
+			modelStats      []AccountModelStatsRow
+			exactQuantiles  []ExactUsageQuantileRow
+			manualFile      LatencySamplesFile
 		)
 
 		type dailyModelStatsProvider interface {
@@ -1490,39 +1555,49 @@ func (s *Service) getDailyReport(
 			QueryDailyExactQuantilesBatch(ctx context.Context, accountIDs []int64, dayStart, dayEnd time.Time) ([]ExactUsageQuantileRow, error)
 		}
 
-		g, gctx := errgroup.WithContext(ctx)
+		g, gctx := errgroup.WithContext(workCtx)
+		g.SetLimit(3)
 		if shared != nil && shared.hasOpsEnabled {
 			opsEnabled = shared.opsEnabled
 		} else {
 			g.Go(func() error {
-				v, err := s.repo.IsOpsMonitoringEnabled(gctx)
-				if err != nil {
-					return err
+				v, opsErr := s.repo.IsOpsMonitoringEnabled(gctx)
+				if opsErr != nil {
+					return opsErr
 				}
 				opsEnabled = v
 				return nil
 			})
 		}
 		g.Go(func() error {
-			v, err := s.repo.QueryHourlyUsageBatch(gctx, accountIDs, dayStartUTC, dayEndUTC)
-			if err != nil {
-				return err
+			if fp, ok := s.repo.(dailyUsageFinOpsProvider); ok {
+				h, bd, uErr := fp.QueryDailyUsageAndFinOpsConsistent(gctx, accountIDs, dayStartUTC, dayEndUTC)
+				if uErr != nil {
+					return uErr
+				}
+				hourlyUsage = h
+				finopsBreakdown = bd
+				return nil
+			}
+			v, uErr := s.repo.QueryHourlyUsageBatch(gctx, accountIDs, dayStartUTC, dayEndUTC)
+			if uErr != nil {
+				return uErr
 			}
 			hourlyUsage = v
 			return nil
 		})
 		g.Go(func() error {
-			v, err := s.repo.QueryHourlyErrorsBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
-			if err != nil {
-				return err
+			v, eErr := s.repo.QueryHourlyErrorsBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, aqCfg.IncludeRecoveredFailovers, exemptEnabled)
+			if eErr != nil {
+				return eErr
 			}
 			hourlyErrors = v
 			return nil
 		})
 		g.Go(func() error {
-			v, err := s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, dayStartUTC)
-			if err != nil {
-				return err
+			v, sErr := s.repo.QueryScheduledTestLatencyBatch(gctx, accountIDs, dayStartUTC, dayEndUTC, dayStartUTC)
+			if sErr != nil {
+				return sErr
 			}
 			schedTests = v
 			return nil
@@ -1571,8 +1646,8 @@ func (s *Service) getDailyReport(
 				return nil
 			})
 		}
-		if err := g.Wait(); err != nil {
-			return nil, err
+		if waitErr := g.Wait(); waitErr != nil {
+			return nil, waitErr
 		}
 
 		if !exemptEnabled && len(hourlyErrors) > 0 {
@@ -1595,6 +1670,7 @@ func (s *Service) getDailyReport(
 			ManualSamples:        manualByID,
 			ModelStats:           modelStats,
 			ExactQuantiles:       exactQuantiles,
+			FinOpsBreakdown:      finopsBreakdown,
 		})
 		if report != nil {
 			report.CacheHit = false
@@ -1605,23 +1681,30 @@ func (s *Service) getDailyReport(
 				}
 			}
 		}
-		return report, nil
+		return dailySFResult{report: report}, nil
 	})
-	if sfErr != nil {
-		return nil, sfErr
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		sfRes := res.Val.(dailySFResult)
+		if sfRes.report == nil {
+			return nil, nil
+		}
+		cp := *sfRes.report
+		return &cp, nil
 	}
-	rep := val.(*DailyReport)
-	if rep == nil {
-		return nil, nil
-	}
-	cp := *rep
-	return &cp, nil
 }
 
 func (s *Service) loadMatchingDailyCache(
 	dateStr, tz, curPolicyHash string,
 	todayTTLSec int,
 	now time.Time,
+	checkRepoCapability bool,
 ) (*DailyReport, bool) {
 	if s.store == nil {
 		return nil, false
@@ -1636,6 +1719,11 @@ func (s *Service) loadMatchingDailyCache(
 	}
 	if cached.DailyPolicyHash != curPolicyHash {
 		return nil, false
+	}
+	if checkRepoCapability {
+		if repoCap := s.currentRepoFinOpsCapability(); repoCap != "" && cached.FinOpsCapability != repoCap {
+			return nil, false
+		}
 	}
 	if cached.IsFinalized {
 		cp := *cached
@@ -1653,15 +1741,22 @@ func (s *Service) loadMatchingDailyCache(
 	return nil, false
 }
 
-// GetPeriodReport loads/computes per-day reports across the resolved period range using bounded
-// concurrency (4 workers, sharing pre-fetched accounts/ops/manual-samples across missing days and
-// reusing finalized matching-policy v2 daily snapshots on disk with zero DB hits)
-// and returns a unified multi-day period evaluation report.
+// GetPeriodReport loads/computes per-day reports across the resolved period range using a 30s
+// in-memory TTLCache, context-isolated singleflight coalescing (DoChan + WithoutCancel),
+// bounded concurrency (2 day workers * 3 inner queries <= 6/10 PG connections), and zero-DB
+// reuse of finalized matching-policy v3 daily snapshots on disk.
 func (s *Service) GetPeriodReport(
 	ctx context.Context,
 	preset, startDateStr, endDateStr, tzStr string,
 	refresh bool,
 ) (*PeriodReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	aqCfg := s.cfgStore.Get()
 	scCfg := aqCfg.EffectiveScoring()
 	now := s.nowFunc().UTC().Truncate(time.Second)
@@ -1671,164 +1766,221 @@ func (s *Service) GetPeriodReport(
 		return nil, err
 	}
 
-	var periodStartUTC, periodEndUTC time.Time
-	if len(rng.Dates) > 0 && rng.Location != nil {
-		ps, _ := time.Parse("2006-01-02", rng.Dates[0])
-		pe, _ := time.Parse("2006-01-02", rng.Dates[len(rng.Dates)-1])
-		periodStartUTC = time.Date(ps.Year(), ps.Month(), ps.Day(), 0, 0, 0, 0, rng.Location).UTC()
-		periodEndUTC = time.Date(pe.Year(), pe.Month(), pe.Day(), 0, 0, 0, 0, rng.Location).AddDate(0, 0, 1).UTC()
-	}
-
-	type windowAccountsProvider interface {
-		QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error)
-	}
-	var accounts []telemetry.AccountRuntimeRow
-	if wp, ok := s.repo.(windowAccountsProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
-		accounts, err = wp.QueryAccountsForWindow(ctx, periodStartUTC, periodEndUTC)
-		if err != nil {
-			// Fail-open: never return HTTP 500 if soft-deleted window discovery times out on long ranges.
-			s.logger.Warn("failed to load window accounts for period report; falling back to active accounts", "preset", rng.Preset, "error", err)
-			accounts, err = s.repo.QueryAllActiveAccounts(ctx)
-		}
-	} else {
-		accounts, err = s.repo.QueryAllActiveAccounts(ctx)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	accountIDs := make([]int64, 0, len(accounts))
-	for _, a := range accounts {
-		accountIDs = append(accountIDs, a.ID)
-	}
-
 	curPolicyHash := ComputeDailyPolicyHash(aqCfg)
-	dailyReports := make([]*DailyReport, len(rng.Dates))
-	isMultiDay := len(rng.Dates) > 1
-
-	// Fast pass: serve finalized matching-policy snapshots (and valid TTL snapshots when !refresh)
-	// directly from disk before touching any shared DB queries.
-	// On multi-day ranges with refresh=true, immutable finalized snapshots with matching policy
-	// are still reused so clicking refresh on 30d/62d only recomputes today / non-finalized / missing days.
-	pendingIdx := make([]int, 0, len(rng.Dates))
-	for i, dateStr := range rng.Dates {
+	cacheKey := fmt.Sprintf("period:%s:%s:%s:%s", rng.StartDate, rng.EndDate, rng.Timezone, curPolicyHash)
+	gen := uint64(0)
+	if s.periodCache != nil {
+		gen = s.periodCache.Gen()
 		if !refresh {
-			if cached, ok := s.loadMatchingDailyCache(dateStr, rng.Timezone, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now); ok {
-				dailyReports[i] = cached
-				continue
-			}
-		} else if isMultiDay && s.store != nil {
-			if cached, found, loadErr := s.store.LoadDailyReport(dateStr, rng.Timezone); loadErr == nil && found && cached != nil && cached.IsFinalized && cached.DailyPolicyHash == curPolicyHash {
+			if cached, ok := s.periodCache.Get(cacheKey); ok && cached != nil {
 				cp := *cached
+				cp.Preset = rng.Preset
 				cp.CacheHit = true
-				dailyReports[i] = &cp
-				continue
+				return &cp, nil
 			}
 		}
-		pendingIdx = append(pendingIdx, i)
 	}
 
-	type periodExactQuantilesProvider interface {
-		QueryPeriodExactQuantilesBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]ExactUsageQuantileRow, error)
+	sfKey := cacheKey
+	if refresh {
+		sfKey = fmt.Sprintf("period-refresh:%s:%s:%s:%s", rng.StartDate, rng.EndDate, rng.Timezone, curPolicyHash)
 	}
-	var periodExactQuantiles []ExactUsageQuantileRow
 
-	// Single-day period ranges (e.g. preset=yesterday / today / 1d custom) already receive
-	// exact full-day & pool quantiles from dailyReports[0], avoiding a duplicate DB scan.
-	needPeriodExactQuery := isMultiDay && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC)
-
-	if len(pendingIdx) > 0 {
-		shared := &sharedDailyContext{
-			accounts:   accounts,
-			accountIDs: accountIDs,
+	ch := s.periodSFGroup.DoChan(sfKey, func() (any, error) {
+		if !refresh && s.periodCache != nil && s.periodCache.Gen() == gen {
+			if cached, ok := s.periodCache.Get(cacheKey); ok && cached != nil {
+				return periodSFResult{report: cached, fromCache: true}, nil
+			}
 		}
-		// Pre-fetch opsEnabled, manual latency samples, and (for multi-day ranges) exact period quantiles in parallel.
-		preG, preCtx := errgroup.WithContext(ctx)
-		preG.Go(func() error {
-			v, err := s.repo.IsOpsMonitoringEnabled(preCtx)
-			if err != nil {
-				return err
+
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), periodSingleflightTimeout)
+		defer cancel()
+
+		var periodStartUTC, periodEndUTC time.Time
+		if len(rng.Dates) > 0 && rng.Location != nil {
+			ps, _ := time.Parse("2006-01-02", rng.Dates[0])
+			pe, _ := time.Parse("2006-01-02", rng.Dates[len(rng.Dates)-1])
+			periodStartUTC = time.Date(ps.Year(), ps.Month(), ps.Day(), 0, 0, 0, 0, rng.Location).UTC()
+			periodEndUTC = time.Date(pe.Year(), pe.Month(), pe.Day(), 0, 0, 0, 0, rng.Location).AddDate(0, 0, 1).UTC()
+		}
+
+		type windowAccountsProvider interface {
+			QueryAccountsForWindow(ctx context.Context, start, end time.Time) ([]telemetry.AccountRuntimeRow, error)
+		}
+		var accounts []telemetry.AccountRuntimeRow
+		var accErr error
+		if wp, ok := s.repo.(windowAccountsProvider); ok && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC) {
+			accounts, accErr = wp.QueryAccountsForWindow(workCtx, periodStartUTC, periodEndUTC)
+			if accErr != nil {
+				// Fail-open: never return HTTP 500 if soft-deleted window discovery times out on long ranges.
+				s.logger.Warn("failed to load window accounts for period report; falling back to active accounts", "preset", rng.Preset, "error", accErr)
+				accounts, accErr = s.repo.QueryAllActiveAccounts(workCtx)
 			}
-			shared.opsEnabled = v
-			shared.hasOpsEnabled = true
-			return nil
-		})
-		preG.Go(func() error {
-			if s.store == nil {
-				shared.hasManualFile = true
-				return nil
+		} else {
+			accounts, accErr = s.repo.QueryAllActiveAccounts(workCtx)
+		}
+		if accErr != nil {
+			return nil, accErr
+		}
+
+		accountIDs := make([]int64, 0, len(accounts))
+		for _, a := range accounts {
+			accountIDs = append(accountIDs, a.ID)
+		}
+
+		dailyReports := make([]*DailyReport, len(rng.Dates))
+		isMultiDay := len(rng.Dates) > 1
+		repoCap := s.currentRepoFinOpsCapability()
+
+		// Fast pass: serve finalized matching-policy v3 snapshots (and valid TTL snapshots when !refresh)
+		// directly from disk before touching any shared DB queries.
+		// On multi-day ranges with refresh=true, immutable finalized v3 snapshots with matching policy
+		// are still reused unless their recorded FinOpsCapability is lower than current DB capability.
+		pendingIdx := make([]int, 0, len(rng.Dates))
+		for i, dateStr := range rng.Dates {
+			if !refresh {
+				if cached, ok := s.loadMatchingDailyCache(dateStr, rng.Timezone, curPolicyHash, scCfg.Daily.TodayCacheTTLSeconds, now, false); ok {
+					dailyReports[i] = cached
+					continue
+				}
+			} else if isMultiDay && s.store != nil {
+				if cached, found, loadErr := s.store.LoadDailyReport(dateStr, rng.Timezone); loadErr == nil && found && cached != nil &&
+					cached.IsFinalized && cached.DailyPolicyHash == curPolicyHash {
+					if repoCap == "" || finopsCapabilityRank(cached.FinOpsCapability) >= finopsCapabilityRank(repoCap) {
+						cp := *cached
+						cp.CacheHit = true
+						dailyReports[i] = &cp
+						continue
+					}
+				}
 			}
-			v, loadErr := s.store.LoadLatencySamples()
-			if loadErr != nil {
-				s.logger.Warn("failed to load manual latency samples for period report", "error", loadErr)
-				shared.hasManualFile = true
-				return nil
+			pendingIdx = append(pendingIdx, i)
+		}
+
+		type periodExactQuantilesProvider interface {
+			QueryPeriodExactQuantilesBatch(ctx context.Context, accountIDs []int64, start, end time.Time) ([]ExactUsageQuantileRow, error)
+		}
+		var periodExactQuantiles []ExactUsageQuantileRow
+
+		// Single-day period ranges (e.g. preset=yesterday / today / 1d custom) already receive
+		// exact full-day & pool quantiles from dailyReports[0], avoiding a duplicate DB scan.
+		needPeriodExactQuery := isMultiDay && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC)
+
+		if len(pendingIdx) > 0 {
+			shared := &sharedDailyContext{
+				accounts:   accounts,
+				accountIDs: accountIDs,
 			}
-			shared.manualFile = v
-			shared.hasManualFile = true
-			return nil
-		})
-		if needPeriodExactQuery {
+			// Pre-fetch opsEnabled, manual latency samples, and (for multi-day ranges) exact period quantiles in parallel.
+			preG, preCtx := errgroup.WithContext(workCtx)
 			preG.Go(func() error {
-				qp, ok := s.repo.(periodExactQuantilesProvider)
-				if !ok {
-					return nil
+				v, oErr := s.repo.IsOpsMonitoringEnabled(preCtx)
+				if oErr != nil {
+					return oErr
 				}
-				v, qErr := qp.QueryPeriodExactQuantilesBatch(preCtx, accountIDs, periodStartUTC, periodEndUTC)
-				if qErr != nil {
-					s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
-					return nil
-				}
-				periodExactQuantiles = v
+				shared.opsEnabled = v
+				shared.hasOpsEnabled = true
 				return nil
 			})
-		}
-		if err := preG.Wait(); err != nil {
-			return nil, err
-		}
+			preG.Go(func() error {
+				if s.store == nil {
+					shared.hasManualFile = true
+					return nil
+				}
+				v, loadErr := s.store.LoadLatencySamples()
+				if loadErr != nil {
+					s.logger.Warn("failed to load manual latency samples for period report", "error", loadErr)
+					shared.hasManualFile = true
+					return nil
+				}
+				shared.manualFile = v
+				shared.hasManualFile = true
+				return nil
+			})
+			if needPeriodExactQuery {
+				preG.Go(func() error {
+					qp, ok := s.repo.(periodExactQuantilesProvider)
+					if !ok {
+						return nil
+					}
+					v, qErr := qp.QueryPeriodExactQuantilesBatch(preCtx, accountIDs, periodStartUTC, periodEndUTC)
+					if qErr != nil {
+						s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+						return nil
+					}
+					periodExactQuantiles = v
+					return nil
+				})
+			}
+			if waitErr := preG.Wait(); waitErr != nil {
+				return nil, waitErr
+			}
 
-		g, gctx := errgroup.WithContext(ctx)
-		g.SetLimit(4)
-		for _, idx := range pendingIdx {
-			slot := idx
-			d := rng.Dates[slot]
-			g.Go(func() error {
-				if err := gctx.Err(); err != nil {
-					return err
+			g, gctx := errgroup.WithContext(workCtx)
+			g.SetLimit(2) // Peak DB connections: 2 days * 3 queries = 6 <= 10 MaxConns
+			for _, idx := range pendingIdx {
+				slot := idx
+				d := rng.Dates[slot]
+				g.Go(func() error {
+					if gErr := gctx.Err(); gErr != nil {
+						return gErr
+					}
+					rep, dErr := s.getDailyReport(gctx, aqCfg, scCfg, d, rng.Timezone, refresh, now, shared)
+					if dErr != nil {
+						return dErr
+					}
+					dailyReports[slot] = rep
+					return nil
+				})
+			}
+			if waitErr := g.Wait(); waitErr != nil {
+				return nil, waitErr
+			}
+		} else if needPeriodExactQuery {
+			if qp, ok := s.repo.(periodExactQuantilesProvider); ok {
+				if v, qErr := qp.QueryPeriodExactQuantilesBatch(workCtx, accountIDs, periodStartUTC, periodEndUTC); qErr != nil {
+					s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
+				} else {
+					periodExactQuantiles = v
 				}
-				rep, err := s.getDailyReport(gctx, aqCfg, scCfg, d, rng.Timezone, refresh, now, shared)
-				if err != nil {
-					return err
-				}
-				dailyReports[slot] = rep
-				return nil
-			})
-		}
-		if err := g.Wait(); err != nil {
-			return nil, err
-		}
-	} else if needPeriodExactQuery {
-		if qp, ok := s.repo.(periodExactQuantilesProvider); ok {
-			if v, qErr := qp.QueryPeriodExactQuantilesBatch(ctx, accountIDs, periodStartUTC, periodEndUTC); qErr != nil {
-				s.logger.Warn("failed to load period exact quantiles", "preset", rng.Preset, "error", qErr)
-			} else {
-				periodExactQuantiles = v
 			}
 		}
-	}
 
-	return BuildPeriodReport(PeriodBuildInput{
-		Preset:         rng.Preset,
-		StartDate:      rng.StartDate,
-		EndDate:        rng.EndDate,
-		Dates:          rng.Dates,
-		Timezone:       rng.Timezone,
-		Now:            now,
-		Config:         aqCfg,
-		Accounts:       accounts,
-		DailyReports:   dailyReports,
-		ExactQuantiles: periodExactQuantiles,
-	}), nil
+		rep := BuildPeriodReport(PeriodBuildInput{
+			Preset:         rng.Preset,
+			StartDate:      rng.StartDate,
+			EndDate:        rng.EndDate,
+			Dates:          rng.Dates,
+			Timezone:       rng.Timezone,
+			Now:            now,
+			Config:         aqCfg,
+			Accounts:       accounts,
+			DailyReports:   dailyReports,
+			ExactQuantiles: periodExactQuantiles,
+		})
+		if rep != nil && s.periodCache != nil {
+			rep.CacheHit = false
+			s.periodCache.SetIfGen(cacheKey, rep, periodCacheTTL, gen)
+		}
+		return periodSFResult{report: rep, fromCache: false}, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		sfRes := res.Val.(periodSFResult)
+		if sfRes.report == nil {
+			return nil, nil
+		}
+		cp := *sfRes.report
+		cp.Preset = rng.Preset
+		cp.CacheHit = sfRes.fromCache
+		return &cp, nil
+	}
 }
 
 // ListDailyDates lists all locally persisted daily snapshots in reverse chronological order.

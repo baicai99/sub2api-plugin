@@ -182,6 +182,18 @@ type MultiWindowErrorRow struct {
 	BurstVisibleHardErrorCount int64 // Last 5m non-exempt, non-recovered (user-visible) auth/timeout/5xx errors
 }
 
+// FinOps capability & cost formula constants.
+const (
+	FinOpsCapabilityFull        = "full"
+	FinOpsCapabilityActualOnly  = "actual_only"
+	FinOpsCapabilityUnavailable = "unavailable"
+
+	FinOpsCostFormulaStatsOrTotalXMultiplier = "account_stats_or_total_x_multiplier"
+	FinOpsCostFormulaTotalXMultiplier        = "total_x_multiplier"
+	FinOpsCostFormulaActualOnly              = "actual_cost_only"
+	FinOpsCostFormulaUnavailable             = "unavailable"
+)
+
 // HourlyUsageRow holds one (account_id, hour_idx) usage_logs bucket for daily analysis.
 type HourlyUsageRow struct {
 	AccountID                int64
@@ -206,6 +218,113 @@ type HourlyUsageRow struct {
 	CacheCreationTokens      int64
 	CacheEligibleRequests    int64
 	CacheEligibleInputTokens int64
+	ActualCostDec            string
+	AccountCostDec           string
+	HasActualCost            bool
+	HasAccountCost           bool
+}
+
+// DailyFinOpsGroupRow holds one group-level raw PostgreSQL aggregate row before MicroUSD quantization.
+type DailyFinOpsGroupRow struct {
+	GroupID             int64
+	GroupName           string
+	Platform            string
+	Status              string
+	IsDeleted           bool
+	IsUnassigned        bool
+	RateMultiplierDec   string
+	HasRateMultiplier   bool
+	Requests            int64
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	ActualCostDec       string
+	AccountCostDec      string
+	HasActualCost       bool
+	HasAccountCost      bool
+}
+
+// DailyFinOpsModelRow holds one model-level raw PostgreSQL aggregate row before MicroUSD quantization.
+type DailyFinOpsModelRow struct {
+	Model               string
+	Requests            int64
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	ActualCostDec       string
+	AccountCostDec      string
+	HasActualCost       bool
+	HasAccountCost      bool
+}
+
+// DailyFinOpsBreakdown carries the single-scan GROUPING SETS FinOps ledger result for one day.
+type DailyFinOpsBreakdown struct {
+	Capability         string
+	CostFormula        string
+	PoolRequests       int64
+	PoolActualCostDec  string
+	PoolAccountCostDec string
+	HasPoolActualCost  bool
+	HasPoolAccountCost bool
+	Groups             []DailyFinOpsGroupRow
+	Models             []DailyFinOpsModelRow
+}
+
+// FinOpsMetadata exposes financial reconciliation, precision, capability, and guardrail stats.
+type FinOpsMetadata struct {
+	Capability                  string `json:"capability"`
+	Currency                    string `json:"currency"`
+	PrecisionMicros             int64  `json:"precision_micros"`
+	CostFormula                 string `json:"cost_formula"`
+	ReconciliationOK            bool   `json:"reconciliation_ok"`
+	ReconciliationMaxDiffMicros int64  `json:"reconciliation_max_diff_micros"`
+	HighROIPriorityCount        int    `json:"high_roi_priority_count"`
+	FinOpsDowngradedCount       int    `json:"finops_downgraded_count"`
+	Warning                     string `json:"warning"`
+}
+
+// FinOpsGroupBreakdown holds quantized fixed-point financial metrics for one scheduling group.
+type FinOpsGroupBreakdown struct {
+	GroupID             int64     `json:"group_id"`
+	GroupName           string    `json:"group_name"`
+	Platform            string    `json:"platform"`
+	Status              string    `json:"status"`
+	IsDeleted           bool      `json:"is_deleted"`
+	IsUnassigned        bool      `json:"is_unassigned"`
+	RateMultiplier      *float64  `json:"rate_multiplier"`
+	Requests            int64     `json:"requests"`
+	TotalTokens         int64     `json:"total_tokens"`
+	InputTokens         int64     `json:"input_tokens"`
+	OutputTokens        int64     `json:"output_tokens"`
+	CacheReadTokens     int64     `json:"cache_read_tokens"`
+	CacheCreationTokens int64     `json:"cache_creation_tokens"`
+	ActualCost          *MicroUSD `json:"actual_cost"`
+	AccountCost         *MicroUSD `json:"account_cost"`
+	GrossMargin         *MicroUSD `json:"gross_margin"`
+	GrossMarginPct      *float64  `json:"gross_margin_pct"`
+	ROIPct              *float64  `json:"roi_pct"`
+	RevenueSharePct     *float64  `json:"revenue_share_pct"`
+	CostSharePct        *float64  `json:"cost_share_pct"`
+}
+
+// FinOpsModelBreakdown holds quantized fixed-point financial metrics for one model.
+type FinOpsModelBreakdown struct {
+	Model               string    `json:"model"`
+	Requests            int64     `json:"requests"`
+	TotalTokens         int64     `json:"total_tokens"`
+	InputTokens         int64     `json:"input_tokens"`
+	OutputTokens        int64     `json:"output_tokens"`
+	CacheReadTokens     int64     `json:"cache_read_tokens"`
+	CacheCreationTokens int64     `json:"cache_creation_tokens"`
+	ActualCost          *MicroUSD `json:"actual_cost"`
+	AccountCost         *MicroUSD `json:"account_cost"`
+	GrossMargin         *MicroUSD `json:"gross_margin"`
+	GrossMarginPct      *float64  `json:"gross_margin_pct"`
+	ROIPct              *float64  `json:"roi_pct"`
+	RevenueSharePct     *float64  `json:"revenue_share_pct"`
+	CostSharePct        *float64  `json:"cost_share_pct"`
 }
 
 // HourlyErrorRow holds one (account_id, hour_idx) MECE error bucket for daily analysis.
@@ -1010,12 +1129,16 @@ type PeriodStats struct {
 
 // RechargeRecommendation encodes the canonical 4-tier + neutral recharge decision.
 type RechargeRecommendation struct {
-	Tier       string   `json:"tier"`       // strong_topup | maintain | reduce_observe | stop_topup | insufficient_data | excluded_disabled
-	Label      string   `json:"label"`      // Chinese human-readable label
-	Grade      string   `json:"grade"`      // S | A | B | C | D | N/A
-	Confidence string   `json:"confidence"` // high | medium | low | insufficient_data
-	VolumeTier string   `json:"volume_tier"`
-	Reasons    []string `json:"reasons"`
+	Tier                string   `json:"tier"`       // strong_topup | maintain | reduce_observe | stop_topup | insufficient_data | excluded_disabled
+	Label               string   `json:"label"`      // Chinese human-readable label
+	Grade               string   `json:"grade"`      // S | A | B | C | D | N/A
+	Confidence          string   `json:"confidence"` // high | medium | low | insufficient_data
+	VolumeTier          string   `json:"volume_tier"`
+	BaseQualityTier     string   `json:"base_quality_tier"`
+	FinOpsGuardrail     string   `json:"finops_guardrail"`
+	TierChangedByFinOps bool     `json:"tier_changed_by_finops"`
+	ROIPriorityTag      string   `json:"roi_priority_tag"`
+	Reasons             []string `json:"reasons"`
 }
 
 // DailyAccountTotals summarizes full-day throughput, error rates, latency, and scheduled tests.
@@ -1058,9 +1181,14 @@ type DailyAccountTotals struct {
 	TPSSource                string   `json:"tps_source,omitempty"`
 	TPSOutputTokens          int64    `json:"tps_output_tokens,omitempty"`
 	TPSDecodeMs              int64    `json:"tps_decode_ms,omitempty"`
-	TPSPenalty               float64  `json:"tps_penalty,omitempty"`
-	TTFTPenalty              float64  `json:"ttft_penalty,omitempty"`
-	ModelTTFTRatio           *float64 `json:"model_ttft_ratio,omitempty"`
+	TPSPenalty               float64   `json:"tps_penalty,omitempty"`
+	TTFTPenalty              float64   `json:"ttft_penalty,omitempty"`
+	ModelTTFTRatio           *float64  `json:"model_ttft_ratio,omitempty"`
+	ActualCost               *MicroUSD `json:"actual_cost"`
+	AccountCost              *MicroUSD `json:"account_cost"`
+	GrossMargin              *MicroUSD `json:"gross_margin"`
+	GrossMarginPct           *float64  `json:"gross_margin_pct"`
+	ROIPct                   *float64  `json:"roi_pct"`
 }
 
 // DailyStabilityMetrics captures 24h & 4-period stability and peak-hour degradation.
@@ -1137,6 +1265,14 @@ type DailyPoolSummary struct {
 	LowTPSAccounts          int            `json:"low_tps_accounts,omitempty"`
 	AvgDailyScore           *float64       `json:"avg_daily_score"`
 	TierCounts              map[string]int `json:"tier_counts"`
+	ActualCost              *MicroUSD      `json:"actual_cost"`
+	AccountCost             *MicroUSD      `json:"account_cost"`
+	GrossMargin             *MicroUSD      `json:"gross_margin"`
+	GrossMarginPct          *float64       `json:"gross_margin_pct"`
+	ROIPct                  *float64       `json:"roi_pct"`
+	HighROIPriorityAccounts int            `json:"high_roi_priority_accounts"`
+	NegativeMarginAccounts  int            `json:"negative_margin_accounts"`
+	DeepInversionAccounts   int            `json:"deep_inversion_accounts"`
 }
 
 // DailyReport is persisted in PLUGIN_DATA_DIR/scoring/daily/YYYY-MM-DD.json and returned by GET /daily.
@@ -1154,9 +1290,13 @@ type DailyReport struct {
 	ActiveDimensions    []string                   `json:"active_dimensions,omitempty"`
 	RealtimeProfileHash string                     `json:"realtime_profile_hash,omitempty"`
 	DailyPolicyHash     string                     `json:"daily_policy_hash,omitempty"`
+	FinOpsCapability    string                     `json:"finops_capability"`
+	FinOps              FinOpsMetadata             `json:"finops"`
 	DataCompleteness    telemetry.DataCompleteness `json:"data_completeness"`
 	PoolSummary         DailyPoolSummary           `json:"pool_summary"`
 	PeriodSummary       []PeriodStats              `json:"period_summary"`
+	ByGroup             []FinOpsGroupBreakdown     `json:"by_group"`
+	ByModel             []FinOpsModelBreakdown     `json:"by_model"`
 	Accounts            []DailyAccountReport       `json:"accounts"`
 }
 
@@ -1186,6 +1326,9 @@ type DailyBuildInput struct {
 	ManualSamples        map[int64][]ManualLatencySample
 	ModelStats           []AccountModelStatsRow
 	ExactQuantiles       []ExactUsageQuantileRow
+	FinOpsBreakdown      *DailyFinOpsBreakdown
+	FinOpsCapability     string
+	FinOpsFormula        string
 }
 
 // -----------------------------------------------------------------------------
@@ -1222,10 +1365,15 @@ type PeriodPoolDayBucket struct {
 	CacheHitRatePct   *float64 `json:"cache_hit_rate_pct,omitempty"`
 	TPSAvg            *float64 `json:"tps_avg,omitempty"`
 	AvgDailyScore     *float64 `json:"avg_daily_score"`
-	ActiveAccounts    int      `json:"active_accounts"`
-	HealthyAccounts   int      `json:"healthy_accounts"`
-	DegradedAccounts  int      `json:"degraded_accounts"`
-	UnhealthyAccounts int      `json:"unhealthy_accounts"`
+	ActiveAccounts    int       `json:"active_accounts"`
+	HealthyAccounts   int       `json:"healthy_accounts"`
+	DegradedAccounts  int       `json:"degraded_accounts"`
+	UnhealthyAccounts int       `json:"unhealthy_accounts"`
+	ActualCost        *MicroUSD `json:"actual_cost"`
+	AccountCost       *MicroUSD `json:"account_cost"`
+	GrossMargin       *MicroUSD `json:"gross_margin"`
+	GrossMarginPct    *float64  `json:"gross_margin_pct"`
+	ROIPct            *float64  `json:"roi_pct"`
 }
 
 // PeriodAccountTotals holds period re-aggregated metrics across all calendar days in range.
@@ -1269,9 +1417,14 @@ type PeriodAccountTotals struct {
 	TPSSource                string   `json:"tps_source,omitempty"`
 	TPSOutputTokens          int64    `json:"tps_output_tokens,omitempty"`
 	TPSDecodeMs              int64    `json:"tps_decode_ms,omitempty"`
-	TPSPenalty               float64  `json:"tps_penalty,omitempty"`
-	TTFTPenalty             float64  `json:"ttft_penalty,omitempty"`
-	ModelTTFTRatio          *float64 `json:"model_ttft_ratio,omitempty"`
+	TPSPenalty               float64   `json:"tps_penalty,omitempty"`
+	TTFTPenalty              float64   `json:"ttft_penalty,omitempty"`
+	ModelTTFTRatio           *float64  `json:"model_ttft_ratio,omitempty"`
+	ActualCost               *MicroUSD `json:"actual_cost"`
+	AccountCost              *MicroUSD `json:"account_cost"`
+	GrossMargin              *MicroUSD `json:"gross_margin"`
+	GrossMarginPct           *float64  `json:"gross_margin_pct"`
+	ROIPct                   *float64  `json:"roi_pct"`
 }
 
 // CrossDayStability measures cross-day consistency, dispersion, and trend over a period.
@@ -1309,10 +1462,15 @@ type PeriodAccountDayPoint struct {
 	TTFTP95Ms        *int     `json:"ttft_p95_ms"`
 	CacheHitRatePct  *float64 `json:"cache_hit_rate_pct,omitempty"`
 	TPSAvg           *float64 `json:"tps_avg,omitempty"`
-	DailyScore       *float64 `json:"daily_score"`
-	DailyGrade       string   `json:"daily_grade"`
-	Tier             string   `json:"tier"`
-	TopErrorCategory string   `json:"top_error_category"`
+	DailyScore       *float64  `json:"daily_score"`
+	DailyGrade       string    `json:"daily_grade"`
+	Tier             string    `json:"tier"`
+	TopErrorCategory string    `json:"top_error_category"`
+	ActualCost       *MicroUSD `json:"actual_cost"`
+	AccountCost      *MicroUSD `json:"account_cost"`
+	GrossMargin      *MicroUSD `json:"gross_margin"`
+	GrossMarginPct   *float64  `json:"gross_margin_pct"`
+	ROIPct           *float64  `json:"roi_pct"`
 }
 
 // PeriodAccountReport holds one account's full multi-day period evaluation entry.
@@ -1357,6 +1515,14 @@ type PeriodPoolSummary struct {
 	LowTPSAccounts          int            `json:"low_tps_accounts,omitempty"`
 	AvgPeriodScore          *float64       `json:"avg_period_score"`
 	TierCounts              map[string]int `json:"tier_counts"`
+	ActualCost              *MicroUSD      `json:"actual_cost"`
+	AccountCost             *MicroUSD      `json:"account_cost"`
+	GrossMargin             *MicroUSD      `json:"gross_margin"`
+	GrossMarginPct          *float64       `json:"gross_margin_pct"`
+	ROIPct                  *float64       `json:"roi_pct"`
+	HighROIPriorityAccounts int            `json:"high_roi_priority_accounts"`
+	NegativeMarginAccounts  int            `json:"negative_margin_accounts"`
+	DeepInversionAccounts   int            `json:"deep_inversion_accounts"`
 }
 
 // PeriodReport is returned by GET /api/plugins/account-quality/period.
@@ -1369,11 +1535,16 @@ type PeriodReport struct {
 	Timezone             string                     `json:"timezone"`
 	GeneratedAt          string                     `json:"generated_at"`
 	IncludesPartialToday bool                       `json:"includes_partial_today"`
+	CacheHit             bool                       `json:"cache_hit"`
 	ScoringScope         string                     `json:"scoring_scope,omitempty"`
 	ActiveDimensions     []string                   `json:"active_dimensions,omitempty"`
+	FinOpsCapability     string                     `json:"finops_capability"`
+	FinOps               FinOpsMetadata             `json:"finops"`
 	DataCompleteness     telemetry.DataCompleteness `json:"data_completeness"`
 	PoolSummary          PeriodPoolSummary          `json:"pool_summary"`
 	DailyTrend           []PeriodPoolDayBucket      `json:"daily_trend"`
+	ByGroup              []FinOpsGroupBreakdown     `json:"by_group"`
+	ByModel              []FinOpsModelBreakdown     `json:"by_model"`
 	Accounts             []PeriodAccountReport      `json:"accounts"`
 }
 

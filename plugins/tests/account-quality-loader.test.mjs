@@ -269,6 +269,61 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         slotEl.parentElement = this;
         this.children.push(slotEl);
       }
+      if (this._innerHTML.includes('data-s2p-fin-viewbar-slot="1"')) {
+        const vbSlot = new MiniNode('div');
+        vbSlot.setAttribute('data-s2p-fin-viewbar-slot', '1');
+        const vbM = this._innerHTML.match(/data-s2p-fin-viewbar-slot="1"[^>]*>([\s\S]*?)<\/div>\s*<div class="s2p-aq-search-bar"/);
+        if (vbM) vbSlot._innerHTML = vbM[1];
+        vbSlot.parentElement = this;
+        this.children.push(vbSlot);
+      }
+      if (this._innerHTML.includes('data-s2p-fin-export-slot="1"')) {
+        const expSlot = new MiniNode('div');
+        expSlot.setAttribute('data-s2p-fin-export-slot', '1');
+        expSlot.className = 's2p-aq-fin-export-wrap';
+        const expIdx = this._innerHTML.indexOf('data-s2p-fin-export-slot="1"');
+        const expGt = expIdx !== -1 ? this._innerHTML.indexOf('>', expIdx) : -1;
+        if (expGt !== -1) {
+          const expEnd = this._innerHTML.indexOf('</div></div>', expGt);
+          if (expEnd !== -1) expSlot._innerHTML = this._innerHTML.slice(expGt + 1, expEnd);
+        }
+        expSlot.parentElement = this;
+        this.children.push(expSlot);
+      }
+      if (this._innerHTML.includes('id="s2p-fin-export-btn"')) {
+        const expBtn = new MiniNode('button');
+        expBtn.id = 's2p-fin-export-btn';
+        expBtn.setAttribute('id', 's2p-fin-export-btn');
+        expBtn.setAttribute('data-s2p-fin-export-toggle', '1');
+        expBtn.focus = () => { document.activeElement = expBtn; };
+        expBtn.parentElement = this;
+        this.children.push(expBtn);
+      }
+      if (this._innerHTML.includes('id="s2p-fin-export-menu"')) {
+        const expMenu = new MiniNode('div');
+        expMenu.id = 's2p-fin-export-menu';
+        expMenu.setAttribute('id', 's2p-fin-export-menu');
+        expMenu.parentElement = this;
+        const miRe = /<button[^>]*role="menuitem"[^>]*>/g;
+        let mm;
+        while ((mm = miRe.exec(this._innerHTML))) {
+          const mi = new MiniNode('button');
+          mi.setAttribute('role', 'menuitem');
+          const tM = mm[0].match(/data-s2p-fin-export-type="([^"]+)"/);
+          if (tM) mi.setAttribute('data-s2p-fin-export-type', tM[1]);
+          mi.disabled = /\bdisabled\b/.test(mm[0]);
+          mi.focus = () => { document.activeElement = mi; };
+          mi.parentElement = expMenu;
+          expMenu.children.push(mi);
+        }
+        this.children.push(expMenu);
+      }
+      if (this._innerHTML.includes('data-s2p-fin-toast-slot="1"')) {
+        const toastSlot = new MiniNode('div');
+        toastSlot.setAttribute('data-s2p-fin-toast-slot', '1');
+        toastSlot.parentElement = this;
+        this.children.push(toastSlot);
+      }
       const startInM = this._innerHTML.match(/<input[^>]*data-s2p-period-start-input="1"[^>]*>/);
       if (startInM) {
         const sInp = new MiniNode('input');
@@ -502,11 +557,33 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
       const evt = { type: 'mouseover', target, stopPropagation() {} };
       for (const fn of (docListeners.get('mouseover') || []).slice()) fn(evt);
     },
+    dispatchKeyDown: (key) => {
+      const evt = { type: 'keydown', key, stopPropagation() {}, preventDefault() { evt.defaultPrevented = true; } };
+      for (const fn of (docListeners.get('keydown') || []).slice()) fn(evt);
+      return evt;
+    },
   };
 
   let nextRafId = 1;
   const rafTimers = new Map();
   let syncCallsCount = 0;
+  const blobDownloads = [];
+  const createdBlobUrls = [];
+  const revokedBlobUrls = [];
+
+  const origCreateElement = document.createElement;
+  document.createElement = (tag) => {
+    const node = origCreateElement(tag);
+    if (String(tag).toLowerCase() === 'a') {
+      node.click = () => {
+        blobDownloads.push({
+          href: node.href || '',
+          download: node.getAttribute('download') || '',
+        });
+      };
+    }
+    return node;
+  };
 
   const windowObj = {
     document,
@@ -517,6 +594,16 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
+    },
+    URL: {
+      createObjectURL: (blob) => {
+        const u = `blob:mock-${createdBlobUrls.length + 1}`;
+        createdBlobUrls.push({ url: u, blob });
+        return u;
+      },
+      revokeObjectURL: (u) => {
+        revokedBlobUrls.push(u);
+      },
     },
     fetch: (url, opts) => fetchImpl(url, opts),
     AbortController,
@@ -602,6 +689,7 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         error: (...args) => warnings.push(args),
       },
       AbortController,
+      Blob: typeof Blob !== 'undefined' ? Blob : class MockBlob { constructor(parts) { this.parts = parts; this.size = String(parts).length; } },
       MutationObserver: MiniMutationObserver,
       Map,
       Set,
@@ -646,6 +734,9 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     boot,
     teardown,
     getRafCount: () => syncCallsCount,
+    blobDownloads,
+    createdBlobUrls,
+    revokedBlobUrls,
   };
 }
 
@@ -6270,4 +6361,737 @@ test('Scenario 35 (R3): Legacy backend with groups:undefined degrades gracefully
   } finally {
     h.teardown();
   }
+});
+
+/* ==========================================================================
+   R4 FinOps Period Reconciliation, Three-View Desk, Guardrails & Safe Export
+   ========================================================================== */
+
+function buildR4FinOpsPeriodFixture(mode = 'full') {
+  if (mode === 'actual_only') {
+    return {
+      schema_version: 3,
+      preset: '30d',
+      start_date: '2026-11-30',
+      end_date: '2026-12-29',
+      days_count: 30,
+      timezone: 'Asia/Shanghai',
+      finops_capability: 'actual_only',
+      finops: {
+        capability: 'actual_only',
+        currency: 'USD',
+        precision_micros: 1000000,
+        warning: 'usage_logs 缺少 account_rate_multiplier 列，仅展示实际收入'
+      },
+      pool_summary: {
+        avg_period_score: 86.2,
+        total_requests: 1200,
+        total_errors: 12,
+        overall_success_rate_pct: 99.0,
+        actual_cost: 642.5,
+        account_cost: null,
+        gross_margin: null,
+        gross_margin_pct: null,
+        roi_pct: null,
+        tier_counts: { strong_topup: 1, maintain: 1 }
+      },
+      daily_trend: [
+        { date: '2026-12-28', avg_daily_score: 86.2, total_requests: 600, error_rate_pct: 1.0, actual_cost: 320.0, account_cost: null, gross_margin: null, gross_margin_pct: null }
+      ],
+      by_group: [
+        { group_id: 1, group_name: 'Claude-Pro', platform: 'anthropic', status: 'active', is_deleted: false, is_unassigned: false, rate_multiplier: 1.2, requests: 1200, actual_cost: 642.5, account_cost: null, gross_margin: null, gross_margin_pct: null }
+      ],
+      by_model: [
+        { model: 'claude-sonnet-4-5', requests: 1200, actual_cost: 642.5, account_cost: null, gross_margin: null, gross_margin_pct: null }
+      ],
+      accounts: [
+        {
+          account_id: 101,
+          name: 'acc-actual-only',
+          platform: 'anthropic',
+          period_score: 91.5,
+          rank_overall: 1,
+          totals: { total_requests: 1200, error_rate_pct: 1.0, ttft_p95_ms: 2100, actual_cost: 642.5, account_cost: null, gross_margin: null, gross_margin_pct: null },
+          recharge_recommendation: { tier: 'strong_topup', label: '强烈推荐加仓', finops_guardrail: 'capability_degraded', tier_changed_by_finops: false, reasons: ['质量稳定'] },
+          daily_series: []
+        }
+      ]
+    };
+  }
+  if (mode === 'unavailable') {
+    return {
+      schema_version: 3,
+      preset: '30d',
+      start_date: '2026-11-30',
+      end_date: '2026-12-29',
+      days_count: 30,
+      timezone: 'Asia/Shanghai',
+      finops_capability: 'unavailable',
+      finops: { capability: 'unavailable', currency: 'USD', warning: 'usage_logs 缺少成本列' },
+      pool_summary: { avg_period_score: 82.0, total_requests: 300, overall_success_rate_pct: 98.0, actual_cost: null, account_cost: null, gross_margin: null, gross_margin_pct: null, tier_counts: { maintain: 1 } },
+      daily_trend: [],
+      by_group: [],
+      by_model: [],
+      accounts: [
+        {
+          account_id: 102,
+          name: 'acc-unavail',
+          platform: 'openai',
+          period_score: 82.0,
+          rank_overall: 1,
+          totals: { total_requests: 300, error_rate_pct: 2.0, ttft_p95_ms: 1900, actual_cost: null, account_cost: null, gross_margin: null, gross_margin_pct: null },
+          recharge_recommendation: { tier: 'maintain', label: '正常维持', finops_guardrail: 'capability_degraded', tier_changed_by_finops: false, reasons: [] },
+          daily_series: []
+        }
+      ]
+    };
+  }
+  if (mode === 'no_spend') {
+    return {
+      schema_version: 3,
+      preset: '7d',
+      start_date: '2026-12-23',
+      end_date: '2026-12-29',
+      days_count: 7,
+      timezone: 'Asia/Shanghai',
+      finops_capability: 'full',
+      finops: { capability: 'full', currency: 'USD', reconciliation_ok: true, reconciliation_max_diff_micros: 0 },
+      pool_summary: { avg_period_score: null, total_requests: 0, overall_success_rate_pct: null, actual_cost: 0, account_cost: 0, gross_margin: 0, gross_margin_pct: null, roi_pct: null, tier_counts: {} },
+      daily_trend: [],
+      by_group: [],
+      by_model: [],
+      accounts: []
+    };
+  }
+  const isLoss = mode === 'loss';
+  return {
+    schema_version: 3,
+    preset: '30d',
+    start_date: '2026-11-30',
+    end_date: '2026-12-29',
+    days_count: 30,
+    includes_partial_today: true,
+    timezone: 'Asia/Shanghai',
+    finops_capability: 'full',
+    finops: {
+      capability: 'full',
+      currency: 'USD',
+      precision_micros: 1000000,
+      cost_formula: 'account_stats_or_total_x_multiplier',
+      reconciliation_ok: true,
+      reconciliation_max_diff_micros: 0,
+      high_roi_priority_count: 1,
+      finops_downgraded_count: 3,
+      warning: ''
+    },
+    pool_summary: {
+      avg_period_score: 88.6,
+      total_requests: 24500,
+      total_errors: 120,
+      overall_success_rate_pct: 99.5,
+      actual_cost: isLoss ? 1820.4 : 12480.5,
+      account_cost: isLoss ? 2233.0 : 9120.32,
+      gross_margin: isLoss ? -412.6 : 3360.18,
+      gross_margin_pct: isLoss ? -22.6653 : 26.9234,
+      roi_pct: isLoss ? -18.4774 : 36.8427,
+      high_roi_priority_accounts: 1,
+      negative_margin_accounts: 2,
+      deep_inversion_accounts: 1,
+      tier_counts: { strong_topup: 1, maintain: 1, reduce_observe: 1, stop_topup: 1, insufficient_data: 1 }
+    },
+    daily_trend: [
+      { date: '2026-12-27', avg_daily_score: 91.2, total_requests: 4200, error_rate_pct: 0.4, ttft_p95_ms: 1850, active_accounts: 5, actual_cost: 1842.3, account_cost: 1390.1, gross_margin: 452.2, gross_margin_pct: 24.5454, roi_pct: 32.53 },
+      { date: '2026-12-28', is_partial_day: true, avg_daily_score: 79.4, total_requests: 3100, error_rate_pct: 1.9, ttft_p95_ms: 2650, active_accounts: 5, actual_cost: 610.0, account_cost: 735.5, gross_margin: -125.5, gross_margin_pct: -20.5738, roi_pct: -17.06 }
+    ],
+    by_group: [
+      { group_id: 12, group_name: 'Claude-Enterprise-Ultra-Long-Group-Name-Prod', platform: 'anthropic', status: 'active', is_deleted: false, is_unassigned: false, rate_multiplier: 1.25, requests: 14200, total_tokens: 18000000, actual_cost: 8400.5, account_cost: 5900.2, gross_margin: 2500.3, gross_margin_pct: 29.7637, roi_pct: 42.3765 },
+      { group_id: 19, group_name: 'Legacy-Discount-Group', platform: 'openai', status: 'disabled', is_deleted: false, is_unassigned: false, rate_multiplier: 0.65, requests: 6100, total_tokens: 9000000, actual_cost: 1200.0, account_cost: 1480.0, gross_margin: -280.0, gross_margin_pct: -23.3333, roi_pct: -18.9189 },
+      { group_id: 0, group_name: '未归属分组', platform: '', status: 'unassigned', is_deleted: false, is_unassigned: true, rate_multiplier: null, requests: 200, total_tokens: 150000, actual_cost: 80.0, account_cost: 60.0, gross_margin: 20.0, gross_margin_pct: 25.0, roi_pct: 33.3333 }
+    ],
+    by_model: [
+      { model: 'claude-sonnet-4-5-20261101-thinking-extended-context-v2', requests: 10000, total_tokens: 20000000, actual_cost: 7200.0, account_cost: 5100.0, gross_margin: 2100.0, gross_margin_pct: 29.1667, roi_pct: 41.1765 },
+      { model: 'gpt-5-preview-discount', requests: 4000, total_tokens: 8000000, actual_cost: 900.0, account_cost: 1120.0, gross_margin: -220.0, gross_margin_pct: -24.4444, roi_pct: -19.6429 },
+      { model: 'unknown', requests: 0, total_tokens: 0, actual_cost: 0, account_cost: 0, gross_margin: 0, gross_margin_pct: null, roi_pct: null }
+    ],
+    accounts: [
+      {
+        account_id: 201,
+        name: 'claude-high-roi-01',
+        platform: 'anthropic',
+        period_score: 95.4,
+        rank_overall: 1,
+        totals: { total_requests: 9500, error_rate_pct: 0.2, ttft_p95_ms: 1420, actual_cost: 6200.0, account_cost: 4100.0, gross_margin: 2100.0, gross_margin_pct: 33.871, roi_pct: 51.2195 },
+        anomaly_attribution: { summary: '运行稳定' },
+        cross_day_stability: { active_days: 30, total_days: 30, healthy_day_ratio: 1.0, trend_direction: 'improving', trend_delta: 2.1 },
+        recharge_recommendation: {
+          tier: 'strong_topup',
+          label: '强烈推荐加仓',
+          base_quality_tier: 'strong_topup',
+          finops_guardrail: 'high_roi_priority',
+          tier_changed_by_finops: false,
+          roi_priority_tag: 'high_roi_priority',
+          reasons: ['高质量高毛利（毛利率 33.87% ≥ 15%，净毛利 +$2100.00），优先加仓']
+        },
+        daily_series: [
+          { date: '2026-12-27', daily_score: 95.0, daily_grade: 'S', total_requests: 350, error_rate_pct: 0.2, ttft_p95_ms: 1400, tier: 'strong_topup', actual_cost: 210.0, account_cost: 140.0, gross_margin: 70.0, gross_margin_pct: 33.3333 }
+        ]
+      },
+      {
+        account_id: 202,
+        name: 'openai-thin-margin-02',
+        platform: 'openai',
+        period_score: 91.0,
+        rank_overall: 2,
+        totals: { total_requests: 5200, error_rate_pct: 0.5, ttft_p95_ms: 1650, actual_cost: 2000.0, account_cost: 1930.0, gross_margin: 70.0, gross_margin_pct: 3.5, roi_pct: 3.6269 },
+        anomaly_attribution: { summary: '偶发 429 限流' },
+        cross_day_stability: { active_days: 28, total_days: 30, healthy_day_ratio: 0.93, trend_direction: 'stable' },
+        recharge_recommendation: {
+          tier: 'maintain',
+          label: '正常维持',
+          base_quality_tier: 'strong_topup',
+          finops_guardrail: 'thin_margin_cap_maintain',
+          tier_changed_by_finops: true,
+          roi_priority_tag: '',
+          reasons: ['毛利率偏低（3.50% < 5%），封顶正常维持，暂不建议强加仓']
+        },
+        daily_series: []
+      },
+      {
+        account_id: 203,
+        name: 'claude-neg-margin-03',
+        platform: 'anthropic',
+        period_score: 88.2,
+        rank_overall: 3,
+        totals: { total_requests: 3100, error_rate_pct: 0.8, ttft_p95_ms: 1900, actual_cost: 1100.0, account_cost: 1103.5, gross_margin: -3.5, gross_margin_pct: -0.3182, roi_pct: -0.3172 },
+        anomaly_attribution: { summary: '延迟平稳' },
+        cross_day_stability: { active_days: 25, total_days: 30, healthy_day_ratio: 0.88, trend_direction: 'stable' },
+        recharge_recommendation: {
+          tier: 'reduce_observe',
+          label: '降额观察',
+          base_quality_tier: 'strong_topup',
+          finops_guardrail: 'negative_margin_reduce',
+          tier_changed_by_finops: true,
+          roi_priority_tag: '',
+          reasons: ['毛利为负（亏损 $3.50），禁止强加仓/维持，降为降额观察']
+        },
+        daily_series: []
+      },
+      {
+        account_id: 204,
+        name: 'gemini-deep-inversion-04',
+        platform: 'gemini',
+        period_score: 84.5,
+        rank_overall: 4,
+        totals: { total_requests: 2800, error_rate_pct: 1.2, ttft_p95_ms: 2100, actual_cost: 420.0, account_cost: 680.0, gross_margin: -260.0, gross_margin_pct: -61.9048, roi_pct: -38.2353 },
+        anomaly_attribution: { summary: '上游倍率倒挂' },
+        cross_day_stability: { active_days: 20, total_days: 30, healthy_day_ratio: 0.75, trend_direction: 'declining', trend_delta: -4.2 },
+        recharge_recommendation: {
+          tier: 'stop_topup',
+          label: '建议停充',
+          base_quality_tier: 'maintain',
+          finops_guardrail: 'deep_inversion_stop',
+          tier_changed_by_finops: true,
+          roi_priority_tag: '',
+          reasons: ['毛利深度倒挂（亏损 $260.00，毛利率 -61.90%），触发财务红线建议停充']
+        },
+        daily_series: []
+      },
+      {
+        account_id: 205,
+        name: 'acc-null-finops-05',
+        platform: 'openai',
+        period_score: null,
+        rank_overall: null,
+        totals: { total_requests: 2, error_rate_pct: 0, ttft_p95_ms: null, actual_cost: null, account_cost: null, gross_margin: null, gross_margin_pct: null },
+        anomaly_attribution: { summary: '样本不足' },
+        cross_day_stability: { active_days: 1, total_days: 30, healthy_day_ratio: 0, trend_direction: 'stable' },
+        recharge_recommendation: {
+          tier: 'insufficient_data',
+          label: '样本不足',
+          finops_guardrail: 'insufficient_requests',
+          tier_changed_by_finops: false,
+          roi_priority_tag: '',
+          reasons: ['请求样本不足']
+        },
+        daily_series: []
+      }
+    ]
+  };
+}
+
+test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actual_only, unavailable, no_spend div-by-zero) with strict zero-forgery checks', async () => {
+  let mode = 'full';
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture(mode) });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+    h.setAccountRows([{ id: 201, name: 'claude-high-roi-01' }]);
+    h.boot();
+    await wait(100);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    // 1. Full positive state
+    assert.match(drawer.innerHTML, /v1\.4\.0/, 'drawer header shows v1.4.0');
+    assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
+    assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
+    assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
+    assert.match(drawer.innerHTML, /\+\$3,360\.18/, 'positive gross_margin prefixed with +');
+    assert.match(drawer.innerHTML, /26\.9%/, 'gross_margin_pct rendered');
+    assert.ok(!/NaN|Infinity|undefined/.test(drawer.textContent), 'zero NaN/Infinity/undefined in full state');
+
+    // 2. Negative margin inversion state
+    mode = 'loss';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(100);
+    assert.match(drawer.innerHTML, /s2p-aq-fin-kpi-neg/, 'loss state applies negative KPI card style');
+    assert.match(drawer.innerHTML, /-\$412\.60/, 'negative gross_margin formatted with -');
+    assert.match(drawer.innerHTML, /-22\.7%/, 'negative gross_margin_pct formatted');
+
+    // 3. actual_only degraded state: real actual_cost, strictly — on cost/margin/margin_pct (ZERO $0.00 / 100%)
+    mode = 'actual_only';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(100);
+    assert.match(drawer.innerHTML, /data-s2p-fin-degraded="actual_only"/, 'actual_only degraded banner rendered');
+    const actualCard = drawer.innerHTML.match(/data-s2p-fin-kpi="actual"[\s\S]*?<\/div>/)[0];
+    const costCard = drawer.innerHTML.match(/data-s2p-fin-kpi="cost"[\s\S]*?<\/div>/)[0];
+    const marginCard = drawer.innerHTML.match(/data-s2p-fin-kpi="margin"[\s\S]*?<\/div>/)[0];
+    const pctCard = drawer.innerHTML.match(/data-s2p-fin-kpi="margin_pct"[\s\S]*?<\/div>/)[0];
+    assert.match(actualCard, /\$642\.50/, 'actual_only keeps real actual_cost');
+    assert.ok(costCard.includes('>—<') && !costCard.includes('$0.00'), 'actual_only cost KPI is strictly — (never $0.00)');
+    assert.ok(marginCard.includes('>—<') && !marginCard.includes('$0.00'), 'actual_only margin KPI is strictly — (never $0.00)');
+    assert.ok(pctCard.includes('>—<') && !pctCard.includes('100%') && !pctCard.includes('0.0%'), 'actual_only margin_pct KPI is strictly — (never 100%)');
+    assert.match(drawer.innerHTML, /data-s2p-fin-risk-only="1"[^>]*disabled/, 'risk filter disabled in actual_only');
+
+    // 4. unavailable state: all 4 KPIs strictly —
+    mode = 'unavailable';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(100);
+    assert.match(drawer.innerHTML, /data-s2p-fin-degraded="unavailable"/, 'unavailable degraded banner rendered');
+    for (const k of ['actual', 'cost', 'margin', 'margin_pct']) {
+      const card = drawer.innerHTML.match(new RegExp(`data-s2p-fin-kpi="${k}"[\\s\\S]*?<\\/div>`))[0];
+      assert.ok(card.includes('>—<') && !card.includes('$0.00') && !card.includes('100%'), `unavailable ${k} strictly —`);
+    }
+
+    // 5. no_spend div-by-zero state: $0.00 for actual/cost/margin, strictly — for margin_pct
+    mode = 'no_spend';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-daily-refresh': '1' }) });
+    await wait(100);
+    const nsPctCard = drawer.innerHTML.match(/data-s2p-fin-kpi="margin_pct"[\s\S]*?<\/div>/)[0];
+    assert.ok(nsPctCard.includes('>—<') && !nsPctCard.includes('0.0%') && !nsPctCard.includes('NaN'), 'no_spend margin_pct strictly — (never 0% or NaN)');
+    assert.ok(!/NaN|Infinity|undefined/.test(drawer.textContent), 'zero NaN/Infinity/undefined in no_spend state');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 37 (R4): Three-view switching (7/9/7 cols), colspan=7 subrow with FinOps column, tfoot totals, unassigned/disabled tags, null-sink sorting, & risk filter', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture('full') });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+    h.setAccountRows([{ id: 201, name: 'claude-high-roi-01' }]);
+    h.boot();
+    await wait(100);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    // Switch to 30d period mode so daily_series expand works
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-preset': '30d' }) });
+    await wait(120);
+
+    // 1. View 1 (accounts): 7 columns + colspan="7" expanded daily_series subrow with FinOps column
+    const accTableHeaders = (drawer.innerHTML.match(/<th class="s2p-aq-fin-col-[^"]+"/g) || []).length;
+    assert.equal(accTableHeaders, 7, 'View 1 accounts table has exactly 7 columns');
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-expand': '201' }) });
+    await wait(30);
+    const resEl = drawer.querySelector('[data-s2p-sched-results="daily"]');
+    assert.match(resEl.innerHTML, /<td colspan="7">/, 'expanded daily_series subrow uses colspan="7"');
+    assert.match(resEl.innerHTML, /净毛利 \/ 毛利率/, 'expanded subrow includes FinOps margin column in full mode');
+
+    // 2. Null-sink sorting on accounts: gross_margin ASC puts -260 first and null (#205) LAST!
+    const sortSel = makeEl('select', { 'data-s2p-fin-sort': '1' });
+    sortSel.value = 'gross_margin';
+    drawer.dispatchEvent({ type: 'change', target: sortSel });
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-sort-dir': '1' }) }); // asc
+    await wait(30);
+    const posDeep = resEl.innerHTML.indexOf('gemini-deep-inversion-04');
+    const posNeg = resEl.innerHTML.indexOf('claude-neg-margin-03');
+    const posHigh = resEl.innerHTML.indexOf('claude-high-roi-01');
+    const posNull = resEl.innerHTML.indexOf('acc-null-finops-05');
+    assert.ok(posDeep < posNeg && posNeg < posHigh && posHigh < posNull, 'ASC sort puts deepest loss first and null row strictly at bottom');
+
+    // Toggle back to DESC -> high ROI first, null row STILL strictly at bottom!
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-sort-dir': '1' }) });
+    await wait(30);
+    const posHighDesc = resEl.innerHTML.indexOf('claude-high-roi-01');
+    const posDeepDesc = resEl.innerHTML.indexOf('gemini-deep-inversion-04');
+    const posNullDesc = resEl.innerHTML.indexOf('acc-null-finops-05');
+    assert.ok(posHighDesc < posDeepDesc && posDeepDesc < posNullDesc, 'DESC sort puts highest margin first and null row strictly at bottom');
+
+    // 3. Risk filter pill narrows to 3 risky accounts (thin + neg + deep)
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-risk-only': '1' }) });
+    await wait(30);
+    assert.ok(!resEl.innerHTML.includes('claude-high-roi-01'), 'risk filter hides high ROI account');
+    assert.ok(resEl.innerHTML.includes('gemini-deep-inversion-04') && resEl.innerHTML.includes('openai-thin-margin-02'), 'risk filter retains negative & low margin accounts');
+    // Turn off risk filter before switching views
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-risk-only': '1' }) });
+    await wait(20);
+
+    // 4. View 2 (groups): 9 columns, unassigned tag, disabled tag, calculated margin share %, tfoot totals
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'groups' }) });
+    await wait(30);
+    const grpHeaders = (resEl.innerHTML.match(/<th class="s2p-aq-fin-g-/g) || []).length;
+    assert.equal(grpHeaders, 9, 'View 2 groups table has exactly 9 columns');
+    assert.match(resEl.innerHTML, /s2p-aq-fin-tag-ungrouped[^>]*>未分组</, 'unassigned group renders 未分组 badge');
+    assert.match(resEl.innerHTML, /s2p-aq-fin-tag-disabled[^>]*>已停用</, 'disabled group renders 已停用 badge');
+    assert.match(resEl.innerHTML, /74\.4%/, 'group margin share computed from gross_margin / pool_summary.gross_margin * 100');
+    assert.match(resEl.innerHTML, /<tfoot>[\s\S]*合计（3 个分组）/, 'groups table renders tfoot summary row');
+
+    // 5. View 3 (models): 7 columns, unknown model tag, margin per 1k requests (and — on div-by-zero), tfoot totals
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'models' }) });
+    await wait(30);
+    const modHeaders = (resEl.innerHTML.match(/<th class="s2p-aq-fin-m-/g) || []).length;
+    assert.equal(modHeaders, 7, 'View 3 models table has exactly 7 columns');
+    assert.match(resEl.innerHTML, /s2p-aq-fin-model-unknown[^>]*>未知模型</, 'unknown model renders neutral badge');
+    assert.match(resEl.innerHTML, /\+\$210\.00/, 'per-1k margin computed: 2100 / 10000 * 1000 = +$210.00');
+    assert.match(resEl.innerHTML, /-\$55\.00/, 'negative per-1k margin computed: -220 / 4000 * 1000 = -$55.00');
+    assert.match(resEl.innerHTML, /<tfoot>[\s\S]*合计（3 个模型）/, 'models table renders tfoot summary row');
+    assert.ok(!/NaN|Infinity|undefined/.test(resEl.innerHTML), 'zero NaN/Infinity on 0-request unknown model');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 38 (R4): Arch guardrail enum badges, .s2p-aq-fin-row-loss highlight, & [财务] attribution priority', async () => {
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture('full') });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+    h.setAccountRows([{ id: 201, name: 'claude-high-roi-01' }]);
+    h.boot();
+    await wait(100);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    const html = drawer.innerHTML;
+    assert.match(html, /data-s2p-fin-guard="deep_inversion_stop"[^>]*>[\s\S]*?深度倒挂停充/, 'deep_inversion_stop badge rendered');
+    assert.match(html, /data-s2p-fin-guard="negative_margin_reduce"[^>]*>[\s\S]*?负毛利拦截/, 'negative_margin_reduce badge rendered');
+    assert.match(html, /data-s2p-fin-guard="thin_margin_cap_maintain"[^>]*>[\s\S]*?低毛利警示/, 'thin_margin_cap_maintain badge rendered');
+    assert.match(html, /data-s2p-fin-guard="high_roi_priority"[^>]*>[\s\S]*?高 ROI 优先/, 'high_roi_priority badge rendered');
+    const lossRowCount = (html.match(/<tr class="s2p-aq-fin-row-loss">/g) || []).length;
+    assert.equal(lossRowCount, 2, 'exactly 2 negative/deep-inversion rows get .s2p-aq-fin-row-loss');
+    assert.match(html, /<span class="s2p-aq-fin-attr-tag[^"]*">财务<\/span><span class="s2p-aq-fin-attr-msg">毛利深度倒挂/, 'financial reason prioritized with [财务] tag');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 39 (R4): Safe Export dropdown (5 items, daily disables daily_csv, full_json omits bom=1, Bearer auth header, zero query token, safe filename, 413/500 toast, & Escape closes menu without closing drawer)', async () => {
+  const exportCalls = [];
+  let exportMode = 'ok';
+  const h = createHarness({
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/finops/export')) {
+        exportCalls.push({ url: u, headers: init.headers || {}, credentials: init.credentials });
+        if (exportMode === '413') {
+          return jsonResponse({ code: 413, reason: 'EXPORT_TOO_LARGE', message: 'export payload exceeds 16 MiB limit' }, 413);
+        }
+        if (exportMode === '500') {
+          return jsonResponse({ code: 500, message: 'internal export failure <img src=x onerror=alert(1)>' }, 500);
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {
+            get: (name) => {
+              const k = String(name).toLowerCase();
+              if (k === 'content-disposition') return 'attachment; filename="../../sub2api-finops-30d-accounts.csv"';
+              if (k === 'x-finops-capability') return 'full';
+              if (k === 'x-finops-reconciled') return 'true';
+              return '';
+            }
+          },
+          blob: async () => new Blob(['\uFEFFaccount_id,gross_margin_usd\r\n201,2100.000000\r\n'], { type: 'text/csv' }),
+          text: async () => '\uFEFFaccount_id,gross_margin_usd\r\n'
+        };
+      }
+      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: buildR4FinOpsPeriodFixture('full') });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+    h.setAccountRows([{ id: 201, name: 'claude-high-roi-01' }]);
+    h.boot();
+    await wait(100);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    // 1. In daily mode, open export menu -> daily_csv MUST be disabled with exact title
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    const expSlot = drawer.querySelector('[data-s2p-fin-export-slot="1"]');
+    assert.match(expSlot.innerHTML, /data-s2p-fin-export-type="daily_csv"[^>]*disabled[^>]*title="逐日趋势仅在多日周期模式可用"/, 'daily_csv disabled in single-day mode');
+
+    // 2. Escape closes export menu & restores focus to #s2p-fin-export-btn WITHOUT closing drawer!
+    const escEvt = h.document.dispatchKeyDown('Escape');
+    await wait(20);
+    assert.equal(escEvt.defaultPrevented, true, 'Escape consumed by export menu');
+    assert.ok(h.document.querySelector('.s2p-aq-drawer-backdrop'), 'Escape did NOT close 860px drawer');
+    assert.ok(!expSlot.innerHTML.includes('id="s2p-fin-export-menu"'), 'export menu closed on Escape');
+    assert.equal(h.document.activeElement && h.document.activeElement.id, 's2p-fin-export-btn', 'focus returned to #s2p-fin-export-btn');
+
+    // 3. Switch to 30d period mode -> trigger accounts_csv export -> verify Bearer auth, no query token, no refresh, path-traversal sanitized filename, Blob download
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-preset': '30d' }) });
+    await wait(120);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'accounts_csv' }) });
+    await wait(80);
+
+    assert.equal(exportCalls.length, 1, 'exactly 1 export fetch sent');
+    assert.match(exportCalls[0].url, /\/finops\/export\?scope=period&preset=30d&format=csv&view=accounts&bom=1&tz=Asia%2FShanghai/, 'accounts_csv exact Arch query params');
+    assert.equal(exportCalls[0].headers.Authorization, 'Bearer test-admin-jwt', 'Authorization Bearer header mandatory');
+    assert.equal(exportCalls[0].credentials, 'same-origin', 'credentials same-origin mandatory');
+    assert.ok(!exportCalls[0].url.includes('token') && !exportCalls[0].url.includes('refresh'), 'no token or refresh in export URL');
+    assert.equal(h.blobDownloads.length, 1, 'Blob download triggered');
+    assert.equal(h.blobDownloads[0].download, 'sub2api-finops-30d-accounts.csv', 'path traversal stripped from Content-Disposition filename');
+
+    // 4. full_json export MUST NOT include bom=1
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'full_json' }) });
+    await wait(80);
+    assert.equal(exportCalls.length, 2, 'second export fetch sent');
+    assert.match(exportCalls[1].url, /format=json&view=full/, 'full_json params correct');
+    assert.ok(!exportCalls[1].url.includes('bom='), 'full_json MUST NEVER send bom=1');
+
+    // 5. 413 EXPORT_TOO_LARGE & 500 error -> error toast rendered with XSS escaping
+    exportMode = '413';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'groups_csv' }) });
+    await wait(80);
+    const toastSlot = drawer.querySelector('[data-s2p-fin-toast-slot="1"]');
+    assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*16 MiB/, '413 displays 16 MiB limit error toast');
+
+    exportMode = '500';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-toggle': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-export-type': 'models_csv' }) });
+    await wait(80);
+    assert.match(toastSlot.innerHTML, /s2p-aq-fin-toast-err[\s\S]*&lt;img src=x onerror=alert\(1\)&gt;/, '500 error toast XSS-escaped');
+    assert.ok(!toastSlot.innerHTML.includes('<img src=x'), 'no raw XSS tag in export toast');
+
+    // Wait >1000ms to confirm URL.revokeObjectURL called
+    await wait(1050);
+    assert.ok(h.revokedBlobUrls.length >= 2, 'Blob object URLs revoked after 1000ms');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cleanup & XSS escapeHtml across accounts/groups/models/warnings', async () => {
+  const xss = '<img src=x onerror=window.__finXss=1>';
+  const fixture = buildR4FinOpsPeriodFixture('full');
+  fixture.accounts[0].name = `acc-${xss}`;
+  fixture.accounts[0].recharge_recommendation.reasons = [`高毛利 ${xss}`];
+  fixture.by_group[0].group_name = `grp-${xss}`;
+  fixture.by_model[0].model = `mod-${xss}`;
+
+  const h = createHarness({
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0 } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [{ date: '2026-12-29', is_finalized: false }] } });
+      if (u.includes('/daily') || u.includes('/period')) return jsonResponse({ code: 0, data: fixture });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  try {
+    const makeEl = (tag, attrs) => {
+      const el = h.document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    };
+    h.setAccountRows([{ id: 201, name: 'acc' }]);
+    h.boot();
+    await wait(100);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(120);
+
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-period-preset': '30d' }) });
+    await wait(120);
+
+    // 1. Hover trend day -> renders #s2p-fin-trend-tip inside #s2p-aq-portal
+    const dayBtn = makeEl('button', { class: 's2p-aq-trend-day', 'data-s2p-jump-date': '2026-12-27' });
+    drawer.dispatchEvent({ type: 'mouseover', target: dayBtn });
+    const tip = h.document.querySelector('#s2p-fin-trend-tip');
+    assert.ok(tip, '#s2p-fin-trend-tip created inside #s2p-aq-portal');
+    assert.equal(tip.getAttribute('data-s2p-plugin'), 'account-quality', 'trend tip tagged with data-s2p-plugin');
+    assert.equal(tip.style.display, 'flex', 'trend tip visible on hover');
+    assert.match(tip.innerHTML, /2026-12-27[\s\S]*\$1,842\.30[\s\S]*\+\$452\.20[\s\S]*24\.5%/, 'trend tip renders exact day financials');
+
+    // Escape hides trend tip WITHOUT closing drawer
+    h.document.dispatchKeyDown('Escape');
+    assert.equal(tip.style.display, 'none', 'Escape hides trend tip');
+    assert.ok(h.document.querySelector('.s2p-aq-drawer-backdrop'), 'drawer stays open when Escape hides trend tip');
+
+    // 2. XSS escaping across all 3 views
+    assert.ok(!drawer.innerHTML.includes(xss), 'accounts view escapes XSS');
+    assert.ok(drawer.innerHTML.includes('&lt;img src=x onerror=window.__finXss=1&gt;'), 'escaped account XSS payload present');
+
+    const resEl = drawer.querySelector('[data-s2p-sched-results="daily"]');
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'groups' }) });
+    await wait(20);
+    assert.ok(!resEl.innerHTML.includes(xss), 'groups view escapes XSS');
+
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'models' }) });
+    await wait(20);
+    assert.ok(!resEl.innerHTML.includes(xss), 'models view escapes XSS');
+
+    // 3. closeSchedPanel removes #s2p-fin-trend-tip completely
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-close': '1' }) });
+    await wait(20);
+    assert.equal(h.document.querySelector('#s2p-fin-trend-tip'), null, 'closeSchedPanel removes #s2p-fin-trend-tip');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border <= 0.38), namespace isolation, plugin.json v1.4.0 parity, & ES5 check', () => {
+  const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
+  const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
+  const css = fs.readFileSync(CSS_PATH, 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+
+  // 1. Version parity
+  assert.equal(manifest.version, '1.4.0', 'plugin.json version is 1.4.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.4\.0';/, 'loader.js PLUGIN_VERSION is 1.4.0');
+
+  // 2. html.dark --s2p-fin-* token alpha checks (bg <= 0.18, border <= 0.38)
+  const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
+  assert.ok(darkBlockM, 'html.dark token block found');
+  const darkBlock = darkBlockM[1];
+  const finTokenRe = /(--s2p-fin-[a-z0-9-]+)\s*:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)/g;
+  let tm;
+  let checkedTokens = 0;
+  while ((tm = finTokenRe.exec(darkBlock))) {
+    const [, name, alphaStr] = tm;
+    const alpha = parseFloat(alphaStr);
+    checkedTokens += 1;
+    if (name.includes('-bg')) {
+      assert.ok(alpha <= 0.18, `Dark token ${name} alpha ${alpha} exceeds 0.18 ceiling`);
+    } else if (name.includes('-border')) {
+      assert.ok(alpha <= 0.38, `Dark token ${name} alpha ${alpha} exceeds 0.38 ceiling`);
+    }
+  }
+  assert.ok(checkedTokens >= 12, `expected >= 12 dark FinOps rgba tokens checked, got ${checkedTokens}`);
+
+  // 3. html.dark .s2p-aq-fin-* rules surface/border alpha checks (excluding scrollbar-thumb & box-shadow)
+  const finSection = css.slice(css.indexOf('Section 14: R4 FinOps'));
+  const darkRuleRe = /html\.dark\s+[^{]+\{([^}]*)\}/g;
+  let rm;
+  while ((rm = darkRuleRe.exec(finSection))) {
+    const fullMatch = rm[0];
+    if (fullMatch.includes('scrollbar-thumb') || fullMatch.includes('scrollbar-color')) continue;
+    const body = rm[1];
+    const declRe = /(background(?:-color)?|border(?:-bottom|-top|-left|-right)?-color)\s*:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)/g;
+    let dm;
+    while ((dm = declRe.exec(body))) {
+      const prop = dm[1];
+      const alpha = parseFloat(dm[2]);
+      if (prop.startsWith('background')) {
+        assert.ok(alpha <= 0.18, `Dark FinOps rule ${prop} alpha ${alpha} exceeds 0.18`);
+      } else if (prop.includes('border')) {
+        assert.ok(alpha <= 0.38, `Dark FinOps rule ${prop} alpha ${alpha} exceeds 0.38`);
+      }
+    }
+  }
+
+  // 4. Existing R1/R2/R3/shared CSS anchors intact
+  assert.ok(css.includes('.s2p-aq-eval-table {'), 'shared .s2p-aq-eval-table intact');
+  assert.ok(css.includes('.s2p-aq-grp-band'), 'R3 .s2p-aq-grp-* intact');
+  assert.ok(css.includes('.s2p-aq-alert-'), 'R2 .s2p-aq-alert-* intact');
+  assert.ok(css.includes('.s2p-aq-audit-'), 'R1 .s2p-aq-audit-* intact');
+
+  // 5. ES5 strictness in R4 FinOps section of loader.js
+  const finJsStart = LOADER_SOURCE.indexOf('R4 FinOps Period Reconciliation Engine');
+  const finJsEnd = LOADER_SOURCE.indexOf('function renderSchedSearchMetaHtml');
+  assert.ok(finJsStart > 0 && finJsEnd > finJsStart, 'R4 FinOps JS section located');
+  const finJs = LOADER_SOURCE.slice(finJsStart, finJsEnd);
+  assert.ok(!/\b(const|let)\s+/.test(finJs), 'no ES6 const/let in R4 FinOps JS');
+  assert.ok(!/=>/.test(finJs), 'no ES6 arrow functions in R4 FinOps JS');
+  assert.ok(!/`/.test(finJs), 'no ES6 template literals in R4 FinOps JS');
 });
