@@ -1348,20 +1348,28 @@ func buildAccountDailyReport(
 	hourlyUsageByH := make([]weightedLatencyAgg, 24)
 	hourlySuccess := make([]int64, 24)
 	for _, row := range in.HourlyUsage[acc.ID] {
-		if row.HourIdx < 0 || row.HourIdx >= 24 {
+		hIdx := row.HourIdx
+		if hIdx < 0 {
 			continue
 		}
-		hourlySuccess[row.HourIdx] += row.SuccessCount
-		hourlyUsageByH[row.HourIdx].add(row)
+		if hIdx >= 24 {
+			hIdx = 23
+		}
+		hourlySuccess[hIdx] += row.SuccessCount
+		hourlyUsageByH[hIdx].add(row)
 	}
 
 	exemptEnabled := sc.Reliability.EffectiveExemptNonUpstream()
 	hourlyErrs := make([]dailyErrorCounts, 24)
 	for _, row := range in.HourlyErrors[acc.ID] {
-		if row.HourIdx < 0 || row.HourIdx >= 24 {
+		hIdx := row.HourIdx
+		if hIdx < 0 {
 			continue
 		}
-		e := &hourlyErrs[row.HourIdx]
+		if hIdx >= 24 {
+			hIdx = 23
+		}
+		e := &hourlyErrs[hIdx]
 		e.Total += row.ErrorCount
 		e.Recovered += row.RecoveredFailoverCount
 		e.Visible += row.ClientVisibleErrorCount

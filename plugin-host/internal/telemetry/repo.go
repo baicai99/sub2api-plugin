@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -188,9 +189,38 @@ type Repository interface {
 	QueryRecentErrors(ctx context.Context, accountID int64, start, end time.Time, includeRecovered bool, limit int) ([]RecentErrorItem, error)
 }
 
+// AccountDetailErrorsBundle holds all 5 error-derived sections of AccountDetail computed in a single CTE scan.
+type AccountDetailErrorsBundle struct {
+	Summary    ErrorAggRow
+	Timeseries []TimeseriesErrorBucket
+	Breakdown  []ErrorBreakdownItem
+	Models     []ModelErrorRow
+	Recent     []RecentErrorItem
+}
+
+// AccountDetailUsageBundle holds all 3 usage-derived sections of AccountDetail computed in a single usage_logs scan.
+type AccountDetailUsageBundle struct {
+	Summary    UsageAggRow
+	Timeseries []TimeseriesUsageBucket
+	Models     []ModelUsageRow
+}
+
+// accountDetailErrorsProvider is an optional capability interface implemented by PostgresRepo to
+// consolidate the 5 account-detail error queries into a single classifiedEventsCTE scan.
+type accountDetailErrorsProvider interface {
+	QueryAccountDetailErrors(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64, includeRecovered bool, recentLimit int) (*AccountDetailErrorsBundle, error)
+}
+
+// accountDetailUsageProvider is an optional capability interface implemented by PostgresRepo to
+// consolidate the 3 account-detail usage queries into a single materialized usage_logs scan.
+type accountDetailUsageProvider interface {
+	QueryAccountDetailUsage(ctx context.Context, accountID int64, start, end time.Time, bucketSeconds int64) (*AccountDetailUsageBundle, error)
+}
+
 // PostgresRepo executes strictly read-only queries against Sub2API's PostgreSQL database.
 type PostgresRepo struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	bulkhead *PGBulkhead
 }
 
 // NewReadOnlyPool creates a pgxpool with default_transaction_read_only=on and statement_timeout=3000ms.
@@ -206,6 +236,7 @@ func NewReadOnlyPool(ctx context.Context, dsn string, maxConns, minConns int32) 
 	poolCfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "3000"
 	poolCfg.ConnConfig.RuntimeParams["application_name"] = "sub2api-plugin-host"
+	poolCfg.ConnConfig.ConnectTimeout = 3 * time.Second
 
 	if maxConns > 0 {
 		poolCfg.MaxConns = maxConns
@@ -223,9 +254,16 @@ func NewReadOnlyPool(ctx context.Context, dsn string, maxConns, minConns int32) 
 	return pool, nil
 }
 
-// NewPostgresRepo wraps a read-only pgxpool.
+// NewPostgresRepo wraps a read-only pgxpool with a leaf-level concurrency bulkhead.
 func NewPostgresRepo(pool *pgxpool.Pool) *PostgresRepo {
-	return &PostgresRepo{pool: pool}
+	var maxConns int32
+	if pool != nil && pool.Config() != nil {
+		maxConns = pool.Config().MaxConns
+	}
+	return &PostgresRepo{
+		pool:     pool,
+		bulkhead: NewPGBulkhead(pool, maxConns),
+	}
 }
 
 // Pool exposes the underlying strictly read-only pgxpool for incremental extension repos.
@@ -233,14 +271,44 @@ func (r *PostgresRepo) Pool() *pgxpool.Pool {
 	return r.pool
 }
 
+// Bulkhead exposes the shared leaf-level PG bulkhead for extension repositories and diagnostics.
+func (r *PostgresRepo) Bulkhead() *PGBulkhead {
+	if r == nil {
+		return nil
+	}
+	return r.bulkhead
+}
+
+// Diagnostics returns point-in-time read-only pool and OLAP bulkhead telemetry.
+func (r *PostgresRepo) Diagnostics(now time.Time) DBDiagnostics {
+	if r == nil || r.bulkhead == nil {
+		return DBDiagnostics{}
+	}
+	return r.bulkhead.Diagnostics(now)
+}
+
+func (r *PostgresRepo) query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if r.bulkhead != nil {
+		return r.bulkhead.Query(ctx, sql, args...)
+	}
+	return r.pool.Query(ctx, sql, args...)
+}
+
+func (r *PostgresRepo) queryRowScan(ctx context.Context, sql string, args []any, dest ...any) error {
+	if r.bulkhead != nil {
+		return r.bulkhead.QueryRowScan(ctx, sql, args, dest...)
+	}
+	return r.pool.QueryRow(ctx, sql, args...).Scan(dest...)
+}
+
 func (r *PostgresRepo) Ping(ctx context.Context) error {
 	var one int
-	return r.pool.QueryRow(ctx, "SELECT 1").Scan(&one)
+	return r.queryRowScan(WithPGClass(ctx, PGClassRealTime), "SELECT 1", nil, &one)
 }
 
 func (r *PostgresRepo) IsOpsMonitoringEnabled(ctx context.Context) (bool, error) {
 	var val string
-	err := r.pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'ops_monitoring_enabled' LIMIT 1`).Scan(&val)
+	err := r.queryRowScan(ctx, `SELECT value FROM settings WHERE key = 'ops_monitoring_enabled' LIMIT 1`, nil, &val)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Sub2API defaults ops_monitoring_enabled to true (fail-open).
@@ -281,7 +349,7 @@ FROM accounts
 WHERE id = ANY($1)
   AND deleted_at IS NULL`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs)
+	rows, err := r.query(ctx, q, accountIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +414,7 @@ WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, start, end)
+	rows, err := r.query(ctx, q, accountIDs, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -432,12 +500,14 @@ WITH raw_events AS (
   FROM ops_error_logs o
   CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
   WHERE o.created_at >= $2 AND o.created_at < $3
+    AND ($4::BOOL = true OR COALESCE(o.status_code, 0) >= 400)
     AND o.upstream_errors IS NOT NULL
     AND jsonb_typeof(o.upstream_errors) = 'array'
     AND jsonb_array_length(o.upstream_errors) > 0
     AND COALESCE(o.is_count_tokens, false) = false
     AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
     AND (ev->>'account_id') ~ '^[0-9]+$'
+    AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)
 
   UNION ALL
 
@@ -625,7 +695,7 @@ SELECT
 FROM agg a
 LEFT JOIN latest l ON l.account_id = a.account_id`
 
-	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, accountIDs, start, end, includeRecovered, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, accountIDs, start, end, includeRecovered, exemptEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -683,7 +753,7 @@ WHERE account_id = $1
 GROUP BY bucket_idx
 ORDER BY bucket_idx ASC`
 
-	rows, err := r.pool.Query(ctx, q, accountID, start, end, bucketSeconds)
+	rows, err := r.query(ctx, q, accountID, start, end, bucketSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +799,7 @@ FROM classified
 GROUP BY bucket_idx
 ORDER BY bucket_idx ASC`
 
-	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, bucketSeconds, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, bucketSeconds, exemptEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -767,7 +837,7 @@ GROUP BY
 ORDER BY eff_exempt ASC, cnt DESC, err_status ASC
 LIMIT 50`
 
-	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -810,7 +880,7 @@ WHERE account_id = $1
   AND created_at >= $2 AND created_at < $3
 GROUP BY model_name`
 
-	rows, err := r.pool.Query(ctx, q, accountID, start, end)
+	rows, err := r.query(ctx, q, accountID, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -856,7 +926,7 @@ SELECT
 FROM classified
 GROUP BY model`
 
-	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -894,7 +964,7 @@ FROM classified
 ORDER BY created_at DESC
 LIMIT $5`
 
-	rows, err := r.pool.Query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, limit, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, limit, exemptEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -926,4 +996,600 @@ LIMIT $5`
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+var (
+	_ Repository                  = (*PostgresRepo)(nil)
+	_ accountDetailErrorsProvider = (*PostgresRepo)(nil)
+	_ accountDetailUsageProvider  = (*PostgresRepo)(nil)
+)
+
+const accountDetailErrorsSQL = classifiedEventsCTE + `,
+summary_agg AS (
+  SELECT
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL)) AS error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND is_recovered) AS recovered_failover_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND NOT is_recovered) AS client_visible_error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = 'timeout') AS error_timeout_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = '429') AS error_429_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = 'auth') AS error_auth_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = '5xx') AS error_5xx_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = '4xx') AS error_other_4xx_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = 'other') AS error_other_count,
+    COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
+  FROM classified
+),
+latest_err AS (
+  SELECT
+    created_at,
+    err_status,
+    err_type,
+    is_recovered,
+    err_msg
+  FROM classified
+  WHERE NOT (is_exempt AND $6::BOOL)
+  ORDER BY created_at DESC
+  LIMIT 1
+),
+ts_agg AS (
+  SELECT
+    FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / $5)::INT AS bucket_idx,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL)) AS error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND is_recovered) AS recovered_failover_count,
+    COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
+  FROM classified
+  GROUP BY bucket_idx
+  ORDER BY bucket_idx ASC
+),
+breakdown_agg AS (
+  SELECT
+    err_category,
+    err_status,
+    err_type,
+    (is_exempt AND $6::BOOL) AS eff_exempt,
+    CASE WHEN $6::BOOL THEN exempt_reason ELSE '' END AS eff_exempt_reason,
+    COUNT(*) AS cnt,
+    COUNT(*) FILTER (WHERE is_recovered) AS recovered_cnt
+  FROM classified
+  GROUP BY
+    err_category,
+    err_status,
+    err_type,
+    (is_exempt AND $6::BOOL),
+    CASE WHEN $6::BOOL THEN exempt_reason ELSE '' END
+  ORDER BY eff_exempt ASC, cnt DESC, err_status ASC
+  LIMIT 50
+),
+model_agg AS (
+  SELECT
+    model,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL)) AS error_count,
+    COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
+  FROM classified
+  GROUP BY model
+),
+recent_agg AS (
+  SELECT
+    created_at,
+    request_id,
+    model,
+    err_status,
+    err_category,
+    err_type,
+    is_recovered,
+    (is_exempt AND $6::BOOL) AS eff_exempt,
+    CASE WHEN $6::BOOL THEN exempt_reason ELSE '' END AS eff_exempt_reason,
+    err_msg
+  FROM classified
+  ORDER BY created_at DESC
+  LIMIT $7
+)
+SELECT
+  jsonb_build_object(
+    'error_count', s.error_count,
+    'recovered_failover_count', s.recovered_failover_count,
+    'client_visible_error_count', s.client_visible_error_count,
+    'error_timeout_count', s.error_timeout_count,
+    'error_429_count', s.error_429_count,
+    'error_auth_count', s.error_auth_count,
+    'error_5xx_count', s.error_5xx_count,
+    'error_other_4xx_count', s.error_other_4xx_count,
+    'error_other_count', s.error_other_count,
+    'exempt_error_count', s.exempt_error_count,
+    'last_error_at', to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+    'last_error_status', l.err_status,
+    'last_error_type', COALESCE(l.err_type, ''),
+    'last_error_recovered', COALESCE(l.is_recovered, false),
+    'last_error_summary', COALESCE(l.err_msg, '')
+  ) AS summary_json,
+  COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.bucket_idx ASC) FROM ts_agg t), '[]'::jsonb) AS ts_json,
+  COALESCE((SELECT jsonb_agg(
+    jsonb_build_object(
+      'category', b.err_category,
+      'status_code', b.err_status,
+      'error_type', b.err_type,
+      'count', b.cnt,
+      'recovered_count', b.recovered_cnt,
+      'exempt', b.eff_exempt,
+      'exempt_reason', b.eff_exempt_reason
+    ) ORDER BY b.eff_exempt ASC, b.cnt DESC, b.err_status ASC
+  ) FROM breakdown_agg b), '[]'::jsonb) AS breakdown_json,
+  COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM model_agg m), '[]'::jsonb) AS model_json,
+  COALESCE((SELECT jsonb_agg(
+    jsonb_build_object(
+      'created_at', to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+      'request_id', r.request_id,
+      'model', r.model,
+      'status_code', r.err_status,
+      'error_category', r.err_category,
+      'error_type', r.err_type,
+      'recovered_by_failover', r.is_recovered,
+      'exempt', r.eff_exempt,
+      'exempt_reason', r.eff_exempt_reason,
+      'message', r.err_msg
+    ) ORDER BY r.created_at DESC
+  ) FROM recent_agg r), '[]'::jsonb) AS recent_json
+FROM summary_agg s
+LEFT JOIN latest_err l ON true`
+
+const accountDetailUsageSQL = `
+WITH base_usage AS MATERIALIZED (
+  SELECT
+    created_at,
+    COALESCE(NULLIF(model, ''), 'unknown') AS model_name,
+    first_token_ms,
+    duration_ms,
+    image_count,
+    video_count,
+    output_tokens,
+    input_tokens,
+    cache_read_tokens,
+    cache_creation_tokens
+  FROM usage_logs
+  WHERE account_id = $1
+    AND created_at >= $2 AND created_at < $3
+),
+summary_agg AS (
+  SELECT
+    COUNT(*) AS success_count,
+    COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+    ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+    ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+    ROUND((percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p99_ms,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+    ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+    COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+    COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+    COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+    COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+    COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+    COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+    COUNT(*) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0) AS cache_eligible_requests,
+    COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0), 0)::BIGINT AS cache_eligible_input_tokens,
+    COUNT(*) FILTER (WHERE COALESCE(cache_read_tokens, 0) > 0) AS cache_hit_requests
+  FROM base_usage
+),
+ts_agg AS (
+  SELECT
+    FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / $4)::INT AS bucket_idx,
+    COUNT(*) AS success_count,
+    ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+    ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+    COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+    COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+    COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+    COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+    COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+    COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens
+  FROM base_usage
+  GROUP BY bucket_idx
+  ORDER BY bucket_idx ASC
+),
+model_agg AS (
+  SELECT
+    model_name AS model,
+    COUNT(*) AS success_count,
+    COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
+    ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+    ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+    COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+    COUNT(*) FILTER (WHERE ` + TPSDecodeValidSQL + `) AS tps_sample_count,
+    ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + TPSDecodeExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+    COALESCE(SUM(` + TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+    COUNT(*) FILTER (WHERE ` + TPSE2EValidSQL + `) AS e2e_tps_sample_count,
+    COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+    COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+    COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+    COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+    COUNT(*) FILTER (WHERE (GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0) AS cache_eligible_requests
+  FROM base_usage
+  GROUP BY model_name
+)
+SELECT
+  to_jsonb(s) AS summary_json,
+  COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.bucket_idx ASC) FROM ts_agg t), '[]'::jsonb) AS ts_json,
+  COALESCE((SELECT jsonb_agg(to_jsonb(m)) FROM model_agg m), '[]'::jsonb) AS model_json
+FROM summary_agg s`
+
+type detailErrorSummaryJSON struct {
+	ErrorCount              int64      `json:"error_count"`
+	RecoveredFailoverCount  int64      `json:"recovered_failover_count"`
+	ClientVisibleErrorCount int64      `json:"client_visible_error_count"`
+	ErrorTimeoutCount       int64      `json:"error_timeout_count"`
+	Error429Count           int64      `json:"error_429_count"`
+	ErrorAuthCount          int64      `json:"error_auth_count"`
+	Error5xxCount           int64      `json:"error_5xx_count"`
+	ErrorOther4xxCount      int64      `json:"error_other_4xx_count"`
+	ErrorOtherCount         int64      `json:"error_other_count"`
+	ExemptErrorCount        int64      `json:"exempt_error_count"`
+	LastErrorAt             *time.Time `json:"last_error_at"`
+	LastErrorStatus         *int       `json:"last_error_status"`
+	LastErrorType           string     `json:"last_error_type"`
+	LastErrorRecovered      bool       `json:"last_error_recovered"`
+	LastErrorSummary        string     `json:"last_error_summary"`
+}
+
+type detailTimeseriesErrorJSON struct {
+	BucketIndex            int   `json:"bucket_idx"`
+	ErrorCount             int64 `json:"error_count"`
+	RecoveredFailoverCount int64 `json:"recovered_failover_count"`
+	ExemptErrorCount       int64 `json:"exempt_error_count"`
+}
+
+type detailModelErrorJSON struct {
+	Model            string `json:"model"`
+	ErrorCount       int64  `json:"error_count"`
+	ExemptErrorCount int64  `json:"exempt_error_count"`
+}
+
+type detailRecentErrorJSON struct {
+	CreatedAt           time.Time `json:"created_at"`
+	RequestID           string    `json:"request_id"`
+	Model               string    `json:"model"`
+	StatusCode          int       `json:"status_code"`
+	ErrorCategory       string    `json:"error_category"`
+	ErrorType           string    `json:"error_type"`
+	RecoveredByFailover bool      `json:"recovered_by_failover"`
+	Exempt              bool      `json:"exempt"`
+	ExemptReason        string    `json:"exempt_reason"`
+	Message             string    `json:"message"`
+}
+
+type detailUsageSummaryJSON struct {
+	SuccessCount             int64    `json:"success_count"`
+	TTFTSampleCount          int64    `json:"ttft_sample_count"`
+	TTFTAvgMs                *int     `json:"ttft_avg_ms"`
+	TTFTP50Ms                *int     `json:"ttft_p50_ms"`
+	TTFTP95Ms                *int     `json:"ttft_p95_ms"`
+	TTFTP99Ms                *int     `json:"ttft_p99_ms"`
+	DurationP50Ms            *int     `json:"duration_p50_ms"`
+	DurationP95Ms            *int     `json:"duration_p95_ms"`
+	OutputTokens             int64    `json:"output_tokens"`
+	TPSSampleCount           int64    `json:"tps_sample_count"`
+	TPSP50                   *float64 `json:"tps_p50"`
+	TPSOutputTokens          int64    `json:"tps_output_tokens"`
+	TPSDecodeMs              int64    `json:"tps_decode_ms"`
+	E2ETPSSampleCount        int64    `json:"e2e_tps_sample_count"`
+	E2ETPSOutputTokens       int64    `json:"e2e_tps_output_tokens"`
+	E2ETPSDurationMs         int64    `json:"e2e_tps_duration_ms"`
+	InputTokens              int64    `json:"input_tokens"`
+	CacheReadTokens          int64    `json:"cache_read_tokens"`
+	CacheCreationTokens      int64    `json:"cache_creation_tokens"`
+	CacheEligibleRequests    int64    `json:"cache_eligible_requests"`
+	CacheEligibleInputTokens int64    `json:"cache_eligible_input_tokens"`
+	CacheHitRequests         int64    `json:"cache_hit_requests"`
+}
+
+type detailTimeseriesUsageJSON struct {
+	BucketIndex         int      `json:"bucket_idx"`
+	SuccessCount        int64    `json:"success_count"`
+	TTFTAvgMs           *int     `json:"ttft_avg_ms"`
+	TTFTP50Ms           *int     `json:"ttft_p50_ms"`
+	TTFTP95Ms           *int     `json:"ttft_p95_ms"`
+	OutputTokens        int64    `json:"output_tokens"`
+	TPSSampleCount      int64    `json:"tps_sample_count"`
+	TPSP50              *float64 `json:"tps_p50"`
+	TPSOutputTokens     int64    `json:"tps_output_tokens"`
+	TPSDecodeMs         int64    `json:"tps_decode_ms"`
+	E2ETPSSampleCount   int64    `json:"e2e_tps_sample_count"`
+	E2ETPSOutputTokens  int64    `json:"e2e_tps_output_tokens"`
+	E2ETPSDurationMs    int64    `json:"e2e_tps_duration_ms"`
+	InputTokens         int64    `json:"input_tokens"`
+	CacheReadTokens     int64    `json:"cache_read_tokens"`
+	CacheCreationTokens int64    `json:"cache_creation_tokens"`
+}
+
+type detailModelUsageJSON struct {
+	Model                 string   `json:"model"`
+	SuccessCount          int64    `json:"success_count"`
+	TTFTSampleCount       int64    `json:"ttft_sample_count"`
+	TTFTAvgMs             *int     `json:"ttft_avg_ms"`
+	TTFTP50Ms             *int     `json:"ttft_p50_ms"`
+	TTFTP95Ms             *int     `json:"ttft_p95_ms"`
+	OutputTokens          int64    `json:"output_tokens"`
+	TPSSampleCount        int64    `json:"tps_sample_count"`
+	TPSP50                *float64 `json:"tps_p50"`
+	TPSOutputTokens       int64    `json:"tps_output_tokens"`
+	TPSDecodeMs           int64    `json:"tps_decode_ms"`
+	E2ETPSSampleCount     int64    `json:"e2e_tps_sample_count"`
+	E2ETPSOutputTokens    int64    `json:"e2e_tps_output_tokens"`
+	E2ETPSDurationMs      int64    `json:"e2e_tps_duration_ms"`
+	InputTokens           int64    `json:"input_tokens"`
+	CacheReadTokens       int64    `json:"cache_read_tokens"`
+	CacheCreationTokens   int64    `json:"cache_creation_tokens"`
+	CacheEligibleRequests int64    `json:"cache_eligible_requests"`
+}
+
+func decodeAccountDetailErrorsJSON(
+	accountID int64,
+	summaryJSON, tsJSON, breakdownJSON, modelJSON, recentJSON []byte,
+) (*AccountDetailErrorsBundle, error) {
+	var rawSummary detailErrorSummaryJSON
+	if len(summaryJSON) > 0 {
+		if err := json.Unmarshal(summaryJSON, &rawSummary); err != nil {
+			return nil, fmt.Errorf("decode account detail error summary: %w", err)
+		}
+	}
+	var rawTS []detailTimeseriesErrorJSON
+	if len(tsJSON) > 0 {
+		if err := json.Unmarshal(tsJSON, &rawTS); err != nil {
+			return nil, fmt.Errorf("decode account detail error timeseries: %w", err)
+		}
+	}
+	breakdown := make([]ErrorBreakdownItem, 0)
+	if len(breakdownJSON) > 0 {
+		if err := json.Unmarshal(breakdownJSON, &breakdown); err != nil {
+			return nil, fmt.Errorf("decode account detail error breakdown: %w", err)
+		}
+		if breakdown == nil {
+			breakdown = make([]ErrorBreakdownItem, 0)
+		}
+	}
+	var rawModels []detailModelErrorJSON
+	if len(modelJSON) > 0 {
+		if err := json.Unmarshal(modelJSON, &rawModels); err != nil {
+			return nil, fmt.Errorf("decode account detail error models: %w", err)
+		}
+	}
+	var rawRecent []detailRecentErrorJSON
+	if len(recentJSON) > 0 {
+		if err := json.Unmarshal(recentJSON, &rawRecent); err != nil {
+			return nil, fmt.Errorf("decode account detail recent errors: %w", err)
+		}
+	}
+
+	ts := make([]TimeseriesErrorBucket, len(rawTS))
+	for i, b := range rawTS {
+		ts[i] = TimeseriesErrorBucket{
+			BucketIndex:            b.BucketIndex,
+			ErrorCount:             b.ErrorCount,
+			RecoveredFailoverCount: b.RecoveredFailoverCount,
+			ExemptErrorCount:       b.ExemptErrorCount,
+		}
+	}
+
+	models := make([]ModelErrorRow, len(rawModels))
+	for i, m := range rawModels {
+		models[i] = ModelErrorRow{
+			Model:            m.Model,
+			ErrorCount:       m.ErrorCount,
+			ExemptErrorCount: m.ExemptErrorCount,
+		}
+	}
+
+	recent := make([]RecentErrorItem, len(rawRecent))
+	for i, r := range rawRecent {
+		recent[i] = RecentErrorItem{
+			OccurredAt:          r.CreatedAt.UTC().Format(time.RFC3339),
+			RequestID:           r.RequestID,
+			Model:               r.Model,
+			StatusCode:          r.StatusCode,
+			ErrorCategory:       r.ErrorCategory,
+			ErrorType:           r.ErrorType,
+			RecoveredByFailover: r.RecoveredByFailover,
+			Exempt:              r.Exempt,
+			ExemptReason:        r.ExemptReason,
+			Message:             SanitizeAndTruncate(r.Message, 300),
+		}
+	}
+
+	return &AccountDetailErrorsBundle{
+		Summary: ErrorAggRow{
+			AccountID:               accountID,
+			ErrorCount:              rawSummary.ErrorCount,
+			RecoveredFailoverCount:  rawSummary.RecoveredFailoverCount,
+			ClientVisibleErrorCount: rawSummary.ClientVisibleErrorCount,
+			ErrorTimeoutCount:       rawSummary.ErrorTimeoutCount,
+			Error429Count:           rawSummary.Error429Count,
+			ErrorAuthCount:          rawSummary.ErrorAuthCount,
+			Error5xxCount:           rawSummary.Error5xxCount,
+			ErrorOther4xxCount:      rawSummary.ErrorOther4xxCount,
+			ErrorOtherCount:         rawSummary.ErrorOtherCount,
+			ExemptErrorCount:        rawSummary.ExemptErrorCount,
+			LastErrorAt:             rawSummary.LastErrorAt,
+			LastErrorStatus:         rawSummary.LastErrorStatus,
+			LastErrorType:           rawSummary.LastErrorType,
+			LastErrorRecovered:      rawSummary.LastErrorRecovered,
+			LastErrorSummary:        rawSummary.LastErrorSummary,
+		},
+		Timeseries: ts,
+		Breakdown:  breakdown,
+		Models:     models,
+		Recent:     recent,
+	}, nil
+}
+
+func decodeAccountDetailUsageJSON(
+	accountID int64,
+	summaryJSON, tsJSON, modelJSON []byte,
+) (*AccountDetailUsageBundle, error) {
+	var rawSummary detailUsageSummaryJSON
+	if len(summaryJSON) > 0 {
+		if err := json.Unmarshal(summaryJSON, &rawSummary); err != nil {
+			return nil, fmt.Errorf("decode account detail usage summary: %w", err)
+		}
+	}
+	var rawTS []detailTimeseriesUsageJSON
+	if len(tsJSON) > 0 {
+		if err := json.Unmarshal(tsJSON, &rawTS); err != nil {
+			return nil, fmt.Errorf("decode account detail usage timeseries: %w", err)
+		}
+	}
+	var rawModels []detailModelUsageJSON
+	if len(modelJSON) > 0 {
+		if err := json.Unmarshal(modelJSON, &rawModels); err != nil {
+			return nil, fmt.Errorf("decode account detail usage models: %w", err)
+		}
+	}
+
+	ts := make([]TimeseriesUsageBucket, len(rawTS))
+	for i, b := range rawTS {
+		ts[i] = TimeseriesUsageBucket{
+			BucketIndex:         b.BucketIndex,
+			SuccessCount:        b.SuccessCount,
+			TTFTAvgMs:           b.TTFTAvgMs,
+			TTFTP50Ms:           b.TTFTP50Ms,
+			TTFTP95Ms:           b.TTFTP95Ms,
+			OutputTokens:        b.OutputTokens,
+			TPSSampleCount:      b.TPSSampleCount,
+			TPSP50:              b.TPSP50,
+			TPSOutputTokens:     b.TPSOutputTokens,
+			TPSDecodeMs:         b.TPSDecodeMs,
+			E2ETPSSampleCount:   b.E2ETPSSampleCount,
+			E2ETPSOutputTokens:  b.E2ETPSOutputTokens,
+			E2ETPSDurationMs:    b.E2ETPSDurationMs,
+			InputTokens:         b.InputTokens,
+			CacheReadTokens:     b.CacheReadTokens,
+			CacheCreationTokens: b.CacheCreationTokens,
+		}
+	}
+
+	models := make([]ModelUsageRow, len(rawModels))
+	for i, m := range rawModels {
+		models[i] = ModelUsageRow{
+			Model:                 m.Model,
+			SuccessCount:          m.SuccessCount,
+			TTFTSampleCount:       m.TTFTSampleCount,
+			TTFTAvgMs:             m.TTFTAvgMs,
+			TTFTP50Ms:             m.TTFTP50Ms,
+			TTFTP95Ms:             m.TTFTP95Ms,
+			OutputTokens:          m.OutputTokens,
+			TPSSampleCount:        m.TPSSampleCount,
+			TPSP50:                m.TPSP50,
+			TPSOutputTokens:       m.TPSOutputTokens,
+			TPSDecodeMs:           m.TPSDecodeMs,
+			E2ETPSSampleCount:     m.E2ETPSSampleCount,
+			E2ETPSOutputTokens:    m.E2ETPSOutputTokens,
+			E2ETPSDurationMs:      m.E2ETPSDurationMs,
+			InputTokens:           m.InputTokens,
+			CacheReadTokens:       m.CacheReadTokens,
+			CacheCreationTokens:   m.CacheCreationTokens,
+			CacheEligibleRequests: m.CacheEligibleRequests,
+		}
+	}
+
+	return &AccountDetailUsageBundle{
+		Summary: UsageAggRow{
+			AccountID:                accountID,
+			SuccessCount:             rawSummary.SuccessCount,
+			TTFTSampleCount:          rawSummary.TTFTSampleCount,
+			TTFTAvgMs:                rawSummary.TTFTAvgMs,
+			TTFTP50Ms:                rawSummary.TTFTP50Ms,
+			TTFTP95Ms:                rawSummary.TTFTP95Ms,
+			TTFTP99Ms:                rawSummary.TTFTP99Ms,
+			DurationP50Ms:            rawSummary.DurationP50Ms,
+			DurationP95Ms:            rawSummary.DurationP95Ms,
+			OutputTokens:             rawSummary.OutputTokens,
+			TPSSampleCount:           rawSummary.TPSSampleCount,
+			TPSP50:                   rawSummary.TPSP50,
+			TPSOutputTokens:          rawSummary.TPSOutputTokens,
+			TPSDecodeMs:              rawSummary.TPSDecodeMs,
+			E2ETPSSampleCount:        rawSummary.E2ETPSSampleCount,
+			E2ETPSOutputTokens:       rawSummary.E2ETPSOutputTokens,
+			E2ETPSDurationMs:         rawSummary.E2ETPSDurationMs,
+			InputTokens:              rawSummary.InputTokens,
+			CacheReadTokens:          rawSummary.CacheReadTokens,
+			CacheCreationTokens:      rawSummary.CacheCreationTokens,
+			CacheEligibleRequests:    rawSummary.CacheEligibleRequests,
+			CacheEligibleInputTokens: rawSummary.CacheEligibleInputTokens,
+			CacheHitRequests:         rawSummary.CacheHitRequests,
+		},
+		Timeseries: ts,
+		Models:     models,
+	}, nil
+}
+
+// QueryAccountDetailErrors computes all 5 account-detail error projections in a single classifiedEventsCTE scan.
+func (r *PostgresRepo) QueryAccountDetailErrors(
+	ctx context.Context,
+	accountID int64,
+	start, end time.Time,
+	bucketSeconds int64,
+	includeRecovered bool,
+	recentLimit int,
+) (*AccountDetailErrorsBundle, error) {
+	if recentLimit <= 0 {
+		recentLimit = 20
+	}
+	if bucketSeconds <= 0 {
+		bucketSeconds = 300
+	}
+	exemptEnabled := exemptNonUpstreamFromCtx(ctx)
+
+	var summaryJSON, tsJSON, breakdownJSON, modelJSON, recentJSON []byte
+	err := r.queryRowScan(
+		ctx,
+		accountDetailErrorsSQL,
+		[]any{[]int64{accountID}, start, end, includeRecovered, bucketSeconds, exemptEnabled, recentLimit},
+		&summaryJSON,
+		&tsJSON,
+		&breakdownJSON,
+		&modelJSON,
+		&recentJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAccountDetailErrorsJSON(accountID, summaryJSON, tsJSON, breakdownJSON, modelJSON, recentJSON)
+}
+
+// QueryAccountDetailUsage computes all 3 account-detail usage projections in a single materialized usage_logs scan.
+func (r *PostgresRepo) QueryAccountDetailUsage(
+	ctx context.Context,
+	accountID int64,
+	start, end time.Time,
+	bucketSeconds int64,
+) (*AccountDetailUsageBundle, error) {
+	if bucketSeconds <= 0 {
+		bucketSeconds = 300
+	}
+
+	var summaryJSON, tsJSON, modelJSON []byte
+	err := r.queryRowScan(
+		ctx,
+		accountDetailUsageSQL,
+		[]any{accountID, start, end, bucketSeconds},
+		&summaryJSON,
+		&tsJSON,
+		&modelJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAccountDetailUsageJSON(accountID, summaryJSON, tsJSON, modelJSON)
 }

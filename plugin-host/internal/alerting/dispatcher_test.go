@@ -119,6 +119,15 @@ func TestDispatcher_RetryPolicyTimeoutAndQueueFull(t *testing.T) {
 	if elapsed > 100*time.Millisecond {
 		t.Fatalf("Enqueue blocked on full queue: elapsed=%v", elapsed)
 	}
+	if got := dispFull.QueueDroppedTotal(); got != 1 {
+		t.Fatalf("expected QueueDroppedTotal()=1, got %d", got)
+	}
+
+	// PurgePending drains queued jobs and releases WaitIdle cleanly.
+	dispFull.PurgePending()
+	if !dispFull.WaitIdle(time.Second) {
+		t.Fatalf("expected WaitIdle=true immediately after PurgePending")
+	}
 
 	hist, err := store.ListHistory(HistoryFilter{Statuses: []string{StatusSuppressedQueueFull}})
 	if err != nil {
@@ -126,5 +135,33 @@ func TestDispatcher_RetryPolicyTimeoutAndQueueFull(t *testing.T) {
 	}
 	if hist.Total != 1 || hist.Entries[0].Status != StatusSuppressedQueueFull {
 		t.Fatalf("expected 1 suppressed_queue_full entry, got total=%d", hist.Total)
+	}
+
+	// 5. WaitIdle blocks until both HTTP delivery AND onDelivered callback finish.
+	var callbackDone atomic.Bool
+	dispIdle := NewDispatcher(store, guard, logger)
+	dispIdle.SetOnDelivered(func(job DispatchJob, entry HistoryEntry) {
+		time.Sleep(30 * time.Millisecond)
+		callbackDone.Store(true)
+	})
+	dispIdle.Start()
+	defer dispIdle.Shutdown(3 * time.Second)
+
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srvOK.Close()
+
+	chOK := chRetry
+	chOK.WebhookURL = srvOK.URL + "/hook"
+	if !dispIdle.Enqueue(DispatchJob{Channel: chOK, Batch: batch, PurgeGen: store.PurgeGen()}) {
+		t.Fatal("Enqueue failed")
+	}
+	if !dispIdle.WaitIdle(3 * time.Second) {
+		t.Fatal("WaitIdle timed out")
+	}
+	if !callbackDone.Load() {
+		t.Fatal("WaitIdle returned before onDelivered callback completed")
 	}
 }

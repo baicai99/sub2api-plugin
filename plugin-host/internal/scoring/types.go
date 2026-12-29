@@ -1292,8 +1292,10 @@ type DailyReport struct {
 	DailyPolicyHash     string                     `json:"daily_policy_hash,omitempty"`
 	FinOpsCapability    string                     `json:"finops_capability"`
 	FinOps              FinOpsMetadata             `json:"finops"`
-	DataCompleteness    telemetry.DataCompleteness `json:"data_completeness"`
-	PoolSummary         DailyPoolSummary           `json:"pool_summary"`
+	DataCompleteness       telemetry.DataCompleteness `json:"data_completeness"`
+	ExactQuantilesDegraded bool                       `json:"exact_quantiles_degraded,omitempty"`
+	ExactQuantilesWarning  string                     `json:"exact_quantiles_warning,omitempty"`
+	PoolSummary            DailyPoolSummary           `json:"pool_summary"`
 	PeriodSummary       []PeriodStats              `json:"period_summary"`
 	ByGroup             []FinOpsGroupBreakdown     `json:"by_group"`
 	ByModel             []FinOpsModelBreakdown     `json:"by_model"`
@@ -1540,8 +1542,10 @@ type PeriodReport struct {
 	ActiveDimensions     []string                   `json:"active_dimensions,omitempty"`
 	FinOpsCapability     string                     `json:"finops_capability"`
 	FinOps               FinOpsMetadata             `json:"finops"`
-	DataCompleteness     telemetry.DataCompleteness `json:"data_completeness"`
-	PoolSummary          PeriodPoolSummary          `json:"pool_summary"`
+	DataCompleteness       telemetry.DataCompleteness `json:"data_completeness"`
+	ExactQuantilesDegraded bool                       `json:"exact_quantiles_degraded,omitempty"`
+	ExactQuantilesWarning  string                     `json:"exact_quantiles_warning,omitempty"`
+	PoolSummary            PeriodPoolSummary          `json:"pool_summary"`
 	DailyTrend           []PeriodPoolDayBucket      `json:"daily_trend"`
 	ByGroup              []FinOpsGroupBreakdown     `json:"by_group"`
 	ByModel              []FinOpsModelBreakdown     `json:"by_model"`
@@ -1598,8 +1602,10 @@ type PriorityApplyChange struct {
 	OldSchedulable     *bool   `json:"old_schedulable,omitempty"`
 	NewSchedulable     *bool   `json:"new_schedulable,omitempty"`
 	SchedulableChanged bool    `json:"schedulable_changed,omitempty"`
+	PriorityApplied    *bool   `json:"priority_applied,omitempty"`
+	SchedulableApplied *bool   `json:"schedulable_applied,omitempty"`
 	DynamicScore       float64 `json:"dynamic_score"`
-	Status             string  `json:"status"` // "applied" | "dry_run" | "skipped" | "failed"
+	Status             string  `json:"status"` // "applied" | "partial_failed" | "dry_run" | "skipped" | "failed"
 	Reason             string  `json:"reason"`
 	HTTPStatus         int     `json:"http_status"`
 }
@@ -1620,6 +1626,7 @@ type PriorityAuditSummary struct {
 	DryRunPlanned  int `json:"dry_run_planned"`
 	Skipped        int `json:"skipped"`
 	Failed         int `json:"failed"`
+	PartialFailed  int `json:"partial_failed,omitempty"`
 }
 
 // PriorityAuditRecord is returned by POST /scheduling/apply and appended to priority-audit.jsonl.
@@ -1639,6 +1646,7 @@ type PriorityAuditRecord struct {
 	DimensionProfile     string                `json:"dimension_profile,omitempty"`
 	EffectiveWeights     map[string]float64    `json:"effective_weights,omitempty"`
 	ScoringProfileHash   string                `json:"scoring_profile_hash,omitempty"`
+	PersistenceWarnings  []string              `json:"persistence_warnings,omitempty"`
 	Summary              PriorityAuditSummary  `json:"summary"`
 	Changes              []PriorityApplyChange `json:"changes"`
 }
@@ -1723,8 +1731,11 @@ type PriorityRollbackResponse struct {
 	AutoModePauseRequested    bool                  `json:"auto_mode_pause_requested"`
 	PinnedAccountIDs          []int64               `json:"pinned_account_ids"`
 	NewlyPinnedAccountIDs     []int64               `json:"newly_pinned_account_ids,omitempty"`
+	SkippedPinAccountIDs      []int64               `json:"skipped_pin_account_ids,omitempty"`
 	AlreadyRolledBackAccounts map[int64]string      `json:"already_rolled_back_accounts,omitempty"`
 	SkippedAlreadyRolledBack  []int64               `json:"skipped_already_rolled_back,omitempty"`
+	GuardrailWarnings         []string              `json:"guardrail_warnings,omitempty"`
+	PersistenceWarnings       []string              `json:"persistence_warnings,omitempty"`
 	Aborted                   bool                  `json:"aborted,omitempty"`
 	AbortReason               string                `json:"abort_reason,omitempty"`
 	Summary                   PriorityAuditSummary  `json:"summary"`
@@ -1843,9 +1854,10 @@ type TickSnapshot struct {
 	AutoApplyError      string
 	AutoApplyHTTPStatus int
 	AutoApplyEligible   int
-	AutoApplyApplied    int
-	AutoApplyFailed     int
-	AutoApplyFailedIDs  []int64
+	AutoApplyApplied        int
+	AutoApplyFailed         int
+	AutoApplyFailedIDs      []int64
+	AutoApplyHealthVerified bool
 }
 
 // TickObserver receives read-only tick snapshots for decoupled proactive alerting.

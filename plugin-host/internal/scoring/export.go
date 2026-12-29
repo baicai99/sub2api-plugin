@@ -755,9 +755,10 @@ func (h *Handler) handleFinOpsExport(w http.ResponseWriter, r *http.Request) {
 		reconciled bool
 	)
 
+	olapCtx := telemetry.WithPGClass(r.Context(), telemetry.PGClassOLAP)
 	if params.Scope == "daily" {
 		// Export strictly enforces refresh=false to prevent cache-bypass DB flooding.
-		rep, repErr := h.service.GetDailyReport(r.Context(), params.Date, params.Timezone, false)
+		rep, repErr := h.service.GetDailyReport(olapCtx, params.Date, params.Timezone, false)
 		if repErr != nil {
 			if errors.Is(repErr, telemetry.ErrInvalidArgument) || errors.Is(repErr, ErrInvalidDate) {
 				writeExportSecurityError(w, http.StatusBadRequest, "INVALID_ARGUMENT", repErr.Error())
@@ -780,7 +781,7 @@ func (h *Handler) handleFinOpsExport(w http.ResponseWriter, r *http.Request) {
 		reconciled = rep.FinOps.ReconciliationOK
 	} else {
 		// Export strictly enforces refresh=false so it rides periodCache + periodSFGroup + v3 snapshots.
-		rep, repErr := h.service.GetPeriodReport(r.Context(), params.Preset, params.StartDate, params.EndDate, params.Timezone, false)
+		rep, repErr := h.service.GetPeriodReport(olapCtx, params.Preset, params.StartDate, params.EndDate, params.Timezone, false)
 		if repErr != nil {
 			if errors.Is(repErr, telemetry.ErrInvalidArgument) || errors.Is(repErr, ErrInvalidDate) {
 				writeExportSecurityError(w, http.StatusBadRequest, "INVALID_ARGUMENT", repErr.Error())

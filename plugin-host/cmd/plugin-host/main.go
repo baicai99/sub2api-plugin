@@ -103,28 +103,27 @@ func main() {
 		os.Exit(1)
 	}
 
+	pluginEnabledFn := func() bool {
+		return pluginMgr.IsEnabled(telemetry.PluginIDAccountQuality)
+	}
+
+	scoringSvc.SetPluginEnabled(pluginEnabledFn)
 	scoringSvc.SetTickObserver(newAlertTickBridge(alertEngine, pluginMgr))
+	scoringSvc.SetAutoApplyFailureFiringChecker(func() bool {
+		return alertEngine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply")
+	})
 
 	telemetrySvc.SetScoreEnricher(scoringSvc)
 	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
 	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
 
-	pluginMgr.SetOnPurgeConfig(func(pluginID string) {
-		if pluginID == telemetry.PluginIDAccountQuality {
-			telemetrySvc.ReloadConfig()
-			if purgeErr := scoringSvc.PurgeAll(); purgeErr != nil {
-				logger.Warn("failed to purge scoring data", "error", purgeErr)
-			}
-			if purgeErr := alertEngine.PurgeAll(); purgeErr != nil {
-				logger.Warn("failed to purge alerting data", "error", purgeErr)
-			}
-		}
-	})
+	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, alertEngine, alertDispatcher, logger)
 
 	// 3.6 Background scoring & optional opt-in auto-apply / read-only health-inspect scheduler
 	scoringScheduler := scoring.NewScheduler(scoringSvc, cfgStore, logger)
+	scoringScheduler.SetPluginEnabled(pluginEnabledFn)
 	scoringScheduler.SetHealthInspectEnabled(func() bool {
-		return pluginMgr.IsEnabled(telemetry.PluginIDAccountQuality) && alertEngine.IsEnabled()
+		return pluginEnabledFn() && alertEngine.IsEnabled()
 	})
 
 	// 4. Initialize Sub2API admin auth verifier
@@ -138,6 +137,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	pluginHandler := plugin.NewHandler(pluginMgr, repo)
+	pluginHandler.SetDiagnosticsProviders(buildDiagnosticsProviders(scoringScheduler, scoringSvc, repo, alertEngine))
 	pluginHandler.RegisterPublicRoutes(mux)
 	pluginHandler.RegisterAdminRoutes(mux, verifier.RequireAdmin)
 
@@ -290,20 +290,129 @@ func (b *alertTickBridge) ObserveTick(snap scoring.TickSnapshot) {
 		}
 	}
 	b.engine.EvaluateSnapshot(alerting.HealthSnapshot{
-		ObservedAt:          snap.ObservedAt,
-		Trigger:             snap.Trigger,
-		Mode:                snap.Mode,
-		OpsEnabled:          snap.OpsEnabled,
-		Accounts:            accounts,
-		Groups:              groups,
-		AutoApplyRunID:      snap.AutoApplyRunID,
-		AutoApplyError:      snap.AutoApplyError,
-		AutoApplyHTTPStatus: snap.AutoApplyHTTPStatus,
-		AutoApplyEligible:   snap.AutoApplyEligible,
-		AutoApplyApplied:    snap.AutoApplyApplied,
-		AutoApplyFailed:     snap.AutoApplyFailed,
-		AutoApplyFailedIDs:  snap.AutoApplyFailedIDs,
+		ObservedAt:              snap.ObservedAt,
+		Trigger:                 snap.Trigger,
+		Mode:                    snap.Mode,
+		OpsEnabled:              snap.OpsEnabled,
+		Accounts:                accounts,
+		Groups:                  groups,
+		AutoApplyRunID:          snap.AutoApplyRunID,
+		AutoApplyError:          snap.AutoApplyError,
+		AutoApplyHTTPStatus:     snap.AutoApplyHTTPStatus,
+		AutoApplyEligible:       snap.AutoApplyEligible,
+		AutoApplyApplied:        snap.AutoApplyApplied,
+		AutoApplyFailed:         snap.AutoApplyFailed,
+		AutoApplyFailedIDs:      snap.AutoApplyFailedIDs,
+		AutoApplyHealthVerified: snap.AutoApplyHealthVerified,
 	})
+}
+
+func bindPluginLifecycleHooks(
+	pluginMgr *plugin.Manager,
+	telemetrySvc *telemetry.Service,
+	scoringSvc *scoring.Service,
+	alertEngine *alerting.Engine,
+	alertDispatcher *alerting.Dispatcher,
+	logger *slog.Logger,
+) {
+	if pluginMgr == nil {
+		return
+	}
+	pluginMgr.SetOnDisable(func(pluginID string) {
+		if pluginID != telemetry.PluginIDAccountQuality {
+			return
+		}
+		if alertDispatcher != nil {
+			alertDispatcher.PurgePending()
+		}
+		if alertEngine != nil {
+			alertEngine.ConvergeAutoApplyFailure("plugin_disabled")
+		}
+	})
+	pluginMgr.SetOnPurgeConfig(func(pluginID string) {
+		if pluginID != telemetry.PluginIDAccountQuality {
+			return
+		}
+		if alertDispatcher != nil {
+			alertDispatcher.PurgePending()
+		}
+		if telemetrySvc != nil {
+			telemetrySvc.ReloadConfig()
+		}
+		if scoringSvc != nil {
+			if purgeErr := scoringSvc.PurgeAll(); purgeErr != nil && logger != nil {
+				logger.Warn("failed to purge scoring data", "error", purgeErr)
+			}
+		}
+		if alertEngine != nil {
+			if purgeErr := alertEngine.PurgeAll(); purgeErr != nil && logger != nil {
+				logger.Warn("failed to purge alerting data", "error", purgeErr)
+			}
+		}
+	})
+}
+
+func buildDiagnosticsProviders(
+	scoringScheduler *scoring.Scheduler,
+	scoringSvc *scoring.Service,
+	repo *telemetry.PostgresRepo,
+	alertEngine *alerting.Engine,
+) plugin.DiagnosticsProviders {
+	return plugin.DiagnosticsProviders{
+		Scheduler: func() plugin.SchedulerDiagnostics {
+			st := scoringScheduler.Diagnostics()
+			return plugin.SchedulerDiagnostics{
+				PluginEnabled:       st.PluginEnabled,
+				Mode:                st.Mode,
+				AutoApplyReady:      st.AutoApplyReady,
+				LastTickAt:          st.LastTickAt,
+				LastSuccessAt:       st.LastSuccessAt,
+				ConsecutiveFailures: st.ConsecutiveFailures,
+				LastErrorCode:       st.LastErrorCode,
+			}
+		},
+		Persistence: func() plugin.PersistenceDiagnostics {
+			if scoringSvc == nil {
+				return plugin.PersistenceDiagnostics{StateHealthy: true, AuditHealthy: true}
+			}
+			ph := scoringSvc.PersistenceHealth()
+			return plugin.PersistenceDiagnostics{
+				StateHealthy:      ph.StateHealthy,
+				AuditHealthy:      ph.AuditHealthy,
+				StateLoadDegraded: ph.StateLoadDegraded,
+				SafeGuardActive:   ph.SafeGuardActive,
+				SafeGuardReason:   ph.SafeGuardReason,
+				LastErrorCode:     ph.LastErrorCode,
+				LastErrorOp:       ph.LastErrorOp,
+				LastErrorAt:       ph.LastErrorAt,
+			}
+		},
+		Database: func() plugin.DatabaseDiagnostics {
+			if repo == nil {
+				return plugin.DatabaseDiagnostics{Status: plugin.HealthStatusDisabled}
+			}
+			dbDiag := repo.Diagnostics(time.Now().UTC())
+			return plugin.DatabaseDiagnostics{
+				PoolAcquired: dbDiag.PoolAcquired,
+				PoolMax:      dbDiag.PoolMax,
+				OLAPInflight: dbDiag.OLAPInflight,
+				OLAPMax:      dbDiag.OLAPMax,
+				Timeouts1h:   dbDiag.Timeouts1h,
+			}
+		},
+		Alerting: func() plugin.AlertingDiagnostics {
+			if alertEngine == nil {
+				return plugin.AlertingDiagnostics{}
+			}
+			ad := alertEngine.Diagnostics(time.Now().UTC())
+			return plugin.AlertingDiagnostics{
+				Enabled:             ad.Enabled,
+				FiringCount:         ad.FiringCount,
+				QueueDroppedTotal:   ad.QueueDroppedTotal,
+				DeliveryFailures24h: ad.DeliveryFailures24h,
+			}
+		},
+	}
 }
 
 func waitForScheduler(done <-chan struct{}, timeout time.Duration, logger *slog.Logger) bool {

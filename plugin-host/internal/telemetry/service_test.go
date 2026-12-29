@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1373,5 +1374,367 @@ func TestTTLCache_GetReChecksExpiryBeforeEvict(t *testing.T) {
 	c.beforeEvictLock = nil
 	if v, ok := c.Get("k"); !ok || v != "fresh" {
 		t.Fatalf("refreshed entry was erroneously evicted; got (%q, %v)", v, ok)
+	}
+}
+
+func TestClassifiedEventsCTE_PredicatePushdown(t *testing.T) {
+	parts := strings.Split(ClassifiedEventsCTE, "UNION ALL")
+	if len(parts) != 2 {
+		t.Fatalf("expected ClassifiedEventsCTE to contain exactly 2 UNION ALL branches, got %d", len(parts))
+	}
+	branch1 := parts[0]
+
+	requiredBranch1Predicates := []string{
+		"CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev",
+		"AND ($4::BOOL = true OR COALESCE(o.status_code, 0) >= 400)",
+		"AND (ev->>'account_id') ~ '^[0-9]+$'",
+		"AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)",
+	}
+	for _, pred := range requiredBranch1Predicates {
+		if !strings.Contains(branch1, pred) {
+			t.Fatalf("Branch 1 of ClassifiedEventsCTE missing pushdown predicate:\nwant: %s\nin:\n%s", pred, branch1)
+		}
+	}
+
+	// Consolidated error detail SQL must embed classifiedEventsCTE exactly once and produce all 5 JSONB aggregates.
+	if count := strings.Count(accountDetailErrorsSQL, "WITH raw_events AS"); count != 1 {
+		t.Fatalf("expected accountDetailErrorsSQL to contain classifiedEventsCTE once, got %d", count)
+	}
+	for _, tok := range []string{"summary_agg AS", "latest_err AS", "ts_agg AS", "breakdown_agg AS", "model_agg AS", "recent_agg AS", "summary_json", "ts_json", "breakdown_json", "model_json", "recent_json"} {
+		if !strings.Contains(accountDetailErrorsSQL, tok) {
+			t.Fatalf("accountDetailErrorsSQL missing required token %q", tok)
+		}
+	}
+
+	// Consolidated usage detail SQL must materialize usage_logs once and produce all 3 JSONB aggregates.
+	if count := strings.Count(accountDetailUsageSQL, "FROM usage_logs"); count != 1 {
+		t.Fatalf("expected accountDetailUsageSQL to scan usage_logs once, got %d", count)
+	}
+	for _, tok := range []string{"WITH base_usage AS MATERIALIZED", "summary_agg AS", "ts_agg AS", "model_agg AS", "summary_json", "ts_json", "model_json"} {
+		if !strings.Contains(accountDetailUsageSQL, tok) {
+			t.Fatalf("accountDetailUsageSQL missing required token %q", tok)
+		}
+	}
+
+	// Verify JSONB decoding parity including SanitizeAndTruncate(msg, 300) and RFC3339 formatting.
+	longMsg := "  upstream\x00error\n" + strings.Repeat("x", 350)
+	errBundle, err := decodeAccountDetailErrorsJSON(
+		101,
+		[]byte(`{"error_count":3,"recovered_failover_count":1,"client_visible_error_count":2,"error_429_count":2,"error_5xx_count":1,"last_error_at":"2026-12-29T01:02:03.456789Z","last_error_status":429,"last_error_type":"rate_limit_error","last_error_recovered":true,"last_error_summary":"rate limited"}`),
+		[]byte(`[{"bucket_idx":11,"error_count":3,"recovered_failover_count":1,"exempt_error_count":0}]`),
+		[]byte(`[{"category":"429","status_code":429,"error_type":"rate_limit_error","count":2,"recovered_count":1,"exempt":false,"exempt_reason":""}]`),
+		[]byte(`[{"model":"claude-sonnet-4-5","error_count":3,"exempt_error_count":0}]`),
+		[]byte(`[{"created_at":"2026-12-29T01:02:03.456789Z","request_id":"req-1","model":"claude-sonnet-4-5","status_code":429,"error_category":"429","error_type":"rate_limit_error","recovered_by_failover":true,"exempt":false,"exempt_reason":"","message":`+mustMarshalJSONString(t, longMsg)+`}]`),
+	)
+	if err != nil {
+		t.Fatalf("decodeAccountDetailErrorsJSON failed: %v", err)
+	}
+	if errBundle.Summary.AccountID != 101 || errBundle.Summary.ErrorCount != 3 || errBundle.Summary.LastErrorAt == nil {
+		t.Fatalf("unexpected decoded error summary: %+v", errBundle.Summary)
+	}
+	if len(errBundle.Recent) != 1 {
+		t.Fatalf("expected 1 recent error, got %d", len(errBundle.Recent))
+	}
+	if errBundle.Recent[0].OccurredAt != "2026-12-29T01:02:03Z" {
+		t.Fatalf("expected RFC3339 UTC OccurredAt, got %q", errBundle.Recent[0].OccurredAt)
+	}
+	wantSanitized := SanitizeAndTruncate(longMsg, 300)
+	if errBundle.Recent[0].Message != wantSanitized {
+		t.Fatalf("recent error message not sanitized identically: got %q want %q", errBundle.Recent[0].Message, wantSanitized)
+	}
+
+	usageBundle, err := decodeAccountDetailUsageJSON(
+		101,
+		[]byte(`{"success_count":20,"ttft_sample_count":20,"ttft_avg_ms":600,"ttft_p50_ms":550,"ttft_p95_ms":1200,"output_tokens":5000,"input_tokens":10000,"cache_read_tokens":75000,"cache_creation_tokens":15000,"cache_eligible_requests":18,"cache_eligible_input_tokens":90000,"cache_hit_requests":15}`),
+		[]byte(`[{"bucket_idx":2,"success_count":10,"ttft_avg_ms":500,"ttft_p50_ms":480,"ttft_p95_ms":900}]`),
+		[]byte(`[{"model":"claude-sonnet-4-5","success_count":20,"ttft_sample_count":20,"ttft_p50_ms":550,"ttft_p95_ms":1200}]`),
+	)
+	if err != nil {
+		t.Fatalf("decodeAccountDetailUsageJSON failed: %v", err)
+	}
+	if usageBundle.Summary.AccountID != 101 || usageBundle.Summary.SuccessCount != 20 || usageBundle.Summary.TTFTP95Ms == nil || *usageBundle.Summary.TTFTP95Ms != 1200 {
+		t.Fatalf("unexpected decoded usage summary: %+v", usageBundle.Summary)
+	}
+	if len(usageBundle.Timeseries) != 1 || usageBundle.Timeseries[0].BucketIndex != 2 {
+		t.Fatalf("unexpected decoded usage timeseries: %+v", usageBundle.Timeseries)
+	}
+	if len(usageBundle.Models) != 1 || usageBundle.Models[0].Model != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected decoded usage models: %+v", usageBundle.Models)
+	}
+}
+
+func mustMarshalJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+type consolidatedMockRepo struct {
+	mockRepo
+	mu             sync.Mutex
+	totalCalls     int
+	legacyCalls    int
+	seenPGClass    map[string]PGClass
+	usageBundle    *AccountDetailUsageBundle
+	errorsBundle   *AccountDetailErrorsBundle
+}
+
+func (c *consolidatedMockRepo) recordCall(name string, ctx context.Context, legacy bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.totalCalls++
+	if legacy {
+		c.legacyCalls++
+	}
+	if c.seenPGClass == nil {
+		c.seenPGClass = make(map[string]PGClass)
+	}
+	c.seenPGClass[name] = PGClassFromContext(ctx)
+}
+
+func (c *consolidatedMockRepo) IsOpsMonitoringEnabled(ctx context.Context) (bool, error) {
+	c.recordCall("IsOpsMonitoringEnabled", ctx, false)
+	return c.mockRepo.IsOpsMonitoringEnabled(ctx)
+}
+
+func (c *consolidatedMockRepo) QueryAccountsRuntime(ctx context.Context, ids []int64) (map[int64]AccountRuntimeRow, error) {
+	c.recordCall("QueryAccountsRuntime", ctx, false)
+	return c.mockRepo.QueryAccountsRuntime(ctx, ids)
+}
+
+func (c *consolidatedMockRepo) QueryAccountDetailUsage(ctx context.Context, _ int64, _, _ time.Time, _ int64) (*AccountDetailUsageBundle, error) {
+	c.recordCall("QueryAccountDetailUsage", ctx, false)
+	return c.usageBundle, nil
+}
+
+func (c *consolidatedMockRepo) QueryAccountDetailErrors(ctx context.Context, _ int64, _, _ time.Time, _ int64, _ bool, _ int) (*AccountDetailErrorsBundle, error) {
+	c.recordCall("QueryAccountDetailErrors", ctx, false)
+	c.recordExemptCtx("QueryAccountDetailErrors", ctx)
+	return c.errorsBundle, nil
+}
+
+func (c *consolidatedMockRepo) QueryUsageBatch(ctx context.Context, ids []int64, s, e time.Time) (map[int64]UsageAggRow, error) {
+	c.recordCall("QueryUsageBatch", ctx, true)
+	return c.mockRepo.QueryUsageBatch(ctx, ids, s, e)
+}
+
+func (c *consolidatedMockRepo) QueryErrorsBatch(ctx context.Context, ids []int64, s, e time.Time, inc bool) (map[int64]ErrorAggRow, error) {
+	c.recordCall("QueryErrorsBatch", ctx, true)
+	return c.mockRepo.QueryErrorsBatch(ctx, ids, s, e, inc)
+}
+
+func (c *consolidatedMockRepo) QueryTimeseriesUsage(ctx context.Context, id int64, s, e time.Time, b int64) ([]TimeseriesUsageBucket, error) {
+	c.recordCall("QueryTimeseriesUsage", ctx, true)
+	return c.mockRepo.QueryTimeseriesUsage(ctx, id, s, e, b)
+}
+
+func (c *consolidatedMockRepo) QueryTimeseriesErrors(ctx context.Context, id int64, s, e time.Time, b int64, inc bool) ([]TimeseriesErrorBucket, error) {
+	c.recordCall("QueryTimeseriesErrors", ctx, true)
+	return c.mockRepo.QueryTimeseriesErrors(ctx, id, s, e, b, inc)
+}
+
+func (c *consolidatedMockRepo) QueryErrorBreakdown(ctx context.Context, id int64, s, e time.Time, inc bool) ([]ErrorBreakdownItem, error) {
+	c.recordCall("QueryErrorBreakdown", ctx, true)
+	return c.mockRepo.QueryErrorBreakdown(ctx, id, s, e, inc)
+}
+
+func (c *consolidatedMockRepo) QueryModelUsage(ctx context.Context, id int64, s, e time.Time) ([]ModelUsageRow, error) {
+	c.recordCall("QueryModelUsage", ctx, true)
+	return c.mockRepo.QueryModelUsage(ctx, id, s, e)
+}
+
+func (c *consolidatedMockRepo) QueryModelErrors(ctx context.Context, id int64, s, e time.Time, inc bool) ([]ModelErrorRow, error) {
+	c.recordCall("QueryModelErrors", ctx, true)
+	return c.mockRepo.QueryModelErrors(ctx, id, s, e, inc)
+}
+
+func (c *consolidatedMockRepo) QueryRecentErrors(ctx context.Context, id int64, s, e time.Time, inc bool, lim int) ([]RecentErrorItem, error) {
+	c.recordCall("QueryRecentErrors", ctx, true)
+	return c.mockRepo.QueryRecentErrors(ctx, id, s, e, inc, lim)
+}
+
+type classCheckingScoreEnricher struct {
+	mu           sync.Mutex
+	called       bool
+	seenClass    PGClass
+	callsBefore  int
+	repoToCheck  *consolidatedMockRepo
+}
+
+func (e *classCheckingScoreEnricher) EnrichBatch(
+	ctx context.Context,
+	metrics map[string]AccountQualityMetric,
+	_ map[int64]AccountRuntimeRow,
+	_ time.Time,
+) map[string]AccountQualityMetric {
+	e.mu.Lock()
+	e.called = true
+	e.seenClass = PGClassFromContext(ctx)
+	e.repoToCheck.mu.Lock()
+	e.callsBefore = e.repoToCheck.totalCalls
+	e.repoToCheck.mu.Unlock()
+	e.mu.Unlock()
+	return metrics
+}
+
+func TestGetAccountDetail_ConsolidatedSingleScan(t *testing.T) {
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "aq-consolidated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+	lastErrAt := now.Add(-90 * time.Second)
+
+	accounts := map[int64]AccountRuntimeRow{
+		101: {ID: 101, Name: "acc-consolidated", Platform: "anthropic", Type: "oauth", Status: "active", Priority: 10, Schedulable: true},
+	}
+	usageRow := UsageAggRow{
+		AccountID:                101,
+		SuccessCount:             40,
+		TTFTSampleCount:          40,
+		TTFTAvgMs:                intPtr(500),
+		TTFTP50Ms:                intPtr(450),
+		TTFTP95Ms:                intPtr(950),
+		InputTokens:              10000,
+		CacheReadTokens:          75000,
+		CacheCreationTokens:      15000,
+		CacheEligibleRequests:    32,
+		CacheEligibleInputTokens: 90000,
+		CacheHitRequests:         30,
+	}
+	errRow := ErrorAggRow{
+		AccountID:               101,
+		ErrorCount:              2,
+		RecoveredFailoverCount:  1,
+		ClientVisibleErrorCount: 1,
+		Error429Count:           2,
+		LastErrorAt:             &lastErrAt,
+		LastErrorStatus:         intPtr(429),
+		LastErrorType:           "rate_limit_error",
+		LastErrorRecovered:      true,
+		LastErrorSummary:        "rate limited",
+	}
+	tsUsage := []TimeseriesUsageBucket{
+		{BucketIndex: 3, SuccessCount: 20, TTFTAvgMs: intPtr(480), TTFTP50Ms: intPtr(450), TTFTP95Ms: intPtr(900)},
+		{BucketIndex: 11, SuccessCount: 20, TTFTAvgMs: intPtr(520), TTFTP50Ms: intPtr(460), TTFTP95Ms: intPtr(950)},
+	}
+	tsErrors := []TimeseriesErrorBucket{
+		{BucketIndex: 11, ErrorCount: 2, RecoveredFailoverCount: 1},
+	}
+	breakdown := []ErrorBreakdownItem{
+		{Category: Category429, StatusCode: 429, ErrorType: "rate_limit_error", Count: 2, RecoveredCount: 1},
+	}
+	modelUsage := []ModelUsageRow{
+		{Model: "claude-sonnet-4-5", SuccessCount: 40, TTFTSampleCount: 40, TTFTP50Ms: intPtr(450), TTFTP95Ms: intPtr(950)},
+	}
+	modelErrors := []ModelErrorRow{
+		{Model: "claude-sonnet-4-5", ErrorCount: 1},
+		{Model: "claude-opus-4-5", ErrorCount: 1},
+	}
+	recent := []RecentErrorItem{
+		{OccurredAt: lastErrAt.Format(time.RFC3339), RequestID: "req-1", Model: "claude-sonnet-4-5", StatusCode: 429, ErrorCategory: Category429, ErrorType: "rate_limit_error", RecoveredByFailover: true, Message: "rate limited"},
+	}
+
+	// 1. Legacy 10-query path baseline
+	legacyRepo := &mockRepo{
+		opsEnabled:     true,
+		accounts:       accounts,
+		usage:          map[int64]UsageAggRow{101: usageRow},
+		errors:         map[int64]ErrorAggRow{101: errRow},
+		tsUsage:        tsUsage,
+		tsErrors:       tsErrors,
+		errorBreakdown: breakdown,
+		modelUsage:     modelUsage,
+		modelErrors:    modelErrors,
+		recentErrors:   recent,
+	}
+	legacySvc := NewService(legacyRepo, store)
+	legacySvc.nowFunc = func() time.Time { return now }
+	legacyResp, err := legacySvc.GetAccountDetail(context.Background(), 101, "1h", nil)
+	if err != nil {
+		t.Fatalf("legacy GetAccountDetail failed: %v", err)
+	}
+
+	// 2. Consolidated 4-query path
+	cRepo := &consolidatedMockRepo{
+		mockRepo: mockRepo{
+			opsEnabled: true,
+			accounts:   accounts,
+		},
+		usageBundle: &AccountDetailUsageBundle{
+			Summary:    usageRow,
+			Timeseries: tsUsage,
+			Models:     modelUsage,
+		},
+		errorsBundle: &AccountDetailErrorsBundle{
+			Summary:    errRow,
+			Timeseries: tsErrors,
+			Breakdown:  breakdown,
+			Models:     modelErrors,
+			Recent:     recent,
+		},
+	}
+	cSvc := NewService(cRepo, store)
+	cSvc.nowFunc = func() time.Time { return now }
+	enricher := &classCheckingScoreEnricher{repoToCheck: cRepo}
+	cSvc.SetScoreEnricher(enricher)
+
+	consResp, err := cSvc.GetAccountDetail(context.Background(), 101, "1h", nil)
+	if err != nil {
+		t.Fatalf("consolidated GetAccountDetail failed: %v", err)
+	}
+
+	// Verify exactly 4 queries ran and 0 legacy fallback queries ran.
+	cRepo.mu.Lock()
+	totalCalls := cRepo.totalCalls
+	legacyCalls := cRepo.legacyCalls
+	seenClasses := make(map[string]PGClass, len(cRepo.seenPGClass))
+	for k, v := range cRepo.seenPGClass {
+		seenClasses[k] = v
+	}
+	cRepo.mu.Unlock()
+
+	if totalCalls != 4 {
+		t.Fatalf("expected exactly 4 consolidated queries, got %d", totalCalls)
+	}
+	if legacyCalls != 0 {
+		t.Fatalf("expected 0 legacy fallback queries, got %d", legacyCalls)
+	}
+	for _, fn := range []string{"IsOpsMonitoringEnabled", "QueryAccountsRuntime", "QueryAccountDetailUsage", "QueryAccountDetailErrors"} {
+		if got, ok := seenClasses[fn]; !ok || got != PGClassOLAP {
+			t.Fatalf("expected %s to run with PGClassOLAP, got ok=%v class=%v", fn, ok, got)
+		}
+	}
+	if got, ok := cRepo.seenExemptCtx["QueryAccountDetailErrors"]; !ok || !got {
+		t.Fatalf("expected QueryAccountDetailErrors to receive exemptNonUpstream ctx=true, got ok=%v val=%v", ok, got)
+	}
+
+	// Verify enricher ran AFTER all 4 queries finished, using non-OLAP RealTime ctx.
+	enricher.mu.Lock()
+	if !enricher.called {
+		t.Fatal("expected ScoreEnricher.EnrichBatch to be invoked")
+	}
+	if enricher.seenClass != PGClassRealTime {
+		t.Fatalf("expected EnrichBatch to receive PGClassRealTime (non-OLAP ctx), got %v", enricher.seenClass)
+	}
+	if enricher.callsBefore != 4 {
+		t.Fatalf("expected EnrichBatch to run AFTER all 4 OLAP queries completed, saw %d calls", enricher.callsBefore)
+	}
+	enricher.mu.Unlock()
+
+	// Verify byte-for-byte JSON parity with legacy 10-query output.
+	legacyJSON, err := json.Marshal(legacyResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consJSON, err := json.Marshal(consResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(legacyJSON, consJSON) {
+		t.Fatalf("consolidated AccountDetailResponse diverged from legacy path:\nlegacy: %s\ncons:   %s", legacyJSON, consJSON)
 	}
 }

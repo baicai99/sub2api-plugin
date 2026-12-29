@@ -1,6 +1,7 @@
 package scoring
 
 import (
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,9 @@ func (s *Service) finalizeEvaluatePoolV2(
 	forceIgnoreCooldown, bypassDwell bool,
 	targetFilter map[int64]bool,
 	persistState bool,
+	stateLoadDegraded bool,
+	stateLoadErr error,
+	stateGen uint64,
 ) (*poolEvalResult, error) {
 	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
@@ -651,7 +655,7 @@ func (s *Service) finalizeEvaluatePoolV2(
 			ConfirmedAuthDead:            p.evalOut.Health.ConfirmedAuthDead,
 			IsBalanceExhausted:           p.evalOut.Health.IsBalanceExhausted,
 			SevereTTFTCircuitBreak:       p.evalOut.Health.SevereTTFTCircuitBreak,
-			CircuitBrokenByPlugin:        p.evalOut.Health.State != HealthStateDead && (finalState.CircuitBrokenByPlugin || livePrevCB),
+			CircuitBrokenByPlugin:        livePrevCB,
 			CircuitBreakReason:           finalState.CircuitBreakReason,
 			CircuitBreakResumeAt:         cbResumeCopy,
 			PriorityAction:               ctrlOut.Hysteresis.PriorityAction,
@@ -707,8 +711,8 @@ func (s *Service) finalizeEvaluatePoolV2(
 	if !hasPartialTarget || stateFile.ScoringProfileHash == "" {
 		stateFile.ScoringProfileHash = curProfileHash
 	}
-	if persistState && s.store != nil {
-		if saveErr := s.store.SaveState(stateFile); saveErr != nil {
+	if persistState && !stateLoadDegraded && s.store != nil {
+		if saveErr := s.store.SaveStateIfGen(stateGen, stateFile); saveErr != nil && !errors.Is(saveErr, ErrStorePurged) {
 			s.logger.Warn("failed to persist scoring state", "error", saveErr)
 		}
 	}
@@ -722,7 +726,10 @@ func (s *Service) finalizeEvaluatePoolV2(
 		groupTopologyDegraded: topoDegraded,
 		groupTopologyWarning:  topoWarning,
 		stateFile:             stateFile,
+		stateLoadDegraded:     stateLoadDegraded,
+		stateLoadErr:          stateLoadErr,
 		hystStates:            hystStates,
+		groupsByID:            groupsByID,
 		opsEnabled:            opsEnabled,
 		aqCfg:                 aqCfg,
 		scCfg:                 scCfg,

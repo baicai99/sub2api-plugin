@@ -9,9 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"sub2api-plugin-host/internal/config"
@@ -34,6 +34,9 @@ type Handler struct {
 	manager   *Manager
 	db        DBHealthChecker
 	startedAt time.Time
+
+	diagMu        sync.RWMutex
+	diagProviders DiagnosticsProviders
 }
 
 // NewHandler creates the plugin HTTP handler.
@@ -45,6 +48,20 @@ func NewHandler(manager *Manager, db DBHealthChecker) *Handler {
 	}
 }
 
+// SetDiagnosticsProviders registers decoupled value providers for health and diagnostics endpoints.
+func (h *Handler) SetDiagnosticsProviders(p DiagnosticsProviders) {
+	h.diagMu.Lock()
+	h.diagProviders = p
+	h.diagMu.Unlock()
+}
+
+func (h *Handler) getDiagnosticsProviders() DiagnosticsProviders {
+	h.diagMu.RLock()
+	p := h.diagProviders
+	h.diagMu.RUnlock()
+	return p
+}
+
 // RegisterPublicRoutes registers unauthenticated public endpoints (/api/plugins/health, /plugins/*).
 func (h *Handler) RegisterPublicRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/plugins/health", h.handleHealth)
@@ -52,33 +69,138 @@ func (h *Handler) RegisterPublicRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /plugins/{id}/assets/{path...}", h.handleAsset)
 }
 
-// RegisterAdminRoutes registers admin-protected lifecycle routes.
+// RegisterAdminRoutes registers admin-protected lifecycle and diagnostics routes.
 func (h *Handler) RegisterAdminRoutes(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
 	mux.Handle("GET /api/plugins", wrap(http.HandlerFunc(h.handleList)))
+	mux.Handle("GET /api/plugins/diagnostics", wrap(http.HandlerFunc(h.handleDiagnostics)))
 	mux.Handle("POST /api/plugins/install", wrap(http.HandlerFunc(h.handleInstall)))
 	mux.Handle("POST /api/plugins/{id}/enable", wrap(http.HandlerFunc(h.handleEnable)))
 	mux.Handle("POST /api/plugins/{id}/disable", wrap(http.HandlerFunc(h.handleDisable)))
 	mux.Handle("DELETE /api/plugins/{id}", wrap(http.HandlerFunc(h.handleUninstall)))
 }
 
-func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
-	dbStatus := "ok"
-	if h.db != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+type evaluatedDiagnostics struct {
+	uptimeSec      int64
+	enabledPlugins []string
+	publicStatus   string
+	diagStatus     string
+	publicDBStatus string
+	subsystems     subsystemStatuses
+	scheduler      SchedulerDiagnostics
+	persistence    PersistenceDiagnostics
+	database       DatabaseDiagnostics
+	alerting       AlertingDiagnostics
+}
+
+func (h *Handler) evaluateRuntimeDiagnostics(ctx context.Context) evaluatedDiagnostics {
+	providers := h.getDiagnosticsProviders()
+
+	pingStatus := HealthStatusDisabled
+	hasDB := h.db != nil
+	if hasDB {
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		if err := h.db.Ping(ctx); err != nil {
-			dbStatus = "error"
+		if err := h.db.Ping(pingCtx); err != nil {
+			pingStatus = HealthStatusError
+		} else {
+			pingStatus = HealthStatusOK
 		}
-	} else {
-		dbStatus = "disabled"
 	}
 
+	var schedDiag SchedulerDiagnostics
+	if providers.Scheduler != nil {
+		schedDiag = sanitizeSchedulerDiagnostics(providers.Scheduler())
+	} else {
+		schedDiag = SchedulerDiagnostics{Mode: "disabled"}
+	}
+
+	var persistDiag PersistenceDiagnostics
+	if providers.Persistence != nil {
+		persistDiag = sanitizePersistenceDiagnostics(providers.Persistence())
+	} else {
+		persistDiag = PersistenceDiagnostics{
+			StateHealthy: true,
+			AuditHealthy: true,
+		}
+	}
+
+	var rawDB DatabaseDiagnostics
+	if providers.Database != nil {
+		rawDB = providers.Database()
+	}
+	dbDiag, publicDBStatus := sanitizeDatabaseDiagnostics(rawDB, pingStatus, hasDB)
+
+	var alertDiag AlertingDiagnostics
+	if providers.Alerting != nil {
+		alertDiag = sanitizeAlertingDiagnostics(providers.Alerting())
+	}
+
+	subsystems := subsystemStatuses{
+		Scheduler:   sanitizeTriStateSubsystem(computeSchedulerSubsystemStatus(schedDiag, providers.Scheduler != nil)),
+		Persistence: sanitizeBiStateSubsystem(computePersistenceSubsystemStatus(persistDiag, providers.Persistence != nil)),
+		Alerting:    sanitizeTriStateSubsystem(computeAlertingSubsystemStatus(alertDiag, providers.Alerting != nil, providers.Scheduler != nil, schedDiag.PluginEnabled)),
+	}
+
+	publicStatus := HealthStatusOK
+	if publicDBStatus == HealthStatusError ||
+		subsystems.Scheduler == HealthStatusDegraded ||
+		subsystems.Persistence == HealthStatusDegraded ||
+		subsystems.Alerting == HealthStatusDegraded {
+		publicStatus = HealthStatusDegraded
+	}
+
+	diagStatus := publicStatus
+	if dbDiag.Status == HealthStatusError || dbDiag.Status == HealthStatusDegraded {
+		diagStatus = HealthStatusDegraded
+	}
+
+	uptimeSec := int64(time.Since(h.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+	enabledPlugins := h.manager.EnabledIDs()
+	if enabledPlugins == nil {
+		enabledPlugins = []string{}
+	}
+
+	return evaluatedDiagnostics{
+		uptimeSec:      uptimeSec,
+		enabledPlugins: enabledPlugins,
+		publicStatus:   publicStatus,
+		diagStatus:     diagStatus,
+		publicDBStatus: publicDBStatus,
+		subsystems:     subsystems,
+		scheduler:      schedDiag,
+		persistence:    persistDiag,
+		database:       dbDiag,
+		alerting:       alertDiag,
+	}
+}
+
+func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ev := h.evaluateRuntimeDiagnostics(r.Context())
 	httpx.WriteJSON(w, map[string]any{
-		"status":          "ok",
+		"status":          ev.publicStatus,
 		"version":         config.HostVersion,
-		"uptime_sec":      int64(time.Since(h.startedAt).Seconds()),
-		"database":        dbStatus,
-		"enabled_plugins": h.manager.EnabledIDs(),
+		"uptime_sec":      ev.uptimeSec,
+		"database":        ev.publicDBStatus,
+		"enabled_plugins": ev.enabledPlugins,
+		"subsystems":      ev.subsystems,
+	})
+}
+
+func (h *Handler) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	ev := h.evaluateRuntimeDiagnostics(r.Context())
+	httpx.WriteJSON(w, map[string]any{
+		"status":          ev.diagStatus,
+		"version":         config.HostVersion,
+		"uptime_sec":      ev.uptimeSec,
+		"enabled_plugins": ev.enabledPlugins,
+		"subsystems":      ev.subsystems,
+		"scheduler":       ev.scheduler,
+		"persistence":     ev.persistence,
+		"database":        ev.database,
+		"alerting":        ev.alerting,
 	})
 }
 
@@ -359,13 +481,7 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 	pluginID := r.PathValue("id")
 	relPath := r.PathValue("path")
 
-	fullPath, err := h.manager.ResolveEnabledAsset(pluginID, relPath)
-	if err != nil {
-		w.Header().Set("Cache-Control", "no-store")
-		http.NotFound(w, r)
-		return
-	}
-	f, fi, err := openRegularNoFollow(fullPath)
+	f, fi, baseName, err := h.manager.OpenEnabledAsset(pluginID, relPath)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
@@ -379,7 +495,7 @@ func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
-	http.ServeContent(w, r, filepath.Base(fullPath), fi.ModTime(), f)
+	http.ServeContent(w, r, baseName, fi.ModTime(), f)
 }
 
 func serializeRecord(rec Record) map[string]any {

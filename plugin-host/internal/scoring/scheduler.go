@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"sub2api-plugin-host/internal/telemetry"
 )
@@ -18,8 +21,20 @@ const (
 	maxTickDuration          = 45 * time.Second
 )
 
+// SchedulerRuntimeStats reports sanitized runtime diagnostics for the background scheduler.
+type SchedulerRuntimeStats struct {
+	PluginEnabled       bool       `json:"plugin_enabled"`
+	Mode                string     `json:"mode"`
+	AutoApplyReady      bool       `json:"auto_apply_ready"`
+	LastTickAt          *time.Time `json:"last_tick_at,omitempty"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	ConsecutiveFailures int        `json:"consecutive_failures"`
+	LastErrorCode       string     `json:"last_error_code,omitempty"`
+}
+
 // Scheduler runs the optional background priority auto-sync loop.
-// It enforces a strict double-gate: real auto-apply ticks ONLY execute when
+// It enforces a strict fail-closed plugin enabled gate plus double-gate:
+// real auto-apply ticks ONLY execute when pluginEnabled() == true AND
 // scoring.enabled == true AND scoring.scheduling.mode == "auto" AND svc.AutoApplyReady().
 type Scheduler struct {
 	svc      SchedulerRunner
@@ -29,8 +44,16 @@ type Scheduler struct {
 	startOnce            sync.Once
 	done                 chan struct{}
 	overrideInterval     time.Duration // optional test-only override
+	pluginEnabledMu      sync.RWMutex
+	pluginEnabled        func() bool
 	healthInspectMu      sync.RWMutex
 	healthInspectEnabled func() bool
+
+	diagMu              sync.RWMutex
+	lastTickAt          time.Time
+	lastSuccessAt       time.Time
+	consecutiveFailures int
+	lastErrorCode       string
 }
 
 // NewScheduler constructs a background priority sync scheduler.
@@ -44,6 +67,27 @@ func NewScheduler(svc SchedulerRunner, cfgStore *telemetry.ConfigStore, logger *
 		logger:   logger,
 		done:     make(chan struct{}),
 	}
+}
+
+// SetPluginEnabled binds the authoritative plugin enabled predicate.
+// Fail-Closed: when unset (nil), the scheduler executes zero queries and zero writes.
+func (s *Scheduler) SetPluginEnabled(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.pluginEnabledMu.Lock()
+	s.pluginEnabled = fn
+	s.pluginEnabledMu.Unlock()
+}
+
+func (s *Scheduler) isPluginEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.pluginEnabledMu.RLock()
+	fn := s.pluginEnabled
+	s.pluginEnabledMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // SetHealthInspectEnabled registers an optional predicate that enables read-only
@@ -65,6 +109,73 @@ func (s *Scheduler) isHealthInspectEnabled() bool {
 	fn := s.healthInspectEnabled
 	s.healthInspectMu.RUnlock()
 	return fn != nil && fn()
+}
+
+// Diagnostics returns a point-in-time sanitized snapshot of scheduler health for
+// /api/plugins/health and /api/plugins/diagnostics.
+func (s *Scheduler) Diagnostics() SchedulerRuntimeStats {
+	if s == nil {
+		return SchedulerRuntimeStats{Mode: "disabled"}
+	}
+	pluginEnabled := s.isPluginEnabled()
+	mode := "disabled"
+	if s.cfgStore != nil {
+		sc := s.cfgStore.Get().EffectiveScoring()
+		if sc.Enabled {
+			if strings.EqualFold(strings.TrimSpace(sc.Scheduling.Mode), "auto") {
+				mode = "auto"
+			} else {
+				mode = "dry_run"
+			}
+		}
+	}
+	autoReady := pluginEnabled && s.svc != nil && s.svc.AutoApplyReady()
+
+	s.diagMu.RLock()
+	lastTick := s.lastTickAt
+	lastSucc := s.lastSuccessAt
+	consecFail := s.consecutiveFailures
+	lastErrCode := s.lastErrorCode
+	s.diagMu.RUnlock()
+
+	stats := SchedulerRuntimeStats{
+		PluginEnabled:       pluginEnabled,
+		Mode:                mode,
+		AutoApplyReady:      autoReady,
+		ConsecutiveFailures: consecFail,
+		LastErrorCode:       lastErrCode,
+	}
+	if !lastTick.IsZero() {
+		t := lastTick.UTC()
+		stats.LastTickAt = &t
+	}
+	if !lastSucc.IsZero() {
+		t := lastSucc.UTC()
+		stats.LastSuccessAt = &t
+	}
+	return stats
+}
+
+func (s *Scheduler) recordTickSuccess(now time.Time) {
+	ts := now.UTC()
+	s.diagMu.Lock()
+	s.lastTickAt = ts
+	s.lastSuccessAt = ts
+	s.consecutiveFailures = 0
+	s.lastErrorCode = ""
+	s.diagMu.Unlock()
+}
+
+func (s *Scheduler) recordTickFailure(now time.Time, errCode string) {
+	ts := now.UTC()
+	if errCode == "" {
+		errCode = "internal_error"
+	}
+	s.diagMu.Lock()
+	s.lastTickAt = ts
+	s.consecutiveFailures++
+	s.lastErrorCode = errCode
+	s.diagMu.Unlock()
 }
 
 // Start launches the background ticker goroutine. It returns immediately and stops
@@ -120,6 +231,10 @@ func (s *Scheduler) loop(ctx context.Context) {
 }
 
 func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
+	if !s.isPluginEnabled() {
+		*warnedNotReady = false
+		return
+	}
 	if s.svc == nil || s.cfgStore == nil {
 		return
 	}
@@ -139,7 +254,12 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 		*warnedNotReady = false
 		tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 		defer cancel()
-		if err := s.svc.RunScheduledTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+		err := s.svc.RunScheduledTick(tickCtx)
+		now := time.Now().UTC()
+		if err == nil {
+			s.recordTickSuccess(now)
+		} else if !errors.Is(err, context.Canceled) {
+			s.recordTickFailure(now, classifySchedulerErrorCode(err))
 			s.logger.Warn("scoring scheduled auto-apply tick failed", "error", err)
 		}
 		return
@@ -150,19 +270,87 @@ func (s *Scheduler) runTickIfGated(ctx context.Context, warnedNotReady *bool) {
 			s.logger.Warn("scoring auto-apply mode enabled but SUB2API_ADMIN_API_KEY is not configured; staying idle in dry-run safety mode")
 			*warnedNotReady = true
 		}
-	} else {
-		*warnedNotReady = false
+		s.recordTickFailure(time.Now().UTC(), "admin_credential_required")
+		if !inspectEnabled {
+			return
+		}
+		tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
+		defer cancel()
+		if err := s.svc.RunHealthInspectTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Warn("scoring read-only health inspect tick failed", "error", err)
+		}
+		return
 	}
 
+	*warnedNotReady = false
 	if !inspectEnabled {
 		return
 	}
 
 	tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
-	if err := s.svc.RunHealthInspectTick(tickCtx); err != nil && !errors.Is(err, context.Canceled) {
+	err := s.svc.RunHealthInspectTick(tickCtx)
+	now := time.Now().UTC()
+	if err == nil {
+		s.recordTickSuccess(now)
+	} else if !errors.Is(err, context.Canceled) {
+		s.recordTickFailure(now, classifySchedulerErrorCode(err))
 		s.logger.Warn("scoring read-only health inspect tick failed", "error", err)
 	}
+}
+
+func classifySchedulerErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var authErr *UpstreamAuthError
+	if errors.As(err, &authErr) && authErr != nil {
+		switch authErr.StatusCode {
+		case http.StatusUnauthorized:
+			return "upstream_auth_failed_401"
+		case http.StatusForbidden:
+			return "upstream_auth_failed_403"
+		case http.StatusLocked:
+			return "upstream_auth_failed_423"
+		default:
+			return "auto_apply_exec_error"
+		}
+	}
+	switch {
+	case errors.Is(err, ErrAdminCredentialRequired):
+		return "admin_credential_required"
+	case errors.Is(err, ErrUpstreamUnreachable):
+		return "upstream_unreachable"
+	case errors.Is(err, ErrStateLoadDegraded):
+		return "state_load_degraded"
+	case errors.Is(err, ErrPersistenceUnavailable):
+		return "persistence_precheck_failed"
+	case errors.Is(err, errAutoApplyPersistenceSaveFailed):
+		return "persistence_save_failed"
+	case errors.Is(err, errAutoApplyPartialFailure):
+		return "auto_apply_exec_error"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "tick_timeout"
+	}
+	var pe *PersistenceError
+	if errors.As(err, &pe) && pe != nil {
+		switch pe.Op {
+		case "precheck":
+			return "persistence_precheck_failed"
+		case "load_state":
+			return "state_load_degraded"
+		case "save_state", "append_audit":
+			return "persistence_save_failed"
+		}
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr != nil {
+		if pgErr.Code == "57014" {
+			return "tick_timeout"
+		}
+		return "db_query_failed"
+	}
+	return "internal_error"
 }
 
 func (s *Scheduler) nextInterval() time.Duration {

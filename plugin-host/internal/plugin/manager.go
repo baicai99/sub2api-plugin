@@ -31,12 +31,15 @@ type Manager struct {
 	dataDir   string
 	sourceDir string
 
-	mu              sync.RWMutex
-	plugins         map[string]Record
-	installGen      map[string]uint64
-	stateExisted    bool
-	onPurgeConfig   func(pluginID string)
-	beforePurgeHook func() // optional test hook invoked after Uninstall unlock and before purge hook check
+	mu                sync.RWMutex
+	plugins           map[string]Record
+	installGen        map[string]uint64
+	lifecycleGen      map[string]uint64
+	stateExisted      bool
+	onDisable         func(pluginID string)
+	onPurgeConfig     func(pluginID string)
+	beforeDisableHook func() // optional test hook invoked after Disable unlock and before disable hook check
+	beforePurgeHook   func() // optional test hook invoked after Uninstall unlock and before purge/disable hook check
 }
 
 // NewManager initializes the plugin manager rooted at dataDir (isolated from Sub2API).
@@ -56,16 +59,213 @@ func NewManager(dataDir, sourceDir string) (*Manager, error) {
 	}
 
 	m := &Manager{
-		dataDir:    absData,
-		sourceDir:  strings.TrimSpace(sourceDir),
-		plugins:    make(map[string]Record),
-		installGen: make(map[string]uint64),
+		dataDir:      absData,
+		sourceDir:    strings.TrimSpace(sourceDir),
+		plugins:      make(map[string]Record),
+		installGen:   make(map[string]uint64),
+		lifecycleGen: make(map[string]uint64),
 	}
-	m.cleanupOrphanWorkDirs()
+	// Deterministic 3-stage crash-safe startup protocol:
+	// 1. Load committed state
+	// 2. Recover interrupted install/upgrade/uninstall transitions from valid backup candidates
+	// 3. Clean remaining orphan work directories
 	if err := m.loadState(); err != nil {
 		return nil, err
 	}
+	m.recoverInterruptedTransitions()
+	m.cleanupOrphanWorkDirs()
 	return m, nil
+}
+
+type backupCandidate struct {
+	path     string
+	name     string
+	checksum string
+	isBackup bool
+	modTime  time.Time
+}
+
+func validatePluginDir(dir, expectedID string) (Manifest, string, error) {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return Manifest{}, "", fmt.Errorf("plugin directory %q is not a real directory", dir)
+	}
+	manifestPath := filepath.Join(dir, "plugin.json")
+	raw, err := readLimitedFile(manifestPath, 1<<20)
+	if err != nil {
+		return Manifest{}, "", fmt.Errorf("read plugin.json: %w", err)
+	}
+	var mf Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return Manifest{}, "", fmt.Errorf("parse plugin.json: %w", err)
+	}
+	if err := mf.Validate(); err != nil {
+		return Manifest{}, "", err
+	}
+	if expectedID != "" && mf.ID != expectedID {
+		return Manifest{}, "", fmt.Errorf("manifest id %q does not match expected %q", mf.ID, expectedID)
+	}
+	if mf.Frontend.EntryJS != "" {
+		if err := ensureAssetExistsNoFollow(dir, mf.Frontend.EntryJS); err != nil {
+			return Manifest{}, "", fmt.Errorf("frontend.entry_js: %w", err)
+		}
+	}
+	if mf.Frontend.EntryCSS != "" {
+		if err := ensureAssetExistsNoFollow(dir, mf.Frontend.EntryCSS); err != nil {
+			return Manifest{}, "", fmt.Errorf("frontend.entry_css: %w", err)
+		}
+	}
+	checksum, err := computeDirChecksum(dir)
+	if err != nil {
+		return Manifest{}, "", fmt.Errorf("compute checksum: %w", err)
+	}
+	return mf, checksum, nil
+}
+
+func ensureAssetExistsNoFollow(pluginRoot, declared string) error {
+	norm, err := NormalizeAssetRelPath(declared)
+	if err != nil {
+		return err
+	}
+	assetsRoot := filepath.Join(pluginRoot, "assets")
+	assetPath, err := safeJoin(assetsRoot, norm)
+	if err != nil {
+		return err
+	}
+	f, _, err := openRegularNoFollow(assetPath)
+	if err != nil {
+		return fmt.Errorf("missing or invalid file assets/%s: %w", norm, err)
+	}
+	_ = f.Close()
+	return nil
+}
+
+func findBestBackupCandidate(pluginsDir, id, wantChecksum string, requireChecksumMatch, backupOnly bool) (string, string) {
+	entries, err := os.ReadDir(pluginsDir)
+	if err != nil {
+		return "", ""
+	}
+	backupPrefix := ".backup-" + id + "-"
+	uninstallingPrefix := ".uninstalling-" + id + "-"
+	var candidates []backupCandidate
+	for _, e := range entries {
+		name := e.Name()
+		isBackup := strings.HasPrefix(name, backupPrefix)
+		isUninstalling := !backupOnly && strings.HasPrefix(name, uninstallingPrefix)
+		if !isBackup && !isUninstalling {
+			continue
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		candPath := filepath.Join(pluginsDir, name)
+		info, lstatErr := os.Lstat(candPath)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		_, checksum, valErr := validatePluginDir(candPath, id)
+		if valErr != nil {
+			continue
+		}
+		if requireChecksumMatch && wantChecksum != "" && checksum != wantChecksum {
+			continue
+		}
+		candidates = append(candidates, backupCandidate{
+			path:     candPath,
+			name:     name,
+			checksum: checksum,
+			isBackup: isBackup,
+			modTime:  info.ModTime(),
+		})
+	}
+	if len(candidates) == 0 {
+		return "", ""
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if wantChecksum != "" {
+			aMatch := a.checksum == wantChecksum
+			bMatch := b.checksum == wantChecksum
+			if aMatch != bMatch {
+				return aMatch
+			}
+		}
+		if a.isBackup != b.isBackup {
+			return a.isBackup
+		}
+		if !a.modTime.Equal(b.modTime) {
+			return a.modTime.After(b.modTime)
+		}
+		return a.name > b.name
+	})
+	return candidates[0].path, candidates[0].checksum
+}
+
+func (m *Manager) recoverInterruptedTransitions() {
+	if len(m.plugins) == 0 {
+		return
+	}
+	pluginsDir := filepath.Join(m.dataDir, "plugins")
+	ids := make([]string, 0, len(m.plugins))
+	for id := range m.plugins {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		rec := m.plugins[id]
+		targetDir := filepath.Join(pluginsDir, id)
+		_, statErr := os.Lstat(targetDir)
+		if errors.Is(statErr, os.ErrNotExist) {
+			// Case A: targetDir missing (crash between Rename(target->backup/uninstalling) and activation/state save).
+			bestPath, _ := findBestBackupCandidate(pluginsDir, id, rec.Checksum, false, false)
+			if bestPath == "" {
+				slog.Error("missing installed plugin directory and no valid backup candidate found", "plugin_id", id)
+				continue
+			}
+			if err := os.Rename(bestPath, targetDir); err != nil {
+				slog.Error("failed to recover missing plugin directory from backup", "plugin_id", id, "backup", filepath.Base(bestPath), "error", err)
+				continue
+			}
+			syncDirBestEffort(pluginsDir)
+			slog.Warn("recovered missing plugin directory from backup after interrupted transition", "plugin_id", id, "backup", filepath.Base(bestPath))
+			continue
+		}
+		if statErr != nil {
+			slog.Error("failed to stat installed plugin directory during startup recovery", "plugin_id", id, "error", statErr)
+			continue
+		}
+
+		// Case B: targetDir exists but is invalid or uncommitted upgrade (checksum mismatches plugin-state.json).
+		_, targetChecksum, valErr := validatePluginDir(targetDir, id)
+		mismatch := rec.Checksum != "" && targetChecksum != rec.Checksum
+		if valErr == nil && !mismatch {
+			continue
+		}
+		bestPath, _ := findBestBackupCandidate(pluginsDir, id, rec.Checksum, rec.Checksum != "", true)
+		if bestPath == "" && valErr != nil {
+			bestPath, _ = findBestBackupCandidate(pluginsDir, id, rec.Checksum, false, false)
+		}
+		if bestPath == "" {
+			slog.Error("installed plugin directory invalid or checksum mismatch without matching backup", "plugin_id", id, "validation_err", valErr)
+			continue
+		}
+		uncommittedDir := filepath.Join(pluginsDir, fmt.Sprintf(".staging-uncommitted-%s-%s", id, randomHex8()))
+		if err := os.Rename(targetDir, uncommittedDir); err != nil {
+			slog.Error("failed to quarantine uncommitted plugin directory during recovery", "plugin_id", id, "error", err)
+			continue
+		}
+		if err := os.Rename(bestPath, targetDir); err != nil {
+			_ = os.Rename(uncommittedDir, targetDir)
+			slog.Error("failed to restore committed plugin backup during recovery", "plugin_id", id, "backup", filepath.Base(bestPath), "error", err)
+			continue
+		}
+		syncDirBestEffort(pluginsDir)
+		slog.Warn("rolled back uncommitted or invalid plugin directory to committed backup", "plugin_id", id, "backup", filepath.Base(bestPath))
+	}
 }
 
 func (m *Manager) cleanupOrphanWorkDirs() {
@@ -82,6 +282,13 @@ func (m *Manager) cleanupOrphanWorkDirs() {
 			_ = os.RemoveAll(filepath.Join(pluginsDir, name))
 		}
 	}
+}
+
+// SetOnDisable registers a hook called when a plugin is disabled or uninstalled with purge=false.
+func (m *Manager) SetOnDisable(fn func(pluginID string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onDisable = fn
 }
 
 // SetOnPurgeConfig registers a hook called when a plugin is uninstalled with purge=true.
@@ -382,23 +589,27 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 
 	m.mu.Lock()
 
-	targetDir := filepath.Join(m.dataDir, "plugins", mf.ID)
+	pluginsDir := filepath.Join(m.dataDir, "plugins")
+	targetDir := filepath.Join(pluginsDir, mf.ID)
 	backupDir := ""
 	if _, err := os.Lstat(targetDir); err == nil {
-		backupDir = filepath.Join(m.dataDir, "plugins", fmt.Sprintf(".backup-%s-%s", mf.ID, randomHex8()))
+		backupDir = filepath.Join(pluginsDir, fmt.Sprintf(".backup-%s-%020d-%s", mf.ID, time.Now().UTC().UnixNano(), randomHex8()))
 		if err := os.Rename(targetDir, backupDir); err != nil {
 			m.mu.Unlock()
 			return Record{}, fmt.Errorf("backup existing plugin: %w", err)
 		}
+		syncDirBestEffort(pluginsDir)
 	}
 
 	if err := os.Rename(stagingDir, targetDir); err != nil {
 		if backupDir != "" {
 			_ = os.Rename(backupDir, targetDir)
+			syncDirBestEffort(pluginsDir)
 		}
 		m.mu.Unlock()
 		return Record{}, fmt.Errorf("activate plugin directory: %w", err)
 	}
+	syncDirBestEffort(pluginsDir)
 
 	now := time.Now().UTC()
 	prev, existed := m.plugins[mf.ID]
@@ -431,12 +642,15 @@ func (m *Manager) finalizeInstall(stagingDir string, enable bool) (Record, error
 		if backupDir != "" {
 			if rbErr := os.Rename(backupDir, targetDir); rbErr != nil {
 				slog.Error("failed to restore plugin backup dir after state save failure", "plugin_id", mf.ID, "error", rbErr)
+			} else {
+				syncDirBestEffort(pluginsDir)
 			}
 		}
 		m.mu.Unlock()
 		return Record{}, err
 	}
 	m.installGen[mf.ID]++
+	m.lifecycleGen[mf.ID]++
 	m.mu.Unlock()
 
 	if backupDir != "" {
@@ -479,32 +693,54 @@ func (m *Manager) Enable(id string) (Record, error) {
 			m.plugins[id] = prev
 			return Record{}, err
 		}
+		m.lifecycleGen[id]++
 		return next, nil
 	}
 	return prev, nil
 }
 
-// Disable transitions an installed plugin to disabled.
+// Disable transitions an installed plugin to disabled and fires onDisable outside the lock
+// only if no newer lifecycle transition has superseded this disable.
 func (m *Manager) Disable(id string) (Record, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	prev, ok := m.plugins[id]
 	if !ok {
+		m.mu.Unlock()
 		return Record{}, ErrPluginNotFound
 	}
-	if prev.Status != StatusDisabled {
-		next := prev
-		next.Status = StatusDisabled
-		next.UpdatedAt = time.Now().UTC()
-		m.plugins[id] = next
-		if err := m.saveStateLocked(); err != nil {
-			m.plugins[id] = prev
-			return Record{}, err
-		}
-		return next, nil
+	if prev.Status == StatusDisabled {
+		m.mu.Unlock()
+		return prev, nil
 	}
-	return prev, nil
+
+	next := prev
+	next.Status = StatusDisabled
+	next.UpdatedAt = time.Now().UTC()
+	m.plugins[id] = next
+	if err := m.saveStateLocked(); err != nil {
+		m.plugins[id] = prev
+		m.mu.Unlock()
+		return Record{}, err
+	}
+	m.lifecycleGen[id]++
+	disableGen := m.lifecycleGen[id]
+	hook := m.onDisable
+	beforeHook := m.beforeDisableHook
+	m.mu.Unlock()
+
+	if beforeHook != nil {
+		beforeHook()
+	}
+	if hook != nil {
+		m.mu.RLock()
+		cur, exists := m.plugins[id]
+		stillDisabled := m.lifecycleGen[id] == disableGen && (!exists || cur.Status != StatusEnabled)
+		m.mu.RUnlock()
+		if stillDisabled {
+			hook(id)
+		}
+	}
+	return next, nil
 }
 
 // Uninstall disables (if enabled), atomically stages plugin files out of the active directory
@@ -517,14 +753,16 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 		return ErrPluginNotFound
 	}
 
-	targetDir := filepath.Join(m.dataDir, "plugins", id)
+	pluginsDir := filepath.Join(m.dataDir, "plugins")
+	targetDir := filepath.Join(pluginsDir, id)
 	var trashDir string
 	if _, statErr := os.Lstat(targetDir); statErr == nil {
-		trashDir = filepath.Join(m.dataDir, "plugins", fmt.Sprintf(".uninstalling-%s-%s", id, randomHex8()))
+		trashDir = filepath.Join(pluginsDir, fmt.Sprintf(".uninstalling-%s-%s", id, randomHex8()))
 		if err := os.Rename(targetDir, trashDir); err != nil {
 			m.mu.Unlock()
 			return fmt.Errorf("stage plugin uninstall: %w", err)
 		}
+		syncDirBestEffort(pluginsDir)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		m.mu.Unlock()
 		return fmt.Errorf("stat plugin directory: %w", statErr)
@@ -536,6 +774,8 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 		if trashDir != "" {
 			if rbErr := os.Rename(trashDir, targetDir); rbErr != nil {
 				slog.Error("failed to rollback staged plugin uninstall rename", "plugin_id", id, "trash_dir", trashDir, "target_dir", targetDir, "error", rbErr)
+			} else {
+				syncDirBestEffort(pluginsDir)
 			}
 		}
 		m.mu.Unlock()
@@ -543,10 +783,13 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 	}
 	m.installGen[id]++
 	uninstallGen := m.installGen[id]
+	m.lifecycleGen[id]++
+	uninstallLifecycleGen := m.lifecycleGen[id]
 	if purge {
 		_ = os.Remove(m.ConfigPath(id))
 	}
-	hook := m.onPurgeConfig
+	purgeHook := m.onPurgeConfig
+	disableHook := m.onDisable
 	beforeHook := m.beforePurgeHook
 	m.mu.Unlock()
 
@@ -556,12 +799,22 @@ func (m *Manager) Uninstall(id string, purge bool) error {
 	if beforeHook != nil {
 		beforeHook()
 	}
-	if purge && hook != nil {
+	if purge {
+		if purgeHook != nil {
+			m.mu.RLock()
+			stillUninstalled := m.installGen[id] == uninstallGen
+			m.mu.RUnlock()
+			if stillUninstalled {
+				purgeHook(id)
+			}
+		}
+	} else if disableHook != nil {
 		m.mu.RLock()
-		stillUninstalled := m.installGen[id] == uninstallGen
+		cur, exists := m.plugins[id]
+		stillInactive := m.lifecycleGen[id] == uninstallLifecycleGen && (!exists || cur.Status != StatusEnabled)
 		m.mu.RUnlock()
-		if stillUninstalled {
-			hook(id)
+		if stillInactive {
+			disableHook(id)
 		}
 	}
 	return nil
@@ -667,13 +920,13 @@ func (m *Manager) HasEnabledFrontendPlugins() bool {
 	return false
 }
 
-// ResolveEnabledAsset resolves an asset file path ONLY if the plugin is installed and enabled,
-// enforcing dual EvalSymlinks strict subtree confinement and regular-file validation.
-func (m *Manager) ResolveEnabledAsset(pluginID, relPath string) (string, error) {
+// resolveAssetPathLocked resolves a confined asset path under m.mu.RLock/Lock.
+func (m *Manager) resolveAssetPathLocked(pluginID, relPath string) (string, error) {
 	if !validPluginIDRe.MatchString(pluginID) {
 		return "", ErrPluginNotFound
 	}
-	if !m.IsEnabled(pluginID) {
+	rec, ok := m.plugins[pluginID]
+	if !ok || rec.Status != StatusEnabled {
 		return "", ErrPluginNotFound
 	}
 	if strings.ContainsRune(relPath, '\x00') {
@@ -703,6 +956,36 @@ func (m *Manager) ResolveEnabledAsset(pluginID, relPath string) (string, error) 
 	}
 	if !isStrictSubpath(realAssetsRoot, realFullPath) {
 		return "", ErrPluginNotFound
+	}
+	return realFullPath, nil
+}
+
+// OpenEnabledAsset atomically checks enabled status, validates asset confinement, and opens the
+// regular file descriptor under a single RLock so concurrent hot upgrades never cause transient 404s.
+func (m *Manager) OpenEnabledAsset(pluginID, relPath string) (*os.File, os.FileInfo, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	realFullPath, err := m.resolveAssetPathLocked(pluginID, relPath)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	f, fi, err := openRegularNoFollow(realFullPath)
+	if err != nil {
+		return nil, nil, "", ErrPluginNotFound
+	}
+	return f, fi, filepath.Base(realFullPath), nil
+}
+
+// ResolveEnabledAsset resolves an asset file path ONLY if the plugin is installed and enabled,
+// enforcing dual EvalSymlinks strict subtree confinement and regular-file validation under RLock.
+func (m *Manager) ResolveEnabledAsset(pluginID, relPath string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	realFullPath, err := m.resolveAssetPathLocked(pluginID, relPath)
+	if err != nil {
+		return "", err
 	}
 	info, err := os.Stat(realFullPath)
 	if err != nil || !info.Mode().IsRegular() {

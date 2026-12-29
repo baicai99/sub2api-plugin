@@ -2,12 +2,19 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"sub2api-plugin-host/internal/alerting"
+	"sub2api-plugin-host/internal/plugin"
 	"sub2api-plugin-host/internal/scoring"
 	"sub2api-plugin-host/internal/telemetry"
 )
@@ -38,5 +45,235 @@ func TestWaitForScheduler_ExitsBeforePoolCloseAndHandlesTimeout(t *testing.T) {
 	never := make(chan struct{})
 	if waitForScheduler(never, 20*time.Millisecond, logger) {
 		t.Fatal("expected waitForScheduler to return false on timeout")
+	}
+}
+
+type stubSchedulerRunner struct {
+	autoReady    atomic.Bool
+	scheduledCnt atomic.Int64
+	inspectCnt   atomic.Int64
+}
+
+func (s *stubSchedulerRunner) AutoApplyReady() bool {
+	return s.autoReady.Load()
+}
+
+func (s *stubSchedulerRunner) RunScheduledTick(ctx context.Context) error {
+	s.scheduledCnt.Add(1)
+	return nil
+}
+
+func (s *stubSchedulerRunner) RunHealthInspectTick(ctx context.Context) error {
+	s.inspectCnt.Add(1)
+	return nil
+}
+
+func writeTestAccountQualitySource(t *testing.T, sourceDir string) {
+	t.Helper()
+	pluginDir := filepath.Join(sourceDir, telemetry.PluginIDAccountQuality)
+	assetsDir := filepath.Join(pluginDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{
+  "schema_version": 1,
+  "id": "account-quality",
+  "name": "Account Quality",
+  "version": "1.5.0",
+  "frontend": {
+    "entry_js": "assets/loader.js",
+    "entry_css": "assets/loader.css",
+    "mount_routes": ["/admin/accounts", "/admin/settings"]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "loader.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "loader.css"), []byte("body{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	sourceDir := filepath.Join(tmpDir, "source")
+	writeTestAccountQualitySource(t, sourceDir)
+
+	mgr, err := plugin.NewManager(dataDir, sourceDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if _, err := mgr.BootstrapFromSource([]string{telemetry.PluginIDAccountQuality}); err != nil {
+		t.Fatalf("BootstrapFromSource: %v", err)
+	}
+
+	cfgStore, err := telemetry.NewConfigStore(mgr.ConfigPath(telemetry.PluginIDAccountQuality))
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+	_, err = cfgStore.Update(func(cfg *telemetry.AccountQualityConfig) {
+		cfg.Scoring.Enabled = true
+		cfg.Scoring.Scheduling.Mode = "auto"
+		cfg.Scoring.Scheduling.IntervalSeconds = 15
+	})
+	if err != nil {
+		t.Fatalf("cfgStore.Update: %v", err)
+	}
+
+	alertStore, err := alerting.NewStore(mgr.DataDir())
+	if err != nil {
+		t.Fatalf("alerting.NewStore: %v", err)
+	}
+	ssrfGuard, err := alerting.NewSSRFGuard(alerting.SSRFConfig{
+		AllowInsecureHTTP: true,
+		AllowPrivateHosts: []string{"127.0.0.1", "localhost"},
+		Logger:            logger,
+	})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+
+	// Slow webhook so queued alerts are still pending when Disable() runs.
+	blockCh := make(chan struct{})
+	var webhookHits atomic.Int64
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookHits.Add(1)
+		select {
+		case <-blockCh:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer func() {
+		close(blockCh)
+		webhookSrv.Close()
+	}()
+
+	if err := alertStore.SaveChannels([]alerting.Channel{{
+		ID:          "ch-test-1",
+		Name:        "test-webhook",
+		Type:        alerting.ChannelTypeWebhook,
+		Enabled:     true,
+		WebhookURL:  webhookSrv.URL,
+		AuthMode:    alerting.AuthModeNone,
+		Events:      []string{alerting.EventAutoApplyFailure},
+		MinSeverity: alerting.SeverityInfo,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}}); err != nil {
+		t.Fatalf("SaveChannels: %v", err)
+	}
+	policy, err := alertStore.LoadPolicy()
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+	policy.Enabled = true
+	policy.Rules.AutoApplyFailure.Enabled = true
+	if err := alertStore.SavePolicy(policy); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	dispatcher := alerting.NewDispatcher(alertStore, ssrfGuard, logger)
+	engine, err := alerting.NewEngine(alertStore, dispatcher, logger)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	bindPluginLifecycleHooks(mgr, nil, nil, engine, dispatcher, logger)
+
+	// Trigger auto_apply_failure while plugin is enabled (without starting dispatcher worker so queue holds pending jobs).
+	bridge := newAlertTickBridge(engine, mgr)
+	bridge.ObserveTick(scoring.TickSnapshot{
+		ObservedAt:          time.Now().UTC(),
+		Trigger:             "auto",
+		Mode:                "auto",
+		AutoApplyError:      "upstream_auth_failed_401",
+		AutoApplyHTTPStatus: http.StatusUnauthorized,
+		AutoApplyEligible:   2,
+		AutoApplyFailed:     2,
+	})
+
+	if !engine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply") {
+		t.Fatal("expected auto_apply_failure to be firing before Disable")
+	}
+
+	// Disable plugin -> must drain pending alerts and silently converge auto_apply_failure to OK.
+	if _, err := mgr.Disable(telemetry.PluginIDAccountQuality); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+
+	if engine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply") {
+		t.Fatal("expected auto_apply_failure to be silently converged after Disable")
+	}
+	if diag := engine.Diagnostics(time.Now().UTC()); diag.FiringCount != 0 {
+		t.Fatalf("expected FiringCount=0 after Disable, got %d", diag.FiringCount)
+	}
+
+	// Start dispatcher now: drained pending queue must produce 0 webhook hits.
+	dispatcher.Start()
+	defer dispatcher.Shutdown(2 * time.Second)
+	if !dispatcher.WaitIdle(time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if got := webhookHits.Load(); got != 0 {
+		t.Fatalf("expected 0 webhook deliveries after PurgePending on Disable, got %d", got)
+	}
+
+	// Start scheduler with plugin disabled: 0 scheduled ticks & 0 inspect ticks.
+	runner := &stubSchedulerRunner{}
+	runner.autoReady.Store(true)
+	sched := scoring.NewScheduler(runner, cfgStore, logger)
+	pluginEnabledFn := func() bool { return mgr.IsEnabled(telemetry.PluginIDAccountQuality) }
+	sched.SetPluginEnabled(pluginEnabledFn)
+	sched.SetHealthInspectEnabled(func() bool { return pluginEnabledFn() && engine.IsEnabled() })
+
+	schedCtx, cancelSched := context.WithCancel(context.Background())
+	sched.Start(schedCtx)
+	time.Sleep(80 * time.Millisecond)
+	cancelSched()
+	if !waitForScheduler(sched.Done(), time.Second, logger) {
+		t.Fatal("scheduler did not stop in time")
+	}
+	if runner.scheduledCnt.Load() != 0 || runner.inspectCnt.Load() != 0 {
+		t.Fatalf("expected 0 ticks while plugin disabled, got scheduled=%d inspect=%d",
+			runner.scheduledCnt.Load(), runner.inspectCnt.Load())
+	}
+
+	// Diagnostics handler remains reachable when plugin is disabled and accurately reports plugin_enabled=false.
+	pluginHandler := plugin.NewHandler(mgr, nil)
+	pluginHandler.SetDiagnosticsProviders(buildDiagnosticsProviders(sched, nil, nil, engine))
+	mux := http.NewServeMux()
+	pluginHandler.RegisterPublicRoutes(mux)
+	pluginHandler.RegisterAdminRoutes(mux, func(next http.Handler) http.Handler { return next })
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/diagnostics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/plugins/diagnostics when disabled, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Code int `json:"code"`
+		Data struct {
+			Scheduler struct {
+				PluginEnabled bool `json:"plugin_enabled"`
+			} `json:"scheduler"`
+			Alerting struct {
+				FiringCount int `json:"firing_count"`
+			} `json:"alerting"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal diagnostics: %v", err)
+	}
+	if env.Data.Scheduler.PluginEnabled {
+		t.Fatal("expected diagnostics scheduler.plugin_enabled=false")
+	}
+	if env.Data.Alerting.FiringCount != 0 {
+		t.Fatalf("expected diagnostics alerting.firing_count=0, got %d", env.Data.Alerting.FiringCount)
 	}
 }

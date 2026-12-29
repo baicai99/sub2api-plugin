@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +27,7 @@ const (
 	maxSamplesPerAccount   = 100
 	maxSampleRetentionDays = 7
 	statePruneInactiveDays = 30
+	writeProbePayloadBytes = 4096
 )
 
 var (
@@ -58,10 +61,18 @@ type Store struct {
 	samplesMu sync.Mutex
 	secretMu  sync.Mutex
 
+	purgeGen atomic.Uint64
+
 	// Configurable limits (overridable in unit tests)
 	maxAuditLines  int
 	keepAuditLines int
 	maxAuditBytes  int64
+
+	// Package-private fault-injection hooks for deterministic CI testing (incl. UID 0 containers).
+	testCheckWritableHook func() error
+	testLoadStateHook     func() (StateLoadResult, bool)
+	testSaveStateHook     func() error
+	testAppendAuditHook   func() error
 
 	// Lightweight (mtime, size) summary cache for ListDailyDates, guarded by dailyMu.
 	dailyDateCache  map[string]dailyDateCacheEntry
@@ -94,6 +105,7 @@ func NewStore(pluginDataDir string) (*Store, error) {
 	if err := os.MkdirAll(dailyDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create scoring/daily dir: %w", err)
 	}
+	cleanupStrayWriteProbes(scoringDir)
 	return &Store{
 		dataDir:        absRoot,
 		scoringDir:     scoringDir,
@@ -103,6 +115,126 @@ func NewStore(pluginDataDir string) (*Store, error) {
 		maxAuditBytes:  maxAuditBytes,
 		dailyDateCache: make(map[string]dailyDateCacheEntry),
 	}, nil
+}
+
+func cleanupStrayWriteProbes(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), ".write-probe-") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// PurgeGen returns the current monotonic purge generation counter.
+func (s *Store) PurgeGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.purgeGen.Load()
+}
+
+// BumpPurgeGen atomically increments the purge generation counter to fence in-flight writes.
+func (s *Store) BumpPurgeGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.purgeGen.Add(1)
+}
+
+// CheckWritable verifies that the scoring directory and existing state/audit files are writable.
+func (s *Store) CheckWritable() error {
+	if s == nil {
+		return nil
+	}
+	return s.CheckWritableIfGen(s.PurgeGen())
+}
+
+// CheckWritableIfGen verifies writability using a 4 KiB synced block probe and audit append check
+// while asserting the store has not been purged since gen. Lock order: stateMu -> auditMu.
+func (s *Store) CheckWritableIfGen(gen uint64) error {
+	if s == nil {
+		return nil
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return ErrStorePurged
+	}
+	if s.testCheckWritableHook != nil {
+		if err := s.testCheckWritableHook(); err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(s.scoringDir, 0o755); err != nil {
+		return fmt.Errorf("create scoring dir: %w", err)
+	}
+
+	probe, err := os.CreateTemp(s.scoringDir, ".write-probe-*")
+	if err != nil {
+		return fmt.Errorf("create write probe: %w", err)
+	}
+	probePath := probe.Name()
+	var payload [writeProbePayloadBytes]byte
+	for i := range payload {
+		payload[i] = 'W'
+	}
+	if _, err := probe.Write(payload[:]); err != nil {
+		_ = probe.Close()
+		_ = os.Remove(probePath)
+		return fmt.Errorf("write probe payload: %w", err)
+	}
+	if err := probe.Sync(); err != nil {
+		_ = probe.Close()
+		_ = os.Remove(probePath)
+		return fmt.Errorf("sync write probe: %w", err)
+	}
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(probePath)
+		return fmt.Errorf("close write probe: %w", err)
+	}
+	if err := os.Remove(probePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove write probe: %w", err)
+	}
+
+	auditPath := s.AuditPath()
+	if info, statErr := os.Stat(auditPath); statErr == nil {
+		if info.IsDir() {
+			return fmt.Errorf("audit path is a directory: %w", syscall.EISDIR)
+		}
+		af, openErr := os.OpenFile(auditPath, os.O_WRONLY|os.O_APPEND, 0)
+		if openErr != nil {
+			return fmt.Errorf("open existing audit log for append: %w", openErr)
+		}
+		if _, wErr := af.Write(nil); wErr != nil {
+			_ = af.Close()
+			return fmt.Errorf("probe existing audit log write: %w", wErr)
+		}
+		if closeErr := af.Close(); closeErr != nil {
+			return fmt.Errorf("close probed audit log: %w", closeErr)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat audit log: %w", statErr)
+	}
+
+	for _, p := range []string{s.StatePath(), s.StateBackupPath()} {
+		if info, statErr := os.Stat(p); statErr == nil {
+			if info.IsDir() {
+				return fmt.Errorf("state path is a directory: %w", syscall.EISDIR)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat state file: %w", statErr)
+		}
+	}
+
+	return nil
 }
 
 // StatePath returns PLUGIN_DATA_DIR/scoring/state.json.
@@ -159,8 +291,17 @@ func (s *Store) LoadAdminAPIKey() (string, error) {
 // SaveAdminAPIKey atomically persists the UI-configured Sub2API Admin API Key with 0600 permissions.
 // Passing an empty key removes the secret file cleanly.
 func (s *Store) SaveAdminAPIKey(apiKey string) error {
+	return s.SaveAdminAPIKeyIfGen(s.PurgeGen(), apiKey)
+}
+
+// SaveAdminAPIKeyIfGen persists or removes the UI-configured Admin API Key only when purgeGen == gen.
+func (s *Store) SaveAdminAPIKeyIfGen(gen uint64, apiKey string) error {
 	s.secretMu.Lock()
 	defer s.secretMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return ErrStorePurged
+	}
 
 	trimmed := strings.TrimSpace(apiKey)
 	target := s.AdminAPIKeyPath()
@@ -195,9 +336,41 @@ func (s *Store) DailyPath(date string) (string, error) {
 // EMA / Hysteresis / Anti-Starvation State (scoring/state.json)
 // -----------------------------------------------------------------------------
 
+// StateLoadOutcome classifies the exact read outcome across state.json and state.json.bak.
+type StateLoadOutcome string
+
+const (
+	StateLoadOK                  StateLoadOutcome = "ok"
+	StateLoadFreshEmpty          StateLoadOutcome = "fresh_empty"
+	StateLoadRecoveredFromBackup StateLoadOutcome = "recovered_from_backup"
+	StateLoadDegraded            StateLoadOutcome = "degraded"
+)
+
+// StateLoadResult captures full read-path diagnostics so callers never overwrite durable
+// state.json / state.json.bak with an empty state after transient I/O or corruption errors.
+type StateLoadResult struct {
+	State               ScoringStateFile
+	Outcome             StateLoadOutcome
+	Degraded            bool
+	RecoveredFromBackup bool
+	PrimaryErr          error
+	BackupErr           error
+}
+
+func emptyScoringState() ScoringStateFile {
+	return ScoringStateFile{
+		SchemaVersion: storeSchemaVersion,
+		Accounts:      make(map[string]AccountScoringState),
+	}
+}
+
 func parseScoringState(raw []byte) (ScoringStateFile, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		return ScoringStateFile{}, errCorruptScoringState
+	}
 	var st ScoringStateFile
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if err := json.Unmarshal(trimmed, &st); err != nil {
 		return ScoringStateFile{}, err
 	}
 	if st.SchemaVersion == 0 {
@@ -209,65 +382,173 @@ func parseScoringState(raw []byte) (ScoringStateFile, error) {
 	return st, nil
 }
 
-func (s *Store) loadStateDetailed() (st ScoringStateFile, recoveredFromBackup bool, primaryErr error, err error) {
+// LoadStateDetailed reads state.json with automatic fallback to state.json.bak across all 6
+// combinations of (missing / corrupt / I/O error / valid). Never silently treats corrupt or
+// unreadable backup files as fresh empty state.
+func (s *Store) LoadStateDetailed() StateLoadResult {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+
+	if s.testLoadStateHook != nil {
+		if res, override := s.testLoadStateHook(); override {
+			if res.State.Accounts == nil {
+				res.State.Accounts = make(map[string]AccountScoringState)
+			}
+			return res
+		}
+	}
 
 	raw, readErr := os.ReadFile(s.StatePath())
 	if readErr == nil {
 		parsed, parseErr := parseScoringState(raw)
 		if parseErr == nil {
-			return parsed, false, nil, nil
-		}
-		// Primary state.json failed JSON parsing; attempt recovery from state.json.bak
-		// so critical durable flags (e.g. CircuitBrokenByPlugin=true) are not silently lost.
-		if bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath()); bakReadErr == nil {
-			if bakSt, bakParseErr := parseScoringState(bakRaw); bakParseErr == nil {
-				return bakSt, true, parseErr, nil
+			return StateLoadResult{
+				State:   parsed,
+				Outcome: StateLoadOK,
 			}
 		}
-		return ScoringStateFile{}, false, parseErr, fmt.Errorf("parse scoring state: %w", parseErr)
+		// Primary state.json failed JSON parsing; attempt recovery from state.json.bak.
+		bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath())
+		if bakReadErr == nil {
+			if bakSt, bakParseErr := parseScoringState(bakRaw); bakParseErr == nil {
+				return StateLoadResult{
+					State:               bakSt,
+					Outcome:             StateLoadRecoveredFromBackup,
+					RecoveredFromBackup: true,
+					PrimaryErr:          parseErr,
+				}
+			} else {
+				return StateLoadResult{
+					State:      emptyScoringState(),
+					Outcome:    StateLoadDegraded,
+					Degraded:   true,
+					PrimaryErr: parseErr,
+					BackupErr:  bakParseErr,
+				}
+			}
+		}
+		return StateLoadResult{
+			State:      emptyScoringState(),
+			Outcome:    StateLoadDegraded,
+			Degraded:   true,
+			PrimaryErr: parseErr,
+			BackupErr:  bakReadErr,
+		}
 	}
 
 	if errors.Is(readErr, os.ErrNotExist) {
-		if bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath()); bakReadErr == nil {
+		bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath())
+		if bakReadErr == nil {
 			if bakSt, bakParseErr := parseScoringState(bakRaw); bakParseErr == nil {
-				return bakSt, true, readErr, nil
+				return StateLoadResult{
+					State:               bakSt,
+					Outcome:             StateLoadRecoveredFromBackup,
+					RecoveredFromBackup: true,
+					PrimaryErr:          readErr,
+				}
+			} else {
+				return StateLoadResult{
+					State:      emptyScoringState(),
+					Outcome:    StateLoadDegraded,
+					Degraded:   true,
+					PrimaryErr: readErr,
+					BackupErr:  bakParseErr,
+				}
 			}
 		}
-		return ScoringStateFile{
-			SchemaVersion: storeSchemaVersion,
-			Accounts:      make(map[string]AccountScoringState),
-		}, false, nil, nil
-	}
-
-	if bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath()); bakReadErr == nil {
-		if bakSt, bakParseErr := parseScoringState(bakRaw); bakParseErr == nil {
-			return bakSt, true, readErr, nil
+		if errors.Is(bakReadErr, os.ErrNotExist) {
+			return StateLoadResult{
+				State:   emptyScoringState(),
+				Outcome: StateLoadFreshEmpty,
+			}
+		}
+		return StateLoadResult{
+			State:      emptyScoringState(),
+			Outcome:    StateLoadDegraded,
+			Degraded:   true,
+			PrimaryErr: readErr,
+			BackupErr:  bakReadErr,
 		}
 	}
-	return ScoringStateFile{}, false, readErr, fmt.Errorf("read scoring state: %w", readErr)
+
+	// Primary state.json returned a non-ErrNotExist error (e.g. EACCES, EMFILE, EIO).
+	bakRaw, bakReadErr := os.ReadFile(s.StateBackupPath())
+	if bakReadErr == nil {
+		if bakSt, bakParseErr := parseScoringState(bakRaw); bakParseErr == nil {
+			return StateLoadResult{
+				State:               bakSt,
+				Outcome:             StateLoadRecoveredFromBackup,
+				RecoveredFromBackup: true,
+				PrimaryErr:          readErr,
+			}
+		} else {
+			return StateLoadResult{
+				State:      emptyScoringState(),
+				Outcome:    StateLoadDegraded,
+				Degraded:   true,
+				PrimaryErr: readErr,
+				BackupErr:  bakParseErr,
+			}
+		}
+	}
+	return StateLoadResult{
+		State:      emptyScoringState(),
+		Outcome:    StateLoadDegraded,
+		Degraded:   true,
+		PrimaryErr: readErr,
+		BackupErr:  bakReadErr,
+	}
+}
+
+func firstNonNilErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LoadState reads PLUGIN_DATA_DIR/scoring/state.json, automatically falling back to
 // state.json.bak if the primary file is corrupted, or returns an initialized empty state.
 func (s *Store) LoadState() (ScoringStateFile, error) {
-	st, recovered, primaryErr, err := s.loadStateDetailed()
-	if recovered {
+	res := s.LoadStateDetailed()
+	if res.RecoveredFromBackup {
 		slog.Warn("corrupt or missing scoring state.json; recovered from state.json.bak",
 			"state_path", s.StatePath(),
 			"backup_path", s.StateBackupPath(),
-			"primary_error", primaryErr,
+			"primary_error", res.PrimaryErr,
 		)
 	}
-	return st, err
+	if res.Degraded {
+		cause := res.PrimaryErr
+		if cause == nil || errors.Is(cause, os.ErrNotExist) {
+			cause = firstNonNilErr(res.BackupErr, res.PrimaryErr)
+		}
+		return ScoringStateFile{}, fmt.Errorf("load scoring state: %w", cause)
+	}
+	return res.State, nil
 }
 
 // SaveState atomically persists PLUGIN_DATA_DIR/scoring/state.json (preserving the previous valid
 // snapshot in state.json.bak first) and lazily prunes entries unseen for > 30 days.
 func (s *Store) SaveState(st ScoringStateFile) error {
+	return s.SaveStateIfGen(s.PurgeGen(), st)
+}
+
+// SaveStateIfGen atomically persists scoring/state.json only when purgeGen == gen.
+func (s *Store) SaveStateIfGen(gen uint64, st ScoringStateFile) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return ErrStorePurged
+	}
+	if s.testSaveStateHook != nil {
+		if err := s.testSaveStateHook(); err != nil {
+			return err
+		}
+	}
 
 	now := time.Now().UTC()
 	st.SchemaVersion = storeSchemaVersion
@@ -345,6 +626,11 @@ func (s *Store) LoadDailyReport(date, tz string) (*DailyReport, bool, error) {
 // SaveDailyReport atomically writes PLUGIN_DATA_DIR/scoring/daily/YYYY-MM-DD.json
 // and enforces retentionDays cleanup.
 func (s *Store) SaveDailyReport(rep *DailyReport, retentionDays int) error {
+	return s.SaveDailyReportIfGen(s.PurgeGen(), rep, retentionDays)
+}
+
+// SaveDailyReportIfGen atomically writes a daily report snapshot only when purgeGen == gen.
+func (s *Store) SaveDailyReportIfGen(gen uint64, rep *DailyReport, retentionDays int) error {
 	if rep == nil {
 		return fmt.Errorf("daily report must not be nil")
 	}
@@ -364,6 +650,10 @@ func (s *Store) SaveDailyReport(rep *DailyReport, retentionDays int) error {
 
 	s.dailyMu.Lock()
 	defer s.dailyMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return ErrStorePurged
+	}
 
 	if err := atomicWriteFile(target, append(data, '\n')); err != nil {
 		return err
@@ -502,9 +792,14 @@ func (s *Store) ListDailyDates() ([]DailyDateIndexItem, error) {
 // Bounded Priority Audit Log (scoring/priority-audit.jsonl)
 // -----------------------------------------------------------------------------
 
-// AppendAudit appends one JSONL audit record and atomically compacts the file
-// when line count or byte size exceeds configured bounds.
+// AppendAudit appends one JSONL audit record with f.Sync() crash durability and atomically
+// compacts the file when line count or byte size exceeds configured bounds.
 func (s *Store) AppendAudit(rec PriorityAuditRecord) error {
+	return s.AppendAuditIfGen(s.PurgeGen(), rec)
+}
+
+// AppendAuditIfGen appends one JSONL audit record only when purgeGen == gen.
+func (s *Store) AppendAuditIfGen(gen uint64, rec PriorityAuditRecord) error {
 	// Strip read-derived bidirectional rollback summary fields before persisting
 	// so priority-audit.jsonl remains minimal and append-only.
 	rec.RolledBackByRunID = ""
@@ -521,24 +816,66 @@ func (s *Store) AppendAudit(rec PriorityAuditRecord) error {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
 
+	if s.purgeGen.Load() != gen {
+		return ErrStorePurged
+	}
+	if s.testAppendAuditHook != nil {
+		if err := s.testAppendAuditHook(); err != nil {
+			s.auditLineCountKnown = false
+			return err
+		}
+	}
+
+	return s.appendAuditLocked(line)
+}
+
+func (s *Store) appendAuditLocked(line []byte) error {
 	if err := os.MkdirAll(s.scoringDir, 0o755); err != nil {
+		s.auditLineCountKnown = false
 		return fmt.Errorf("create scoring dir: %w", err)
 	}
 
 	path := s.AuditPath()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		s.auditLineCountKnown = false
 		return fmt.Errorf("open audit log: %w", err)
 	}
-	if _, err := f.Write(line); err != nil {
+	var origSize int64
+	if fi, statErr := f.Stat(); statErr == nil {
+		origSize = fi.Size()
+	} else {
 		_ = f.Close()
+		s.auditLineCountKnown = false
+		return fmt.Errorf("stat audit log: %w", statErr)
+	}
+	wasNew := origSize == 0
+
+	if _, err := f.Write(line); err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Close()
+		s.auditLineCountKnown = false
 		return fmt.Errorf("append audit log: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Close()
+		s.auditLineCountKnown = false
+		return fmt.Errorf("sync audit log: %w", err)
+	}
 	if err := f.Close(); err != nil {
+		s.auditLineCountKnown = false
 		return fmt.Errorf("close audit log: %w", err)
 	}
+	if wasNew {
+		syncDirBestEffort(s.scoringDir)
+	}
 
-	return s.compactAuditIfNeededLocked(path, int64(len(line)))
+	if err := s.compactAuditIfNeededLocked(path, int64(len(line))); err != nil {
+		s.auditLineCountKnown = false
+		return err
+	}
+	return nil
 }
 
 func (s *Store) compactAuditIfNeededLocked(path string, appendedBytes int64) error {
@@ -675,6 +1012,26 @@ func recordRollbackTracker(byTarget map[string]*auditRollbackTracker, rec Priori
 	}
 }
 
+func isPriorityApplied(ch PriorityApplyChange) bool {
+	if ch.PriorityApplied != nil {
+		return *ch.PriorityApplied
+	}
+	return ch.Status == "applied" && ch.OldPriority != ch.NewPriority
+}
+
+func isSchedulableApplied(ch PriorityApplyChange) bool {
+	if ch.SchedulableApplied != nil {
+		return *ch.SchedulableApplied
+	}
+	return ch.Status == "applied" && (ch.SchedulableChanged ||
+		(ch.OldSchedulable != nil && ch.NewSchedulable != nil && *ch.OldSchedulable != *ch.NewSchedulable))
+}
+
+func isRollbackableChange(ch PriorityApplyChange) bool {
+	return ch.AccountID > 0 && (ch.Status == "applied" ||
+		(ch.Status == "partial_failed" && (isPriorityApplied(ch) || isSchedulableApplied(ch))))
+}
+
 func applyRollbackLinkMetadata(rec *PriorityAuditRecord, tr *auditRollbackTracker) {
 	if rec == nil || tr == nil || len(tr.accountMap) == 0 {
 		return
@@ -692,7 +1049,7 @@ func applyRollbackLinkMetadata(rec *PriorityAuditRecord, tr *auditRollbackTracke
 
 	appliedSet := make(map[int64]struct{})
 	for _, ch := range rec.Changes {
-		if ch.Status == "applied" && ch.AccountID > 0 {
+		if isRollbackableChange(ch) {
 			appliedSet[ch.AccountID] = struct{}{}
 		}
 	}
@@ -901,6 +1258,11 @@ func (s *Store) loadLatencySamplesLocked() (LatencySamplesFile, error) {
 // AddLatencySamples merges, validates, retains (7d / max 100 per account), and atomically writes
 // PLUGIN_DATA_DIR/latency-samples.json. Returns the number of accepted samples.
 func (s *Store) AddLatencySamples(samples []ManualLatencySample, now time.Time) (int, error) {
+	return s.AddLatencySamplesIfGen(s.PurgeGen(), samples, now)
+}
+
+// AddLatencySamplesIfGen merges and writes latency samples only when purgeGen == gen.
+func (s *Store) AddLatencySamplesIfGen(gen uint64, samples []ManualLatencySample, now time.Time) (int, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
@@ -909,6 +1271,10 @@ func (s *Store) AddLatencySamples(samples []ManualLatencySample, now time.Time) 
 
 	s.samplesMu.Lock()
 	defer s.samplesMu.Unlock()
+
+	if s.purgeGen.Load() != gen {
+		return 0, ErrStorePurged
+	}
 
 	file, err := s.loadLatencySamplesLocked()
 	if err != nil {
@@ -977,7 +1343,8 @@ func (s *Store) AddLatencySamples(samples []ManualLatencySample, now time.Time) 
 }
 
 // PurgeAll deletes all isolated scoring data & latency samples (called on uninstall purge=true)
-// and recreates empty scoring/daily directory.
+// and bumps purgeGen so in-flight writers cannot resurrect deleted directories or files.
+// Lock order: stateMu -> dailyMu -> auditMu -> samplesMu -> secretMu.
 func (s *Store) PurgeAll() error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -990,13 +1357,14 @@ func (s *Store) PurgeAll() error {
 	s.secretMu.Lock()
 	defer s.secretMu.Unlock()
 
+	s.purgeGen.Add(1)
 	_ = os.RemoveAll(s.scoringDir)
 	_ = os.Remove(s.LatencySamplesPath())
 	clear(s.dailyDateCache)
 	s.auditLineCount = 0
 	s.auditLineCountKnown = false
 	s.auditLastSize = 0
-	return os.MkdirAll(s.dailyDir, 0o755)
+	return nil
 }
 
 func normalizeSampleStatus(s string) string {

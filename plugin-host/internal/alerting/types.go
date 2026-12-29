@@ -58,6 +58,12 @@ const (
 	SeverityInfo     = "info"
 )
 
+// EventType is a type alias for alert event type strings.
+type EventType = string
+
+// AlertAction is a type alias for alert action strings ("firing" | "resolved" | "mixed" | "test").
+type AlertAction = string
+
 // Event types (6 runtime + 1 explicit test).
 const (
 	EventAccountAuthDead         = "account_auth_dead"
@@ -528,6 +534,33 @@ type RuntimeStatus struct {
 	PrivateHostsAllowlistConfigured bool `json:"private_hosts_allowlist_configured"`
 }
 
+// AlertingRuntimeDiagnostics provides an O(1), zero-disk-scan health summary
+// for /api/plugins/health and /api/plugins/diagnostics.
+type AlertingRuntimeDiagnostics struct {
+	Enabled             bool
+	FiringCount         int
+	QueueDroppedTotal   int64
+	DeliveryFailures24h int64
+}
+
+// DispatchEntityRef links an outbound DispatchJob back to an in-flight entity delivery attempt.
+type DispatchEntityRef struct {
+	AttemptID uint64
+	StateKey  string
+	Action    AlertAction
+	Severity  string
+}
+
+// DispatchJob represents one channel-specific outbound alert batch queued for async delivery.
+type DispatchJob struct {
+	Channel       Channel
+	Batch         AlertBatch
+	PurgeGen      uint64
+	DispatchedAt  time.Time
+	QuotaReserved bool
+	EntityRefs    []DispatchEntityRef
+}
+
 // ConfigResponse is returned by GET/PUT /api/plugins/account-quality/alerts/config.
 type ConfigResponse struct {
 	Policy   PolicyConfig  `json:"policy"`
@@ -558,6 +591,8 @@ type EntityAlertState struct {
 	FireCount             int        `json:"fire_count"`
 	SuppressedCount       int        `json:"suppressed_count"`
 	LastSummary           string     `json:"last_summary,omitempty"`
+	MaxNotifiedSeverity   string     `json:"max_notified_severity,omitempty"`
+	LastAttemptFailedAt   *time.Time `json:"last_attempt_failed_at,omitempty"`
 }
 
 type StateFile struct {
@@ -598,6 +633,10 @@ func (s StateFile) Clone() StateFile {
 		if v.LastResolvedAt != nil {
 			t := *v.LastResolvedAt
 			vc.LastResolvedAt = &t
+		}
+		if v.LastAttemptFailedAt != nil {
+			t := *v.LastAttemptFailedAt
+			vc.LastAttemptFailedAt = &t
 		}
 		cp.Entities[k] = vc
 	}
@@ -761,17 +800,18 @@ type GroupSignal struct {
 }
 
 type HealthSnapshot struct {
-	ObservedAt          time.Time
-	Trigger             string // "auto" | "health_inspect"
-	Mode                string // "auto" | "dry_run"
-	OpsEnabled          bool
-	Accounts            []AccountSignal // nil => skip account/group rules (e.g. credential-only failure)
-	Groups              []GroupSignal
-	AutoApplyRunID      string
-	AutoApplyError      string
-	AutoApplyHTTPStatus int
-	AutoApplyEligible   int
-	AutoApplyApplied    int
-	AutoApplyFailed     int
-	AutoApplyFailedIDs  []int64
+	ObservedAt              time.Time
+	Trigger                 string // "auto" | "health_inspect"
+	Mode                    string // "auto" | "dry_run"
+	OpsEnabled              bool
+	Accounts                []AccountSignal // nil => skip account/group rules (e.g. credential-only failure)
+	Groups                  []GroupSignal
+	AutoApplyRunID          string
+	AutoApplyError          string
+	AutoApplyHTTPStatus     int
+	AutoApplyEligible       int
+	AutoApplyApplied        int
+	AutoApplyFailed         int
+	AutoApplyFailedIDs      []int64
+	AutoApplyHealthVerified bool
 }

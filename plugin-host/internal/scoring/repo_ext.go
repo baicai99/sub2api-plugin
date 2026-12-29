@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -71,12 +70,12 @@ const (
 	finopsGroupsSchemaNone    int32 = 2 // skip groups table, synthesize "Group #<id>"
 )
 
-type pgxTxQueryer struct {
-	tx pgx.Tx
+type pgBulkheadQueryer struct {
+	bh *telemetry.PGBulkhead
 }
 
-func (q pgxTxQueryer) Query(ctx context.Context, sql string, args ...any) (pgRows, error) {
-	return q.tx.Query(ctx, sql, args...)
+func (q pgBulkheadQueryer) Query(ctx context.Context, sql string, args ...any) (pgRows, error) {
+	return q.bh.Query(ctx, sql, args...)
 }
 
 func advanceAtomicLevel(dst *atomic.Int32, target int32) (prev int32, changed bool) {
@@ -161,6 +160,11 @@ func (r *PostgresFeatureRepo) activeQueryer() pgQueryer {
 	}
 	if r.queryer != nil {
 		return r.queryer
+	}
+	if r.PostgresRepo != nil {
+		if bh := r.PostgresRepo.Bulkhead(); bh != nil {
+			return pgBulkheadQueryer{bh: bh}
+		}
 	}
 	if r.pool != nil {
 		return pgxPoolQueryer{pool: r.pool}
@@ -307,53 +311,23 @@ LIMIT 2000`
 
 // QueryAccountsForWindow returns all non-deleted accounts PLUS any soft-deleted accounts
 // that recorded usage_logs or non-noise ops_error_logs (including multi-hop upstream_errors)
-// within [start, end). Uses a single materialized index scan on ops_error_logs and per-deleted-account
-// index-only probes on usage_logs so even 62d windows stay well below statement_timeout.
+// within [start, end).
+// Two-step fast path:
+//  1) Lightweight scan of accounts table only; when zero soft-deleted accounts exist,
+//     returns immediately with 0 usage_logs / ops_error_logs scans.
+//  2) Targeted probes for soft-deleted IDs only: (a) usage_logs semi-join (guarantees FinOps accuracy),
+//     (b) direct ops_error_logs.account_id semi-join, (c) pushed-down upstream_errors probe
+//     (only step c fails open on PG 57014 / deadline timeout, preserving active + a + b).
 func (r *PostgresFeatureRepo) QueryAccountsForWindow(
 	ctx context.Context,
 	start, end time.Time,
 ) ([]telemetry.AccountRuntimeRow, error) {
-	if r.pool == nil || !end.After(start) {
+	q := r.activeQueryer()
+	if q == nil || !end.After(start) {
 		return nil, nil
 	}
-	const q = `
-WITH deleted_usage_ids AS (
-  SELECT a.id AS account_id
-  FROM accounts a
-  WHERE a.deleted_at IS NOT NULL
-    AND EXISTS (
-      SELECT 1 FROM usage_logs u
-      WHERE u.account_id = a.id
-        AND u.created_at >= $1 AND u.created_at < $2
-    )
-),
-ops_window AS MATERIALIZED (
-  SELECT o.account_id, o.status_code, o.upstream_errors
-  FROM ops_error_logs o
-  WHERE o.created_at >= $1 AND o.created_at < $2
-    AND COALESCE(o.is_count_tokens, false) = false
-    AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
-),
-ops_err_ids AS (
-  SELECT DISTINCT o.account_id
-  FROM ops_window o
-  WHERE o.account_id IS NOT NULL
-    AND COALESCE(o.status_code, 0) >= 400
-    AND (o.upstream_errors IS NULL OR jsonb_typeof(o.upstream_errors) <> 'array' OR jsonb_array_length(o.upstream_errors) = 0)
-  UNION
-  SELECT DISTINCT (ev->>'account_id')::BIGINT AS account_id
-  FROM ops_window o
-  CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
-  WHERE o.upstream_errors IS NOT NULL
-    AND jsonb_typeof(o.upstream_errors) = 'array'
-    AND jsonb_array_length(o.upstream_errors) > 0
-    AND (ev->>'account_id') ~ '^[0-9]+$'
-),
-window_deleted_ids AS (
-  SELECT account_id FROM deleted_usage_ids
-  UNION
-  SELECT account_id FROM ops_err_ids
-)
+
+	const accountsSQL = `
 SELECT
   a.id,
   a.name,
@@ -369,22 +343,25 @@ SELECT
   a.temp_unschedulable_reason,
   a.last_used_at,
   (a.deleted_at IS NOT NULL) AS is_deleted
-FROM accounts a
-WHERE a.deleted_at IS NULL
-   OR a.id IN (SELECT account_id FROM window_deleted_ids)
-ORDER BY (a.deleted_at IS NOT NULL) ASC, COALESCE(a.priority, 50) ASC, a.id ASC
-LIMIT 2000`
+FROM (
+  (SELECT * FROM accounts WHERE deleted_at IS NULL ORDER BY COALESCE(priority, 50) ASC, id ASC LIMIT 2000)
+  UNION ALL
+  (SELECT * FROM accounts WHERE deleted_at IS NOT NULL ORDER BY COALESCE(priority, 50) ASC, id ASC LIMIT 2000)
+) a
+ORDER BY (a.deleted_at IS NOT NULL) ASC, COALESCE(a.priority, 50) ASC, a.id ASC`
 
-	rows, err := r.pool.Query(ctx, q, start, end)
+	rows, err := q.Query(ctx, accountsSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := make([]telemetry.AccountRuntimeRow, 0, 64)
+	active := make([]telemetry.AccountRuntimeRow, 0, 64)
+	deleted := make([]telemetry.AccountRuntimeRow, 0, 16)
+	deletedIDs := make([]int64, 0, 16)
 	for rows.Next() {
 		var row telemetry.AccountRuntimeRow
-		if err := rows.Scan(
+		if scanErr := rows.Scan(
 			&row.ID,
 			&row.Name,
 			&row.Platform,
@@ -399,12 +376,134 @@ LIMIT 2000`
 			&row.TempUnschedulableReason,
 			&row.LastUsedAt,
 			&row.IsDeleted,
-		); err != nil {
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		if row.IsDeleted {
+			deleted = append(deleted, row)
+			deletedIDs = append(deletedIDs, row.ID)
+		} else {
+			active = append(active, row)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Fast path: zero soft-deleted accounts -> skip usage_logs & ops_error_logs completely.
+	if len(deletedIDs) == 0 {
+		return active, nil
+	}
+
+	keepDeleted := make(map[int64]bool, len(deletedIDs))
+	collectIDs := func(r pgRows) error {
+		defer r.Close()
+		for r.Next() {
+			var id int64
+			if sErr := r.Scan(&id); sErr != nil {
+				return sErr
+			}
+			keepDeleted[id] = true
+		}
+		return r.Err()
+	}
+
+	// Step 2a: targeted usage_logs semi-join (strictly guarantees FinOps reconciliation completeness).
+	const usageProbeSQL = `
+SELECT d.id
+FROM unnest($1::BIGINT[]) AS d(id)
+WHERE EXISTS (
+  SELECT 1 FROM usage_logs u
+  WHERE u.account_id = d.id
+    AND u.created_at >= $2 AND u.created_at < $3
+)`
+	uRows, err := q.Query(ctx, usageProbeSQL, deletedIDs, start, end)
+	if err != nil {
+		return nil, err
+	}
+	if err := collectIDs(uRows); err != nil {
+		return nil, err
+	}
+
+	remaining := filterUnmatchedIDs(deletedIDs, keepDeleted)
+	if len(remaining) > 0 {
+		// Step 2b: direct ops_error_logs.account_id semi-join.
+		const directOpsProbeSQL = `
+SELECT d.id
+FROM unnest($1::BIGINT[]) AS d(id)
+WHERE EXISTS (
+  SELECT 1 FROM ops_error_logs o
+  WHERE o.account_id = d.id
+    AND o.created_at >= $2 AND o.created_at < $3
+    AND COALESCE(o.status_code, 0) >= 400
+    AND COALESCE(o.is_count_tokens, false) = false
+    AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
+    AND (o.upstream_errors IS NULL OR jsonb_typeof(o.upstream_errors) <> 'array' OR jsonb_array_length(o.upstream_errors) = 0)
+)`
+		dRows, dErr := q.Query(ctx, directOpsProbeSQL, remaining, start, end)
+		if dErr != nil {
+			return nil, dErr
+		}
+		if err := collectIDs(dRows); err != nil {
 			return nil, err
 		}
-		out = append(out, row)
 	}
-	return out, rows.Err()
+
+	remaining = filterUnmatchedIDs(deletedIDs, keepDeleted)
+	if len(remaining) > 0 {
+		// Step 2c: pushed-down upstream_errors probe (only this step fails open on 57014 / deadline).
+		const upstreamOpsProbeSQL = `
+SELECT DISTINCT (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) AS account_id
+FROM ops_error_logs o
+CROSS JOIN LATERAL jsonb_array_elements(o.upstream_errors) AS ev
+WHERE o.created_at >= $2 AND o.created_at < $3
+  AND o.upstream_errors IS NOT NULL
+  AND jsonb_typeof(o.upstream_errors) = 'array'
+  AND jsonb_array_length(o.upstream_errors) > 0
+  AND COALESCE(o.is_count_tokens, false) = false
+  AND NOT (COALESCE(o.is_business_limited, false) = true AND COALESCE(o.error_owner, '') = 'client')
+  AND (ev->>'account_id') ~ '^[0-9]+$'
+  AND (CASE WHEN (ev->>'account_id') ~ '^[0-9]+$' THEN (ev->>'account_id')::BIGINT END) = ANY($1)`
+		upRows, upErr := q.Query(ctx, upstreamOpsProbeSQL, remaining, start, end)
+		if upErr != nil {
+			if pgErrorCode(upErr) == "57014" || errors.Is(upErr, context.DeadlineExceeded) {
+				slog.Warn("window deleted-account upstream_errors probe timed out; failing open with usage + direct ops matches",
+					"remaining_deleted", len(remaining),
+					"error", upErr,
+				)
+			} else {
+				return nil, upErr
+			}
+		} else if err := collectIDs(upRows); err != nil {
+			if pgErrorCode(err) == "57014" || errors.Is(err, context.DeadlineExceeded) {
+				slog.Warn("window deleted-account upstream_errors probe scan timed out; failing open", "error", err)
+			} else {
+				return nil, err
+			}
+		}
+	}
+
+	out := make([]telemetry.AccountRuntimeRow, 0, len(active)+len(keepDeleted))
+	out = append(out, active...)
+	for _, dRow := range deleted {
+		if keepDeleted[dRow.ID] {
+			if len(out) >= 2000 {
+				break
+			}
+			out = append(out, dRow)
+		}
+	}
+	return out, nil
+}
+
+func filterUnmatchedIDs(ids []int64, matched map[int64]bool) []int64 {
+	var rem []int64
+	for _, id := range ids {
+		if !matched[id] {
+			rem = append(rem, id)
+		}
+	}
+	return rem
 }
 
 // QueryScheduledTestLatencyBatch joins scheduled_test_plans (idx_stp_account_id) and
@@ -420,7 +519,8 @@ func (r *PostgresFeatureRepo) QueryScheduledTestLatencyBatch(
 	windowStart, windowEnd, latestLookback time.Time,
 ) (map[int64]ScheduledTestAggRow, error) {
 	out := make(map[int64]ScheduledTestAggRow, len(accountIDs))
-	if len(accountIDs) == 0 {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return out, nil
 	}
 	if latestLookback.After(windowStart) {
@@ -546,7 +646,7 @@ LEFT JOIN window_stats ws ON ws.account_id = ps.account_id
 LEFT JOIN recent_top3 rt ON rt.account_id = ps.account_id
 LEFT JOIN balance_fails bf ON bf.account_id = ps.account_id`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, windowStart, windowEnd, latestLookback)
+	rows, err := qer.Query(ctx, q, accountIDs, windowStart, windowEnd, latestLookback)
 	if err != nil {
 		return nil, err
 	}
@@ -598,7 +698,8 @@ func (r *PostgresFeatureRepo) QueryUsageMultiWindowBatch(
 	ttftSlowThresholdMs int,
 ) (map[int64]MultiWindowUsageRow, error) {
 	out := make(map[int64]MultiWindowUsageRow, len(accountIDs))
-	if len(accountIDs) == 0 {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return out, nil
 	}
 	if ttftSlowThresholdMs <= 0 {
@@ -686,7 +787,7 @@ WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY account_id`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, longStart, end, medStart, shortStart, ttftSlowThresholdMs)
+	rows, err := qer.Query(ctx, q, accountIDs, longStart, end, medStart, shortStart, ttftSlowThresholdMs)
 	if err != nil {
 		return nil, err
 	}
@@ -780,7 +881,8 @@ func (r *PostgresFeatureRepo) QueryErrorsMultiWindowBatch(
 	exemptNonUpstream bool,
 ) (map[int64]MultiWindowErrorRow, error) {
 	out := make(map[int64]MultiWindowErrorRow, len(accountIDs))
-	if len(accountIDs) == 0 {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return out, nil
 	}
 
@@ -848,7 +950,7 @@ SELECT
 FROM classified
 GROUP BY account_id`
 
-	rows, err := r.pool.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, accountIDs, longStart, end, includeRecovered, medStart, shortStart, exemptNonUpstream)
+	rows, err := qer.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, accountIDs, longStart, end, includeRecovered, medStart, shortStart, exemptNonUpstream)
 	if err != nil {
 		return nil, err
 	}
@@ -1468,18 +1570,311 @@ func (r *PostgresFeatureRepo) QueryDailyFinOpsBreakdownBatch(
 	return bd, nil
 }
 
-// QueryDailyUsageAndFinOpsConsistent executes QueryHourlyUsageBatch and QueryDailyFinOpsBreakdownBatch
-// under a single PostgreSQL REPEATABLE READ READ ONLY transaction (one MVCC snapshot, one connection)
-// so live partial-day writes can never tear sum(accounts) vs sum(by_group)/sum(by_model).
-// In unit-test mock mode (r.queryer != nil), executes both statements via r.activeQueryer().
+func dailyUsageAndFinOpsConsolidatedSQLForLevel(level int32) string {
+	innerCostCols := ""
+	outerCostCols := ""
+	switch level {
+	case finopsSchemaFullStatsCost:
+		innerCostCols = `,
+    actual_cost, total_cost, account_stats_cost, account_rate_multiplier`
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+	case finopsSchemaFullMultiplier:
+		innerCostCols = `,
+    actual_cost, total_cost, account_rate_multiplier`
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec,
+  COALESCE(SUM(total_cost * COALESCE(account_rate_multiplier, 1)), 0)::TEXT AS account_cost_dec`
+	case finopsSchemaActualOnly:
+		innerCostCols = `,
+    actual_cost`
+		outerCostCols = `,
+  COALESCE(SUM(actual_cost), 0)::TEXT AS actual_cost_dec`
+	}
+
+	return `
+WITH day_usage AS MATERIALIZED (
+  SELECT
+    account_id,
+    COALESCE(group_id, 0)::BIGINT AS group_key,
+    COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model_key,
+    LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT, 0), 23) AS hour_idx,
+    first_token_ms,
+    duration_ms,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_creation_tokens,
+    image_count,
+    video_count` + innerCostCols + `
+  FROM usage_logs
+  WHERE account_id = ANY($1)
+    AND created_at >= $2 AND created_at < $3
+)
+SELECT
+  'hourly'::TEXT AS row_kind,
+  account_id::BIGINT AS account_id,
+  hour_idx::INT AS hour_idx,
+  0::BIGINT AS group_key,
+  ''::TEXT AS model_key,
+  COUNT(*)::BIGINT AS success_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0)::BIGINT AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `)::BIGINT AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `)::BIGINT AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+  COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `)::BIGINT AS cache_eligible_requests,
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens` + outerCostCols + `
+FROM day_usage
+GROUP BY account_id, hour_idx
+UNION ALL
+SELECT
+  CASE
+    WHEN GROUPING(group_key) = 0 AND GROUPING(model_key) = 1 THEN 'group'
+    WHEN GROUPING(group_key) = 1 AND GROUPING(model_key) = 0 THEN 'model'
+    ELSE 'pool'
+  END::TEXT AS row_kind,
+  0::BIGINT AS account_id,
+  0::INT AS hour_idx,
+  COALESCE(group_key, 0)::BIGINT AS group_key,
+  COALESCE(model_key, '')::TEXT AS model_key,
+  COUNT(*)::BIGINT AS success_count,
+  0::BIGINT AS ttft_sample_count,
+  NULL::INT AS ttft_avg_ms,
+  NULL::INT AS ttft_p50_ms,
+  NULL::INT AS ttft_p95_ms,
+  NULL::INT AS duration_p50_ms,
+  NULL::INT AS duration_p95_ms,
+  COALESCE(SUM(GREATEST(COALESCE(output_tokens, 0), 0)), 0)::BIGINT AS output_tokens,
+  0::BIGINT AS tps_sample_count,
+  NULL::DOUBLE PRECISION AS tps_p50,
+  0::BIGINT AS tps_output_tokens,
+  0::BIGINT AS tps_decode_ms,
+  0::BIGINT AS e2e_tps_sample_count,
+  0::BIGINT AS e2e_tps_output_tokens,
+  0::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(input_tokens, 0), 0)), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS cache_creation_tokens,
+  0::BIGINT AS cache_eligible_requests,
+  0::BIGINT AS cache_eligible_input_tokens` + outerCostCols + `
+FROM day_usage
+GROUP BY GROUPING SETS ((group_key), (model_key), ())`
+}
+
+func queryDailyUsageAndFinOpsConsolidatedAtLevel(
+	ctx context.Context,
+	q pgQueryer,
+	level int32,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	rows, err := q.Query(ctx, dailyUsageAndFinOpsConsolidatedSQLForLevel(level), accountIDs, dayStart, dayEnd)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	hourly := make(map[int64][]HourlyUsageRow, len(accountIDs))
+	bd := &DailyFinOpsBreakdown{
+		Capability:  finopsCapabilityFromLevel(level),
+		CostFormula: finopsCostFormulaFromLevel(level),
+		Groups:      []DailyFinOpsGroupRow{},
+		Models:      []DailyFinOpsModelRow{},
+	}
+	hasActual := level <= finopsSchemaActualOnly
+	hasAccount := level <= finopsSchemaFullMultiplier
+
+	for rows.Next() {
+		var (
+			rowKind    string
+			groupKey   int64
+			modelKey   string
+			hRow       HourlyUsageRow
+			actualDec  string
+			accountDec string
+			scanErr    error
+		)
+		switch level {
+		case finopsSchemaFullStatsCost, finopsSchemaFullMultiplier:
+			scanErr = rows.Scan(
+				&rowKind,
+				&hRow.AccountID,
+				&hRow.HourIdx,
+				&groupKey,
+				&modelKey,
+				&hRow.SuccessCount,
+				&hRow.TTFTSampleCount,
+				&hRow.TTFTAvgMs,
+				&hRow.TTFTP50Ms,
+				&hRow.TTFTP95Ms,
+				&hRow.DurationP50Ms,
+				&hRow.DurationP95Ms,
+				&hRow.OutputTokens,
+				&hRow.TPSSampleCount,
+				&hRow.TPSP50,
+				&hRow.TPSOutputTokens,
+				&hRow.TPSDecodeMs,
+				&hRow.E2ETPSSampleCount,
+				&hRow.E2ETPSOutputTokens,
+				&hRow.E2ETPSDurationMs,
+				&hRow.InputTokens,
+				&hRow.CacheReadTokens,
+				&hRow.CacheCreationTokens,
+				&hRow.CacheEligibleRequests,
+				&hRow.CacheEligibleInputTokens,
+				&actualDec,
+				&accountDec,
+			)
+		case finopsSchemaActualOnly:
+			scanErr = rows.Scan(
+				&rowKind,
+				&hRow.AccountID,
+				&hRow.HourIdx,
+				&groupKey,
+				&modelKey,
+				&hRow.SuccessCount,
+				&hRow.TTFTSampleCount,
+				&hRow.TTFTAvgMs,
+				&hRow.TTFTP50Ms,
+				&hRow.TTFTP95Ms,
+				&hRow.DurationP50Ms,
+				&hRow.DurationP95Ms,
+				&hRow.OutputTokens,
+				&hRow.TPSSampleCount,
+				&hRow.TPSP50,
+				&hRow.TPSOutputTokens,
+				&hRow.TPSDecodeMs,
+				&hRow.E2ETPSSampleCount,
+				&hRow.E2ETPSOutputTokens,
+				&hRow.E2ETPSDurationMs,
+				&hRow.InputTokens,
+				&hRow.CacheReadTokens,
+				&hRow.CacheCreationTokens,
+				&hRow.CacheEligibleRequests,
+				&hRow.CacheEligibleInputTokens,
+				&actualDec,
+			)
+		default:
+			scanErr = rows.Scan(
+				&rowKind,
+				&hRow.AccountID,
+				&hRow.HourIdx,
+				&groupKey,
+				&modelKey,
+				&hRow.SuccessCount,
+				&hRow.TTFTSampleCount,
+				&hRow.TTFTAvgMs,
+				&hRow.TTFTP50Ms,
+				&hRow.TTFTP95Ms,
+				&hRow.DurationP50Ms,
+				&hRow.DurationP95Ms,
+				&hRow.OutputTokens,
+				&hRow.TPSSampleCount,
+				&hRow.TPSP50,
+				&hRow.TPSOutputTokens,
+				&hRow.TPSDecodeMs,
+				&hRow.E2ETPSSampleCount,
+				&hRow.E2ETPSOutputTokens,
+				&hRow.E2ETPSDurationMs,
+				&hRow.InputTokens,
+				&hRow.CacheReadTokens,
+				&hRow.CacheCreationTokens,
+				&hRow.CacheEligibleRequests,
+				&hRow.CacheEligibleInputTokens,
+			)
+		}
+		if scanErr != nil {
+			return nil, nil, scanErr
+		}
+
+		switch rowKind {
+		case "hourly":
+			if hRow.HourIdx < 0 {
+				hRow.HourIdx = 0
+			} else if hRow.HourIdx >= 24 {
+				hRow.HourIdx = 23
+			}
+			hRow.ActualCostDec = actualDec
+			hRow.AccountCostDec = accountDec
+			hRow.HasActualCost = hasActual
+			hRow.HasAccountCost = hasAccount
+			hourly[hRow.AccountID] = append(hourly[hRow.AccountID], hRow)
+		case "group":
+			bd.Groups = append(bd.Groups, DailyFinOpsGroupRow{
+				GroupID:             groupKey,
+				Requests:            hRow.SuccessCount,
+				InputTokens:         hRow.InputTokens,
+				OutputTokens:        hRow.OutputTokens,
+				CacheReadTokens:     hRow.CacheReadTokens,
+				CacheCreationTokens: hRow.CacheCreationTokens,
+				ActualCostDec:       actualDec,
+				AccountCostDec:      accountDec,
+				HasActualCost:       hasActual,
+				HasAccountCost:      hasAccount,
+			})
+		case "model":
+			model := strings.TrimSpace(modelKey)
+			if model == "" {
+				model = "unknown"
+			}
+			bd.Models = append(bd.Models, DailyFinOpsModelRow{
+				Model:               model,
+				Requests:            hRow.SuccessCount,
+				InputTokens:         hRow.InputTokens,
+				OutputTokens:        hRow.OutputTokens,
+				CacheReadTokens:     hRow.CacheReadTokens,
+				CacheCreationTokens: hRow.CacheCreationTokens,
+				ActualCostDec:       actualDec,
+				AccountCostDec:      accountDec,
+				HasActualCost:       hasActual,
+				HasAccountCost:      hasAccount,
+			})
+		case "pool":
+			bd.PoolRequests = hRow.SuccessCount
+			bd.PoolActualCostDec = actualDec
+			bd.PoolAccountCostDec = accountDec
+			bd.HasPoolActualCost = hasActual
+			bd.HasPoolAccountCost = hasAccount
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	for accID, list := range hourly {
+		if len(list) > 1 {
+			sort.Slice(list, func(i, j int) bool { return list[i].HourIdx < list[j].HourIdx })
+			hourly[accID] = list
+		}
+	}
+	return hourly, bd, nil
+}
+
+// QueryDailyUsageAndFinOpsConsistent consolidates hourly usage buckets and FinOps group/model/pool
+// breakdown into a SINGLE materialized usage_logs scan (atomic PostgreSQL MVCC snapshot, 1 query
+// instead of 2) routed through the bulkhead queryer, preserving 4-level PG 42703 column fallback.
 func (r *PostgresFeatureRepo) QueryDailyUsageAndFinOpsConsistent(
 	ctx context.Context,
 	accountIDs []int64,
 	dayStart, dayEnd time.Time,
 ) (map[int64][]HourlyUsageRow, *DailyFinOpsBreakdown, error) {
+	q := r.activeQueryer()
 	if len(accountIDs) == 0 {
 		lvl := finopsSchemaUnavailable
-		if r != nil && (r.pool != nil || r.queryer != nil) {
+		if q != nil {
 			lvl = r.finopsCostSchemaLevel.Load()
 		}
 		return map[int64][]HourlyUsageRow{}, &DailyFinOpsBreakdown{
@@ -1489,7 +1884,7 @@ func (r *PostgresFeatureRepo) QueryDailyUsageAndFinOpsConsistent(
 			Models:      []DailyFinOpsModelRow{},
 		}, nil
 	}
-	if r == nil || (r.pool == nil && r.queryer == nil) {
+	if q == nil {
 		return map[int64][]HourlyUsageRow{}, &DailyFinOpsBreakdown{
 			Capability:  FinOpsCapabilityUnavailable,
 			CostFormula: FinOpsCostFormulaUnavailable,
@@ -1498,88 +1893,20 @@ func (r *PostgresFeatureRepo) QueryDailyUsageAndFinOpsConsistent(
 		}, nil
 	}
 
-	// Real PG pool path: execute both usage_logs queries inside ONE REPEATABLE READ READ ONLY tx.
-	if r.pool != nil && r.queryer == nil {
-		level := r.finopsCostSchemaLevel.Load()
-		for {
-			tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
-				IsoLevel:   pgx.RepeatableRead,
-				AccessMode: pgx.ReadOnly,
-			})
-			if err != nil {
-				return nil, nil, err
-			}
-			txQ := pgxTxQueryer{tx: tx}
-
-			hourly, hErr := queryHourlyUsageAtLevel(ctx, txQ, level, accountIDs, dayStart, dayEnd)
-			if hErr != nil {
-				_ = tx.Rollback(ctx)
-				if pgErrorCode(hErr) == "42703" && level < finopsSchemaUnavailable {
-					next := level + 1
-					prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
-					slog.Info("finops repeatable-read tx fallback on hourly usage",
-						"pg_code", "42703", "prev_level", prev, "next_level", next)
-					level = r.finopsCostSchemaLevel.Load()
-					continue
-				}
-				return nil, nil, hErr
-			}
-
-			bd, bErr := queryDailyFinOpsBreakdownAtLevel(ctx, txQ, level, accountIDs, dayStart, dayEnd)
-			if bErr != nil {
-				_ = tx.Rollback(ctx)
-				if pgErrorCode(bErr) == "42703" && level < finopsSchemaUnavailable {
-					next := level + 1
-					prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
-					slog.Info("finops repeatable-read tx fallback on breakdown",
-						"pg_code", "42703", "prev_level", prev, "next_level", next)
-					level = r.finopsCostSchemaLevel.Load()
-					continue
-				}
-				return nil, nil, bErr
-			}
-
-			if commitErr := tx.Commit(ctx); commitErr != nil {
-				return nil, nil, commitErr
-			}
-
-			if metaErr := r.enrichFinOpsGroupMeta(ctx, pgxPoolQueryer{pool: r.pool}, bd); metaErr != nil {
-				return nil, nil, metaErr
-			}
-			return hourly, bd, nil
-		}
-	}
-
-	// Unit-test mock queryer path: execute both queries at the same probed schema level.
-	q := r.activeQueryer()
 	level := r.finopsCostSchemaLevel.Load()
 	for {
-		hourly, hErr := queryHourlyUsageAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
-		if hErr != nil {
-			if pgErrorCode(hErr) == "42703" && level < finopsSchemaUnavailable {
+		hourly, bd, err := queryDailyUsageAndFinOpsConsolidatedAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
+		if err != nil {
+			if pgErrorCode(err) == "42703" && level < finopsSchemaUnavailable {
 				next := level + 1
 				prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
-				slog.Info("finops mock queryer fallback on hourly usage",
+				slog.Info("finops consolidated daily usage fallback",
 					"pg_code", "42703", "prev_level", prev, "next_level", next)
 				level = r.finopsCostSchemaLevel.Load()
 				continue
 			}
-			return nil, nil, hErr
+			return nil, nil, err
 		}
-
-		bd, bErr := queryDailyFinOpsBreakdownAtLevel(ctx, q, level, accountIDs, dayStart, dayEnd)
-		if bErr != nil {
-			if pgErrorCode(bErr) == "42703" && level < finopsSchemaUnavailable {
-				next := level + 1
-				prev, _ := advanceAtomicLevel(&r.finopsCostSchemaLevel, next)
-				slog.Info("finops mock queryer fallback on breakdown",
-					"pg_code", "42703", "prev_level", prev, "next_level", next)
-				level = r.finopsCostSchemaLevel.Load()
-				continue
-			}
-			return nil, nil, bErr
-		}
-
 		if metaErr := r.enrichFinOpsGroupMeta(ctx, q, bd); metaErr != nil {
 			return nil, nil, metaErr
 		}
@@ -1588,7 +1915,7 @@ func (r *PostgresFeatureRepo) QueryDailyUsageAndFinOpsConsistent(
 }
 
 // QueryHourlyErrorsBatch extracts 24 hourly MECE error buckets per account in a single pass,
-// reusing telemetry.ClassifiedEventsCTE.
+// reusing telemetry.ClassifiedEventsCTE and clamping DST 25th-hour buckets (hour_idx=24 -> 23).
 func (r *PostgresFeatureRepo) QueryHourlyErrorsBatch(
 	ctx context.Context,
 	accountIDs []int64,
@@ -1597,14 +1924,15 @@ func (r *PostgresFeatureRepo) QueryHourlyErrorsBatch(
 	exemptNonUpstream bool,
 ) (map[int64][]HourlyErrorRow, error) {
 	out := make(map[int64][]HourlyErrorRow, len(accountIDs))
-	if len(accountIDs) == 0 {
+	q := r.activeQueryer()
+	if len(accountIDs) == 0 || q == nil {
 		return out, nil
 	}
 
 	const suffix = `
 SELECT
   account_id,
-  FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT AS hour_idx,
+  LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 3600)::INT, 0), 23) AS hour_idx,
   COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL)) AS error_count,
   COUNT(*) FILTER (WHERE (is_exempt AND $5::BOOL)) AS exempt_error_count,
   COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND is_recovered) AS recovered_failover_count,
@@ -1619,7 +1947,7 @@ FROM classified
 GROUP BY account_id, hour_idx
 ORDER BY account_id ASC, hour_idx ASC`
 
-	rows, err := r.pool.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, accountIDs, dayStart, dayEnd, includeRecovered, exemptNonUpstream)
+	rows, err := q.Query(ctx, telemetry.ClassifiedEventsCTE+suffix, accountIDs, dayStart, dayEnd, includeRecovered, exemptNonUpstream)
 	if err != nil {
 		return nil, err
 	}
@@ -1643,8 +1971,11 @@ ORDER BY account_id ASC, hour_idx ASC`
 		); err != nil {
 			return nil, err
 		}
-		if row.HourIdx < 0 || row.HourIdx >= 24 {
-			continue
+		// Clamp hour_idx into [0, 23] so 25-hour DST fall-back days never drop the 25th hour.
+		if row.HourIdx < 0 {
+			row.HourIdx = 0
+		} else if row.HourIdx >= 24 {
+			row.HourIdx = 23
 		}
 		out[row.AccountID] = append(out[row.AccountID], row)
 	}
@@ -1905,7 +2236,8 @@ func (r *PostgresFeatureRepo) QueryAccountModelStatsBatch(
 	accountIDs []int64,
 	start, end time.Time,
 ) ([]AccountModelStatsRow, error) {
-	if len(accountIDs) == 0 || r.pool == nil {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return nil, nil
 	}
 
@@ -1926,7 +2258,7 @@ WHERE account_id = ANY($1)
 GROUP BY account_id, COALESCE(NULLIF(model, ''), 'unknown')
 ORDER BY account_id ASC, req_count DESC`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, start, end)
+	rows, err := qer.Query(ctx, q, accountIDs, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -1953,6 +2285,190 @@ ORDER BY account_id ASC, req_count DESC`
 	return out, rows.Err()
 }
 
+// QueryDailyModelStatsAndExactQuantiles consolidates per-model stats and exact full-day /
+// 4-period quantiles into a SINGLE materialized usage_logs scan (reducing daily usage_logs
+// scans from 4 to 2).
+func (r *PostgresFeatureRepo) QueryDailyModelStatsAndExactQuantiles(
+	ctx context.Context,
+	accountIDs []int64,
+	dayStart, dayEnd time.Time,
+) ([]AccountModelStatsRow, []ExactUsageQuantileRow, error) {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
+		return nil, nil, nil
+	}
+
+	const q = `
+WITH day_base AS MATERIALIZED (
+  SELECT
+    account_id,
+    COALESCE(NULLIF(model, ''), 'unknown') AS model,
+    LEAST(GREATEST(FLOOR(EXTRACT(EPOCH FROM (created_at - $2)) / 21600)::INT, 0), 3) AS period_idx,
+    first_token_ms,
+    duration_ms,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_creation_tokens,
+    image_count,
+    video_count
+  FROM usage_logs
+  WHERE account_id = ANY($1)
+    AND created_at >= $2 AND created_at < $3
+)
+SELECT
+  'model'::TEXT AS row_kind,
+  account_id::BIGINT AS account_id,
+  model::TEXT AS model,
+  -1::INT AS period_idx,
+  COUNT(*)::BIGINT AS req_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0)::BIGINT AS ttft_sample_count,
+  NULL::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  NULL::INT AS duration_p50_ms,
+  NULL::INT AS duration_p95_ms,
+  0::BIGINT AS tps_sample_count,
+  NULL::DOUBLE PRECISION AS tps_p50,
+  0::BIGINT AS tps_output_tokens,
+  0::BIGINT AS tps_decode_ms,
+  0::BIGINT AS e2e_tps_sample_count,
+  0::BIGINT AS e2e_tps_output_tokens,
+  0::BIGINT AS e2e_tps_duration_ms,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `)::BIGINT AS cache_eligible_requests,
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens
+FROM day_base
+GROUP BY account_id, model
+UNION ALL
+SELECT
+  'quantile'::TEXT AS row_kind,
+  CASE WHEN GROUPING(account_id) = 1 THEN 0 ELSE account_id END::BIGINT AS account_id,
+  ''::TEXT AS model,
+  CASE WHEN GROUPING(period_idx) = 1 THEN -1 ELSE period_idx END::INT AS period_idx,
+  COUNT(*)::BIGINT AS req_count,
+  COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0)::BIGINT AS ttft_sample_count,
+  ROUND((AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_avg_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p50_ms,
+  ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL AND duration_ms > 0))::numeric)::INT AS duration_p95_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `)::BIGINT AS tps_sample_count,
+  ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY ` + telemetry.TPSDecodeExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `))::numeric, 2)::DOUBLE PRECISION AS tps_p50,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_output_tokens,
+  COALESCE(SUM(` + telemetry.TPSEffectiveMsExprSQL + `) FILTER (WHERE ` + telemetry.TPSDecodeValidSQL + `), 0)::BIGINT AS tps_decode_ms,
+  COUNT(*) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `)::BIGINT AS e2e_tps_sample_count,
+  COALESCE(SUM(output_tokens::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_output_tokens,
+  COALESCE(SUM(duration_ms::BIGINT) FILTER (WHERE ` + telemetry.TPSE2EValidSQL + `), 0)::BIGINT AS e2e_tps_duration_ms,
+  0::BIGINT AS cache_read_tokens,
+  0::BIGINT AS cache_eligible_requests,
+  0::BIGINT AS cache_eligible_input_tokens
+FROM day_base
+GROUP BY GROUPING SETS ((account_id), (period_idx), (account_id, period_idx), ())`
+
+	rows, err := qer.Query(ctx, q, accountIDs, dayStart, dayEnd)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	modelStats := make([]AccountModelStatsRow, 0, len(accountIDs)*2)
+	quantiles := make([]ExactUsageQuantileRow, 0, len(accountIDs)*2+8)
+	for rows.Next() {
+		var (
+			rowKind           string
+			accID             int64
+			model             string
+			periodIdx         int
+			reqCount          int64
+			ttftSamples       int64
+			ttftAvg           *int
+			ttftP50           *int
+			ttftP95           *int
+			durP50            *int
+			durP95            *int
+			tpsSamples        int64
+			tpsP50            *float64
+			tpsOut            int64
+			tpsDecodeMs       int64
+			e2eSamples        int64
+			e2eOut            int64
+			e2eDurMs          int64
+			cacheRead         int64
+			cacheEligReqs     int64
+			cacheEligInTokens int64
+		)
+		if scanErr := rows.Scan(
+			&rowKind,
+			&accID,
+			&model,
+			&periodIdx,
+			&reqCount,
+			&ttftSamples,
+			&ttftAvg,
+			&ttftP50,
+			&ttftP95,
+			&durP50,
+			&durP95,
+			&tpsSamples,
+			&tpsP50,
+			&tpsOut,
+			&tpsDecodeMs,
+			&e2eSamples,
+			&e2eOut,
+			&e2eDurMs,
+			&cacheRead,
+			&cacheEligReqs,
+			&cacheEligInTokens,
+		); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		switch rowKind {
+		case "model":
+			modelStats = append(modelStats, AccountModelStatsRow{
+				AccountID:                accID,
+				Model:                    model,
+				RequestCount:             reqCount,
+				TTFTSampleCount:          ttftSamples,
+				TTFTP50Ms:                ttftP50,
+				TTFTP95Ms:                ttftP95,
+				CacheReadTokens:          cacheRead,
+				CacheEligibleRequests:    cacheEligReqs,
+				CacheEligibleInputTokens: cacheEligInTokens,
+			})
+		case "quantile":
+			quantiles = append(quantiles, ExactUsageQuantileRow{
+				AccountID:          accID,
+				PeriodIdx:          periodIdx,
+				SuccessCount:       reqCount,
+				TTFTSampleCount:    ttftSamples,
+				TTFTAvgMs:          ttftAvg,
+				TTFTP50Ms:          ttftP50,
+				TTFTP95Ms:          ttftP95,
+				DurationP50Ms:      durP50,
+				DurationP95Ms:      durP95,
+				TPSSampleCount:     tpsSamples,
+				TPSP50:             tpsP50,
+				TPSOutputTokens:    tpsOut,
+				TPSDecodeMs:        tpsDecodeMs,
+				E2ETPSSampleCount:  e2eSamples,
+				E2ETPSOutputTokens: e2eOut,
+				E2ETPSDurationMs:   e2eDurMs,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(modelStats, func(i, j int) bool {
+		if modelStats[i].AccountID != modelStats[j].AccountID {
+			return modelStats[i].AccountID < modelStats[j].AccountID
+		}
+		return modelStats[i].RequestCount > modelStats[j].RequestCount
+	})
+	return modelStats, quantiles, nil
+}
+
 // QueryDailyExactQuantilesBatch computes exact full-day and 4-period quantiles & TPS totals
 // for both per-account and pool-wide rollups in ONE single index scan over usage_logs
 // using GROUP BY GROUPING SETS ((account_id), (period_idx), (account_id, period_idx), ()).
@@ -1962,7 +2478,8 @@ func (r *PostgresFeatureRepo) QueryDailyExactQuantilesBatch(
 	accountIDs []int64,
 	dayStart, dayEnd time.Time,
 ) ([]ExactUsageQuantileRow, error) {
-	if len(accountIDs) == 0 || r.pool == nil {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return nil, nil
 	}
 
@@ -2000,7 +2517,7 @@ SELECT
 FROM base
 GROUP BY GROUPING SETS ((account_id), (period_idx), (account_id, period_idx), ())`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, dayStart, dayEnd)
+	rows, err := qer.Query(ctx, q, accountIDs, dayStart, dayEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -2042,7 +2559,8 @@ func (r *PostgresFeatureRepo) QueryPeriodExactQuantilesBatch(
 	accountIDs []int64,
 	start, end time.Time,
 ) ([]ExactUsageQuantileRow, error) {
-	if len(accountIDs) == 0 || r.pool == nil {
+	qer := r.activeQueryer()
+	if len(accountIDs) == 0 || qer == nil {
 		return nil, nil
 	}
 
@@ -2069,7 +2587,7 @@ WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
 GROUP BY GROUPING SETS ((account_id), ())`
 
-	rows, err := r.pool.Query(ctx, q, accountIDs, start, end)
+	rows, err := qer.Query(ctx, q, accountIDs, start, end)
 	if err != nil {
 		return nil, err
 	}

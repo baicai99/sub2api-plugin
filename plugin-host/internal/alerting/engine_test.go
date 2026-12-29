@@ -128,6 +128,9 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		Accounts:   accs,
 	})
 	waitForCount(t, cap, 1, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 1")
+	}
 
 	b1 := cap.last()
 	if int(b1["total_events"].(float64)) != 25 || int(b1["overflow_count"].(float64)) != 10 {
@@ -153,6 +156,9 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		Accounts:   accs,
 	})
 	waitForCount(t, cap, 2, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 2")
+	}
 	b2 := cap.last()
 	if b2["batch_kind"] != ActionResolved {
 		t.Fatalf("expected recovery batch bypassing cooldown, got batch_kind=%v", b2["batch_kind"])
@@ -233,6 +239,9 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 	// Tick 1: balance + group + burst + auto_apply fire (TTFT pending_confirm=1/3).
 	eng.EvaluateSnapshot(mixSnap)
 	waitForCount(t, cap, 3, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 3")
+	}
 
 	// Tick 2: TTFT pending_confirm=2/3 (no new alert).
 	now = now.Add(1 * time.Minute)
@@ -244,6 +253,9 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 	mixSnap.ObservedAt = now
 	eng.EvaluateSnapshot(mixSnap)
 	waitForCount(t, cap, 4, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 4")
+	}
 
 	// 5. Silenced window: fire new entity during silence -> NO outbound, then recover during silence -> NO phantom recovery!
 	silStr := now.Add(2 * time.Hour).Format(time.RFC3339)
@@ -285,14 +297,15 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		t.Fatalf("phantom recovery emitted for never-notified silenced entity! count=%d", cap.count())
 	}
 
-	// 6. Hourly quota persistence across Engine restart (max_alerts_per_hour = 5; 4 already used -> only 1 more allowed after restart!).
+	// 6. Hourly quota persistence across Engine restart (max_alerts_per_hour = 5;
+	// Batch 2 was ActionResolved and is exempt from hourly quota, so 3 firing slots were persisted -> 2 more firing batches allowed!).
 	eng2, err := NewEngine(store, disp, logger)
 	if err != nil {
 		t.Fatalf("NewEngine restart: %v", err)
 	}
 	eng2.nowFunc = func() time.Time { return now }
 
-	// 5th alert in same hour succeeds.
+	// 4th firing slot succeeds (cap.count = 5).
 	now = now.Add(1 * time.Minute)
 	eng2.EvaluateSnapshot(HealthSnapshot{
 		ObservedAt: now,
@@ -300,12 +313,15 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		Mode:       "dry_run",
 		OpsEnabled: true,
 		Accounts: []AccountSignal{
-			{AccountID: 301, Name: "quota-5", Status: "active", Schedulable: true, ConfirmedAuthDead: true, ShortAuthErrors: 3},
+			{AccountID: 301, Name: "quota-4", Status: "active", Schedulable: true, ConfirmedAuthDead: true, ShortAuthErrors: 3},
 		},
 	})
 	waitForCount(t, cap, 5, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 5")
+	}
 
-	// 6th alert in same hour MUST be suppressed_rate_limit!
+	// 5th firing slot succeeds (cap.count = 6).
 	now = now.Add(1 * time.Minute)
 	eng2.EvaluateSnapshot(HealthSnapshot{
 		ObservedAt: now,
@@ -313,12 +329,30 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		Mode:       "dry_run",
 		OpsEnabled: true,
 		Accounts: []AccountSignal{
-			{AccountID: 302, Name: "quota-6-blocked", Status: "active", Schedulable: true, ConfirmedAuthDead: true, ShortAuthErrors: 3},
+			{AccountID: 302, Name: "quota-5", Status: "active", Schedulable: true, ConfirmedAuthDead: true, ShortAuthErrors: 3},
 		},
 	})
-	time.Sleep(80 * time.Millisecond)
-	if cap.count() != 5 {
-		t.Fatalf("hourly quota failed to persist across restart: got count=%d, want 5", cap.count())
+	waitForCount(t, cap, 6, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after batch 6")
+	}
+
+	// 6th firing slot in same hour MUST be suppressed_rate_limit!
+	now = now.Add(1 * time.Minute)
+	eng2.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{
+			{AccountID: 303, Name: "quota-6-blocked", Status: "active", Schedulable: true, ConfirmedAuthDead: true, ShortAuthErrors: 3},
+		},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle")
+	}
+	if cap.count() != 6 {
+		t.Fatalf("hourly quota failed to persist across restart: got count=%d, want 6", cap.count())
 	}
 	rlHist, err := store.ListHistory(HistoryFilter{Statuses: []string{StatusSuppressedRateLimit}})
 	if err != nil || rlHist.Total < 1 {
@@ -397,6 +431,9 @@ func TestEngine_HealthInspectAutoModeTTFTDryRunAndNoNeedlessWrites(t *testing.T)
 	now = now.Add(time.Minute)
 	eng.EvaluateSnapshot(makeSnap(now))
 	waitForCount(t, cap, 1, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after tick 3")
+	}
 
 	// Disable ttft_circuit_break rule temporarily to verify Tick 4 does NOT increment PendingConfirmTicks or rewrite state.json.
 	ruleOff := false
@@ -496,6 +533,9 @@ func TestEngine_BatchAggregateFalseQuotaAndQueueFullRollback(t *testing.T) {
 		Accounts:   accs,
 	})
 	waitForCount(t, cap, 5, 3*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after 5 batches")
+	}
 
 	eng.mu.Lock()
 	notifiedCount := 0
@@ -639,6 +679,9 @@ func TestEngine_GroupDisplayNameUpgradePreservesDedupeEpisode(t *testing.T) {
 		}},
 	})
 	waitForCount(t, cap, 1, 2*time.Second)
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatalf("dispatcher did not become idle after group alert")
+	}
 
 	stateKey := EventGroupCapacityRisk + ":group:21"
 	eng.mu.Lock()
@@ -687,5 +730,874 @@ func TestEngine_GroupDisplayNameUpgradePreservesDedupeEpisode(t *testing.T) {
 	}
 	if got := formatAccountGroupLabel(nil, []int64{21}, "anthropic"); got != "分组 #21" {
 		t.Fatalf("expected fallback group label 分组 #21, got %q", got)
+	}
+}
+
+func setupTestEngine(t *testing.T, handler http.HandlerFunc, now *time.Time) (*Engine, *Dispatcher, *Store, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	guard, err := NewSSRFGuard(SSRFConfig{AllowInsecureHTTP: true, AllowPrivateHosts: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatalf("NewSSRFGuard: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	disp := NewDispatcher(store, guard, logger)
+	disp.retryBackoffs = []time.Duration{2 * time.Millisecond, 4 * time.Millisecond}
+	disp.Start()
+	t.Cleanup(func() { disp.Shutdown(5 * time.Second) })
+
+	eng, err := NewEngine(store, disp, logger)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.nowFunc = func() time.Time { return *now }
+
+	en := true
+	cd := 30
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{Enabled: &en, CooldownMinutes: &cd}); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+	if _, err := eng.CreateChannel(ChannelUpsertRequest{
+		Name:        "AC10 Hook",
+		Type:        ChannelTypeWebhook,
+		WebhookURL:  srv.URL + "/hook",
+		AuthMode:    AuthModeNone,
+		MinSeverity: SeverityInfo,
+	}); err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+	return eng, disp, store, srv
+}
+
+func TestAlerting_AutoApplyFailure_NoFakeRecoveryAndThrottledProbe(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 1, 0, 0, 0, time.UTC)
+	eng, disp, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	// 1. Key 401 triggers auto_apply_failure (critical).
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:          now,
+		Trigger:             "auto",
+		Mode:                "auto",
+		OpsEnabled:          true,
+		AutoApplyError:      "upstream_auth_failed_401",
+		AutoApplyHTTPStatus: 401,
+		AutoApplyEligible:   3,
+		AutoApplyApplied:    0,
+		AutoApplyFailed:     3,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 1 {
+		t.Fatalf("expected 1 firing alert, got %d", cap.count())
+	}
+	if cap.last()["batch_kind"] != ActionFiring || cap.last()["highest_severity"] != SeverityCritical {
+		t.Fatalf("expected critical firing batch, got %+v", cap.last())
+	}
+	if !eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure to be firing")
+	}
+
+	// 2. Three consecutive no-op auto ticks (Eligible=0, AutoApplyHealthVerified=false) -> ZERO fake recovery, ZERO duplicate firing!
+	for i := 1; i <= 3; i++ {
+		now = now.Add(time.Minute)
+		eng.EvaluateSnapshot(HealthSnapshot{
+			ObservedAt:              now,
+			Trigger:                 "auto",
+			Mode:                    "auto",
+			OpsEnabled:              true,
+			AutoApplyEligible:       0,
+			AutoApplyApplied:        0,
+			AutoApplyFailed:         0,
+			AutoApplyHealthVerified: false,
+		})
+		if !disp.WaitIdle(3 * time.Second) {
+			t.Fatal("dispatcher did not become idle")
+		}
+		if cap.count() != 1 {
+			t.Fatalf("tick %d: fake recovery or duplicate alert emitted on unverified no-op tick; count=%d", i, cap.count())
+		}
+		if !eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+			t.Fatalf("tick %d: auto_apply_failure must remain firing until verified", i)
+		}
+	}
+
+	// 3. Throttled upstream VerifyAdminAPIKey probe passes (AutoApplyHealthVerified=true, Eligible=0) -> 1 ActionResolved!
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:              now,
+		Trigger:                 "auto",
+		Mode:                    "auto",
+		OpsEnabled:              true,
+		AutoApplyEligible:       0,
+		AutoApplyApplied:        0,
+		AutoApplyFailed:         0,
+		AutoApplyHealthVerified: true,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("expected 1 ActionResolved after AutoApplyHealthVerified=true, got count=%d", cap.count())
+	}
+	if cap.last()["batch_kind"] != ActionResolved {
+		t.Fatalf("expected batch_kind=resolved, got %v", cap.last()["batch_kind"])
+	}
+	if eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure to be OK after verified probe")
+	}
+
+	// 4. Second episode: fail, then recover via real write (Applied > 0, AutoApplyHealthVerified=false) -> ActionResolved!
+	now = now.Add(35 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:        now,
+		Trigger:           "auto",
+		Mode:              "auto",
+		OpsEnabled:        true,
+		AutoApplyEligible: 2,
+		AutoApplyApplied:  1,
+		AutoApplyFailed:   1,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 3 || !eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected partial failure to fire auto_apply_failure, count=%d", cap.count())
+	}
+
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:        now,
+		Trigger:           "auto",
+		Mode:              "auto",
+		OpsEnabled:        true,
+		AutoApplyEligible: 1,
+		AutoApplyApplied:  1,
+		AutoApplyFailed:   0,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 4 || cap.last()["batch_kind"] != ActionResolved || eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected Applied>0 to resolve auto_apply_failure, count=%d last=%v", cap.count(), cap.last())
+	}
+}
+
+func TestAlerting_AutoApplyFailure_DryRunSilentConvergeAndEvalNilAndMissingKey(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 2, 0, 0, 0, time.UTC)
+	eng, disp, store, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	// Pre-fire account_auth_dead on account:10 so we verify evalRes==nil snapshot does NOT clobber account entities.
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         10,
+			Name:              "acc-10",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   4,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 1 || !eng.IsEntityFiring(EventAccountAuthDead, "account:10") {
+		t.Fatalf("expected account:10 firing, count=%d", cap.count())
+	}
+
+	// 1. DB/eval failure minimal snapshot (Accounts=nil, Groups=nil) triggers auto_apply_failure WITHOUT closing account:10!
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:     now,
+		Trigger:        "auto",
+		Mode:           "auto",
+		Accounts:       nil,
+		Groups:         nil,
+		AutoApplyError: "db_query_failed",
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 || cap.last()["highest_severity"] != SeverityCritical {
+		t.Fatalf("expected auto_apply_failure critical alert on evalRes==nil, count=%d last=%v", cap.count(), cap.last())
+	}
+	if !eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure firing")
+	}
+	if !eng.IsEntityFiring(EventAccountAuthDead, "account:10") {
+		t.Fatalf("evalRes==nil minimal snapshot must NOT touch/close account entities")
+	}
+	if diag := eng.Diagnostics(now); diag.FiringCount != 2 {
+		t.Fatalf("expected FiringCount=2, got %d", diag.FiringCount)
+	}
+
+	// 2. Switch to dry_run (health_inspect, AutoApplyError="") -> silently converges auto_apply_failure with ZERO recovery notification!
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         10,
+			Name:              "acc-10",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   4,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("switching to dry_run must NOT emit misleading recovery alert, count=%d", cap.count())
+	}
+	if eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure silently converged to OK on dry_run")
+	}
+	if diag := eng.Diagnostics(now); diag.FiringCount != 1 {
+		t.Fatalf("expected FiringCount=1 after silent converge, got %d", diag.FiringCount)
+	}
+
+	// 3. Missing key (health_inspect + Mode=auto + AutoApplyError=admin_credential_required) -> fires critical!
+	now = now.Add(35 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt:     now,
+		Trigger:        "health_inspect",
+		Mode:           "auto",
+		AutoApplyError: "admin_credential_required",
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 3 || cap.last()["highest_severity"] != SeverityCritical {
+		t.Fatalf("expected critical alert for admin_credential_required via health_inspect, count=%d last=%v", cap.count(), cap.last())
+	}
+	if !eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure firing for admin_credential_required")
+	}
+
+	// 4. Direct ConvergeAutoApplyFailure("plugin_disabled") silently clears firing & persists to disk with 0 notifications.
+	eng.ConvergeAutoApplyFailure("plugin_disabled")
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 3 {
+		t.Fatalf("ConvergeAutoApplyFailure must emit 0 notifications, count=%d", cap.count())
+	}
+	if eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey) {
+		t.Fatalf("expected auto_apply_failure converged to OK")
+	}
+	reloaded := store.LoadState(nil)
+	if st := reloaded.Entities[EventAutoApplyFailure+":"+autoApplyEntityKey]; st.State != EntityStateOK {
+		t.Fatalf("expected converged OK persisted on disk, got state=%q", st.State)
+	}
+}
+
+func TestAlerting_SeverityEscalationPiercesCooldown(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
+	eng, disp, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	gid := int64(21)
+	stateKey := EventGroupCapacityRisk + ":group:21"
+
+	// T=0: Group #21 degrades to SPOF (1/4 available -> high).
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Group #21",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   1,
+			DeadAccounts:        3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 1 || cap.last()["highest_severity"] != SeverityHigh {
+		t.Fatalf("expected 1 high alert for SPOF, count=%d sev=%v", cap.count(), cap.last()["highest_severity"])
+	}
+	eng.mu.Lock()
+	maxSev1 := eng.state.Entities[stateKey].MaxNotifiedSeverity
+	eng.mu.Unlock()
+	if maxSev1 != SeverityHigh {
+		t.Fatalf("expected MaxNotifiedSeverity=high after delivery, got %q", maxSev1)
+	}
+
+	// T=2m (well inside 30m cooldown): Group #21 drops to 0/4 available (critical) -> MUST pierce cooldown immediately!
+	now = now.Add(2 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Group #21",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   0,
+			DeadAccounts:        4,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("expected critical escalation to pierce 30m cooldown, got count=%d", cap.count())
+	}
+	last := cap.last()
+	if last["highest_severity"] != SeverityCritical {
+		t.Fatalf("expected critical severity, got %v", last["highest_severity"])
+	}
+	evs := last["events"].([]any)
+	details := evs[0].(map[string]any)["details"].(map[string]any)
+	if details["escalated_from"] != SeverityHigh {
+		t.Fatalf("expected details.escalated_from=high, got %v", details["escalated_from"])
+	}
+	eng.mu.Lock()
+	maxSev2 := eng.state.Entities[stateKey].MaxNotifiedSeverity
+	eng.mu.Unlock()
+	if maxSev2 != SeverityCritical {
+		t.Fatalf("expected MaxNotifiedSeverity=critical after confirmed delivery, got %q", maxSev2)
+	}
+
+	// T=4m & T=6m: Oscillate critical -> high -> critical inside cooldown -> NO storm because MaxNotifiedSeverity is already critical!
+	now = now.Add(2 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Group #21",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   1,
+			DeadAccounts:        3,
+		}},
+	})
+	now = now.Add(2 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:21",
+			GroupID:             &gid,
+			DisplayName:         "Group #21",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   0,
+			DeadAccounts:        4,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("critical<->high oscillation must NOT spam alerts inside cooldown, got count=%d", cap.count())
+	}
+
+	// Silence window MUST still suppress severity escalation.
+	gid2 := int64(22)
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:22",
+			GroupID:             &gid2,
+			DisplayName:         "Group #22",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   1,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 3 {
+		t.Fatalf("expected Group #22 initial high alert, count=%d", cap.count())
+	}
+	silStr := now.Add(time.Hour).Format(time.RFC3339)
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{SilencedUntilSet: true, SilencedUntil: &silStr}); err != nil {
+		t.Fatalf("set silence: %v", err)
+	}
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Groups: []GroupSignal{{
+			GroupKey:            "group:22",
+			GroupID:             &gid2,
+			DisplayName:         "Group #22",
+			TotalActiveAccounts: 4,
+			AvailableAccounts:   0,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 3 {
+		t.Fatalf("escalation must still respect active silence window, got count=%d", cap.count())
+	}
+}
+
+func TestAlerting_AsyncDeliveryFailureBackoffNoGhostRecovery(t *testing.T) {
+	var failWebhook sync.Mutex
+	shouldFail := true
+	var attempts int
+	cap := &capturedWebhook{}
+
+	now := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	eng, disp, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		failWebhook.Lock()
+		attempts++
+		f := shouldFail
+		failWebhook.Unlock()
+		if f {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("upstream down"))
+			return
+		}
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	// 1. Account 401 fires while webhook returns 500 -> all 3 delivery attempts fail.
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         401,
+			Name:              "acc-401",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+
+	failWebhook.Lock()
+	a1 := attempts
+	failWebhook.Unlock()
+	if a1 != 3 {
+		t.Fatalf("expected 3 delivery attempts (1 + 2 retries), got %d", a1)
+	}
+
+	eng.mu.Lock()
+	st401 := eng.state.Entities[EventAccountAuthDead+":account:401"]
+	hourlyAfterFail := len(eng.state.HourlySentTimestamps)
+	eng.mu.Unlock()
+	if st401.NotifiedInEpisode || st401.LastNotifiedAt != nil {
+		t.Fatalf("failed delivery must NOT mark NotifiedInEpisode/LastNotifiedAt, got %+v", st401)
+	}
+	if st401.LastAttemptFailedAt == nil {
+		t.Fatalf("expected LastAttemptFailedAt set after all-channel failure")
+	}
+	if hourlyAfterFail != 0 {
+		t.Fatalf("expected hourly quota refunded after delivery failure, got %d", hourlyAfterFail)
+	}
+	if diag := eng.Diagnostics(now); diag.DeliveryFailures24h != 1 {
+		t.Fatalf("expected DeliveryFailures24h=1 in O(1) ring buffer, got %d", diag.DeliveryFailures24h)
+	}
+
+	// 2. Inside 3m deliveryRetryBackoff (+1m): MUST NOT retry immediately (no storm).
+	now = now.Add(1 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         401,
+			Name:              "acc-401",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	failWebhook.Lock()
+	a2 := attempts
+	failWebhook.Unlock()
+	if a2 != 3 {
+		t.Fatalf("expected 3m deliveryRetryBackoff to suppress retry at +1m, got attempts=%d", a2)
+	}
+
+	// 3. Recover acc-401 -> ZERO ghost recovery (even if webhook is now healthy) because NotifiedInEpisode==false!
+	failWebhook.Lock()
+	shouldFail = false
+	failWebhook.Unlock()
+	now = now.Add(1 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         401,
+			Name:              "acc-401",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: false,
+			ShortSuccesses:    3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 0 {
+		t.Fatalf("ghost recovery emitted for failed-delivery entity! count=%d", cap.count())
+	}
+
+	// 4. Retry succeeds after 3m backoff (NOT locked out for 30m cooldown!).
+	failWebhook.Lock()
+	shouldFail = true
+	failWebhook.Unlock()
+	now = now.Add(5 * time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         402,
+			Name:              "acc-402",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 0 {
+		t.Fatalf("expected 0 delivered while failing, got %d", cap.count())
+	}
+
+	// Restore webhook and advance 3m01s (well inside 30m cooldown, past 3m backoff).
+	failWebhook.Lock()
+	shouldFail = false
+	failWebhook.Unlock()
+	now = now.Add(3*time.Minute + time.Second)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         402,
+			Name:              "acc-402",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 1 {
+		t.Fatalf("expected retry after 3m backoff to succeed (no 30m lockout), got count=%d", cap.count())
+	}
+	eng.mu.Lock()
+	st402 := eng.state.Entities[EventAccountAuthDead+":account:402"]
+	eng.mu.Unlock()
+	if !st402.NotifiedInEpisode || st402.LastNotifiedAt == nil || st402.LastAttemptFailedAt != nil || st402.MaxNotifiedSeverity != SeverityCritical {
+		t.Fatalf("expected confirmed delivery state updated, got %+v", st402)
+	}
+
+	// Now recovery emits 1 real ActionResolved.
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:         402,
+			Name:              "acc-402",
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: false,
+			ShortSuccesses:    3,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 || cap.last()["batch_kind"] != ActionResolved {
+		t.Fatalf("expected ActionResolved after confirmed firing, count=%d last=%v", cap.count(), cap.last())
+	}
+}
+
+func TestAlerting_ActionResolvedExemptFromHourlyQuota(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC)
+	eng, disp, store, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	aggFalse := false
+	maxH := 5
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{
+		BatchAggregate:   &aggFalse,
+		MaxAlertsPerHour: &maxH,
+	}); err != nil {
+		t.Fatalf("UpdatePolicy: %v", err)
+	}
+
+	// Fill 5/5 hourly quota with 5 firing accounts.
+	accs := make([]AccountSignal, 0, 7)
+	for i := 1; i <= 5; i++ {
+		accs = append(accs, AccountSignal{
+			AccountID:         int64(i),
+			Name:              fmt.Sprintf("q-%d", i),
+			Status:            "active",
+			Schedulable:       true,
+			ConfirmedAuthDead: true,
+			ShortAuthErrors:   3,
+		})
+	}
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts:   accs,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 5 {
+		t.Fatalf("expected 5 firing batches filling quota, got %d", cap.count())
+	}
+
+	// Subcase A: Pure ActionResolved bypasses full 5/5 hourly quota!
+	now = now.Add(time.Minute)
+	accs[0].ConfirmedAuthDead = false
+	accs[0].ShortSuccesses = 3
+	accs[0].ShortAuthErrors = 0
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts:   accs,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 6 || cap.last()["batch_kind"] != ActionResolved {
+		t.Fatalf("pure ActionResolved must bypass MaxAlertsPerHour, count=%d last=%v", cap.count(), cap.last())
+	}
+	eng.mu.Lock()
+	qLen := len(eng.state.HourlySentTimestamps)
+	eng.mu.Unlock()
+	if qLen != 5 {
+		t.Fatalf("ActionResolved must NOT consume hourly quota, got len=%d", qLen)
+	}
+
+	// Subcase B: ActionMixed under full quota with BatchAggregate=true MUST split:
+	// firing event suppressed_rate_limit, resolved event delivered as ActionResolved!
+	aggTrue := true
+	if _, err := eng.UpdatePolicy(PolicyUpdateRequest{BatchAggregate: &aggTrue}); err != nil {
+		t.Fatalf("UpdatePolicy aggTrue: %v", err)
+	}
+	now = now.Add(time.Minute)
+	accs[1].ConfirmedAuthDead = false // acc 2 recovers (ActionResolved)
+	accs[1].ShortSuccesses = 3
+	accs[1].ShortAuthErrors = 0
+	accs = append(accs, AccountSignal{ // acc 7 newly fires (ActionFiring -> rate limited)
+		AccountID:         7,
+		Name:              "q-7",
+		Status:            "active",
+		Schedulable:       true,
+		ConfirmedAuthDead: true,
+		ShortAuthErrors:   3,
+	})
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "health_inspect",
+		Mode:       "dry_run",
+		OpsEnabled: true,
+		Accounts:   accs,
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 7 {
+		t.Fatalf("ActionMixed split must still deliver ActionResolved batch, got count=%d", cap.count())
+	}
+	if cap.last()["batch_kind"] != ActionResolved || int(cap.last()["total_events"].(float64)) != 1 {
+		t.Fatalf("expected split batch_kind=resolved total_events=1, got %+v", cap.last())
+	}
+	eng.mu.Lock()
+	st7 := eng.state.Entities[EventAccountAuthDead+":account:7"]
+	eng.mu.Unlock()
+	if st7.NotifiedInEpisode {
+		t.Fatalf("rate-limited firing account:7 must NOT be marked NotifiedInEpisode")
+	}
+	rlHist, err := store.ListHistory(HistoryFilter{Statuses: []string{StatusSuppressedRateLimit}})
+	if err != nil || rlHist.Total < 1 {
+		t.Fatalf("expected suppressed_rate_limit recorded for split firing event, total=%d err=%v", rlHist.Total, err)
+	}
+}
+
+func TestAlerting_TTFTCircuitBreak_PostApplyAndDeadSilentClose(t *testing.T) {
+	cap := &capturedWebhook{}
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	eng, disp, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cap.add(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}, &now)
+
+	ttftMs := 19000
+
+	// 1. Live auto tick where Sub2API apply did NOT succeed (CircuitBrokenByPlugin=false, PriorityAction="", HysteresisStatus="") -> 0 false ttft_circuit_break!
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "auto",
+		Mode:       "auto",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:              501,
+			Name:                   "ttft-501",
+			Platform:               "anthropic",
+			Status:                 "active",
+			Schedulable:            true,
+			SevereTTFTCircuitBreak: true,
+			CircuitBrokenByPlugin:  false,
+			ShortTTFTAvgMs:         &ttftMs,
+			TTFTCircuitBreakAvgMs:  15000,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 0 || eng.IsEntityFiring(EventTTFTCircuitBreak, "account:501") {
+		t.Fatalf("ttft_circuit_break must NOT fire before actual post-apply CircuitBrokenByPlugin=true, count=%d", cap.count())
+	}
+
+	// 2. Post-apply CircuitBrokenByPlugin=true -> fires ttft_circuit_break (critical).
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "auto",
+		Mode:       "auto",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:              501,
+			Name:                   "ttft-501",
+			Platform:               "anthropic",
+			Status:                 "active",
+			Schedulable:            false,
+			SevereTTFTCircuitBreak: true,
+			CircuitBrokenByPlugin:  true,
+			ShortTTFTAvgMs:         &ttftMs,
+			TTFTCircuitBreakAvgMs:  15000,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 1 || !eng.IsEntityFiring(EventTTFTCircuitBreak, "account:501") {
+		t.Fatalf("expected ttft_circuit_break to fire after apply, count=%d", cap.count())
+	}
+
+	// 3. Account 501 degrades to auth dead -> account_auth_dead fires critical, while ttft_circuit_break silently closes with ZERO misleading TTFT recovery alert!
+	now = now.Add(time.Minute)
+	eng.EvaluateSnapshot(HealthSnapshot{
+		ObservedAt: now,
+		Trigger:    "auto",
+		Mode:       "auto",
+		OpsEnabled: true,
+		Accounts: []AccountSignal{{
+			AccountID:              501,
+			Name:                   "ttft-501",
+			Platform:               "anthropic",
+			Status:                 "active",
+			HealthState:            "dead",
+			ConfirmedAuthDead:      true,
+			ShortAuthErrors:        4,
+			CircuitBrokenByPlugin:  false,
+			SevereTTFTCircuitBreak: false,
+		}},
+	})
+	if !disp.WaitIdle(3 * time.Second) {
+		t.Fatal("dispatcher did not become idle")
+	}
+	if cap.count() != 2 {
+		t.Fatalf("expected 1 new batch for account_auth_dead, got count=%d", cap.count())
+	}
+	last := cap.last()
+	if last["batch_kind"] != ActionFiring || int(last["total_events"].(float64)) != 1 {
+		t.Fatalf("expected ONLY account_auth_dead firing (zero fake TTFT recovery), got %+v", last)
+	}
+	ev0 := last["events"].([]any)[0].(map[string]any)
+	if ev0["event_type"] != EventAccountAuthDead || ev0["action"] != ActionFiring {
+		t.Fatalf("expected account_auth_dead firing event, got %+v", ev0)
+	}
+	if eng.IsEntityFiring(EventTTFTCircuitBreak, "account:501") {
+		t.Fatalf("expected ttft_circuit_break silently closed to OK when account became dead")
+	}
+	if !eng.IsEntityFiring(EventAccountAuthDead, "account:501") {
+		t.Fatalf("expected account_auth_dead firing")
 	}
 }

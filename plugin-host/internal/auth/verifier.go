@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -8,12 +9,21 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"sub2api-plugin-host/internal/config"
 	"sub2api-plugin-host/internal/httpx"
+)
+
+const (
+	defaultAuthCacheTTL    = time.Duration(config.DefaultAuthCacheTTLSeconds) * time.Second
+	maxAuthCacheTTL        = time.Duration(config.MaxAuthCacheTTLSeconds) * time.Second
+	maxAuthVerifyBodyBytes = 256 << 10 // 256 KiB
 )
 
 var (
@@ -39,9 +49,13 @@ type Verifier struct {
 }
 
 // NewVerifier creates an Admin Auth verifier targeting Sub2API upstream.
+// cacheTTL == 0 explicitly disables auth caching; negative values default to 30s;
+// values above 300s are clamped to 300s.
 func NewVerifier(upstreamURL, ctlToken string, cacheTTL time.Duration) *Verifier {
-	if cacheTTL <= 0 {
-		cacheTTL = 30 * time.Second
+	if cacheTTL < 0 {
+		cacheTTL = defaultAuthCacheTTL
+	} else if cacheTTL > maxAuthCacheTTL {
+		cacheTTL = maxAuthCacheTTL
 	}
 	return &Verifier{
 		upstreamURL: strings.TrimRight(upstreamURL, "/"),
@@ -50,6 +64,9 @@ func NewVerifier(upstreamURL, ctlToken string, cacheTTL time.Duration) *Verifier
 		maxEntries:  1024,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		cache: make(map[string]cacheEntry),
 	}
@@ -124,30 +141,46 @@ func (v *Verifier) verifyBearer(ctx context.Context, token string) error {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 		return ErrUnauthorized
 	}
 	if resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 		return ErrForbidden
 	}
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 		return ErrUpstream
 	}
 
-	var parsed struct {
-		Code int `json:"code"`
-		Role string `json:"role"`
-		Data struct {
-			Role string `json:"role"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	obj, err := readStrictJSONObject(resp)
+	if err != nil {
 		return ErrUpstream
 	}
-	role := parsed.Data.Role
+	if rawCode, hasCode := obj["code"]; hasCode {
+		code, ok := decodeStrictJSONInt(rawCode)
+		if !ok || code != 0 {
+			return ErrUpstream
+		}
+	}
+
+	var role string
+	if rawData, ok := obj["data"]; ok && !isJSONNull(rawData) {
+		var dataObj struct {
+			Role string `json:"role"`
+		}
+		if err := json.Unmarshal(rawData, &dataObj); err == nil {
+			role = strings.TrimSpace(dataObj.Role)
+		}
+	}
 	if role == "" {
-		role = parsed.Role
+		if rawRole, ok := obj["role"]; ok && !isJSONNull(rawRole) {
+			var topRole string
+			if err := json.Unmarshal(rawRole, &topRole); err == nil {
+				role = strings.TrimSpace(topRole)
+			}
+		}
 	}
 	if !strings.EqualFold(role, "admin") {
 		return ErrForbidden
@@ -175,23 +208,146 @@ func (v *Verifier) verifyAPIKey(ctx context.Context, apiKey string) error {
 		return ErrUpstream
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 
-	// HTTP 200 or 423 (ADMIN_COMPLIANCE_ACK_REQUIRED) both prove admin auth succeeded.
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusLocked {
-		v.putCache(key)
-		return nil
-	}
 	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 		return ErrUnauthorized
 	}
 	if resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
 		return ErrForbidden
 	}
-	return ErrUpstream
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusLocked {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+		return ErrUpstream
+	}
+
+	obj, err := readStrictJSONObject(resp)
+	if err != nil {
+		return ErrUpstream
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		if !isValidAdminAccounts200(obj) {
+			return ErrUpstream
+		}
+		v.putCache(key)
+		return nil
+	}
+
+	// HTTP 423 (ADMIN_COMPLIANCE_ACK_REQUIRED): only accept valid Sub2API JSON compliance lock.
+	if !isValidComplianceLock423(obj) {
+		return ErrUpstream
+	}
+	v.putCache(key)
+	return nil
+}
+
+func readStrictJSONObject(resp *http.Response) (map[string]json.RawMessage, error) {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return nil, ErrUpstream
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthVerifyBodyBytes+1))
+	if err != nil || len(body) == 0 || len(body) > maxAuthVerifyBodyBytes {
+		return nil, ErrUpstream
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, ErrUpstream
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, ErrUpstream
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, ErrUpstream
+	}
+	return obj, nil
+}
+
+func isValidAdminAccounts200(obj map[string]json.RawMessage) bool {
+	if len(obj) == 0 {
+		return false
+	}
+	if rawCode, hasCode := obj["code"]; hasCode {
+		code, ok := decodeStrictJSONInt(rawCode)
+		if !ok || code != 0 {
+			return false
+		}
+	}
+	if rawData, ok := obj["data"]; ok && !isJSONNull(rawData) {
+		return true
+	}
+	if rawItems, ok := obj["items"]; ok && isJSONArray(rawItems) {
+		return true
+	}
+	return false
+}
+
+func isValidComplianceLock423(obj map[string]json.RawMessage) bool {
+	if len(obj) == 0 {
+		return false
+	}
+	if rawCode, hasCode := obj["code"]; hasCode {
+		code, ok := decodeStrictJSONInt(rawCode)
+		if !ok || (code != http.StatusLocked && code != 0) {
+			return false
+		}
+	}
+	for _, field := range []string{"reason", "message", "error"} {
+		if raw, ok := obj[field]; ok && !isJSONNullOrEmptyString(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeStrictJSONInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	i := 0
+	if trimmed[0] == '-' {
+		i = 1
+		if len(trimmed) == 1 {
+			return 0, false
+		}
+	}
+	for ; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func isJSONNullOrEmptyString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`))
+}
+
+func isJSONArray(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) >= 2 && trimmed[0] == '['
 }
 
 func (v *Verifier) isCachedValid(key string) bool {
+	if v.cacheTTL <= 0 {
+		return false
+	}
 	now := time.Now()
 	v.mu.RLock()
 	entry, ok := v.cache[key]
@@ -209,6 +365,9 @@ func (v *Verifier) isCachedValid(key string) bool {
 }
 
 func (v *Verifier) putCache(key string) {
+	if v.cacheTTL <= 0 {
+		return
+	}
 	now := time.Now()
 	v.mu.Lock()
 	defer v.mu.Unlock()

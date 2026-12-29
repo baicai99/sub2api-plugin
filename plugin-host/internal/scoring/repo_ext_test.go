@@ -580,6 +580,72 @@ func makeFakeHourlyUsageRow(accountID int64, hourIdx int, level int32, act, cost
 	}
 }
 
+func makeFakeConsolidatedRow(kind string, accountID int64, hourIdx int, groupKey int64, modelKey string, level int32, act, cost string) []any {
+	ttft := 500
+	tps := 42.5
+	var (
+		ttftSamples int64
+		ttftPtr     *int
+		tpsSamples  int64
+		tpsPtr      *float64
+		tpsOut      int64
+		tpsDecMs    int64
+		e2eSamples  int64
+		e2eOut      int64
+		e2eDurMs    int64
+		ceReqs      int64
+		ceIn        int64
+	)
+	if kind == "hourly" {
+		ttftSamples = 10
+		ttftPtr = &ttft
+		tpsSamples = 10
+		tpsPtr = &tps
+		tpsOut = 1000
+		tpsDecMs = 25000
+		e2eSamples = 10
+		e2eOut = 1000
+		e2eDurMs = 30000
+		ceReqs = 10
+		ceIn = 2600
+	}
+	base := []any{
+		kind,
+		accountID,
+		hourIdx,
+		groupKey,
+		modelKey,
+		int64(10),
+		ttftSamples,
+		ttftPtr,
+		ttftPtr,
+		ttftPtr,
+		ttftPtr,
+		ttftPtr,
+		int64(1000),
+		tpsSamples,
+		tpsPtr,
+		tpsOut,
+		tpsDecMs,
+		e2eSamples,
+		e2eOut,
+		e2eDurMs,
+		int64(2000),
+		int64(500),
+		int64(100),
+		ceReqs,
+		ceIn,
+	}
+	switch level {
+	case finopsSchemaFullStatsCost, finopsSchemaFullMultiplier:
+		return append(base, act, cost)
+	case finopsSchemaActualOnly:
+		return append(base, act)
+	default:
+		return base
+	}
+}
+
 func TestFinOps_42703MonotonicCascadeAndNon42703Isolation(t *testing.T) {
 	ctx := context.Background()
 	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
@@ -637,21 +703,13 @@ func TestFinOps_42703MonotonicCascadeAndNon42703Isolation(t *testing.T) {
 			if strings.Contains(sql, "account_stats_cost") || strings.Contains(sql, "account_rate_multiplier") {
 				return nil, &pgconn.PgError{Code: "42703", Message: "column does not exist"}
 			}
-			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+			if strings.Contains(sql, "WITH day_usage AS MATERIALIZED") {
 				return &fakePGRows{
 					data: [][]any{
-						makeFakeHourlyUsageRow(1, 10, finopsSchemaActualOnly, "18.250000", ""),
-					},
-				}, nil
-			}
-			if strings.Contains(sql, "GROUPING SETS") {
-				gid := int64(0)
-				mdl := "claude-sonnet-4-5"
-				return &fakePGRows{
-					data: [][]any{
-						{0, 1, &gid, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
-						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
-						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "18.250000"},
+						makeFakeConsolidatedRow("hourly", 1, 10, 0, "", finopsSchemaActualOnly, "18.250000", ""),
+						makeFakeConsolidatedRow("group", 0, 0, 0, "", finopsSchemaActualOnly, "18.250000", ""),
+						makeFakeConsolidatedRow("model", 0, 0, 0, "claude-sonnet-4-5", finopsSchemaActualOnly, "18.250000", ""),
+						makeFakeConsolidatedRow("pool", 0, 0, 0, "", finopsSchemaActualOnly, "18.250000", ""),
 					},
 				}, nil
 			}
@@ -667,12 +725,12 @@ func TestFinOps_42703MonotonicCascadeAndNon42703Isolation(t *testing.T) {
 		t.Fatalf("expected level=2 actual_only, got level=%d cap=%q", repoActualOnly.finopsCostSchemaLevel.Load(), bdActual.Capability)
 	}
 	firstCallQueries := len(qActualOnly.queries)
-	// Second call must go straight to level 2 with 0 extra 42703 probes (only 2 queries: hourly + breakdown).
+	// Second call must go straight to level 2 with 0 extra 42703 probes (strictly 1 consolidated query!).
 	if _, _, err := repoActualOnly.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd); err != nil {
 		t.Fatalf("actual_only second call failed: %v", err)
 	}
-	if len(qActualOnly.queries)-firstCallQueries != 2 {
-		t.Fatalf("expected exactly 2 queries on cached level 2, got %d", len(qActualOnly.queries)-firstCallQueries)
+	if len(qActualOnly.queries)-firstCallQueries != 1 {
+		t.Fatalf("expected strictly 1 consolidated query on cached level 2, got %d", len(qActualOnly.queries)-firstCallQueries)
 	}
 
 	drActual := BuildDailyReport(DailyBuildInput{
@@ -707,21 +765,13 @@ func TestFinOps_42703MonotonicCascadeAndNon42703Isolation(t *testing.T) {
 			if strings.Contains(sql, "actual_cost") {
 				return nil, &pgconn.PgError{Code: "42703", Message: "column actual_cost does not exist"}
 			}
-			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+			if strings.Contains(sql, "WITH day_usage AS MATERIALIZED") {
 				return &fakePGRows{
 					data: [][]any{
-						makeFakeHourlyUsageRow(1, 10, finopsSchemaUnavailable, "", ""),
-					},
-				}, nil
-			}
-			if strings.Contains(sql, "GROUPING SETS") {
-				gid := int64(0)
-				mdl := "claude-sonnet-4-5"
-				return &fakePGRows{
-					data: [][]any{
-						{0, 1, &gid, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100)},
-						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100)},
-						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100)},
+						makeFakeConsolidatedRow("hourly", 1, 10, 0, "", finopsSchemaUnavailable, "", ""),
+						makeFakeConsolidatedRow("group", 0, 0, 0, "", finopsSchemaUnavailable, "", ""),
+						makeFakeConsolidatedRow("model", 0, 0, 0, "claude-sonnet-4-5", finopsSchemaUnavailable, "", ""),
+						makeFakeConsolidatedRow("pool", 0, 0, 0, "", finopsSchemaUnavailable, "", ""),
 					},
 				}, nil
 			}
@@ -868,32 +918,21 @@ func TestFinOps_Level1TotalXMultiplierFallback(t *testing.T) {
 	dayStart := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
 	dayEnd := dayStart.Add(24 * time.Hour)
 
-	gid0 := int64(0)
-	mdl := "claude-sonnet-4-5"
 	q := &fakePGQueryer{
 		fn: func(sql string, _ ...any) (pgRows, error) {
 			if strings.Contains(sql, "account_stats_cost") {
 				return nil, &pgconn.PgError{Code: "42703", Message: "column account_stats_cost does not exist"}
 			}
-			if strings.Contains(sql, "GROUP BY account_id, hour_idx") {
+			if strings.Contains(sql, "WITH day_usage AS MATERIALIZED") {
 				if !strings.Contains(sql, "total_cost * COALESCE(account_rate_multiplier, 1)") {
-					t.Fatalf("expected Level 1 total_cost * account_rate_multiplier SQL:\n%s", sql)
+					t.Fatalf("expected Level 1 consolidated SQL:\n%s", sql)
 				}
 				return &fakePGRows{
 					data: [][]any{
-						makeFakeHourlyUsageRow(1, 10, finopsSchemaFullMultiplier, "25.000000", "17.500000"),
-					},
-				}, nil
-			}
-			if strings.Contains(sql, "GROUPING SETS") {
-				if !strings.Contains(sql, "total_cost * COALESCE(account_rate_multiplier, 1)") {
-					t.Fatalf("expected Level 1 breakdown SQL:\n%s", sql)
-				}
-				return &fakePGRows{
-					data: [][]any{
-						{0, 1, &gid0, (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
-						{1, 0, (*int64)(nil), &mdl, int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
-						{1, 1, (*int64)(nil), (*string)(nil), int64(10), int64(2000), int64(1000), int64(500), int64(100), "25.000000", "17.500000"},
+						makeFakeConsolidatedRow("hourly", 1, 10, 0, "", finopsSchemaFullMultiplier, "25.000000", "17.500000"),
+						makeFakeConsolidatedRow("group", 0, 0, 0, "", finopsSchemaFullMultiplier, "25.000000", "17.500000"),
+						makeFakeConsolidatedRow("model", 0, 0, 0, "claude-sonnet-4-5", finopsSchemaFullMultiplier, "25.000000", "17.500000"),
+						makeFakeConsolidatedRow("pool", 0, 0, 0, "", finopsSchemaFullMultiplier, "25.000000", "17.500000"),
 					},
 				}, nil
 			}
@@ -919,14 +958,14 @@ func TestFinOps_Level1TotalXMultiplierFallback(t *testing.T) {
 		t.Fatalf("unexpected Level 1 hourly row: %+v", hourly[1])
 	}
 
-	// Second call must go straight to Level 1 without re-probing account_stats_cost (exactly 2 queries).
+	// Second call must go straight to Level 1 without re-probing account_stats_cost (strictly 1 consolidated query).
 	qCountBefore := len(q.queries)
 	if _, _, err := repo.QueryDailyUsageAndFinOpsConsistent(ctx, []int64{1}, dayStart, dayEnd); err != nil {
 		t.Fatalf("Level 1 second call failed: %v", err)
 	}
 	secondQueries := q.queries[qCountBefore:]
-	if len(secondQueries) != 2 {
-		t.Fatalf("expected exactly 2 queries on cached Level 1, got %d", len(secondQueries))
+	if len(secondQueries) != 1 {
+		t.Fatalf("expected strictly 1 consolidated query on cached Level 1, got %d", len(secondQueries))
 	}
 	for _, sql := range secondQueries {
 		if strings.Contains(sql, "account_stats_cost") {

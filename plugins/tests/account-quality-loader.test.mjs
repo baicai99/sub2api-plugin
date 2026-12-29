@@ -199,6 +199,22 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         if (m) summaryEl._innerHTML = m[1];
         this.children.push(summaryEl);
       }
+      if (this._innerHTML.includes('id="s2p-diag-pill-btn"')) {
+        const dpBtn = new MiniNode('button');
+        dpBtn.id = 's2p-diag-pill-btn';
+        dpBtn.setAttribute('id', 's2p-diag-pill-btn');
+        dpBtn.setAttribute('data-s2p-action', 'diag-popover');
+        dpBtn.focus = () => { document.activeElement = dpBtn; };
+        dpBtn.parentElement = this;
+        this.children.push(dpBtn);
+      }
+      if (this._innerHTML.includes('data-s2p-diag-close="1"')) {
+        const dcBtn = new MiniNode('button');
+        dcBtn.setAttribute('data-s2p-diag-close', '1');
+        dcBtn.focus = () => { document.activeElement = dcBtn; };
+        dcBtn.parentElement = this;
+        this.children.push(dcBtn);
+      }
       if (this._innerHTML.includes('data-s2p-refresh-btn="1"')) {
         const btn = new MiniNode('button');
         btn.setAttribute('data-s2p-refresh-btn', '1');
@@ -525,11 +541,13 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     }
   }
 
+  const documentElement = new MiniNode('html');
   const head = new MiniNode('head');
   const body = new MiniNode('body');
   const storage = new Map([['auth_token', 'test-admin-jwt']]);
 
   const document = {
+    documentElement,
     head,
     body,
     hidden: false,
@@ -725,12 +743,32 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
     rafTimers.clear();
   }
 
+  function mountSettingsHostDOM() {
+    const container = document.createElement('div');
+    container.className = 'mx-auto max-w-6xl space-y-6';
+    const form = document.createElement('form');
+    form.className = 'space-y-6';
+    const tabsShell = document.createElement('div');
+    tabsShell.className = 'settings-tabs-shell';
+    const tabsEl = document.createElement('div');
+    tabsEl.className = 'settings-tabs';
+    const nativeTab = document.createElement('button');
+    nativeTab.className = 'settings-tab settings-tab-active';
+    tabsEl.appendChild(nativeTab);
+    tabsShell.appendChild(tabsEl);
+    form.appendChild(tabsShell);
+    container.appendChild(form);
+    body.appendChild(container);
+    return { container, form, tabsEl };
+  }
+
   return {
     window: windowObj,
     document,
     tbody,
     warnings,
     setAccountRows,
+    mountSettingsHostDOM,
     boot,
     teardown,
     getRafCount: () => syncCallsCount,
@@ -6172,7 +6210,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
           });
         }
         if (pinMode === 'fail404') {
-          return jsonResponse({ code: 404, reason: 'PLUGIN_DISABLED', message: 'plugin disabled <svg onload=alert(4)>' }, 404);
+          return jsonResponse({ code: 404, reason: 'ACCOUNT_NOT_FOUND', message: 'account not found <svg onload=alert(4)>' }, 404);
         }
         if (pinMode === 'fail401') {
           return jsonResponse({ code: 401, reason: 'AUTH_REQUIRED', message: 'unauthorized' }, 401);
@@ -6242,7 +6280,7 @@ test('Scenario 34 (R3): Inline Pin/Unpin calls atomic POST /scheduling/pin with 
     await wait(80);
     assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), '404 on Pin never triggers teardownPermanent');
     assert.match(schedDrawer.innerHTML, /s2p-aq-grp-pin-btn-active[^>]*data-s2p-grp-pin-id="501"[^>]*data-s2p-grp-pinned="1"/, '404 unpin strictly rolled back to pinned=1');
-    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*plugin disabled &lt;svg onload=alert\(4\)&gt;/, '404 error toast escaped');
+    assert.match(schedDrawer.innerHTML, /s2p-aq-grp-toast-err[\s\S]*account not found &lt;svg onload=alert\(4\)&gt;/, '404 error toast escaped');
 
     // 400 validation error -> rolls back & shows error toast
     pinMode = 'fail400';
@@ -6649,7 +6687,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.4\.0/, 'drawer header shows v1.4.0');
+    assert.match(drawer.innerHTML, /v1\.5\.0/, 'drawer header shows v1.5.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -7183,17 +7221,17 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border <= 0.38), namespace isolation, plugin.json v1.4.0 parity, & ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.5.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.4.0', 'plugin.json version is 1.4.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.4\.0';/, 'loader.js PLUGIN_VERSION is 1.4.0');
+  assert.equal(manifest.version, '1.5.0', 'plugin.json version is 1.5.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.5\.0';/, 'loader.js PLUGIN_VERSION is 1.5.0');
 
-  // 2. html.dark --s2p-fin-* token alpha checks (bg <= 0.18, border <= 0.38)
+  // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
   assert.ok(darkBlockM, 'html.dark token block found');
   const darkBlock = darkBlockM[1];
@@ -7212,7 +7250,22 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
   }
   assert.ok(checkedTokens >= 12, `expected >= 12 dark FinOps rgba tokens checked, got ${checkedTokens}`);
 
-  // 3. html.dark .s2p-aq-fin-* rules surface/border alpha checks (excluding scrollbar-thumb & box-shadow)
+  const diagTokenRe = /(--s2p-diag-[a-z0-9-]+)\s*:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)/g;
+  let dtm;
+  let checkedDiagTokens = 0;
+  while ((dtm = diagTokenRe.exec(darkBlock))) {
+    const [, name, alphaStr] = dtm;
+    const alpha = parseFloat(alphaStr);
+    checkedDiagTokens += 1;
+    if (name.includes('-bg')) {
+      assert.ok(alpha <= 0.16, `Dark R5 token ${name} alpha ${alpha} exceeds 0.16 ceiling`);
+    } else if (name.includes('-border')) {
+      assert.ok(alpha <= 0.36, `Dark R5 token ${name} alpha ${alpha} exceeds 0.36 ceiling`);
+    }
+  }
+  assert.ok(checkedDiagTokens >= 8, `expected >= 8 dark R5 diag rgba tokens checked, got ${checkedDiagTokens}`);
+
+  // 3. html.dark .s2p-aq-fin-* & Section 15 rules surface/border alpha checks (excluding scrollbar-thumb & box-shadow)
   const finSection = css.slice(css.indexOf('Section 14: R4 FinOps'));
   const darkRuleRe = /html\.dark\s+[^{]+\{([^}]*)\}/g;
   let rm;
@@ -7226,15 +7279,17 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
       const prop = dm[1];
       const alpha = parseFloat(dm[2]);
       if (prop.startsWith('background')) {
-        assert.ok(alpha <= 0.18, `Dark FinOps rule ${prop} alpha ${alpha} exceeds 0.18`);
+        assert.ok(alpha <= 0.18, `Dark FinOps/R5 rule ${prop} alpha ${alpha} exceeds 0.18`);
       } else if (prop.includes('border')) {
-        assert.ok(alpha <= 0.38, `Dark FinOps rule ${prop} alpha ${alpha} exceeds 0.38`);
+        assert.ok(alpha <= 0.38, `Dark FinOps/R5 rule ${prop} alpha ${alpha} exceeds 0.38`);
       }
     }
   }
 
-  // 3b. Zero backdrop-filter in Section 14 FinOps CSS
-  assert.ok(!/backdrop-filter/i.test(finSection), 'zero backdrop-filter allowed in Section 14 FinOps CSS');
+  // 3b. Zero backdrop-filter in Section 14 & Section 15 CSS
+  assert.ok(!/backdrop-filter/i.test(finSection), 'zero backdrop-filter allowed in Section 14/15 CSS');
+  assert.ok(css.includes('.s2p-aq-diag-pill'), 'Section 15 .s2p-aq-diag-pill present');
+  assert.ok(css.includes('.s2p-aq-pw-alert-crit'), 'Section 15 .s2p-aq-pw-alert-crit present');
 
   // 4. Existing R1/R2/R3/shared CSS anchors intact
   assert.ok(css.includes('.s2p-aq-eval-table {'), 'shared .s2p-aq-eval-table intact');
@@ -7242,8 +7297,21 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
   assert.ok(css.includes('.s2p-aq-alert-'), 'R2 .s2p-aq-alert-* intact');
   assert.ok(css.includes('.s2p-aq-audit-'), 'R1 .s2p-aq-audit-* intact');
 
-  // 5. ES5 strictness across R4 FinOps engine, apiFetchFinOpsBlob/download, & event handlers
+  // 5. ES5 strictness across R4/R5 code + zero document.getElementById & zero Promise .finally()
+  assert.ok(!/\bdocument\.getElementById\b/.test(LOADER_SOURCE), 'loader.js must never call document.getElementById');
+  assert.ok(!/\.finally\s*\(/.test(LOADER_SOURCE), 'loader.js must never use ES2018 Promise.prototype.finally()');
+  assert.ok(!/backdrop-filter/i.test(LOADER_SOURCE), 'loader.js inline styles must never use backdrop-filter');
   const es5Slices = [
+    {
+      name: 'Disabled Notice & R5 Diagnostics SSOT',
+      start: LOADER_SOURCE.indexOf('function clearPluginDisabledNotice'),
+      end: LOADER_SOURCE.indexOf('/* -------------------- Auth & API Client -------------------- */')
+    },
+    {
+      name: 'R5 Toolbar Degraded Health Pill & Popover',
+      start: LOADER_SOURCE.indexOf('R5 Toolbar Degraded Health Pill'),
+      end: LOADER_SOURCE.indexOf('/* -------------------- Page Ranking Popover -------------------- */')
+    },
     {
       name: 'apiFetchFinOpsBlob & triggerFinOpsBlobDownload',
       start: LOADER_SOURCE.indexOf('function apiFetchFinOpsBlob'),
@@ -7258,6 +7326,11 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
       name: 'Sched Panel Event Handlers',
       start: LOADER_SOURCE.indexOf('function onSchedPanelInput'),
       end: LOADER_SOURCE.indexOf('function openConfigModal')
+    },
+    {
+      name: 'Settings Card 1 Diagnostics Helpers',
+      start: LOADER_SOURCE.indexOf('function refreshSettingsDiagnosticsOnly'),
+      end: LOADER_SOURCE.indexOf('function renderSettingsPanel')
     }
   ];
   for (const seg of es5Slices) {
@@ -7266,5 +7339,640 @@ test('Scenario 41 (R4): Static CSS dark-mode alpha ceilings (bg <= 0.18, border 
     assert.ok(!/\b(const|let)\s+/.test(code), `no ES6 const/let in ${seg.name}`);
     assert.ok(!/=>/.test(code), `no ES6 arrow functions in ${seg.name}`);
     assert.ok(!/`/.test(code), `no ES6 template literals in ${seg.name}`);
+  }
+});
+
+test('Scenario 42 (R5): Toolbar degraded health pill (normal hidden, 5-state priority & 99+ cap), 400px Diagnostic Popover (open/Escape focus restore/outside-click/plain-Chinese error mapping), & plugin_enabled=false exit', async () => {
+  let diagPayload = {
+    status: 'ok',
+    version: '1.0.0',
+    uptime_sec: 3600,
+    enabled_plugins: ['account-quality'],
+    scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 0, last_tick_at: '2026-12-29T03:00:00Z' },
+    persistence: { state_healthy: true, audit_healthy: true, state_load_degraded: false, safe_guard_active: false },
+    database: { status: 'ok', pool_acquired: 1, pool_max: 10, olap_inflight: 0, olap_max: 4, timeouts_1h: 0 },
+    alerting: { enabled: true, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+  };
+
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/plugins/diagnostics')) return jsonResponse({ code: 0, data: diagPayload });
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  try {
+    h.setAccountRows([{ id: 101, name: 'acc-101' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    // 1. Healthy state -> ZERO pill DOM rendered
+    assert.equal(h.document.querySelector('#s2p-diag-pill-btn'), null, 'healthy state renders zero degraded pill DOM');
+    assert.ok(!toolbar.innerHTML.includes('s2p-aq-diag-pill'), 'zero pill markup when healthy');
+
+    // Helper to force refresh diagnostics via toolbar refresh button
+    const forceRefresh = async () => {
+      toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
+      await wait(80);
+    };
+
+    // 2. Priority 1: safe_guard_active -> 落盘保护中 (crit) beats everything else
+    diagPayload = {
+      status: 'degraded',
+      scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 5, last_error_code: 'persistence_save_failed', last_tick_at: '2026-12-29T03:00:00Z' },
+      persistence: { state_healthy: false, audit_healthy: true, safe_guard_active: true, last_error_code: 'disk_full' },
+      database: { status: 'error', pool_acquired: 0, pool_max: 10, olap_inflight: 0, olap_max: 4, timeouts_1h: 3 },
+      alerting: { enabled: true, firing_count: 2, queue_dropped_total: 1, delivery_failures_24h: 4 }
+    };
+    await forceRefresh();
+    assert.ok(h.document.querySelector('#s2p-diag-pill-btn'), 'crit pill mounted');
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-crit[\s\S]*落盘保护中/, 'priority 1 renders 落盘保护中');
+    // Verify anchor order: .s2p-aq-divider -> #s2p-diag-pill-btn -> data-s2p-action="ranking"
+    const divIdx = toolbar.innerHTML.indexOf('s2p-aq-divider');
+    const pillIdx = toolbar.innerHTML.indexOf('id="s2p-diag-pill-btn"');
+    const rankIdx = toolbar.innerHTML.indexOf('data-s2p-action="ranking"');
+    assert.ok(divIdx > 0 && pillIdx > divIdx && rankIdx > pillIdx, 'pill mounted after divider and before ranking button');
+
+    // 3. Click pill -> opens #s2p-diag-popover inside #s2p-aq-portal with 4 rows + plain-Chinese guidance
+    const pillBtn = h.document.querySelector('#s2p-diag-pill-btn');
+    toolbar.dispatchEvent({ type: 'click', target: pillBtn });
+    await wait(30);
+    const pop = h.document.querySelector('#s2p-diag-popover');
+    assert.ok(pop, '#s2p-diag-popover mounted in portal');
+    assert.match(pop.innerHTML, /运行时健康诊断/, 'popover header rendered');
+    assert.match(pop.innerHTML, /严重异常/, 'overall crit badge rendered');
+    assert.match(pop.innerHTML, /因写盘失败触发保护，请先排查磁盘与权限/, 'scheduler persistence_save_failed mapped to plain Chinese');
+    assert.match(pop.innerHTML, /磁盘空间不足：已暂停自动熔断写入以防孤儿状态/, 'persistence disk_full mapped to plain Chinese');
+    assert.match(pop.innerHTML, /只读数据库连接失败，请检查数据库连通性与只读账号配置/, 'database error guidance shown');
+    assert.match(pop.innerHTML, /存在告警投递失败，请前往系统设置测试通知渠道连通性/, 'alerting delivery failure guidance shown');
+    assert.ok(!pop.innerHTML.includes('persistence_save_failed') && !pop.innerHTML.includes('disk_full'), 'raw error codes never leaked directly into guidance text');
+
+    // 4. Escape closes popover and restores focus to #s2p-diag-pill-btn
+    h.document.dispatchKeyDown('Escape');
+    await wait(20);
+    assert.equal(h.document.querySelector('#s2p-diag-popover'), null, 'Escape closes #s2p-diag-popover');
+    assert.equal(h.document.activeElement && h.document.activeElement.id, 's2p-diag-pill-btn', 'Escape returns focus to #s2p-diag-pill-btn');
+
+    // 5. Reopen popover then outside click closes it
+    toolbar.dispatchEvent({ type: 'click', target: h.document.querySelector('#s2p-diag-pill-btn') });
+    await wait(20);
+    assert.ok(h.document.querySelector('#s2p-diag-popover'), 'popover reopened');
+    h.document.dispatchClick(makeEl('div', { class: 'outside-node' }));
+    await wait(20);
+    assert.equal(h.document.querySelector('#s2p-diag-popover'), null, 'outside click closes popover');
+
+    // 6. Priority 2..6 verification: 落盘异常 -> 只读库异常 -> 调度异常 ×99+ -> 查询超时 -> 告警投递异常 -> 运行降级
+    diagPayload = {
+      status: 'degraded',
+      scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 120, last_error_code: 'upstream_auth_failed_423' },
+      persistence: { state_healthy: false, audit_healthy: true, safe_guard_active: false },
+      database: { status: 'ok', pool_acquired: 1, pool_max: 10, olap_inflight: 0, olap_max: 4, timeouts_1h: 0 },
+      alerting: { enabled: true, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+    };
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-crit[\s\S]*落盘异常/, 'priority 2: 落盘异常');
+
+    diagPayload.persistence.state_healthy = true;
+    diagPayload.database.status = 'error';
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-crit[\s\S]*只读库异常/, 'priority 3: 只读库异常');
+
+    diagPayload.database.status = 'ok';
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-warn[\s\S]*调度异常 ×99\+/, 'priority 4: 调度异常 ×99+ caps >99');
+    toolbar.dispatchEvent({ type: 'click', target: h.document.querySelector('#s2p-diag-pill-btn') });
+    await wait(20);
+    assert.match(h.document.querySelector('#s2p-diag-popover').innerHTML, /合规确认锁定 \(423\)/, '423 error mapped to plain Chinese');
+    h.document.dispatchKeyDown('Escape');
+
+    diagPayload.scheduler.consecutive_failures = 0;
+    diagPayload.database.timeouts_1h = 2;
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-warn[\s\S]*查询超时/, 'priority 5: 查询超时');
+
+    diagPayload.database.timeouts_1h = 0;
+    diagPayload.alerting.delivery_failures_24h = 1;
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-warn[\s\S]*告警投递异常/, 'priority 6: 告警投递异常');
+
+    diagPayload.alerting.delivery_failures_24h = 0;
+    await forceRefresh();
+    assert.match(toolbar.innerHTML, /s2p-aq-diag-pill-warn[\s\S]*运行降级/, 'priority 7: 运行降级');
+
+    // 7. scheduler.plugin_enabled === false on /admin/accounts triggers graceful exit notice
+    diagPayload.scheduler.plugin_enabled = false;
+    await forceRefresh();
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'plugin_enabled=false on /admin/accounts tears down plugin');
+    const notice = h.document.querySelector('#s2p-aq-disabled-notice');
+    assert.ok(notice, 'disabled notice mounted after plugin_enabled=false on /admin/accounts');
+    assert.equal(notice.getAttribute('data-s2p-plugin-notice'), 'account-quality', 'notice uses data-s2p-plugin-notice attribute');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 43 (R5): Settings Card 1 dynamic health (normal, degraded + subtags, disabled WITHOUT teardown, HTTP 401/500 dashed 状态暂不可用 never fake green)', async () => {
+  let diagMode = 'ok';
+  const makeSettingsHarness = () => createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/api/plugins/diagnostics')) {
+        if (diagMode === '401') return jsonResponse({ code: 401, message: 'unauthorized' }, 401);
+        if (diagMode === '500') return jsonResponse({ code: 500, message: 'internal error' }, 500);
+        if (diagMode === 'disabled') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              status: 'ok',
+              scheduler: { plugin_enabled: false, mode: 'disabled', auto_apply_ready: false, consecutive_failures: 0 },
+              persistence: { state_healthy: true, audit_healthy: true, safe_guard_active: false },
+              database: { status: 'ok', pool_acquired: 0, pool_max: 10, olap_inflight: 0, olap_max: 4, timeouts_1h: 0 },
+              alerting: { enabled: false, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+            }
+          });
+        }
+        if (diagMode === 'degraded') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              status: 'degraded',
+              scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 2, last_error_code: 'persistence_save_failed', last_tick_at: '2026-12-29T03:00:00Z' },
+              persistence: { state_healthy: false, audit_healthy: true, safe_guard_active: true, last_error_code: 'disk_full' },
+              database: { status: 'ok', pool_acquired: 3, pool_max: 10, olap_inflight: 2, olap_max: 4, timeouts_1h: 0 },
+              alerting: { enabled: true, firing_count: 1, queue_dropped_total: 0, delivery_failures_24h: 0 }
+            }
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            status: 'ok',
+            scheduler: { plugin_enabled: true, mode: 'auto', auto_apply_ready: true, consecutive_failures: 0, last_tick_at: '2026-12-29T03:00:00Z' },
+            persistence: { state_healthy: true, audit_healthy: true, safe_guard_active: false },
+            database: { status: 'ok', pool_acquired: 2, pool_max: 10, olap_inflight: 1, olap_max: 4, timeouts_1h: 0 },
+            alerting: { enabled: true, firing_count: 0, queue_dropped_total: 0, delivery_failures_24h: 0 }
+          }
+        });
+      }
+      if (u.includes('/api/plugins/health')) {
+        return jsonResponse({ code: 0, data: { status: diagMode === 'degraded' ? 'degraded' : 'ok', version: '1.0.0', uptime_sec: 3600, database: 'ok', enabled_plugins: diagMode === 'disabled' ? [] : ['account-quality'] } });
+      }
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true, scheduling: { mode: 'auto' } } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/scoring/overview')) return jsonResponse({ code: 0, data: { auto_apply_ready: true, accounts: [] } });
+      if (u.includes('/scheduling/admin-key')) return jsonResponse({ code: 0, data: { configured: true, source: 'env', auto_apply_ready: true } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: true }, channels: [], runtime: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const h = makeSettingsHarness();
+  h.mountSettingsHostDOM();
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  try {
+    h.boot();
+    await wait(160);
+    const panel = h.document.querySelector('#settings-panel-account-quality');
+    assert.ok(panel, 'settings panel mounted');
+
+    // 1. Healthy state: dynamic 运行正常 + 4-col grid, ZERO old hardcoded text
+    assert.ok(!panel.innerHTML.includes('已启用 · 零源码侵入'), 'old hardcoded green badge completely removed');
+    assert.match(panel.innerHTML, /data-s2p-sp-health-badge="ok"[\s\S]*运行正常/, 'Card 1 renders dynamic 运行正常');
+    assert.match(panel.innerHTML, /s2p-aq-diag-sp-grid[\s\S]*自动调权[\s\S]*落盘正常[\s\S]*连接 2\/10[\s\S]*重型舱壁 1\/4/, '4-col runtime grid renders real metrics');
+
+    // 2. Degraded state -> 降级运行 + subtags + left-bar crit/warn cards
+    diagMode = 'degraded';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sp-diag-refresh': '1' }) });
+    await wait(100);
+    assert.match(panel.innerHTML, /s2p-aq-diag-badge-crit[^>]*data-s2p-sp-health-badge="degraded"[\s\S]*降级运行/, 'degraded crit badge shown');
+    assert.match(panel.innerHTML, /s2p-aq-diag-subtag-crit[^>]*>落盘保护</, 'subtag 落盘保护 shown');
+    assert.match(panel.innerHTML, /s2p-aq-diag-subtag-warn[^>]*>调度异常 ×2</, 'subtag 调度异常 ×2 shown');
+    assert.match(panel.innerHTML, /s2p-aq-diag-sp-item-crit[\s\S]*落盘保护中/, 'persistence card highlighted with crit border');
+
+    // 3. Disabled state on /admin/settings -> neutral 已停用 badge WITHOUT tearing down settings panel!
+    diagMode = 'disabled';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sp-diag-refresh': '1' }) });
+    await wait(100);
+    assert.ok(h.document.querySelector('#settings-panel-account-quality'), 'settings panel NOT torn down when plugin_enabled=false');
+    assert.equal(h.document.querySelector('#s2p-aq-disabled-notice'), null, 'no forced exit notice on /admin/settings for plugin_enabled=false');
+    assert.match(panel.innerHTML, /s2p-aq-diag-badge-neutral[^>]*data-s2p-sp-health-badge="disabled"[\s\S]*已停用/, 'neutral 已停用 badge rendered');
+
+    // 4. HTTP 401 -> dashed 状态暂不可用 + 需管理员鉴权 + NEVER fake green + honest — cards
+    diagMode = '401';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sp-diag-refresh': '1' }) });
+    await wait(100);
+    assert.match(panel.innerHTML, /s2p-aq-diag-badge-unavail[^>]*data-s2p-sp-health-badge="unavailable"[\s\S]*状态暂不可用/, '401 renders dashed 状态暂不可用');
+    assert.match(panel.innerHTML, /需管理员鉴权/, '401 shows 需管理员鉴权 subtag');
+    assert.ok(!panel.innerHTML.includes('data-s2p-sp-health-badge="ok"'), '401 NEVER renders fake green ok badge');
+    assert.match(panel.innerHTML, /诊断接口暂不可用/, '4 cards honestly show 诊断接口暂不可用');
+
+    // 5. HTTP 500 -> dashed 状态暂不可用 (no fake green)
+    diagMode = '500';
+    panel.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sp-diag-refresh': '1' }) });
+    await wait(100);
+    assert.match(panel.innerHTML, /s2p-aq-diag-badge-unavail[^>]*data-s2p-sp-health-badge="unavailable"[\s\S]*状态暂不可用/, '500 renders dashed 状态暂不可用');
+    assert.ok(!panel.innerHTML.includes('data-s2p-sp-health-badge="ok"'), '500 NEVER renders fake green ok badge');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 44 (R5): Unified 404 PLUGIN_DISABLED tears down even on ignore404:true & mounts self-contained #s2p-aq-disabled-notice (Light/Dark), while non-disabled 404 honors ignore404, & unmountAll cleans up', async () => {
+  let audit404Reason = 'RUN_NOT_FOUND';
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/daily/dates')) return jsonResponse({ code: 0, data: { dates: [] } });
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-29', pool_summary: {}, accounts: [] } });
+      if (u.includes('/scheduling/audit')) {
+        return jsonResponse({ code: 404, reason: audit404Reason, message: 'disabled or missing' }, 404);
+      }
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  // Simulate Dark mode + proxy CSS
+  h.document.documentElement.classList.add('dark');
+  const proxyCss = h.document.createElement('link');
+  proxyCss.setAttribute('rel', 'stylesheet');
+  proxyCss.setAttribute('data-s2p-plugin-css', 'account-quality');
+  h.document.head.appendChild(proxyCss);
+
+  try {
+    h.setAccountRows([{ id: 101, name: 'acc-101' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(100);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+
+    // 1. Non-disabled 404 (RUN_NOT_FOUND) on ignore404:true endpoint -> NO teardown
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(100);
+    assert.ok(h.document.querySelector('[data-s2p-role="toolbar"]'), 'non-disabled 404 honors ignore404 without teardown');
+    assert.equal(h.document.querySelector('#s2p-aq-disabled-notice'), null, 'no disabled notice on normal 404');
+
+    // 2. 404 with reason: PLUGIN_DISABLED on SAME ignore404:true endpoint -> MUST teardown + mount self-contained notice
+    audit404Reason = 'PLUGIN_DISABLED';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-refresh': '1' }) });
+    await wait(100);
+
+    assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length, 0, 'all plugin DOM removed');
+    assert.equal(h.document.querySelectorAll('link[data-s2p-plugin-css="account-quality"]').length, 0, 'proxy CSS removed');
+    const notice = h.document.querySelector('#s2p-aq-disabled-notice');
+    assert.ok(notice, '#s2p-aq-disabled-notice mounted after teardownPermanent');
+    assert.equal(notice.getAttribute('data-s2p-plugin-notice'), 'account-quality', 'uses independent notice attr');
+    assert.equal(notice.getAttribute('data-s2p-plugin'), null, 'must NOT carry data-s2p-plugin attr');
+    assert.equal(notice.style.backgroundColor, '#1e293b', 'Dark mode inline surface #1e293b applied');
+    assert.match(notice.textContent, /账号质量插件已被停用，当前面板已安全卸载/, 'exact external disable copy');
+
+    // 3. unmountAll() removes notice and clears timers cleanly
+    h.window.__SUB2API_PLUGINS__.unmountAll();
+    assert.equal(h.document.querySelector('#s2p-aq-disabled-notice'), null, 'unmountAll clears #s2p-aq-disabled-notice');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 45 (R5): persistence_warnings & guardrail_warnings inline bars alongside primary Apply/Rollback results + partial_failed rollbackable & 部分生效 badge', async () => {
+  let rollbackMode = 'success_with_guardrail';
+  const h = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: 'auto' } } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            auto_apply_ready: true,
+            scheduling_mode: 'auto',
+            accounts: [{ account_id: 301, account_name: 'acc-301', current_priority: 50, projected_priority: 65, score: 88, tier: 'T1' }]
+          }
+        });
+      }
+      if (u.includes('/scheduling/apply')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            run_id: 'run-apply-pw-1',
+            dry_run: false,
+            summary: { applied: 3, skipped: 0, failed: 0 },
+            changes: [{ account_id: 301, account_name: 'acc-301', old_priority: 50, new_priority: 65, status: 'applied' }],
+            persistence_warnings: ['state_save_failed:disk_full', 'write /data/plugins/account-quality/state.json failed <script>alert(1)</script>']
+          }
+        });
+      }
+      if (u.includes('/scheduling/audit')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            entries: [{
+              run_id: 'run-pf-1',
+              executed_at: '2026-12-29T03:00:00Z',
+              trigger: 'auto',
+              dry_run: false,
+              summary: { applied: 0, failed: 1, partial_failed: 1 },
+              changes: [{
+                account_id: 301,
+                account_name: 'acc-301',
+                old_priority: 50,
+                new_priority: 75,
+                priority_delta: 25,
+                old_schedulable: true,
+                new_schedulable: false,
+                schedulable_changed: true,
+                status: 'partial_failed',
+                priority_applied: true,
+                schedulable_applied: false,
+                reason: 'step2_timeout; compensation_failed_500'
+              }]
+            }],
+            total_available: 1,
+            has_more: false
+          }
+        });
+      }
+      if (u.includes('/scheduling/rollback')) {
+        const body = JSON.parse((init && init.body) || '{}');
+        if (body.dry_run) {
+          return jsonResponse({
+            code: 0,
+            data: {
+              run_id: 'rb-preview',
+              changes: [{ account_id: 301, account_name: 'acc-301', old_priority: 75, new_priority: 50, status: 'dry_run' }]
+            }
+          });
+        }
+        if (rollbackMode === 'partial_modal') {
+          return jsonResponse({
+            code: 0,
+            data: {
+              run_id: 'rb-partial-1',
+              paused_auto_mode: true,
+              summary: { applied: 1, failed: 1, partial_failed: 1 },
+              changes: [
+                { account_id: 301, account_name: 'acc-301', status: 'applied', http_status: 200 },
+                { account_id: 302, account_name: 'acc-302', status: 'partial_failed', http_status: 502, reason: 'step2 failed' }
+              ],
+              persistence_warnings: ['audit_append_failed:permission_denied'],
+              guardrail_warnings: ['已达 500 个固定账号上限，本次回滚未能全部固定']
+            }
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            run_id: 'rb-ok-1',
+            paused_auto_mode: true,
+            scheduling_mode_after: 'dry_run',
+            summary: { applied: 1, failed: 0 },
+            changes: [{ account_id: 301, account_name: 'acc-301', status: 'applied' }],
+            guardrail_warnings: ['pin_limit_reached: pinned 500, skipped 2 of 5 rolled-back account(s) (max 500 pinned)']
+          }
+        });
+      }
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-29', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl = (tag, attrs) => {
+    const el = h.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  try {
+    h.setAccountRows([{ id: 301, name: 'acc-301' }]);
+    h.boot();
+    await wait(120);
+
+    const toolbar = h.document.querySelector('[data-s2p-role="toolbar"]');
+    toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(80);
+    const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+
+    // 1. Apply result preserves green success AND renders red persistence warning bar (path sanitized + XSS escaped)
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(100);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-apply-live-start': '1' }) });
+    await wait(20);
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-apply-live-confirm': '1' }) });
+    await wait(120);
+
+    assert.match(drawer.innerHTML, /s2p-aq-apply-result-ok[\s\S]*优先级已同步至 Sub2API：成功 3 个/, 'primary green success result preserved');
+    assert.match(drawer.innerHTML, /s2p-aq-pw-alert-crit[\s\S]*本地落盘警告[\s\S]*磁盘空间不足/, 'red persistence warning rendered in parallel');
+    assert.ok(!drawer.innerHTML.includes('/data/plugins/account-quality/state.json'), 'raw OS path stripped from warning text');
+    assert.ok(!drawer.innerHTML.includes('<script>alert(1)</script>'), 'warning XSS escaped');
+
+    // Dismiss apply result cleanly
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-apply-dismiss': '1' }) });
+    await wait(20);
+    assert.ok(!drawer.innerHTML.includes('data-s2p-apply-result="1"'), 'apply dismiss button clears result banner');
+
+    // 2. Audit tab: partial_failed renders 部分生效 badge & BOTH batch and row rollback buttons are ENABLED
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-sched-tab': 'audit' }) });
+    await wait(100);
+    assert.match(drawer.innerHTML, /s2p-aq-diag-st-partial[^>]*>部分生效</, 'partial_failed row renders 部分生效 badge');
+    assert.doesNotMatch(drawer.innerHTML, /data-s2p-rb-preview-batch="run-pf-1"[^>]*disabled/, 'batch rollback button ENABLED for partial_failed batch');
+    assert.doesNotMatch(drawer.innerHTML, /data-s2p-rb-preview-row="run-pf-1"[^>]*disabled/, 'row rollback button ENABLED for partial_failed row');
+
+    // 3. Rollback success with guardrail_warnings -> Audit Banner keeps green success + amber guardrail bar
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-preview-batch': 'run-pf-1' }) });
+    await wait(80);
+    const rbModal = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    assert.ok(rbModal, 'rollback modal opened for partial_failed batch');
+    rbModal.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-confirm': '1' }) });
+    await wait(120);
+    assert.match(drawer.innerHTML, /data-s2p-audit-banner="1"[\s\S]*已回滚 1 个账号[\s\S]*s2p-aq-pw-alert-warn[\s\S]*保护护栏提醒[\s\S]*已达 500 个固定账号上限/, 'Audit Banner keeps success + shows amber guardrail warning');
+
+    // 4. Rollback partial-failure modal renders warnings bars & 部分生效 row badge
+    rollbackMode = 'partial_modal';
+    drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-preview-batch': 'run-pf-1' }) });
+    await wait(80);
+    const rbModal2 = h.document.querySelector('.s2p-aq-rb-modal-backdrop');
+    rbModal2.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-rb-confirm': '1' }) });
+    await wait(100);
+    assert.match(rbModal2.innerHTML, /s2p-aq-pw-alert-crit[\s\S]*数据目录缺少写权限/, 'partial modal renders crit persistence warning');
+    assert.match(rbModal2.innerHTML, /s2p-aq-pw-alert-warn[\s\S]*已达 500 个固定账号上限/, 'partial modal renders amber guardrail warning');
+    assert.match(rbModal2.innerHTML, /s2p-aq-diag-st-partial[^>]*>部分生效</, 'partial modal renders 部分生效 status badge');
+  } finally {
+    h.teardown();
+  }
+});
+
+test('Scenario 46 (R5): 3 P1 bug fixes — (1) sched.applying close-and-reopen zero deadlock, (2) fetchBatchIds stale failure never overwrites newer success, (3) v2 toggles input dedup fires single preview', async () => {
+  // ---- Subtest A: Bug 1 (sched.applying deadlock) + Bug 2 (fetchBatchIds stale failure overwrite) ----
+  let batchCallNum = 0;
+  let rejectBatch1 = null;
+  let resolveSlowApply = null;
+  let applyDryAborted = false;
+
+  const h1 = createHarness({
+    pathname: '/admin/accounts',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 0, scoring: { enabled: true, scheduling: { mode: 'auto' } } } });
+      if (u.includes('/metrics/batch')) {
+        batchCallNum += 1;
+        const myCall = batchCallNum;
+        if (myCall === 1) {
+          // Slow first batch (will fail with HTTP 500 AFTER batch 2 succeeds)
+          return new Promise((resolve, reject) => {
+            rejectBatch1 = () => resolve(jsonResponse({ code: 500, message: 'stale 500' }, 500));
+          });
+        }
+        return jsonResponse({
+          code: 0,
+          data: {
+            window: '1h',
+            data_completeness: { ops_monitoring_enabled: true },
+            items: {
+              '401': { account_id: 401, health_grade: 'healthy', health_score: 95, total_requests: 20, success_count: 20, error_count: 0, error_rate_pct: 0, ttft_p95_ms: 800, health_reasons: [] }
+            }
+          }
+        });
+      }
+      if (u.includes('/scoring/overview')) {
+        return jsonResponse({ code: 0, data: { auto_apply_ready: true, scheduling_mode: 'auto', accounts: [{ account_id: 401, account_name: 'acc-401', current_priority: 50, projected_priority: 60 }] } });
+      }
+      if (u.includes('/scheduling/apply')) {
+        const body = JSON.parse((init && init.body) || '{}');
+        if (body.dry_run && init && init.signal) {
+          init.signal.addEventListener('abort', () => { applyDryAborted = true; });
+        }
+        return new Promise((resolve) => {
+          resolveSlowApply = () => resolve(jsonResponse({ code: 0, data: { run_id: 'r-late', dry_run: !!body.dry_run, summary: { applied: 1, skipped: 0, failed: 0 }, changes: [] } }));
+        });
+      }
+      if (u.includes('/daily')) return jsonResponse({ code: 0, data: { date: '2026-12-29', pool_summary: {}, accounts: [] } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+
+  const makeEl1 = (tag, attrs) => {
+    const el = h1.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  };
+
+  try {
+    h1.setAccountRows([{ id: 401, name: 'acc-401' }]);
+    h1.boot();
+    await wait(100);
+    assert.equal(batchCallNum, 1, 'initial slow batch #1 in flight');
+
+    // Trigger batch #2 (fast 200) via adding a second row (non-aborting incremental batch) so BOTH #1 and #2 overlap!
+    h1.setAccountRows([{ id: 401, name: 'acc-401' }, { id: 402, name: 'acc-402' }]);
+    await wait(140);
+    assert.ok(batchCallNum >= 2, 'newer batch #2 completed successfully');
+
+    // Now let stale batch #1 fail with 500 AFTER batch #2 succeeded -> MUST NOT set state.lastError (.s2p-aq-err-chip)
+    rejectBatch1();
+    await wait(60);
+    const toolbar1 = h1.document.querySelector('[data-s2p-role="toolbar"]');
+    assert.ok(!toolbar1.innerHTML.includes('s2p-aq-err-chip'), 'Bug 2 fixed: stale batch #1 failure must NEVER overwrite newer success with error chip');
+
+    // Bug 1: Open sched drawer, trigger dry_run apply, close drawer while in-flight, reopen -> NOT deadlocked!
+    toolbar1.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(80);
+    const drawer1 = h1.document.querySelector('.s2p-aq-drawer-backdrop');
+    drawer1.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(80);
+    drawer1.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-apply-dry': '1' }) });
+    await wait(20);
+    assert.match(drawer1.innerHTML, /data-s2p-apply-dry="1"[^>]*disabled/, 'dry-run button disabled while applying');
+
+    // Close drawer while apply is in-flight -> dry_run aborted & sched.applying reset
+    drawer1.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-sched-close': '1' }) });
+    await wait(20);
+    assert.equal(applyDryAborted, true, 'closing drawer aborts dry_run apply request');
+
+    // Reopen drawer -> apply buttons MUST be immediately clickable (zero deadlock!)
+    toolbar1.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-action': 'sched-panel' }) });
+    await wait(60);
+    const drawer2 = h1.document.querySelector('.s2p-aq-drawer-backdrop');
+    drawer2.dispatchEvent({ type: 'click', target: makeEl1('button', { 'data-s2p-sched-tab': 'overview' }) });
+    await wait(60);
+    assert.doesNotMatch(drawer2.innerHTML, /data-s2p-apply-dry="1"[^>]*disabled/, 'Bug 1 fixed: dry-run button NOT deadlocked after close & reopen');
+    assert.match(drawer2.innerHTML, /data-s2p-apply-live-start="1"/, 'Bug 1 fixed: live apply CTA restored after close & reopen');
+    if (resolveSlowApply) resolveSlowApply();
+  } finally {
+    h1.teardown();
+  }
+
+  // ---- Subtest B: Bug 3 (v2 toggles input + change dedup fires single preview) ----
+  let previewCalls = 0;
+  const h2 = createHarness({
+    pathname: '/admin/settings',
+    hash: '#plugin-account-quality',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/scoring/preview-curve')) {
+        previewCalls += 1;
+        return jsonResponse({ code: 0, data: { points: [], accounts: [] } });
+      }
+      if (u.includes('/config')) return jsonResponse({ code: 0, data: { default_window: '1h', auto_refresh_seconds: 30, scoring: { enabled: true, algorithm_version: 'v2' } } });
+      if (u.includes('/metrics/batch')) return jsonResponse({ code: 0, data: { window: '1h', data_completeness: { ops_monitoring_enabled: true }, items: {} } });
+      if (u.includes('/alerts/config')) return jsonResponse({ code: 0, data: { policy: { enabled: false }, channels: [], runtime: {} } });
+      return jsonResponse({ code: 0, data: {} });
+    }
+  });
+  h2.mountSettingsHostDOM();
+  try {
+    h2.boot();
+    await wait(160);
+    const panel = h2.document.querySelector('#settings-panel-account-quality');
+    const beforeCalls = previewCalls;
+
+    const v2Fields = [
+      'scoring.v2.ttft_circuit_break_enabled',
+      'scoring.v2.ttft_circuit_break_disable_schedulable',
+      'scoring.v2.cold_start_explore_enabled'
+    ];
+    for (const fieldName of v2Fields) {
+      const cb = h2.document.createElement('input');
+      cb.setAttribute('data-s2p-sp-field', fieldName);
+      cb.checked = true;
+      // Dispatch BOTH input and change as browsers do on checkbox toggle
+      panel.dispatchEvent({ type: 'input', target: cb });
+      panel.dispatchEvent({ type: 'change', target: cb });
+      await wait(380);
+    }
+
+    assert.equal(previewCalls - beforeCalls, 3, 'Bug 3 fixed: input+change on 3 v2 toggles fires exactly 3 previews (1 per toggle, zero duplicates)');
+  } finally {
+    h2.teardown();
   }
 });

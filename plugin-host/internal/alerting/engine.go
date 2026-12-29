@@ -15,6 +15,28 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	deliveryRetryBackoff   = 3 * time.Minute
+	inflightAttemptTimeout = 2 * time.Minute
+	autoApplyEntityKey     = "scheduler:auto_apply"
+)
+
+type inflightAttempt struct {
+	attemptID    uint64
+	stateKey     string
+	purgeGen     uint64
+	dispatchedAt time.Time
+	remaining    int
+	anySent      bool
+	action       AlertAction
+	severity     string
+}
+
+type failureHourBucket struct {
+	hourEpoch int64
+	count     int64
+}
+
 var reTelegramBotTokenStrict = regexp.MustCompile(`^[0-9]{1,20}:[A-Za-z0-9_-]{8,220}$`)
 
 // Engine owns the alert policy, channel registry, 7-event state machine,
@@ -26,14 +48,18 @@ type Engine struct {
 	logger     *slog.Logger
 	nowFunc    func() time.Time
 
-	mu           sync.Mutex
-	policy       PolicyConfig
-	channels     []Channel
-	state        StateFile
-	stateSaveSeq uint64
-	lastTestAt   map[string]time.Time
-	lastDelivery map[string]ChannelLastDelivery
-	failed24h    int
+	mu                 sync.Mutex
+	policy             PolicyConfig
+	channels           []Channel
+	state              StateFile
+	stateSaveSeq       uint64
+	lastTestAt         map[string]time.Time
+	lastDelivery       map[string]ChannelLastDelivery
+	failed24h          int
+	nextAttemptID      uint64
+	inflightAttempts   map[uint64]*inflightAttempt
+	activeAttemptByKey map[string]uint64
+	failureRing        [24]failureHourBucket
 }
 
 // NewEngine loads policy.json, state.json (with .bak fallback), channels.json, and recent history summary.
@@ -60,27 +86,110 @@ func NewEngine(store *Store, dispatcher *Dispatcher, logger *slog.Logger) (*Engi
 	lastDel, failed24h := store.ComputeRecentMetrics(now)
 
 	eng := &Engine{
-		store:        store,
-		dispatcher:   dispatcher,
-		logger:       logger,
-		nowFunc:      func() time.Time { return time.Now().UTC() },
-		policy:       policy,
-		channels:     channels,
-		state:        state,
-		lastTestAt:   make(map[string]time.Time),
-		lastDelivery: lastDel,
-		failed24h:    failed24h,
+		store:              store,
+		dispatcher:         dispatcher,
+		logger:             logger,
+		nowFunc:            func() time.Time { return time.Now().UTC() },
+		policy:             policy,
+		channels:           channels,
+		state:              state,
+		lastTestAt:         make(map[string]time.Time),
+		lastDelivery:       lastDel,
+		failed24h:          failed24h,
+		inflightAttempts:   make(map[uint64]*inflightAttempt),
+		activeAttemptByKey: make(map[string]uint64),
 	}
+	eng.warmFailureRing(now)
 
 	if dispatcher != nil {
-		dispatcher.SetOnDelivered(eng.onDeliveryRecorded)
+		dispatcher.SetOnDelivered(eng.onJobCompleted)
 	}
 	return eng, nil
 }
 
-func (e *Engine) onDeliveryRecorded(entry HistoryEntry) {
+func (e *Engine) warmFailureRing(now time.Time) {
+	cutoff := now.UTC().Add(-24 * time.Hour)
+	offset := 0
+	for {
+		resp, err := e.store.ListHistory(HistoryFilter{
+			Limit:    200,
+			Offset:   offset,
+			Statuses: []string{StatusFailed, StatusBlockedSSRF},
+		})
+		if err != nil || len(resp.Entries) == 0 {
+			return
+		}
+		reachedCutoff := false
+		for _, entry := range resp.Entries {
+			if entry.Timestamp.Before(cutoff) {
+				reachedCutoff = true
+				break
+			}
+			e.recordFailure24hLocked(entry.Timestamp)
+		}
+		if reachedCutoff || !resp.HasMore {
+			return
+		}
+		offset += len(resp.Entries)
+	}
+}
+
+func (e *Engine) recordFailure24hLocked(ts time.Time) {
+	h := ts.UTC().Unix() / 3600
+	idx := ((h % 24) + 24) % 24
+	if e.failureRing[idx].hourEpoch != h {
+		e.failureRing[idx] = failureHourBucket{hourEpoch: h, count: 1}
+	} else {
+		e.failureRing[idx].count++
+	}
+}
+
+func (e *Engine) countFailures24hLocked(now time.Time) int64 {
+	curHour := now.UTC().Unix() / 3600
+	minHour := curHour - 23
+	var total int64
+	for i := range e.failureRing {
+		b := e.failureRing[i]
+		if b.hourEpoch >= minHour && b.hourEpoch <= curHour {
+			total += b.count
+		}
+	}
+	return total
+}
+
+func (e *Engine) getActiveInflightLocked(stateKey string, now time.Time) (*inflightAttempt, bool) {
+	attID, ok := e.activeAttemptByKey[stateKey]
+	if !ok {
+		return nil, false
+	}
+	att, exists := e.inflightAttempts[attID]
+	if !exists {
+		delete(e.activeAttemptByKey, stateKey)
+		return nil, false
+	}
+	if now.Sub(att.dispatchedAt) >= inflightAttemptTimeout {
+		delete(e.activeAttemptByKey, stateKey)
+		delete(e.inflightAttempts, attID)
+		return nil, false
+	}
+	return att, true
+}
+
+func (e *Engine) clearActiveInflightLocked(stateKey string) {
+	if attID, ok := e.activeAttemptByKey[stateKey]; ok {
+		delete(e.activeAttemptByKey, stateKey)
+		delete(e.inflightAttempts, attID)
+	}
+}
+
+func (e *Engine) onJobCompleted(job DispatchJob, entry HistoryEntry) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	if e.store.PurgeGen() != job.PurgeGen {
+		e.mu.Unlock()
+		return
+	}
+	now := e.nowFunc().UTC()
+
 	if entry.ChannelID != "" && (entry.Status == StatusSent || entry.Status == StatusFailed || entry.Status == StatusBlockedSSRF) {
 		e.lastDelivery[entry.ChannelID] = ChannelLastDelivery{
 			Status:       entry.Status,
@@ -93,6 +202,92 @@ func (e *Engine) onDeliveryRecorded(entry HistoryEntry) {
 	}
 	if entry.Status == StatusFailed || entry.Status == StatusBlockedSSRF {
 		e.failed24h++
+		ts := entry.Timestamp
+		if ts.IsZero() {
+			ts = now
+		}
+		e.recordFailure24hLocked(ts)
+	}
+
+	if len(job.EntityRefs) == 0 && !job.QuotaReserved {
+		e.mu.Unlock()
+		return
+	}
+
+	stateDirty := false
+	sent := entry.Status == StatusSent
+
+	// Refund 1 hourly quota slot if this job reserved one and did not succeed.
+	if !sent && job.QuotaReserved {
+		for i := len(e.state.HourlySentTimestamps) - 1; i >= 0; i-- {
+			if e.state.HourlySentTimestamps[i].Equal(job.DispatchedAt) {
+				e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps[:i], e.state.HourlySentTimestamps[i+1:]...)
+				stateDirty = true
+				break
+			}
+		}
+	}
+
+	for _, ref := range job.EntityRefs {
+		if ref.AttemptID == 0 {
+			continue
+		}
+		att, ok := e.inflightAttempts[ref.AttemptID]
+		if !ok || att.purgeGen != job.PurgeGen {
+			continue
+		}
+		if att.remaining > 0 {
+			att.remaining--
+		}
+		if sent {
+			att.anySent = true
+			if att.action == ActionFiring {
+				if st, exists := e.state.Entities[att.stateKey]; exists && st.State == EntityStateFiring {
+					dispatchedAt := att.dispatchedAt
+					st.LastNotifiedAt = &dispatchedAt
+					st.NotifiedInEpisode = true
+					st.LastAttemptFailedAt = nil
+					if SeverityRank(att.severity) > SeverityRank(st.MaxNotifiedSeverity) {
+						st.MaxNotifiedSeverity = att.severity
+					}
+					e.state.Entities[att.stateKey] = st
+					stateDirty = true
+				}
+			}
+		}
+		if att.remaining <= 0 {
+			delete(e.inflightAttempts, att.attemptID)
+			isLatestActive := e.activeAttemptByKey[att.stateKey] == att.attemptID
+			if isLatestActive {
+				delete(e.activeAttemptByKey, att.stateKey)
+			}
+			if !att.anySent && att.action == ActionFiring && isLatestActive {
+				if st, exists := e.state.Entities[att.stateKey]; exists && st.State == EntityStateFiring {
+					if st.LastNotifiedAt == nil || !st.LastNotifiedAt.After(att.dispatchedAt) {
+						failTs := now
+						st.LastAttemptFailedAt = &failTs
+						e.state.Entities[att.stateKey] = st
+						stateDirty = true
+					}
+				}
+			}
+		}
+	}
+
+	var stateToSave *StateFile
+	var saveSeq uint64
+	if stateDirty {
+		e.stateSaveSeq++
+		saveSeq = e.stateSaveSeq
+		cp := e.state.Clone()
+		stateToSave = &cp
+	}
+	e.mu.Unlock()
+
+	if stateToSave != nil {
+		if err := e.store.SaveStateIfGenSeq(job.PurgeGen, saveSeq, *stateToSave, now); err != nil {
+			e.logger.Warn("failed to persist alerts state.json after delivery", "error", err)
+		}
 	}
 }
 
@@ -104,6 +299,97 @@ func (e *Engine) IsEnabled() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.policy.Enabled
+}
+
+// IsEntityFiring reports whether the specified (eventType, entityKey) is currently firing.
+func (e *Engine) IsEntityFiring(eventType EventType, entityKey string) bool {
+	if e == nil {
+		return false
+	}
+	stateKey := string(eventType) + ":" + entityKey
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.state.Entities[stateKey]
+	return ok && st.State == EntityStateFiring
+}
+
+// ConvergeAutoApplyFailure silently transitions auto_apply_failure from Firing to OK
+// without emitting any notification, then persists outside Engine.mu.
+func (e *Engine) ConvergeAutoApplyFailure(reason string) {
+	if e == nil {
+		return
+	}
+	stateKey := EventAutoApplyFailure + ":" + autoApplyEntityKey
+
+	e.mu.Lock()
+	now := e.nowFunc().UTC()
+	e.clearActiveInflightLocked(stateKey)
+
+	st, exists := e.state.Entities[stateKey]
+	if !exists || st.State != EntityStateFiring {
+		e.mu.Unlock()
+		return
+	}
+
+	st.State = EntityStateOK
+	st.PendingConfirmTicks = 0
+	st.ConsecutiveCleanTicks = 0
+	st.NotifiedInEpisode = false
+	st.MaxNotifiedSeverity = ""
+	st.LastAttemptFailedAt = nil
+	st.LastEvaluatedAt = now
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason != "" {
+		st.LastSummary = fmt.Sprintf("auto_apply_failure silently converged (%s)", SanitizeText(trimmedReason))
+	} else {
+		st.LastSummary = "auto_apply_failure silently converged"
+	}
+	e.state.Entities[stateKey] = st
+
+	purgeGen := e.store.PurgeGen()
+	e.stateSaveSeq++
+	saveSeq := e.stateSaveSeq
+	stateCopy := e.state.Clone()
+	e.mu.Unlock()
+
+	if err := e.store.SaveStateIfGenSeq(purgeGen, saveSeq, stateCopy, now); err != nil {
+		e.logger.Warn("failed to persist alerts state.json after auto_apply_failure converge", "error", err)
+	}
+}
+
+// Diagnostics returns an O(1), zero-disk-scan snapshot of alerting runtime health.
+func (e *Engine) Diagnostics(now time.Time) AlertingRuntimeDiagnostics {
+	if e == nil {
+		return AlertingRuntimeDiagnostics{}
+	}
+	if now.IsZero() {
+		now = e.nowFunc().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	e.mu.Lock()
+	enabled := e.policy.Enabled
+	firingCount := 0
+	for _, st := range e.state.Entities {
+		if st.State == EntityStateFiring {
+			firingCount++
+		}
+	}
+	failures24h := e.countFailures24hLocked(now)
+	e.mu.Unlock()
+
+	var queueDropped int64
+	if e.dispatcher != nil {
+		queueDropped = e.dispatcher.QueueDroppedTotal()
+	}
+
+	return AlertingRuntimeDiagnostics{
+		Enabled:             enabled,
+		FiringCount:         firingCount,
+		QueueDroppedTotal:   queueDropped,
+		DeliveryFailures24h: failures24h,
+	}
 }
 
 // PurgeAll resets in-memory alerting state and deletes PLUGIN_DATA_DIR/alerts completely.
@@ -123,6 +409,10 @@ func (e *Engine) PurgeAll() error {
 	e.lastTestAt = make(map[string]time.Time)
 	e.lastDelivery = make(map[string]ChannelLastDelivery)
 	e.failed24h = 0
+	e.nextAttemptID = 0
+	e.inflightAttempts = make(map[uint64]*inflightAttempt)
+	e.activeAttemptByKey = make(map[string]uint64)
+	e.failureRing = [24]failureHourBucket{}
 	return err
 }
 
@@ -910,15 +1200,18 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			next.State = EntityStateOK
 		}
 
-		// Silent close (disabled account / vanished group) -> reset to OK without recovery alert.
+		// Silent close (disabled/dead account, vanished group, or dry_run auto_apply converge) -> reset to OK without recovery alert.
 		if cand.silentClose {
 			if existed && (prev.State != EntityStateOK || prev.PendingConfirmTicks != 0 || prev.ConsecutiveCleanTicks != 0) {
 				next.State = EntityStateOK
 				next.PendingConfirmTicks = 0
 				next.ConsecutiveCleanTicks = 0
 				next.NotifiedInEpisode = false
+				next.MaxNotifiedSeverity = ""
+				next.LastAttemptFailedAt = nil
 				next.LastSummary = cand.summary
 				e.state.Entities[stateKey] = next
+				e.clearActiveInflightLocked(stateKey)
 				stateDirty = true
 			}
 			continue
@@ -969,6 +1262,9 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			next.LastSummary = cand.summary
 			next.ConsecutiveCleanTicks = 0
 
+			prevNotifiedSev := effectiveNotifiedSeverity(prev)
+			inCooldown := prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown
+
 			if prev.State != EntityStateFiring {
 				// Transition: ok -> firing
 				t := now
@@ -976,9 +1272,19 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 				next.FirstFiredAt = &t
 				next.FireCount++
 				next.NotifiedInEpisode = false
+				next.MaxNotifiedSeverity = ""
+				next.LastAttemptFailedAt = nil
 				stateDirty = true
 
+				baselineRank := max(SeverityRank(prev.Severity), SeverityRank(prevNotifiedSev))
+				escalated := inCooldown && prev.Severity != "" && SeverityRank(cand.severity) > baselineRank
+
 				if ruleCfg.Enabled {
+					details := cand.details
+					if escalated {
+						details = cloneDetails(cand.details)
+						details["escalated_from"] = prev.Severity
+					}
 					item := AlertEventItem{
 						EventType:    cand.eventType,
 						Action:       ActionFiring,
@@ -991,12 +1297,12 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 						Summary:      cand.summary,
 						FirstFiredAt: next.FirstFiredAt,
 						ObservedAt:   now,
-						Details:      cand.details,
+						Details:      details,
 					}
 					if silenced {
 						next.SuppressedCount++
 						newEdgeDuringSilence = append(newEdgeDuringSilence, item)
-					} else if prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown {
+					} else if inCooldown && !escalated {
 						next.SuppressedCount++
 						suppressedEntries = append(suppressedEntries, buildSuppressedHistoryEntry(item, StatusSuppressedCooldown, "COOLDOWN", "suppressed by entity cooldown_minutes", now))
 					} else {
@@ -1008,15 +1314,53 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 				if prev.LastSummary != cand.summary || prev.Severity != cand.severity {
 					stateDirty = true
 				}
+				baselineRank := max(SeverityRank(prev.Severity), SeverityRank(prevNotifiedSev))
+				escalated := SeverityRank(cand.severity) > baselineRank
+				unnotifiedEscalation := !escalated && prev.NotifiedInEpisode && prevNotifiedSev != "" && SeverityRank(cand.severity) > SeverityRank(prevNotifiedSev)
+
+				inflightAtt, hasInflight := e.getActiveInflightLocked(stateKey, now)
+				inRetryBackoff := prev.LastAttemptFailedAt != nil && now.Sub(*prev.LastAttemptFailedAt) < deliveryRetryBackoff
+
 				if ruleCfg.Enabled {
 					if silenced {
 						next.SuppressedCount++
 						stateDirty = true
-					} else if prev.LastNotifiedAt != nil && now.Sub(*prev.LastNotifiedAt) < cooldown {
+					} else if escalated {
+						// Severity escalation pierces cooldown_minutes and deliveryRetryBackoff.
+						if !hasInflight || SeverityRank(cand.severity) > SeverityRank(inflightAtt.severity) {
+							details := cloneDetails(cand.details)
+							details["escalated_from"] = prev.Severity
+							item := AlertEventItem{
+								EventType:    cand.eventType,
+								Action:       ActionFiring,
+								Severity:     cand.severity,
+								EntityKey:    cand.entityKey,
+								EntityName:   cand.entityName,
+								Platform:     cand.platform,
+								GroupLabel:   cand.groupLabel,
+								GroupIDs:     append([]int64(nil), cand.groupIDs...),
+								Summary:      cand.summary,
+								Reminder:     false,
+								FirstFiredAt: prev.FirstFiredAt,
+								ObservedAt:   now,
+								Details:      details,
+							}
+							poolEvents = append(poolEvents, item)
+						}
+					} else if hasInflight {
+						// Active in-flight delivery for this entity; avoid duplicate dispatch on next tick.
+					} else if inRetryBackoff {
+						// Short backoff after all-channel delivery failure; avoid retry storm.
+					} else if inCooldown && !unnotifiedEscalation {
 						next.SuppressedCount++
 						stateDirty = true
 					} else {
-						// Cooldown expired (or never notified yet, e.g. after silence/rate-limit) -> reminder/retry.
+						// Cooldown expired, never confirmed notified yet, or retrying failed escalation after backoff.
+						details := cand.details
+						if unnotifiedEscalation {
+							details = cloneDetails(cand.details)
+							details["escalated_from"] = prevNotifiedSev
+						}
 						item := AlertEventItem{
 							EventType:    cand.eventType,
 							Action:       ActionFiring,
@@ -1027,10 +1371,10 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 							GroupLabel:   cand.groupLabel,
 							GroupIDs:     append([]int64(nil), cand.groupIDs...),
 							Summary:      cand.summary,
-							Reminder:     prev.NotifiedInEpisode,
+							Reminder:     prev.NotifiedInEpisode && !unnotifiedEscalation,
 							FirstFiredAt: prev.FirstFiredAt,
 							ObservedAt:   now,
-							Details:      cand.details,
+							Details:      details,
 						}
 						poolEvents = append(poolEvents, item)
 					}
@@ -1047,10 +1391,13 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			next.LastSummary = cand.summary
 			wasNotified := prev.NotifiedInEpisode
 			next.NotifiedInEpisode = false
+			next.MaxNotifiedSeverity = ""
+			next.LastAttemptFailedAt = nil
 			e.state.Entities[stateKey] = next
+			e.clearActiveInflightLocked(stateKey)
 			stateDirty = true
 
-			// Recovery notifications bypass cooldown_minutes, ONLY if notified_in_episode && policy.SendRecovery && rule enabled.
+			// Recovery notifications bypass cooldown_minutes and hourly quota, ONLY if notified_in_episode && policy.SendRecovery && rule enabled.
 			if wasNotified && policy.SendRecovery && ruleCfg.Enabled {
 				item := AlertEventItem{
 					EventType:    cand.eventType,
@@ -1092,9 +1439,12 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			st.PendingConfirmTicks = 0
 			st.ConsecutiveCleanTicks = 0
 			st.NotifiedInEpisode = false
+			st.MaxNotifiedSeverity = ""
+			st.LastAttemptFailedAt = nil
 			st.LastEvaluatedAt = now
 			st.LastSummary = "entity no longer present; silently closed"
 			e.state.Entities[stateKey] = st
+			e.clearActiveInflightLocked(stateKey)
 			stateDirty = true
 		}
 	}
@@ -1110,21 +1460,59 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 
 	// Route poolEvents to enabled channels respecting per-channel events/min_severity and hourly quota.
+	// ActionResolved batches are exempt from MaxAlertsPerHour; ActionMixed splits under rate limit.
 	type pendingBatch struct {
 		batch  AlertBatch
 		events []AlertEventItem
 	}
-	type pendingDispatch struct {
-		job    DispatchJob
-		events []AlertEventItem
-	}
-	type prevNotifySnapshot struct {
-		lastNotifiedAt    *time.Time
-		notifiedInEpisode bool
-	}
 
-	var pendingJobs []pendingDispatch
-	optimisticKeys := make(map[string]bool)
+	var pendingJobs []DispatchJob
+	tickAttempts := make(map[string]*inflightAttempt)
+
+	enqueuePending := func(ch Channel, pb pendingBatch, quotaReserved bool) {
+		refs := make([]DispatchEntityRef, 0, len(pb.events))
+		for _, ev := range pb.events {
+			stateKey := ev.EventType + ":" + ev.EntityKey
+			if ev.Action == ActionFiring {
+				att, ok := tickAttempts[stateKey]
+				if !ok {
+					e.nextAttemptID++
+					att = &inflightAttempt{
+						attemptID:    e.nextAttemptID,
+						stateKey:     stateKey,
+						purgeGen:     purgeGen,
+						dispatchedAt: now,
+						action:       ActionFiring,
+						severity:     ev.Severity,
+					}
+					tickAttempts[stateKey] = att
+					e.inflightAttempts[att.attemptID] = att
+					e.activeAttemptByKey[stateKey] = att.attemptID
+				}
+				att.remaining++
+				refs = append(refs, DispatchEntityRef{
+					AttemptID: att.attemptID,
+					StateKey:  stateKey,
+					Action:    ActionFiring,
+					Severity:  ev.Severity,
+				})
+			} else {
+				refs = append(refs, DispatchEntityRef{
+					StateKey: stateKey,
+					Action:   ev.Action,
+					Severity: ev.Severity,
+				})
+			}
+		}
+		pendingJobs = append(pendingJobs, DispatchJob{
+			Channel:       ch,
+			Batch:         pb.batch,
+			PurgeGen:      purgeGen,
+			DispatchedAt:  now,
+			QuotaReserved: quotaReserved,
+			EntityRefs:    refs,
+		})
+	}
 
 	if len(poolEvents) > 0 && len(channels) > 0 {
 		for _, ch := range channels {
@@ -1151,7 +1539,40 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 			}
 
 			for _, pb := range batches {
+				// Pure ActionResolved batches are exempt from MaxAlertsPerHour.
+				if pb.batch.BatchKind == ActionResolved {
+					enqueuePending(ch, pb, false)
+					continue
+				}
+
 				if len(e.state.HourlySentTimestamps) >= policy.MaxAlertsPerHour {
+					if pb.batch.BatchKind == ActionMixed {
+						// Split mixed batch: rate-limit firing events, still dispatch resolved events exempt from quota.
+						var firingEvs, resolvedEvs []AlertEventItem
+						for _, ev := range pb.events {
+							if ev.Action == ActionResolved {
+								resolvedEvs = append(resolvedEvs, ev)
+							} else {
+								firingEvs = append(firingEvs, ev)
+							}
+						}
+						if len(firingEvs) > 0 {
+							firingBatch := buildAlertBatch(firingEvs, now)
+							entry := buildBaseHistoryEntry(ch, firingBatch, now)
+							entry.Status = StatusSuppressedRateLimit
+							entry.ErrorCode = "RATE_LIMIT"
+							entry.ErrorMessage = fmt.Sprintf("suppressed by hourly quota (%d/%d)", len(e.state.HourlySentTimestamps), policy.MaxAlertsPerHour)
+							suppressedEntries = append(suppressedEntries, entry)
+						}
+						if len(resolvedEvs) > 0 {
+							enqueuePending(ch, pendingBatch{
+								batch:  buildAlertBatch(resolvedEvs, now),
+								events: resolvedEvs,
+							}, false)
+						}
+						continue
+					}
+
 					entry := buildBaseHistoryEntry(ch, pb.batch, now)
 					entry.Status = StatusSuppressedRateLimit
 					entry.ErrorCode = "RATE_LIMIT"
@@ -1162,42 +1583,8 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 
 				e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps, now)
 				stateDirty = true
-				pendingJobs = append(pendingJobs, pendingDispatch{
-					job: DispatchJob{
-						Channel:  ch,
-						Batch:    pb.batch,
-						PurgeGen: purgeGen,
-					},
-					events: pb.events,
-				})
-				for _, ev := range pb.events {
-					if ev.Action == ActionFiring {
-						optimisticKeys[ev.EventType+":"+ev.EntityKey] = true
-					}
-				}
+				enqueuePending(ch, pb, true)
 			}
-		}
-	}
-
-	// Mark notified firing entities' LastNotifiedAt & NotifiedInEpisode ONLY for batches that passed quota.
-	// Save prior values so any Enqueue failure can roll back cleanly without phantom recovery or quota leak.
-	prevNotified := make(map[string]prevNotifySnapshot, len(optimisticKeys))
-	for stateKey := range optimisticKeys {
-		if st, ok := e.state.Entities[stateKey]; ok && st.State == EntityStateFiring {
-			var prevTs *time.Time
-			if st.LastNotifiedAt != nil {
-				tCopy := *st.LastNotifiedAt
-				prevTs = &tCopy
-			}
-			prevNotified[stateKey] = prevNotifySnapshot{
-				lastNotifiedAt:    prevTs,
-				notifiedInEpisode: st.NotifiedInEpisode,
-			}
-			t := now
-			st.LastNotifiedAt = &t
-			st.NotifiedInEpisode = true
-			e.state.Entities[stateKey] = st
-			stateDirty = true
 		}
 	}
 
@@ -1211,56 +1598,15 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	}
 	e.mu.Unlock()
 
-	// Enqueue non-blocking async deliveries OUTSIDE Engine.mu, rolling back quota/notifiedKeys if any fail.
-	if len(pendingJobs) > 0 {
-		failedCount := 0
-		succeededKeys := make(map[string]bool)
-		for _, pj := range pendingJobs {
-			ok := false
-			if e.dispatcher != nil {
-				ok = e.dispatcher.Enqueue(pj.job)
-			}
-			if ok {
-				for _, ev := range pj.events {
-					if ev.Action == ActionFiring {
-						succeededKeys[ev.EventType+":"+ev.EntityKey] = true
-					}
-				}
-			} else {
-				failedCount++
-			}
+	// Enqueue non-blocking async deliveries OUTSIDE Engine.mu.
+	// If Enqueue fails (queue full / shutting down / nil dispatcher), complete immediately to roll back attempt & quota.
+	for _, job := range pendingJobs {
+		ok := false
+		if e.dispatcher != nil {
+			ok = e.dispatcher.Enqueue(job)
 		}
-
-		if failedCount > 0 {
-			e.mu.Lock()
-			if e.store.PurgeGen() == purgeGen {
-				// Roll back failedCount reserved hourly quota timestamps matching now.
-				toRemove := failedCount
-				for i := len(e.state.HourlySentTimestamps) - 1; i >= 0 && toRemove > 0; i-- {
-					if e.state.HourlySentTimestamps[i].Equal(now) {
-						e.state.HourlySentTimestamps = append(e.state.HourlySentTimestamps[:i], e.state.HourlySentTimestamps[i+1:]...)
-						toRemove--
-					}
-				}
-				// Roll back notifiedKeys for firing entities that had ZERO successful enqueues in this tick.
-				for stateKey, prev := range prevNotified {
-					if succeededKeys[stateKey] {
-						continue
-					}
-					if st, ok := e.state.Entities[stateKey]; ok && st.State == EntityStateFiring && st.LastNotifiedAt != nil && st.LastNotifiedAt.Equal(now) {
-						st.LastNotifiedAt = prev.lastNotifiedAt
-						st.NotifiedInEpisode = prev.notifiedInEpisode
-						e.state.Entities[stateKey] = st
-					}
-				}
-				e.stateSaveSeq++
-				saveSeq = e.stateSaveSeq
-				cp := e.state.Clone()
-				stateToSave = &cp
-			} else {
-				stateToSave = nil
-			}
-			e.mu.Unlock()
+		if !ok {
+			e.onJobCompleted(job, HistoryEntry{Status: StatusSuppressedQueueFull})
 		}
 	}
 
@@ -1291,6 +1637,7 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 			entityKey := fmt.Sprintf("account:%d", acc.AccountID)
 			statusNorm := strings.ToLower(strings.TrimSpace(acc.Status))
 			isDisabled := statusNorm == "disabled"
+			isDead := strings.EqualFold(strings.TrimSpace(acc.HealthState), "dead") || acc.ConfirmedAuthDead || statusNorm == "error"
 			isActiveStatus := statusNorm == "" || statusNorm == "active"
 			groupLabel := formatAccountGroupLabel(acc.GroupNames, acc.GroupIDs, acc.Platform)
 
@@ -1347,26 +1694,28 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				},
 			})
 
-			// 3) ttft_circuit_break
+			// 3) ttft_circuit_break (silentClose when disabled OR degraded to dead so no fake TTFT recovery fires)
 			var ttftActive, ttftResolved bool
 			isLiveAuto := strings.EqualFold(snap.Trigger, "auto") && strings.EqualFold(snap.Mode, "auto")
 			if isLiveAuto {
-				ttftActive = !isDisabled && (acc.CircuitBrokenByPlugin ||
+				ttftActive = !isDisabled && !isDead && (acc.CircuitBrokenByPlugin ||
 					strings.EqualFold(acc.PriorityAction, "circuit_break") ||
 					strings.EqualFold(acc.HysteresisStatus, "circuit_broken"))
-				ttftResolved = !isDisabled && !acc.CircuitBrokenByPlugin &&
+				ttftResolved = !isDisabled && !isDead && !acc.CircuitBrokenByPlugin &&
 					!strings.EqualFold(acc.PriorityAction, "circuit_break") &&
 					!strings.EqualFold(acc.HysteresisStatus, "circuit_broken") &&
 					!acc.SevereTTFTCircuitBreak
 			} else {
-				ttftActive = !isDisabled && acc.CircuitBrokenByPlugin
-				ttftResolved = !isDisabled && !acc.CircuitBrokenByPlugin && !acc.SevereTTFTCircuitBreak
+				ttftActive = !isDisabled && !isDead && acc.CircuitBrokenByPlugin
+				ttftResolved = !isDisabled && !isDead && !acc.CircuitBrokenByPlugin && !acc.SevereTTFTCircuitBreak
 			}
 			ttftSummary := "TTFT circuit break active"
 			if acc.ShortTTFTAvgMs != nil {
 				ttftSummary = fmt.Sprintf("TTFT avg=%dms (threshold=%dms, reason=%s)", *acc.ShortTTFTAvgMs, acc.TTFTCircuitBreakAvgMs, nonEmpty(acc.CircuitBreakReason, "severe_ttft"))
 			}
-			if !ttftActive && ttftResolved {
+			if isDead {
+				ttftSummary = "account degraded to dead; ttft_circuit_break silently closed"
+			} else if !ttftActive && ttftResolved {
 				ttftSummary = "TTFT latency recovered below circuit-break threshold"
 			}
 			candidates = append(candidates, evaluatedCandidate{
@@ -1378,7 +1727,7 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				groupIDs:    acc.GroupIDs,
 				active:      ttftActive,
 				resolvedOK:  ttftResolved,
-				silentClose: isDisabled,
+				silentClose: isDisabled || isDead,
 				severity:    policy.Rules.TTFTCircuitBreak.Severity,
 				summary:     ttftSummary,
 				details: map[string]any{
@@ -1498,43 +1847,82 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 		}
 	}
 
-	// 6) auto_apply_failure (ONLY evaluated when snap.Trigger == "auto")
+	// 6) auto_apply_failure (auto ticks + health_inspect credential/converge handling)
 	if strings.EqualFold(snap.Trigger, "auto") {
 		evaluatedTypes[EventAutoApplyFailure] = true
-		failed := strings.TrimSpace(snap.AutoApplyError) != "" || snap.AutoApplyFailed > 0
+		errStr := strings.TrimSpace(snap.AutoApplyError)
+		failed := errStr != "" || snap.AutoApplyFailed > 0
 		sev := policy.Rules.AutoApplyFailure.Severity
 		if failed {
 			if snap.AutoApplyHTTPStatus == 401 || snap.AutoApplyHTTPStatus == 403 || snap.AutoApplyHTTPStatus == 423 ||
-				(snap.AutoApplyEligible > 0 && snap.AutoApplyApplied == 0) || strings.TrimSpace(snap.AutoApplyError) != "" {
+				(snap.AutoApplyEligible > 0 && snap.AutoApplyApplied == 0) || errStr != "" {
 				sev = SeverityCritical
 			} else {
 				sev = SeverityHigh
 			}
 		}
-		summary := "auto priority apply succeeded"
+		// Only allow recovery when at least one write succeeded OR upstream health was explicitly verified via probe.
+		resolvedOK := !failed && (snap.AutoApplyApplied > 0 || snap.AutoApplyHealthVerified)
+		summary := "auto priority apply no-op tick (unverified)"
 		if failed {
-			if strings.TrimSpace(snap.AutoApplyError) != "" {
-				summary = fmt.Sprintf("auto apply failed: %s (applied=%d, failed=%d)", SanitizeText(snap.AutoApplyError), snap.AutoApplyApplied, snap.AutoApplyFailed)
+			if errStr != "" {
+				summary = fmt.Sprintf("auto apply failed: %s (applied=%d, failed=%d)", SanitizeText(errStr), snap.AutoApplyApplied, snap.AutoApplyFailed)
 			} else {
 				summary = fmt.Sprintf("auto apply partial failure: applied=%d, failed=%d/%d", snap.AutoApplyApplied, snap.AutoApplyFailed, snap.AutoApplyEligible)
+			}
+		} else if resolvedOK {
+			if snap.AutoApplyApplied > 0 {
+				summary = "auto priority apply succeeded"
+			} else {
+				summary = "auto apply health verified (upstream probe ok)"
 			}
 		}
 		candidates = append(candidates, evaluatedCandidate{
 			eventType:  EventAutoApplyFailure,
-			entityKey:  "scheduler:auto_apply",
+			entityKey:  autoApplyEntityKey,
 			entityName: "后台自动调权调度器",
 			active:     failed,
-			resolvedOK: !failed,
+			resolvedOK: resolvedOK,
 			severity:   sev,
 			summary:    summary,
 			details: map[string]any{
-				"run_id":      snap.AutoApplyRunID,
-				"http_status": snap.AutoApplyHTTPStatus,
-				"eligible":    snap.AutoApplyEligible,
-				"applied":     snap.AutoApplyApplied,
-				"failed":      snap.AutoApplyFailed,
+				"run_id":          snap.AutoApplyRunID,
+				"http_status":     snap.AutoApplyHTTPStatus,
+				"eligible":        snap.AutoApplyEligible,
+				"applied":         snap.AutoApplyApplied,
+				"failed":          snap.AutoApplyFailed,
+				"health_verified": snap.AutoApplyHealthVerified,
 			},
 		})
+	} else if strings.EqualFold(snap.Trigger, "health_inspect") {
+		errStr := strings.TrimSpace(snap.AutoApplyError)
+		if strings.EqualFold(snap.Mode, "auto") && errStr == "admin_credential_required" {
+			evaluatedTypes[EventAutoApplyFailure] = true
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:  EventAutoApplyFailure,
+				entityKey:  autoApplyEntityKey,
+				entityName: "后台自动调权调度器",
+				active:     true,
+				resolvedOK: false,
+				severity:   SeverityCritical,
+				summary:    "auto apply failed: admin_credential_required (missing Sub2API admin API key)",
+				details: map[string]any{
+					"trigger": "health_inspect",
+					"mode":    "auto",
+					"error":   "admin_credential_required",
+				},
+			})
+		} else if errStr == "" {
+			// Switched to dry_run or scoring disabled -> silently converge any stale firing auto_apply_failure.
+			evaluatedTypes[EventAutoApplyFailure] = true
+			candidates = append(candidates, evaluatedCandidate{
+				eventType:   EventAutoApplyFailure,
+				entityKey:   autoApplyEntityKey,
+				entityName:  "后台自动调权调度器",
+				silentClose: true,
+				summary:     "auto_apply_failure silently converged (health_inspect mode)",
+			})
+		}
 	}
 
 	return candidates, evaluatedTypes
@@ -1665,6 +2053,27 @@ func buildSuppressedHistoryEntry(item AlertEventItem, status, code, msg string, 
 	entry.ErrorCode = code
 	entry.ErrorMessage = msg
 	return entry
+}
+
+func effectiveNotifiedSeverity(st EntityAlertState) string {
+	if st.MaxNotifiedSeverity != "" {
+		return st.MaxNotifiedSeverity
+	}
+	if st.NotifiedInEpisode {
+		return st.Severity
+	}
+	return ""
+}
+
+func cloneDetails(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return map[string]any{}
+	}
+	cp := make(map[string]any, len(m)+1)
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
 }
 
 func actionOrder(action string) int {

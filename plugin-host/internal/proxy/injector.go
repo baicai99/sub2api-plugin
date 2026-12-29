@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -13,7 +15,6 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,9 +22,125 @@ import (
 	"sub2api-plugin-host/internal/plugin"
 )
 
-const maxInjectableHTMLBytes = 4 << 20 // 4 MiB safety cap
+const (
+	maxInjectableHTMLBytes = 4 << 20  // 4 MiB safety cap
+	maxGzipReplayBytes     = 64 << 10 // 64 KiB cap for lossless replay of malformed gzip streams
+	gzipPeekBufSize        = 4096
+)
 
-var cspNonceRe = regexp.MustCompile(`'nonce-([^']+)'`)
+var errGzipReplayLimitExceeded = errors.New("gzip replay buffer limit exceeded")
+
+type compositeReadCloser struct {
+	io.Reader
+	closers []io.Closer
+}
+
+func (c *compositeReadCloser) Close() error {
+	var errs []error
+	for _, cl := range c.closers {
+		if cl != nil {
+			if err := cl.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// recordingByteReader wraps a *bufio.Reader and implements both io.Reader and
+// io.ByteReader (satisfying flate.Reader) so compress/gzip does not wrap it in
+// a hidden internal bufio.Reader that could consume unrecorded bytes on error.
+type recordingByteReader struct {
+	src            *bufio.Reader
+	recorded       bytes.Buffer
+	limit          int
+	failOnOverflow bool
+	overflowed     bool
+	stopped        bool
+	srcErr         error
+}
+
+func (r *recordingByteReader) Read(p []byte) (int, error) {
+	if r.stopped {
+		return r.src.Read(p)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.failOnOverflow {
+		remaining := r.limit - r.recorded.Len()
+		if remaining <= 0 {
+			r.overflowed = true
+			return 0, errGzipReplayLimitExceeded
+		}
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		n, err := r.src.Read(p)
+		if n > 0 {
+			_, _ = r.recorded.Write(p[:n])
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			r.srcErr = err
+		}
+		return n, err
+	}
+
+	n, err := r.src.Read(p)
+	if n > 0 && !r.overflowed {
+		if r.recorded.Len()+n <= r.limit {
+			_, _ = r.recorded.Write(p[:n])
+		} else {
+			r.overflowed = true
+			r.recorded = bytes.Buffer{}
+			r.stopped = true
+		}
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.srcErr = err
+	}
+	return n, err
+}
+
+func (r *recordingByteReader) ReadByte() (byte, error) {
+	if r.stopped {
+		return r.src.ReadByte()
+	}
+	if r.failOnOverflow {
+		if r.recorded.Len() >= r.limit {
+			r.overflowed = true
+			return 0, errGzipReplayLimitExceeded
+		}
+		b, err := r.src.ReadByte()
+		if err == nil {
+			_ = r.recorded.WriteByte(b)
+		} else if !errors.Is(err, io.EOF) {
+			r.srcErr = err
+		}
+		return b, err
+	}
+
+	b, err := r.src.ReadByte()
+	if err == nil {
+		if !r.overflowed {
+			if r.recorded.Len()+1 <= r.limit {
+				_ = r.recorded.WriteByte(b)
+			} else {
+				r.overflowed = true
+				r.recorded = bytes.Buffer{}
+				r.stopped = true
+			}
+		}
+	} else if !errors.Is(err, io.EOF) {
+		r.srcErr = err
+	}
+	return b, err
+}
+
+func (r *recordingByteReader) stop() {
+	r.stopped = true
+	r.recorded = bytes.Buffer{}
+}
 
 type ctxKey string
 
@@ -118,7 +235,7 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 				return nil
 			}
 
-			bodyBytes, decompressed, skip, err := readHTMLBody(resp)
+			bodyBytes, decompressed, skip, err := readHTMLBody(resp, logger)
 			if err != nil {
 				return err
 			}
@@ -126,7 +243,7 @@ func NewReverseProxy(upstreamRawURL string, provider FrontendAssetProvider, logg
 				return nil
 			}
 
-			nonce := extractCSPNonce(resp.Header.Get("Content-Security-Policy"))
+			nonce := extractCSPNonceFromHeaders(resp.Header)
 			snippet := buildInjectionSnippet(assets, nonce)
 			injected := injectBeforeBodyClose(bodyBytes, snippet)
 
@@ -162,8 +279,17 @@ func isEligibleHTMLRequest(req *http.Request) bool {
 	if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 		return false
 	}
-	accept := strings.ToLower(req.Header.Get("Accept"))
-	if !strings.Contains(accept, "text/html") {
+	hasHTML := false
+	for _, raw := range req.Header.Values("Accept") {
+		lower := strings.ToLower(raw)
+		if strings.Contains(lower, "text/event-stream") {
+			return false
+		}
+		if strings.Contains(lower, "text/html") {
+			hasHTML = true
+		}
+	}
+	if !hasHTML {
 		return false
 	}
 	return !isSkippedAPIOrAssetPath(req.URL.Path)
@@ -199,43 +325,152 @@ func isSkippedAPIOrAssetPath(p string) bool {
 	return false
 }
 
-func readHTMLBody(resp *http.Response) (body []byte, decompressed bool, skip bool, err error) {
-	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	if ce != "" && ce != "identity" && ce != "gzip" {
-		// Unsupported encoding (e.g. br/zstd) — pass through unmodified rather than corrupting.
+// parseInjectableContentEncoding inspects all Content-Encoding header lines and
+// comma-separated tokens. It permits only zero tokens, a single "identity", or
+// a single "gzip". Any multiple or unsupported encoding skips injection cleanly.
+func parseInjectableContentEncoding(headers http.Header) (encoding string, ok bool) {
+	var tokens []string
+	for _, raw := range headers.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	switch len(tokens) {
+	case 0:
+		return "", true
+	case 1:
+		switch tokens[0] {
+		case "identity":
+			return "", true
+		case "gzip":
+			return "gzip", true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+func readHTMLBody(resp *http.Response, logger *slog.Logger) (body []byte, decompressed bool, skip bool, err error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, false, true, nil
+	}
+
+	encoding, ok := parseInjectableContentEncoding(resp.Header)
+	if !ok {
+		// Multiple or unsupported encodings (e.g. br/zstd/gzip,br) — pass through unmodified.
 		return nil, false, true, nil
 	}
 
 	origBody := resp.Body
 	var reader io.Reader = origBody
 	var gz *gzip.Reader
-	if ce == "gzip" {
-		gz, err = gzip.NewReader(origBody)
-		if err != nil {
-			return nil, false, false, err
+	var gzipRec *recordingByteReader
+	var gzipBuf *bufio.Reader
+
+	if encoding == "gzip" {
+		br := bufio.NewReaderSize(origBody, gzipPeekBufSize)
+		magic, peekErr := br.Peek(2)
+		if peekErr != nil {
+			if errors.Is(peekErr, io.EOF) || errors.Is(peekErr, io.ErrUnexpectedEOF) {
+				resp.Body = &compositeReadCloser{
+					Reader:  br,
+					closers: []io.Closer{origBody},
+				}
+				logger.Debug("skipping HTML injection for short/empty gzip body", "error", peekErr)
+				return nil, false, true, nil
+			}
+			_ = origBody.Close()
+			return nil, false, false, peekErr
 		}
+		if magic[0] != 0x1f || magic[1] != 0x8b {
+			resp.Body = &compositeReadCloser{
+				Reader:  br,
+				closers: []io.Closer{origBody},
+			}
+			logger.Debug("skipping HTML injection for non-gzip magic bytes")
+			return nil, false, true, nil
+		}
+
+		rec := &recordingByteReader{
+			src:            br,
+			limit:          maxGzipReplayBytes,
+			failOnOverflow: true,
+		}
+		gz, err = gzip.NewReader(rec)
+		if err != nil {
+			if rec.srcErr != nil && !errors.Is(rec.srcErr, io.EOF) && !errors.Is(rec.srcErr, io.ErrUnexpectedEOF) {
+				_ = origBody.Close()
+				return nil, false, false, rec.srcErr
+			}
+			resp.Body = &compositeReadCloser{
+				Reader:  io.MultiReader(bytes.NewReader(rec.recorded.Bytes()), br),
+				closers: []io.Closer{origBody},
+			}
+			logger.Warn("skipping HTML injection for malformed gzip header", "error", err)
+			return nil, false, true, nil
+		}
+		rec.failOnOverflow = false
 		reader = gz
 		decompressed = true
+		gzipRec = rec
+		gzipBuf = br
 	}
 
 	data, readErr := io.ReadAll(io.LimitReader(reader, maxInjectableHTMLBytes+1))
+	if readErr != nil {
+		if gz != nil && gzipRec != nil && gzipRec.srcErr == nil && !gzipRec.overflowed {
+			_ = gz.Close()
+			resp.Body = &compositeReadCloser{
+				Reader:  io.MultiReader(bytes.NewReader(gzipRec.recorded.Bytes()), gzipBuf),
+				closers: []io.Closer{origBody},
+			}
+			logger.Warn("skipping HTML injection for corrupt gzip stream", "error", readErr)
+			return nil, false, true, nil
+		}
+		if gz != nil {
+			_ = gz.Close()
+		}
+		_ = origBody.Close()
+		return nil, decompressed, false, readErr
+	}
+
+	if len(data) > maxInjectableHTMLBytes {
+		if gzipRec != nil {
+			gzipRec.stop()
+		}
+		if decompressed {
+			// Stream the complete decompressed HTML without truncation or stale ETag.
+			resp.Body = &compositeReadCloser{
+				Reader:  io.MultiReader(bytes.NewReader(data), gz),
+				closers: []io.Closer{gz, origBody},
+			}
+			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("ETag")
+			resp.Header.Del("Transfer-Encoding")
+			resp.ContentLength = -1
+		} else {
+			// Stream the complete uncompressed HTML with original headers intact.
+			resp.Body = &compositeReadCloser{
+				Reader:  io.MultiReader(bytes.NewReader(data), origBody),
+				closers: []io.Closer{origBody},
+			}
+		}
+		return nil, decompressed, true, nil
+	}
+
 	if gz != nil {
 		_ = gz.Close()
 	}
 	_ = origBody.Close()
-	if readErr != nil {
-		return nil, decompressed, false, readErr
-	}
-	if len(data) > maxInjectableHTMLBytes {
-		// Safety cap exceeded: return body unmodified
-		resp.Body = io.NopCloser(bytes.NewReader(data))
-		if decompressed {
-			resp.Header.Del("Content-Encoding")
-			resp.ContentLength = int64(len(data))
-			resp.Header.Set("Content-Length", strconv.Itoa(len(data)))
-		}
-		return nil, decompressed, true, nil
-	}
 	return data, decompressed, false, nil
 }
 
@@ -243,11 +478,66 @@ func extractCSPNonce(csp string) string {
 	if csp == "" {
 		return ""
 	}
-	matches := cspNonceRe.FindStringSubmatch(csp)
-	if len(matches) >= 2 {
-		return matches[1]
+	return extractCSPNonceFromHeaders(http.Header{"Content-Security-Policy": {csp}})
+}
+
+func extractCSPNonceFromHeaders(headers http.Header) string {
+	var elemNonce, scriptNonce, defaultNonce string
+	for _, headerVal := range headers.Values("Content-Security-Policy") {
+		for _, policy := range strings.Split(headerVal, ",") {
+			for _, directive := range strings.Split(policy, ";") {
+				fields := strings.Fields(directive)
+				if len(fields) < 2 {
+					continue
+				}
+				switch strings.ToLower(fields[0]) {
+				case "script-src-elem":
+					if elemNonce == "" {
+						elemNonce = firstCSPNonceInTokens(fields[1:])
+					}
+				case "script-src":
+					if scriptNonce == "" {
+						scriptNonce = firstCSPNonceInTokens(fields[1:])
+					}
+				case "default-src":
+					if defaultNonce == "" {
+						defaultNonce = firstCSPNonceInTokens(fields[1:])
+					}
+				}
+			}
+		}
+	}
+	if elemNonce != "" {
+		return elemNonce
+	}
+	if scriptNonce != "" {
+		return scriptNonce
+	}
+	return defaultNonce
+}
+
+func firstCSPNonceInTokens(tokens []string) string {
+	for _, tok := range tokens {
+		if nonce, ok := parseCSPNonceToken(tok); ok {
+			return nonce
+		}
 	}
 	return ""
+}
+
+func parseCSPNonceToken(tok string) (string, bool) {
+	const prefix = "'nonce-"
+	if len(tok) <= len(prefix)+1 {
+		return "", false
+	}
+	if !strings.EqualFold(tok[:len(prefix)], prefix) || tok[len(tok)-1] != '\'' {
+		return "", false
+	}
+	val := tok[len(prefix) : len(tok)-1]
+	if val == "" || strings.ContainsAny(val, `'"`) {
+		return "", false
+	}
+	return val, true
 }
 
 func buildInjectionSnippet(assets []plugin.FrontendAssets, nonce string) string {
@@ -282,9 +572,43 @@ func buildInjectionSnippet(assets []plugin.FrontendAssets, nonce string) string 
 	return sb.String()
 }
 
+func foldASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func lastIndexFoldASCII(haystack []byte, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return len(haystack)
+	}
+	if len(haystack) < n {
+		return -1
+	}
+	firstN := foldASCIIByte(needle[0])
+	lastN := foldASCIIByte(needle[n-1])
+	for i := len(haystack) - n; i >= 0; i-- {
+		if foldASCIIByte(haystack[i+n-1]) != lastN || foldASCIIByte(haystack[i]) != firstN {
+			continue
+		}
+		matched := true
+		for j := 1; j < n-1; j++ {
+			if foldASCIIByte(haystack[i+j]) != foldASCIIByte(needle[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 func injectBeforeBodyClose(htmlBytes []byte, snippet string) []byte {
-	lower := bytes.ToLower(htmlBytes)
-	idx := bytes.LastIndex(lower, []byte("</body>"))
+	idx := lastIndexFoldASCII(htmlBytes, "</body>")
 	if idx == -1 {
 		out := make([]byte, 0, len(htmlBytes)+len(snippet))
 		out = append(out, htmlBytes...)

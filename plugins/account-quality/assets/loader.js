@@ -2,9 +2,142 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.4.0';
+  var PLUGIN_VERSION = '1.5.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
+  var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
+  var disabledExitHandled = false;
+  var disabledNoticeTimer = null;
+  var disabledNoticeFadeTimer = null;
+
+  function clearPluginDisabledNotice() {
+    if (disabledNoticeTimer) {
+      window.clearTimeout(disabledNoticeTimer);
+      disabledNoticeTimer = null;
+    }
+    if (disabledNoticeFadeTimer) {
+      window.clearTimeout(disabledNoticeFadeTimer);
+      disabledNoticeFadeTimer = null;
+    }
+    if (typeof document !== 'undefined' && document.querySelector) {
+      var existing = document.querySelector('#s2p-aq-disabled-notice');
+      if (existing) existing.remove();
+    }
+  }
+
+  function showPluginDisabledNotice(source) {
+    clearPluginDisabledNotice();
+    if (typeof document === 'undefined' || !document.body) return;
+    var isDark = HOST_DOM.isDarkMode();
+    var bgColor = isDark ? '#1e293b' : '#0f172a';
+    var borderColor = isDark ? '#475569' : '#334155';
+    var shadowVal = isDark ? '0 12px 32px rgba(0, 0, 0, 0.55)' : '0 12px 32px rgba(15, 23, 42, 0.24)';
+    var msgText = source === 'manual'
+      ? '账号质量插件已停用，页面组件已安全卸载'
+      : '账号质量插件已被停用，当前面板已安全卸载';
+
+    var notice = document.createElement('div');
+    notice.id = 's2p-aq-disabled-notice';
+    notice.setAttribute('data-s2p-plugin-notice', PLUGIN_ID);
+    notice.setAttribute('role', 'status');
+    notice.setAttribute('aria-live', 'polite');
+    notice.style.position = 'fixed';
+    notice.style.top = '16px';
+    notice.style.left = '50%';
+    notice.style.transform = 'translateX(-50%)';
+    notice.style.zIndex = '10020';
+    notice.style.display = 'flex';
+    notice.style.alignItems = 'center';
+    notice.style.gap = '10px';
+    notice.style.maxWidth = 'calc(100vw - 24px)';
+    notice.style.padding = '10px 14px';
+    notice.style.borderRadius = '10px';
+    notice.style.backgroundColor = bgColor;
+    notice.style.color = '#f8fafc';
+    notice.style.border = '1px solid ' + borderColor;
+    notice.style.boxShadow = shadowVal;
+    notice.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif';
+    notice.style.fontSize = '12.5px';
+    notice.style.fontWeight = '500';
+    notice.style.lineHeight = '1.45';
+    notice.style.boxSizing = 'border-box';
+    notice.style.transition = 'opacity 0.2s ease';
+    notice.style.opacity = '1';
+
+    var iconEl = document.createElement('span');
+    iconEl.setAttribute('aria-hidden', 'true');
+    iconEl.style.color = '#fbbf24';
+    iconEl.style.fontSize = '14px';
+    iconEl.style.lineHeight = '1';
+    iconEl.style.flexShrink = '0';
+    iconEl.textContent = '⚠';
+
+    var textEl = document.createElement('span');
+    textEl.style.color = '#f8fafc';
+    textEl.textContent = msgText;
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('data-s2p-disabled-notice-close', '1');
+    closeBtn.setAttribute('aria-label', '关闭提示');
+    closeBtn.textContent = '×';
+    closeBtn.style.width = '24px';
+    closeBtn.style.height = '24px';
+    closeBtn.style.padding = '0';
+    closeBtn.style.borderRadius = '6px';
+    closeBtn.style.border = '1px solid transparent';
+    closeBtn.style.backgroundColor = 'transparent';
+    closeBtn.style.color = '#cbd5e1';
+    closeBtn.style.fontSize = '16px';
+    closeBtn.style.lineHeight = '1';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.display = 'inline-flex';
+    closeBtn.style.alignItems = 'center';
+    closeBtn.style.justifyContent = 'center';
+    closeBtn.style.flexShrink = '0';
+    closeBtn.addEventListener('click', function () {
+      clearPluginDisabledNotice();
+    });
+    closeBtn.addEventListener('focus', function () {
+      closeBtn.style.outline = '2px solid #2dd4bf';
+      closeBtn.style.outlineOffset = '1px';
+      closeBtn.style.color = '#ffffff';
+    });
+    closeBtn.addEventListener('blur', function () {
+      closeBtn.style.outline = 'none';
+      closeBtn.style.color = '#cbd5e1';
+    });
+    closeBtn.addEventListener('mouseenter', function () {
+      closeBtn.style.color = '#ffffff';
+    });
+    closeBtn.addEventListener('mouseleave', function () {
+      closeBtn.style.color = '#cbd5e1';
+    });
+
+    notice.appendChild(iconEl);
+    notice.appendChild(textEl);
+    notice.appendChild(closeBtn);
+    document.body.appendChild(notice);
+
+    disabledNoticeTimer = window.setTimeout(function () {
+      disabledNoticeTimer = null;
+      if (notice && notice.style) {
+        notice.style.opacity = '0';
+      }
+      disabledNoticeFadeTimer = window.setTimeout(function () {
+        disabledNoticeFadeTimer = null;
+        if (notice && notice.parentElement) {
+          notice.remove();
+        }
+      }, 200);
+      if (disabledNoticeFadeTimer && typeof disabledNoticeFadeTimer.unref === 'function') {
+        disabledNoticeFadeTimer.unref();
+      }
+    }, 8000);
+    if (disabledNoticeTimer && typeof disabledNoticeTimer.unref === 'function') {
+      disabledNoticeTimer.unref();
+    }
+  }
 
   /* ========================================================================
      0. Sub2API v0.2.25 Host DOM & Auth Adapter (Single Coupling Surface)
@@ -1840,6 +1973,8 @@
       accountNames: new Map(),
       cacheEpoch: 0,
       batchSeq: 0,
+      batchBarrierSeq: 0,
+      lastSuccessBatchSeq: 0,
       lastSummaryKey: '',
       visibleIds: [],
       isFetching: false,
@@ -1847,6 +1982,17 @@
       lastError: null,
       backoffActive: false,
       nextRefreshAt: 0,
+
+      // R5 Runtime Diagnostics state (/admin/accounts toolbar pill + popover)
+      diagnostics: null,
+      diagnosticsError: null,
+      diagnosticsUpdatedAt: 0,
+      diagLastFetchAt: 0,
+      diagReqSeq: 0,
+      diagController: null,
+      diagLoading: false,
+      diagPopoverOpen: false,
+      diagPopoverEl: null,
 
       // DOM refs
       toolbarEl: null,
@@ -1879,7 +2025,7 @@
       rowFlashTimer: null,
       tooltipTarget: null,
       configController: null,
-      batchController: null,
+      batchControllers: [],
       detailController: null
     };
 
@@ -1915,6 +2061,218 @@
         unmount();
       }
       removeProxyStylesheet();
+    }
+
+    function handlePluginDisabledExit(source) {
+      if (disabledExitHandled) return;
+      disabledExitHandled = true;
+      teardownPermanent();
+      showPluginDisabledNotice(source || 'external');
+    }
+
+    /* -------------------- R5 Runtime Diagnostics & Warnings SSOT Helpers -------------------- */
+
+    function isValidDiagnosticsPayload(data) {
+      if (!data || typeof data !== 'object') return false;
+      var hasValidStatus = data.status === 'ok' || data.status === 'degraded';
+      var hasSubObj = !!(
+        (data.scheduler && typeof data.scheduler === 'object') ||
+        (data.persistence && typeof data.persistence === 'object') ||
+        (data.database && typeof data.database === 'object') ||
+        (data.alerting && typeof data.alerting === 'object')
+      );
+      return hasValidStatus && hasSubObj;
+    }
+
+    function mapSchedulerErrorCode(code) {
+      var c = String(code || '').trim().toLowerCase();
+      if (c === 'admin_credential_required') return '请在系统设置中配置有效的管理员 API Key';
+      if (c === 'persistence_precheck_failed') return '写盘前健康检查未通过，已暂停自动写入，请排查磁盘与权限';
+      if (c === 'persistence_save_failed') return '因写盘失败触发保护，请先排查磁盘与权限';
+      if (c === 'state_load_degraded') return '本地状态文件读取异常，已暂停写盘防止覆盖历史状态';
+      if (c === 'db_query_failed') return '只读库查询异常导致调度中断，请检查数据库连接与负载';
+      if (c === 'db_query_timeout') return '只读库查询超时导致调度中断，请排查数据库负载';
+      if (c === 'tick_timeout') return '单次调度执行超时，请检查上游响应延迟与数据库负载';
+      if (c === 'upstream_auth_failed_401') return '上游 Sub2API 管理员凭证失效 (401)，请更新管理员 API Key';
+      if (c === 'upstream_auth_failed_403') return '上游 Sub2API 管理员权限不足 (403)，请检查 API Key 权限';
+      if (c === 'upstream_auth_failed_423') return '上游 Sub2API 处于合规确认锁定 (423)，请先完成主站合规确认';
+      if (c === 'upstream_unreachable') return '无法连通上游 Sub2API 管理接口，请检查网络与上游服务状态';
+      if (c === 'auto_apply_exec_error') return '自动调权执行存在部分失败，请查看变更审计明细与运行日志';
+      return '调度连续执行失败，请检查 plugin-host 运行日志';
+    }
+
+    function mapPersistenceErrorCode(code) {
+      var c = String(code || '').trim().toLowerCase();
+      if (c === 'disk_full') return '磁盘空间不足';
+      if (c === 'read_only_fs') return '文件系统处于只读状态';
+      if (c === 'permission_denied') return '数据目录缺少写权限';
+      if (c === 'too_many_open_files') return '文件句柄数达到上限';
+      if (c === 'quota_exceeded') return '磁盘配额已耗尽';
+      if (c === 'io_error') return '底层磁盘 I/O 错误';
+      if (c === 'path_missing') return '数据目录或目标路径不存在';
+      if (c === 'corrupt_state') return '状态文件内容损坏或格式异常';
+      if (c === 'persistence_io_error') return '持久化写入异常';
+      return '本地持久化读写异常';
+    }
+
+    function sanitizeWarningText(raw) {
+      var s = String(raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!s) return '';
+      var mSave = s.match(/^state_save_failed:([a-z0-9_]+)$/i);
+      if (mSave) {
+        return '状态文件落盘失败（' + mapPersistenceErrorCode(mSave[1]) + '），已自动进入落盘保护态';
+      }
+      var mAudit = s.match(/^audit_append_failed:([a-z0-9_]+)$/i);
+      if (mAudit) {
+        return '审计日志追加失败（' + mapPersistenceErrorCode(mAudit[1]) + '），已自动进入落盘保护态';
+      }
+      var mSg = s.match(/^safe_guard_blocked_circuit_break:(\d+)$/i);
+      if (mSg) {
+        return '落盘保护期间已拦截 ' + mSg[1] + ' 个新增自动熔断写入，待磁盘恢复后自动解除';
+      }
+      var mPin = s.match(/^pin_limit_reached:\s*pinned\s+(\d+),\s*skipped\s+(\d+)\s+of\s+(\d+)/i);
+      if (mPin) {
+        return '已达 500 个固定账号上限（已固定 ' + mPin[1] + ' 个，跳过 ' + mPin[2] + '/' + mPin[3] + ' 个），后台自动调权已暂停防止覆写';
+      }
+      // Strip absolute OS paths and stack trace fragments defensively
+      s = s.replace(/(?:[A-Za-z]:\\|\/(?:data|var|etc|tmp|home|Users|usr|opt|root|proc|sys|dev|srv|mnt)\/)[^\s,;:'"()<>]*/g, '[已脱敏路径]');
+      s = s.replace(/\bat\s+\S+\s+\([^)]+\)/g, '');
+      if (s.length > 240) s = s.slice(0, 237) + '...';
+      return s;
+    }
+
+    function renderResponseWarningsHtml(persistenceWarnings, guardrailWarnings) {
+      var pList = [];
+      if (Array.isArray(persistenceWarnings)) {
+        for (var i = 0; i < persistenceWarnings.length; i++) {
+          var pt = sanitizeWarningText(persistenceWarnings[i]);
+          if (pt) pList.push(pt);
+        }
+      }
+      var gList = [];
+      if (Array.isArray(guardrailWarnings)) {
+        for (var j = 0; j < guardrailWarnings.length; j++) {
+          var gt = sanitizeWarningText(guardrailWarnings[j]);
+          if (gt) gList.push(gt);
+        }
+      }
+      if (pList.length === 0 && gList.length === 0) return '';
+
+      var html = '<div class="s2p-aq-pw-stack" data-s2p-pw-stack="1">';
+      if (pList.length > 0) {
+        var pBody = pList.length === 1
+          ? '<p class="s2p-aq-pw-text">' + escapeHtml(pList[0]) + '</p>'
+          : '<ul class="s2p-aq-pw-list">' + pList.map(function (it) { return '<li>' + escapeHtml(it) + '</li>'; }).join('') + '</ul>';
+        html +=
+          '<div class="s2p-aq-pw-alert s2p-aq-pw-alert-crit" role="alert" data-s2p-pw-type="persistence">' +
+            '<div class="s2p-aq-pw-title">⚠ 本地落盘警告 · 请尽快检查宿主机磁盘与写权限</div>' +
+            pBody +
+          '</div>';
+      }
+      if (gList.length > 0) {
+        var gBody = gList.length === 1
+          ? '<p class="s2p-aq-pw-text">' + escapeHtml(gList[0]) + '</p>'
+          : '<ul class="s2p-aq-pw-list">' + gList.map(function (it) { return '<li>' + escapeHtml(it) + '</li>'; }).join('') + '</ul>';
+        html +=
+          '<div class="s2p-aq-pw-alert s2p-aq-pw-alert-warn" role="status" data-s2p-pw-type="guardrail">' +
+            '<div class="s2p-aq-pw-title">⚠ 保护护栏提醒</div>' +
+            gBody +
+          '</div>';
+      }
+      html += '</div>';
+      return html;
+    }
+
+    function evaluateDiagnosticsSummary(diag) {
+      if (!isValidDiagnosticsPayload(diag)) return null;
+      var sc = (diag.scheduler && typeof diag.scheduler === 'object') ? diag.scheduler : {};
+      var pe = (diag.persistence && typeof diag.persistence === 'object') ? diag.persistence : {};
+      var db = (diag.database && typeof diag.database === 'object') ? diag.database : {};
+      var al = (diag.alerting && typeof diag.alerting === 'object') ? diag.alerting : {};
+
+      var pluginDisabled = sc.plugin_enabled === false;
+      var safeGuard = pe.safe_guard_active === true;
+      var persistErr = pe.state_healthy === false || pe.audit_healthy === false || pe.state_load_degraded === true;
+      var dbErr = db.status === 'error';
+      var schedFails = Number(sc.consecutive_failures) || 0;
+      var schedMissingCred = sc.mode === 'auto' && sc.auto_apply_ready === false;
+      var dbTimeouts = Number(db.timeouts_1h) || 0;
+      var alertDelivFail = Number(al.delivery_failures_24h) || 0;
+      var alertDropped = Number(al.queue_dropped_total) || 0;
+
+      var isCrit = !pluginDisabled && (safeGuard || persistErr || dbErr);
+      var isWarn = !pluginDisabled && !isCrit && (
+        schedFails > 0 ||
+        schedMissingCred ||
+        dbTimeouts > 0 ||
+        alertDelivFail > 0 ||
+        alertDropped > 0 ||
+        diag.status === 'degraded'
+      );
+      var isHealthy = !pluginDisabled && !isCrit && !isWarn && diag.status === 'ok';
+
+      var pill = null;
+      if (!pluginDisabled) {
+        if (safeGuard) {
+          pill = { level: 'crit', text: '落盘保护中', ariaLabel: '系统运行严重异常：落盘保护中，点击查看诊断详情' };
+        } else if (persistErr) {
+          pill = { level: 'crit', text: '落盘异常', ariaLabel: '系统运行严重异常：本地持久化写盘异常，点击查看诊断详情' };
+        } else if (dbErr) {
+          pill = { level: 'crit', text: '只读库异常', ariaLabel: '系统运行严重异常：只读数据库连接异常，点击查看诊断详情' };
+        } else if (schedFails > 0) {
+          var failBadgeNum = schedFails > 99 ? '99+' : String(schedFails);
+          pill = { level: 'warn', text: '调度异常 ×' + failBadgeNum, ariaLabel: '系统运行降级：调度连续失败 ' + schedFails + ' 次，点击查看诊断详情' };
+        } else if (dbTimeouts > 0) {
+          pill = { level: 'warn', text: '查询超时', ariaLabel: '系统运行降级：近 1 小时存在只读库查询超时，点击查看诊断详情' };
+        } else if (alertDelivFail > 0 || alertDropped > 0) {
+          pill = { level: 'warn', text: '告警投递异常', ariaLabel: '系统运行降级：主动告警存在投递失败或丢弃，点击查看诊断详情' };
+        } else if (isWarn) {
+          pill = { level: 'warn', text: '运行降级', ariaLabel: '系统运行降级，点击查看诊断详情' };
+        }
+      }
+
+      var subtags = [];
+      if (!pluginDisabled) {
+        if (safeGuard) subtags.push({ level: 'crit', text: '落盘保护' });
+        else if (persistErr) subtags.push({ level: 'crit', text: '落盘异常' });
+        if (dbErr) subtags.push({ level: 'crit', text: '只读库异常' });
+        else if (dbTimeouts > 0) subtags.push({ level: 'warn', text: '查询超时' });
+        if (schedFails > 0) {
+          subtags.push({ level: 'warn', text: '调度异常 ×' + (schedFails > 99 ? '99+' : String(schedFails)) });
+        } else if (schedMissingCred) {
+          subtags.push({ level: 'warn', text: '未配管理员Key' });
+        }
+        if (alertDelivFail > 0 || alertDropped > 0) {
+          subtags.push({ level: 'warn', text: '告警投递异常' });
+        }
+      }
+
+      return {
+        pluginDisabled: pluginDisabled,
+        safeGuard: safeGuard,
+        persistErr: persistErr,
+        dbErr: dbErr,
+        schedFails: schedFails,
+        schedMissingCred: schedMissingCred,
+        dbTimeouts: dbTimeouts,
+        alertDelivFail: alertDelivFail,
+        alertDropped: alertDropped,
+        isCrit: isCrit,
+        isWarn: isWarn,
+        isHealthy: isHealthy,
+        pill: pill,
+        subtags: subtags,
+        sc: sc,
+        pe: pe,
+        db: db,
+        al: al
+      };
+    }
+
+    function formatClockHms(tsMs) {
+      var d = tsMs ? new Date(tsMs) : new Date();
+      if (isNaN(d.getTime())) return '—';
+      return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
     }
 
     /* -------------------- Auth & API Client -------------------- */
@@ -1977,11 +2335,30 @@
       }
 
       return window.fetch(fullUrl, fetchOpts).then(function (res) {
-        if (res.status === 404 && !opts.ignore404) {
-          teardownPermanent();
-          var err404 = new Error('PLUGIN_DISABLED');
-          err404.code = 404;
-          throw err404;
+        if (res.status === 404) {
+          var read404 = typeof res.text === 'function' ? res.text() : Promise.resolve('');
+          return read404.then(function (txt404) {
+            var parsed404 = null;
+            if (txt404) {
+              try { parsed404 = JSON.parse(txt404); } catch (_) { parsed404 = null; }
+            }
+            var isDisabled404 = !!(parsed404 && parsed404.reason === 'PLUGIN_DISABLED');
+            if (isDisabled404 || !opts.ignore404) {
+              handlePluginDisabledExit('external');
+              var err404 = new Error((parsed404 && parsed404.message) ? parsed404.message : 'PLUGIN_DISABLED');
+              err404.code = 404;
+              err404.reason = isDisabled404 ? 'PLUGIN_DISABLED' : ((parsed404 && parsed404.reason) || 'PLUGIN_DISABLED');
+              throw err404;
+            }
+            var msg404 = (parsed404 && parsed404.message) ? parsed404.message : 'HTTP 404';
+            var errNormal404 = new Error(msg404);
+            errNormal404.code = 404;
+            if (parsed404 && typeof parsed404 === 'object') {
+              if (parsed404.reason) errNormal404.reason = parsed404.reason;
+              if ('data' in parsed404) errNormal404.data = parsed404.data;
+            }
+            throw errNormal404;
+          });
         }
         if ((res.status === 401 || res.status === 403) && !opts.noAuth && !opts.ignoreAuthError) {
           state.authPaused = true;
@@ -2141,6 +2518,9 @@
             if (txt) {
               try { parsed = JSON.parse(txt); } catch (_) { parsed = null; }
             }
+            if (res.status === 404 && parsed && parsed.reason === 'PLUGIN_DISABLED') {
+              handlePluginDisabledExit('external');
+            }
             var msg = '';
             if (res.status === 413) {
               msg = '导出文件超过 16 MiB 上限，请缩短周期范围后重试';
@@ -2243,6 +2623,7 @@
         renderToolbar();
         triggerBatchFetch(true);
         loadToolbarOverviewSilent(false);
+        loadDiagnosticsSilent(false);
       }).catch(function (err) {
         if (!state.mounted) return;
         if (err && (err.name === 'AbortError' || err.code === 404 || err.code === 401 || err.code === 403)) return;
@@ -2485,6 +2866,20 @@
       fetchBatchIds(ids, !!forceAll);
     }
 
+    function abortAllBatchControllers() {
+      state.batchBarrierSeq = state.batchSeq;
+      for (var i = 0; i < state.batchControllers.length; i++) {
+        try { state.batchControllers[i].abort(); } catch (_) {}
+      }
+      state.batchControllers = [];
+    }
+
+    function removeBatchController(ctrl) {
+      if (!ctrl) return;
+      var idx = state.batchControllers.indexOf(ctrl);
+      if (idx !== -1) state.batchControllers.splice(idx, 1);
+    }
+
     function fetchBatchIds(idStrings, abortPrevious) {
       if (!state.mounted || !idStrings || idStrings.length === 0) return;
       var numericIds = [];
@@ -2500,13 +2895,13 @@
       }
       if (numericIds.length === 0) return;
 
-      if (abortPrevious && state.batchController) {
-        try { state.batchController.abort(); } catch (_) {}
+      if (abortPrevious) {
+        abortAllBatchControllers();
         state.inFlightIds.clear();
       }
       var seq = ++state.batchSeq;
       var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      state.batchController = controller;
+      if (controller) state.batchControllers.push(controller);
 
       for (var m = 0; m < requestedKeyStrings.length; m++) {
         state.failedIds.delete(requestedKeyStrings[m]);
@@ -2546,9 +2941,10 @@
           timeoutMs: 15000
         });
       })).then(function (results) {
+        removeBatchController(controller);
         releaseInFlight();
         if (!state.mounted) return;
-        if (reqWindow !== state.window || reqFailover !== state.includeRecovered) {
+        if (seq <= state.batchBarrierSeq || reqWindow !== state.window || reqFailover !== state.includeRecovered) {
           if (state.inFlightIds.size === 0) {
             state.isFetching = false;
             updateRefreshButtonUI();
@@ -2563,6 +2959,9 @@
           return;
         }
 
+        if (seq > state.lastSuccessBatchSeq) {
+          state.lastSuccessBatchSeq = seq;
+        }
         state.isFetching = state.inFlightIds.size > 0;
         state.lastError = null;
         state.backoffActive = false;
@@ -2614,6 +3013,7 @@
         syncDOM();
         if (state.popoverOpen) renderPopover();
       }).catch(function (err) {
+        removeBatchController(controller);
         releaseInFlight();
         if (!state.mounted) return;
         if (err && err.name === 'AbortError' && !err.isTimeout) {
@@ -2623,14 +3023,16 @@
           }
           return;
         }
-        if (reqWindow !== state.window || reqFailover !== state.includeRecovered) {
+        if (seq <= state.batchBarrierSeq || reqWindow !== state.window || reqFailover !== state.includeRecovered) {
           if (state.inFlightIds.size === 0) {
             state.isFetching = false;
             updateRefreshButtonUI();
           }
           return;
         }
-        if (seq !== state.batchSeq && state.inFlightIds.size > 0) {
+        if (seq < state.batchSeq || seq <= state.lastSuccessBatchSeq) {
+          state.isFetching = state.inFlightIds.size > 0;
+          updateRefreshButtonUI();
           return;
         }
 
@@ -2704,6 +3106,7 @@
         if (state.nextRefreshAt > 0 && Date.now() >= state.nextRefreshAt) {
           state.nextRefreshAt = Date.now() + getEffectiveRefreshSeconds() * 1000;
           triggerBatchFetch(true);
+          loadDiagnosticsSilent(false);
         }
         updateRefreshButtonUI();
       }, 1000);
@@ -2720,6 +3123,7 @@
       if (!state.mounted || state.authPaused) return;
       if (!document.hidden && state.nextRefreshAt > 0 && Date.now() >= state.nextRefreshAt) {
         triggerBatchFetch(true);
+        loadDiagnosticsSilent(false);
       }
       updateRefreshButtonUI();
     }
@@ -3632,9 +4036,13 @@
             syncDOM();
             triggerBatchFetch(true);
             loadToolbarOverviewSilent(true);
+            loadDiagnosticsSilent(true);
+          } else if (act === 'diag-popover') {
+            toggleDiagPopover(actionBtn);
           } else if (act === 'ranking') {
             toggleRankingPopover(actionBtn);
           } else if (act === 'ranking-cache') {
+            if (state.diagPopoverOpen) closeDiagPopover(false);
             if (state.popoverOpen && state.popoverTab === 'cache') {
               closePopover();
             } else {
@@ -3644,6 +4052,7 @@
               renderPopover(actionBtn);
             }
           } else if (act === 'ranking-tps') {
+            if (state.diagPopoverOpen) closeDiagPopover(false);
             if (state.popoverOpen && state.popoverTab === 'tps') {
               closePopover();
             } else {
@@ -3665,6 +4074,7 @@
       el.addEventListener('change', function (e) {
         var target = e.target;
         if (target && target.getAttribute('data-s2p-toggle') === 'failover') {
+          abortAllBatchControllers();
           state.includeRecovered = !!target.checked;
           writeStorage(STORAGE_KEY_FAILOVER, state.includeRecovered ? 'true' : 'false');
           state.metricsCache.clear();
@@ -3684,6 +4094,7 @@
     }
 
     function onWindowChange(newWin) {
+      abortAllBatchControllers();
       state.window = newWin;
       writeStorage(STORAGE_KEY_WINDOW, newWin);
       state.metricsCache.clear();
@@ -3850,6 +4261,7 @@
               pillsHtml +
             '</div>' +
             '<span class="s2p-aq-divider"></span>' +
+            renderToolbarDiagPillHtml() +
             '<button type="button" class="s2p-aq-btn' + (state.popoverOpen ? ' s2p-aq-btn-active' : '') + '" data-s2p-action="ranking" title="查看本页账号质量排行">本页排行</button>' +
             dimModePillHtml +
             renderToolbarGroupCapacityPillHtml() +
@@ -4184,9 +4596,317 @@
       }
     }
 
+    /* -------------------- R5 Toolbar Degraded Health Pill & Diagnostic Popover -------------------- */
+
+    function loadDiagnosticsSilent(force) {
+      if (!state.mounted || state.authPaused) return;
+      if (!force && typeof document !== 'undefined' && document.hidden) return;
+      var now = Date.now();
+      if (!force && state.diagLastFetchAt > 0 && (now - state.diagLastFetchAt) < DIAGNOSTICS_MIN_INTERVAL_MS) {
+        return;
+      }
+      var seq = ++state.diagReqSeq;
+      if (state.diagController) {
+        try { state.diagController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      state.diagController = controller;
+      state.diagLastFetchAt = now;
+      state.diagLoading = true;
+      if (state.diagPopoverOpen) renderDiagPopover();
+
+      apiFetchRaw('/api/plugins/diagnostics', {
+        signal: controller ? controller.signal : undefined,
+        ignore404: true,
+        ignoreAuthError: true
+      }).then(function (data) {
+        if (!state.mounted || seq !== state.diagReqSeq) return;
+        state.diagLoading = false;
+        if (!isValidDiagnosticsPayload(data)) {
+          if (state.diagPopoverOpen) renderDiagPopover();
+          return;
+        }
+        if (data.scheduler && data.scheduler.plugin_enabled === false) {
+          handlePluginDisabledExit('external');
+          return;
+        }
+        state.diagnostics = data;
+        state.diagnosticsError = null;
+        state.diagnosticsUpdatedAt = Date.now();
+        var sum = evaluateDiagnosticsSummary(data);
+        if (sum && !sum.pill && state.diagPopoverOpen) {
+          closeDiagPopover(false);
+          return;
+        }
+        renderToolbar();
+        if (state.diagPopoverOpen) renderDiagPopover();
+      }).catch(function () {
+        if (!state.mounted || seq !== state.diagReqSeq) return;
+        state.diagLoading = false;
+        if (state.diagPopoverOpen) renderDiagPopover();
+      });
+    }
+
+    function renderToolbarDiagPillHtml() {
+      var sum = evaluateDiagnosticsSummary(state.diagnostics);
+      if (!sum || !sum.pill) return '';
+      var pill = sum.pill;
+      var levelCls = pill.level === 'crit' ? 's2p-aq-diag-pill-crit' : 's2p-aq-diag-pill-warn';
+      var openCls = state.diagPopoverOpen ? ' s2p-aq-diag-pill-open' : '';
+      var icoHtml = pill.level === 'crit'
+        ? '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.5"></circle><line x1="8" y1="4.8" x2="8" y2="8.4"></line><circle cx="8" cy="11.2" r="0.6" fill="currentColor"></circle></svg>'
+        : '<span class="s2p-aq-diag-pill-dot" aria-hidden="true"></span>';
+      return '<button type="button" id="s2p-diag-pill-btn" class="s2p-aq-diag-pill ' + levelCls + openCls + '"' +
+        ' data-s2p-action="diag-popover"' +
+        ' aria-haspopup="dialog"' +
+        ' aria-expanded="' + (state.diagPopoverOpen ? 'true' : 'false') + '"' +
+        ' aria-controls="s2p-diag-popover"' +
+        ' aria-label="' + escapeHtml(pill.ariaLabel) + '">' +
+        '<span class="s2p-aq-diag-pill-ico" aria-hidden="true">' + icoHtml + '</span>' +
+        '<span class="s2p-aq-diag-pill-text">' + escapeHtml(pill.text) + '</span>' +
+        '<span class="s2p-aq-diag-pill-caret" aria-hidden="true">▾</span>' +
+      '</button>';
+    }
+
+    function toggleDiagPopover(anchorBtn) {
+      if (state.diagPopoverOpen) {
+        closeDiagPopover(false);
+        return;
+      }
+      if (state.popoverOpen) {
+        closePopover();
+      }
+      state.diagPopoverOpen = true;
+      renderToolbar();
+      renderDiagPopover(anchorBtn, true);
+    }
+
+    function closeDiagPopover(restoreFocus) {
+      state.diagPopoverOpen = false;
+      if (state.diagPopoverEl) {
+        state.diagPopoverEl.remove();
+        state.diagPopoverEl = null;
+      }
+      renderToolbar();
+      if (restoreFocus) {
+        var pillBtn = document.querySelector('#s2p-diag-pill-btn');
+        if (pillBtn && typeof pillBtn.focus === 'function') {
+          try { pillBtn.focus(); } catch (_) {}
+        }
+      }
+    }
+
+    function renderDiagPopover(anchorBtn, focusOnOpen) {
+      var sum = evaluateDiagnosticsSummary(state.diagnostics);
+      if (!sum) {
+        closeDiagPopover(false);
+        return;
+      }
+      var portal = ensurePortal();
+      if (!state.diagPopoverEl || !state.diagPopoverEl.isConnected) {
+        state.diagPopoverEl = document.createElement('div');
+        state.diagPopoverEl.id = 's2p-diag-popover';
+        state.diagPopoverEl.className = 's2p-aq-diag-popover';
+        state.diagPopoverEl.setAttribute('data-s2p-plugin', PLUGIN_ID);
+        state.diagPopoverEl.setAttribute('role', 'dialog');
+        state.diagPopoverEl.setAttribute('aria-modal', 'false');
+        state.diagPopoverEl.setAttribute('aria-labelledby', 's2p-diag-pop-title');
+        state.diagPopoverEl.setAttribute('tabindex', '-1');
+        state.diagPopoverEl.addEventListener('click', function (e) {
+          var t = e.target;
+          if (!t || typeof t.closest !== 'function') return;
+          if (t.closest('[data-s2p-diag-close]')) {
+            closeDiagPopover(true);
+            return;
+          }
+          if (t.closest('[data-s2p-diag-refresh]')) {
+            loadDiagnosticsSilent(true);
+            return;
+          }
+          if (t.closest('[data-s2p-diag-goto-settings]')) {
+            closeDiagPopover(false);
+            navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+          }
+        });
+        portal.appendChild(state.diagPopoverEl);
+      }
+
+      var sc = sum.sc;
+      var pe = sum.pe;
+      var db = sum.db;
+      var al = sum.al;
+
+      var overallBadgeCls = sum.isCrit ? 's2p-aq-diag-pop-level-crit' : 's2p-aq-diag-pop-level-warn';
+      var overallBadgeText = sum.isCrit ? '严重异常' : '降级运行';
+
+      // Row 1: 调度引擎
+      var scStateCls = 's2p-aq-diag-state-ok';
+      var scStateText = '正常';
+      var scHint = '';
+      var scHintCls = 's2p-aq-diag-row-hint-warn';
+      if (sc.plugin_enabled === false || sc.mode === 'disabled') {
+        scStateCls = 's2p-aq-diag-state-neutral';
+        scStateText = '已停用';
+      } else if (sum.schedFails > 0 || sum.schedMissingCred) {
+        scStateCls = sum.schedFails >= 3 ? 's2p-aq-diag-state-crit' : 's2p-aq-diag-state-warn';
+        scStateText = '异常';
+        scHintCls = sum.schedFails >= 3 ? 's2p-aq-diag-row-hint-crit' : 's2p-aq-diag-row-hint-warn';
+        scHint = mapSchedulerErrorCode(sc.last_error_code || (sum.schedMissingCred ? 'admin_credential_required' : ''));
+      } else if (sc.mode === 'dry_run') {
+        scStateCls = 's2p-aq-diag-state-neutral';
+        scStateText = '观察模式';
+      }
+      var scModeStr = sc.mode || 'dry_run';
+      var scTickAge = sc.last_tick_at ? formatAgeFromIso(sc.last_tick_at) : '—';
+      var scMeta = '模式: ' + scModeStr + ' · 连续失败: ' + sum.schedFails + ' · 心跳: ' + scTickAge;
+
+      // Row 2: 本地持久化
+      var peStateCls = 's2p-aq-diag-state-ok';
+      var peStateText = '正常';
+      var peHint = '';
+      var stateOkTxt = pe.state_healthy === false ? '异常' : '正常';
+      var auditOkTxt = pe.audit_healthy === false ? '异常' : '正常';
+      var peMeta = '状态文件: ' + stateOkTxt + ' · 审计日志: ' + auditOkTxt;
+      if (sum.safeGuard) {
+        peStateCls = 's2p-aq-diag-state-crit';
+        peStateText = '保护中';
+        peMeta += ' · 自动熔断已暂停';
+        peHint = '已暂停自动熔断写入以防孤儿状态，请检查宿主机磁盘剩余空间与数据目录写权限';
+        if (pe.last_error_code) {
+          peHint = mapPersistenceErrorCode(pe.last_error_code) + '：' + peHint;
+        }
+      } else if (sum.persistErr) {
+        peStateCls = 's2p-aq-diag-state-crit';
+        peStateText = '异常';
+        peHint = '已暂停自动熔断写入以防孤儿状态，请检查宿主机磁盘剩余空间与数据目录写权限';
+        if (pe.last_error_code) {
+          peHint = mapPersistenceErrorCode(pe.last_error_code) + '：' + peHint;
+        }
+      }
+
+      // Row 3: 只读数据库与舱壁
+      var dbStateCls = 's2p-aq-diag-state-ok';
+      var dbStateText = '正常';
+      var dbHint = '';
+      var dbHintCls = 's2p-aq-diag-row-hint-warn';
+      if (db.status === 'disabled') {
+        dbStateCls = 's2p-aq-diag-state-neutral';
+        dbStateText = '未启用';
+      } else if (sum.dbErr) {
+        dbStateCls = 's2p-aq-diag-state-crit';
+        dbStateText = '连接异常';
+        dbHintCls = 's2p-aq-diag-row-hint-crit';
+        dbHint = '只读数据库连接失败，请检查数据库连通性与只读账号配置';
+      } else if (sum.dbTimeouts > 0 || db.status === 'degraded') {
+        dbStateCls = 's2p-aq-diag-state-warn';
+        dbStateText = '超时降级';
+        dbHint = '近期出现查询超时，请减少并发长周期导出并关注数据库 I/O 负载';
+      }
+      var poolAcq = db.pool_acquired != null ? db.pool_acquired : '—';
+      var poolMax = db.pool_max != null ? db.pool_max : '—';
+      var olapIn = db.olap_inflight != null ? db.olap_inflight : '—';
+      var olapMax = db.olap_max != null ? db.olap_max : '—';
+      var dbMeta = '连接池: ' + poolAcq + '/' + poolMax + ' · 报表舱壁: ' + olapIn + '/' + olapMax + ' · 1h超时: ' + sum.dbTimeouts;
+
+      // Row 4: 主动告警
+      var alStateCls = 's2p-aq-diag-state-ok';
+      var alStateText = '正常';
+      var alHint = '';
+      var firingCnt = Number(al.firing_count) || 0;
+      if (al.enabled === false) {
+        alStateCls = 's2p-aq-diag-state-neutral';
+        alStateText = '已关闭';
+      } else if (sum.alertDelivFail > 0 || sum.alertDropped > 0) {
+        alStateCls = 's2p-aq-diag-state-warn';
+        alStateText = '投递异常';
+        if (sum.alertDelivFail > 0) {
+          alHint = '存在告警投递失败，请前往系统设置测试通知渠道连通性';
+        } else {
+          alHint = '告警队列曾满载丢弃，请检查通知下游响应延迟';
+        }
+      } else if (firingCnt > 0) {
+        alStateCls = 's2p-aq-diag-state-warn';
+        alStateText = '触发中 ×' + firingCnt;
+      }
+      var alMeta = '触发中: ' + firingCnt + ' · 24h投递失败: ' + sum.alertDelivFail + ' · 队列丢弃: ' + sum.alertDropped;
+
+      var rowsData = [
+        { name: '调度引擎', stateCls: scStateCls, stateText: scStateText, meta: scMeta, hint: scHint, hintCls: scHintCls },
+        { name: '本地持久化', stateCls: peStateCls, stateText: peStateText, meta: peMeta, hint: peHint, hintCls: 's2p-aq-diag-row-hint-crit' },
+        { name: '只读数据库与舱壁', stateCls: dbStateCls, stateText: dbStateText, meta: dbMeta, hint: dbHint, hintCls: dbHintCls },
+        { name: '主动告警', stateCls: alStateCls, stateText: alStateText, meta: alMeta, hint: alHint, hintCls: 's2p-aq-diag-row-hint-warn' }
+      ];
+
+      var rowsHtml = rowsData.map(function (row) {
+        return '<div class="s2p-aq-diag-row">' +
+          '<div class="s2p-aq-diag-row-top">' +
+            '<span class="s2p-aq-diag-row-name">' + escapeHtml(row.name) + '</span>' +
+            '<span class="s2p-aq-diag-state ' + row.stateCls + '">' + escapeHtml(row.stateText) + '</span>' +
+          '</div>' +
+          '<div class="s2p-aq-diag-row-meta">' + escapeHtml(row.meta) + '</div>' +
+          (row.hint ? ('<div class="s2p-aq-diag-row-hint ' + row.hintCls + '">' + escapeHtml(row.hint) + '</div>') : '') +
+        '</div>';
+      }).join('');
+
+      var checkedAtStr = formatClockHms(state.diagnosticsUpdatedAt || Date.now());
+      var spinCls = state.diagLoading ? ' s2p-aq-spin' : '';
+
+      state.diagPopoverEl.innerHTML =
+        '<div class="s2p-aq-diag-pop-head">' +
+          '<div class="s2p-aq-diag-pop-title-wrap">' +
+            '<h3 id="s2p-diag-pop-title" class="s2p-aq-diag-pop-title">运行时健康诊断</h3>' +
+            '<span class="s2p-aq-diag-pop-level ' + overallBadgeCls + '">' + escapeHtml(overallBadgeText) + '</span>' +
+          '</div>' +
+          '<div class="s2p-aq-diag-pop-actions">' +
+            '<button type="button" class="s2p-aq-diag-icon-btn" data-s2p-diag-refresh="1" aria-label="重新检测运行状态"' + (state.diagLoading ? ' disabled' : '') + '>' +
+              '<span class="' + spinCls + '" aria-hidden="true">↻</span>' +
+            '</button>' +
+            '<button type="button" class="s2p-aq-diag-icon-btn" data-s2p-diag-close="1" aria-label="关闭诊断弹层">×</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="s2p-aq-diag-rows">' + rowsHtml + '</div>' +
+        '<div class="s2p-aq-diag-pop-foot">' +
+          '<span class="s2p-aq-diag-pop-time">检测于 ' + escapeHtml(checkedAtStr) + '</span>' +
+          '<button type="button" class="s2p-aq-diag-link-btn" data-s2p-diag-goto-settings="1">前往系统设置 →</button>' +
+        '</div>';
+
+      // Position desktop popover anchored to pill button (<= 639px uses CSS fixed bottom card)
+      var winW = window.innerWidth || 1280;
+      var winH = window.innerHeight || 800;
+      if (winW > 639) {
+        var btn = anchorBtn || document.querySelector('#s2p-diag-pill-btn');
+        if (btn && typeof btn.getBoundingClientRect === 'function') {
+          var rect = btn.getBoundingClientRect();
+          var popW = 400;
+          var popH = 380;
+          var left = Math.max(12, Math.min(rect.right - popW, winW - popW - 12));
+          var top = rect.bottom + 6;
+          if (winH - rect.bottom < popH + 12 && rect.top > (winH - rect.bottom)) {
+            top = Math.max(12, rect.top - popH - 6);
+          }
+          state.diagPopoverEl.style.left = Math.round(left) + 'px';
+          state.diagPopoverEl.style.top = Math.round(top) + 'px';
+        }
+      }
+
+      if (focusOnOpen) {
+        try {
+          var closeBtnEl = state.diagPopoverEl.querySelector('[data-s2p-diag-close="1"]');
+          if (closeBtnEl && typeof closeBtnEl.focus === 'function') {
+            closeBtnEl.focus();
+          } else if (typeof state.diagPopoverEl.focus === 'function') {
+            state.diagPopoverEl.focus();
+          }
+        } catch (_) {}
+      }
+    }
+
     /* -------------------- Page Ranking Popover -------------------- */
 
     function toggleRankingPopover(anchorBtn) {
+      if (state.diagPopoverOpen) {
+        closeDiagPopover(false);
+      }
       if (state.popoverOpen) {
         closePopover();
         return;
@@ -5492,6 +6212,9 @@
       overviewLoading: false,
       overviewError: null,
       applying: false,
+      applySeq: 0,
+      applyAbortController: null,
+      applyIsDryRun: false,
       confirmApplyLive: false,
       applyResult: null,
       applyError: null,
@@ -5609,6 +6332,7 @@
       sched.overviewLoading = false;
       sched.auditLoading = false;
       sched.auditLoadingMore = false;
+      sched.applying = false;
     }
 
     function clearAuditTimers() {
@@ -8030,7 +8754,14 @@
       closeRollbackModal(true);
       sched.reqSeq += 1;
       sched.auditReqSeq += 1;
+      sched.applySeq += 1;
       alerts.histReqSeq += 1;
+      if (sched.applyAbortController && sched.applyIsDryRun) {
+        try { sched.applyAbortController.abort(); } catch (_) {}
+      }
+      sched.applyAbortController = null;
+      sched.applyIsDryRun = false;
+      sched.applying = false;
       if (sched.abortController) {
         try { sched.abortController.abort(); } catch (_) {}
         sched.abortController = null;
@@ -8226,14 +8957,30 @@
 
     function runSchedulingApply(dryRun) {
       if (!state.mounted || sched.applying) return;
+      var seq = ++sched.applySeq;
+      if (sched.applyAbortController && sched.applyIsDryRun) {
+        try { sched.applyAbortController.abort(); } catch (_) {}
+      }
+      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      sched.applyAbortController = controller;
+      sched.applyIsDryRun = !!dryRun;
       sched.applying = true;
       sched.confirmApplyLive = false;
       sched.applyError = null;
       sched.applyResult = null;
       renderSchedPanel();
 
+      function finalizeApply() {
+        if (seq === sched.applySeq) {
+          sched.applying = false;
+          sched.applyAbortController = null;
+          sched.applyIsDryRun = false;
+        }
+      }
+
       apiFetch('/scheduling/apply', {
         method: 'POST',
+        signal: controller ? controller.signal : undefined,
         body: {
           dry_run: !!dryRun,
           account_ids: [],
@@ -8241,8 +8988,8 @@
           reason: dryRun ? 'dry-run preview from admin UI' : 'manual sync from admin UI'
         }
       }).then(function (record) {
-        if (!state.mounted || !sched.open) return;
-        sched.applying = false;
+        finalizeApply();
+        if (seq !== sched.applySeq || !state.mounted || !sched.open) return;
         sched.applyResult = record;
         if (!dryRun) {
           sched.auditData = null;
@@ -8250,13 +8997,22 @@
           state.metricsCache.clear();
           triggerBatchFetch(true);
           loadScoringOverview(true);
+          loadDiagnosticsSilent(true);
         } else {
           renderSchedPanel();
         }
       }).catch(function (err) {
-        if (!state.mounted || !sched.open) return;
-        if (err && (err.code === 404 || err.code === 401 || err.code === 403)) return;
-        sched.applying = false;
+        finalizeApply();
+        if (seq !== sched.applySeq || !state.mounted || !sched.open) return;
+        if (err && (err.name === 'AbortError' || err.code === 404)) {
+          renderSchedPanel();
+          return;
+        }
+        if (err && (err.code === 401 || err.code === 403)) {
+          sched.applyError = '管理员会话已过期，请刷新页面重新登录';
+          renderSchedPanel();
+          return;
+        }
         sched.applyError = (err && err.message) ? err.message : '优先级同步请求失败';
         renderSchedPanel();
       });
@@ -8300,17 +9056,35 @@
       };
     }
 
+    function isChangeRollbackable(ch) {
+      if (!ch || !(Number(ch.account_id) > 0)) return false;
+      if (ch.status === 'applied') return true;
+      if (ch.status === 'partial_failed') {
+        var prioApplied = ch.priority_applied != null ? !!ch.priority_applied : (ch.old_priority !== ch.new_priority);
+        var schedApplied = ch.schedulable_applied != null ? !!ch.schedulable_applied : hasAuditSchedChange(ch);
+        return prioApplied || schedApplied;
+      }
+      return false;
+    }
+
     function computeAuditEntryStats(entry) {
       var changes = Array.isArray(entry && entry.changes) ? entry.changes : [];
       var prioChanged = 0;
       var circuitBreaks = 0;
       var recoveries = 0;
       var failed = 0;
+      var partialFailed = 0;
       var applied = 0;
+      var rollbackable = 0;
       for (var i = 0; i < changes.length; i++) {
         var ch = changes[i] || {};
         if (ch.status === 'applied') applied++;
         if (ch.status === 'failed') failed++;
+        if (ch.status === 'partial_failed') {
+          partialFailed++;
+          failed++;
+        }
+        if (isChangeRollbackable(ch)) rollbackable++;
         if (ch.old_priority !== ch.new_priority && ch.status !== 'skipped') prioChanged++;
         var schedChanged = !!ch.schedulable_changed ||
           (ch.old_schedulable != null && ch.new_schedulable != null && ch.old_schedulable !== ch.new_schedulable);
@@ -8321,14 +9095,19 @@
       }
       if (entry && entry.summary) {
         if (typeof entry.summary.failed === 'number' && entry.summary.failed > failed) failed = entry.summary.failed;
+        if (typeof entry.summary.partial_failed === 'number' && entry.summary.partial_failed > partialFailed) partialFailed = entry.summary.partial_failed;
         if (typeof entry.summary.applied === 'number' && entry.summary.applied > applied) applied = entry.summary.applied;
+        if (applied > rollbackable) rollbackable = applied;
+        if (partialFailed > 0 && rollbackable === 0) rollbackable = partialFailed;
       }
       return {
         prioChanged: prioChanged,
         circuitBreaks: circuitBreaks,
         recoveries: recoveries,
         failed: failed,
-        applied: applied
+        partialFailed: partialFailed,
+        applied: applied,
+        rollbackable: rollbackable
       };
     }
 
@@ -8517,6 +9296,12 @@
         var skipTitle = ch.reason ? ('跳过：' + ch.reason) : '跳过';
         return '<span class="s2p-aq-audit-st-muted" title="' + escapeHtml(skipTitle) + '">跳过</span>';
       }
+      if (st === 'partial_failed') {
+        var pfReason = ch.reason || '部分步骤写入成功，支持回滚';
+        var pfTip = '部分生效: ' + pfReason;
+        return '<span class="s2p-aq-diag-st-partial" title="' + escapeHtml(pfTip) + '">部分生效</span>' +
+          '<span class="s2p-aq-audit-st-err-msg" title="' + escapeHtml(pfTip) + '">' + escapeHtml(pfReason) + '</span>';
+      }
       var errCodeLabel = ch.http_status ? ('HTTP ' + ch.http_status) : '失败';
       var errReason = ch.reason || '执行失败';
       var fullTip = errCodeLabel + ': ' + errReason;
@@ -8532,7 +9317,7 @@
           return false;
         }
         var stats = computeAuditEntryStats(entry);
-        if (sched.auditOnlyReal && (entry.dry_run || stats.applied <= 0)) {
+        if (sched.auditOnlyReal && (entry.dry_run || (stats.applied <= 0 && stats.rollbackable <= 0))) {
           return false;
         }
         if (sched.auditOnlyIssues && stats.failed <= 0 && stats.circuitBreaks <= 0) {
@@ -8557,6 +9342,7 @@
             '</div>' +
             '<button type="button" class="s2p-aq-audit-banner-close" data-s2p-audit-dismiss-banner="1" aria-label="关闭提示">×</button>' +
           '</div>' +
+          renderResponseWarningsHtml(sched.auditBanner.persistenceWarnings, sched.auditBanner.guardrailWarnings) +
         '</div>';
       }
       var curMode = state.config && state.config.scoring && state.config.scoring.scheduling && state.config.scoring.scheduling.mode;
@@ -8666,7 +9452,7 @@
           if (isRollbackTrigger) {
             batchDisabled = true;
             batchTitle = '回滚批次不支持递归回滚';
-          } else if (entry.dry_run || stats.applied <= 0) {
+          } else if (entry.dry_run || (stats.applied <= 0 && stats.rollbackable <= 0)) {
             batchDisabled = true;
             batchTitle = '预演或无真实成功变更，无需回滚';
           } else if (state.authPaused) {
@@ -8697,12 +9483,13 @@
                 chList.map(function (ch) {
                   var accId = ch.account_id != null ? String(ch.account_id) : '';
                   var accName = ch.account_name || ('账号 #' + accId);
-                  var rowDisabled = isRollbackTrigger || entry.dry_run || ch.status !== 'applied' || state.authPaused;
+                  var rowRollbackable = isChangeRollbackable(ch);
+                  var rowDisabled = isRollbackTrigger || entry.dry_run || !rowRollbackable || state.authPaused;
                   var rowTitle = isRollbackTrigger
                     ? '回滚批次不支持递归回滚'
                     : (state.authPaused
                       ? '当前无管理员写权限'
-                      : (entry.dry_run || ch.status !== 'applied' ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号'));
+                      : (entry.dry_run || !rowRollbackable ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号'));
                   var schedColCls = 's2p-aq-audit-col-sched' + (hasAuditSchedChange(ch) ? '' : ' s2p-aq-audit-sched-empty');
                   return '<div class="s2p-aq-audit-row" data-s2p-audit-row-acc="' + escapeHtml(accId) + '">' +
                     '<div class="s2p-aq-audit-col-acc">' +
@@ -8917,6 +9704,7 @@
         var appliedCnt = Number(sum.applied) || 0;
 
         applyPostRollbackClientSync(res);
+        loadDiagnosticsSilent(true);
 
         if (failedCnt > 0 || (res && res.aborted)) {
           // Stay inside modal to show per-account failure details!
@@ -8945,7 +9733,9 @@
           message: '已回滚 ' + appliedCnt + ' 个账号' + (newRunShort ? ('（新批次 ' + newRunShort + '）') : ''),
           detail: detailParts.join(' · '),
           pausedAuto: !!(res && res.paused_auto_mode),
-          runId: (res && res.run_id) || ''
+          runId: (res && res.run_id) || '',
+          persistenceWarnings: (res && Array.isArray(res.persistence_warnings)) ? res.persistence_warnings.slice() : [],
+          guardrailWarnings: (res && Array.isArray(res.guardrail_warnings)) ? res.guardrail_warnings.slice() : []
         };
         sched.auditDefaultExpandedDone = false;
         closeRollbackModal(true);
@@ -9134,7 +9924,7 @@
         var okCnt = Number(rSum.applied) || 0;
         var failCnt = Number(rSum.failed) || 0;
         var resChanges = Array.isArray(res.changes) ? res.changes : [];
-        var failedRows = resChanges.filter(function (c) { return c && c.status === 'failed'; });
+        var failedRows = resChanges.filter(function (c) { return c && (c.status === 'failed' || c.status === 'partial_failed'); });
         var succeededRows = resChanges.filter(function (c) { return c && c.status === 'applied'; });
 
         var headline = okCnt > 0
@@ -9149,7 +9939,8 @@
             '<strong>' + escapeHtml(headline) + '</strong>' +
             (pauseNote ? '<span>' + escapeHtml(pauseNote) + '</span>' : '') +
             (res._errorMessage && okCnt > 0 ? '<span>' + escapeHtml(res._errorMessage) + '</span>' : '') +
-          '</div>';
+          '</div>' +
+          renderResponseWarningsHtml(res.persistence_warnings, res.guardrail_warnings);
 
         if (failedRows.length > 0 || succeededRows.length > 0) {
           var detailRows = failedRows.concat(succeededRows);
@@ -9164,11 +9955,15 @@
                 detailRows.map(function (ch) {
                   var accId = ch.account_id != null ? String(ch.account_id) : '';
                   var accName = ch.account_name || ('账号 #' + accId);
+                  var isPartial = ch.status === 'partial_failed';
                   var isFail = ch.status === 'failed';
+                  var stBadge = isPartial
+                    ? '<span class="s2p-aq-diag-st-partial">部分生效</span>'
+                    : (isFail ? '<span class="s2p-aq-audit-st-err-badge">失败</span>' : '<span class="s2p-aq-audit-sched-on">已恢复</span>');
                   return '<tr>' +
                     '<td class="s2p-aq-rb-td-acc"><div class="s2p-aq-rb-acc-cell"><span class="s2p-aq-rb-acc-title">' + escapeHtml(accName) + '</span><span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span></div></td>' +
-                    '<td class="s2p-aq-rb-td-status">' + (isFail ? '<span class="s2p-aq-audit-st-err-badge">失败</span>' : '<span class="s2p-aq-audit-sched-on">已恢复</span>') + '</td>' +
-                    '<td class="s2p-aq-rb-td-reason">' + escapeHtml((ch.http_status ? ('HTTP ' + ch.http_status + ' · ') : '') + (ch.reason || (isFail ? '执行失败' : '200 成功'))) + '</td>' +
+                    '<td class="s2p-aq-rb-td-status">' + stBadge + '</td>' +
+                    '<td class="s2p-aq-rb-td-reason">' + escapeHtml((ch.http_status ? ('HTTP ' + ch.http_status + ' · ') : '') + (ch.reason || (isPartial ? '部分生效' : (isFail ? '执行失败' : '200 成功')))) + '</td>' +
                   '</tr>';
                 }).join('') +
               '</tbody>' +
@@ -11962,7 +12757,13 @@
 
       var resultBannerHtml = '';
       if (sched.applyError) {
-        resultBannerHtml = '<div class="s2p-aq-apply-result s2p-aq-apply-result-err"><strong>⚠ 同步失败：</strong>' + escapeHtml(sched.applyError) + '</div>';
+        resultBannerHtml =
+          '<div class="s2p-aq-apply-result s2p-aq-apply-result-err" data-s2p-apply-result="1">' +
+            '<div class="s2p-aq-apply-result-head">' +
+              '<div><strong>⚠ 同步失败：</strong>' + escapeHtml(sched.applyError) + '</div>' +
+              '<button type="button" class="s2p-aq-apply-dismiss-btn" data-s2p-apply-dismiss="1" aria-label="关闭同步结果">×</button>' +
+            '</div>' +
+          '</div>';
       } else if (sched.applyResult) {
         var r = sched.applyResult;
         var rs = r.summary || {};
@@ -11977,10 +12778,19 @@
               var schedTxt = c.schedulable_changed
                 ? (' · 调度:' + (c.new_schedulable ? '开' : '关'))
                 : '';
-              return '<span>#' + c.account_id + ' ' + escapeHtml(c.account_name || '') + ': P' + c.old_priority + '→P' + c.new_priority + schedTxt + ' [' + escapeHtml(c.status) + ']</span>';
+              var stLabel = c.status === 'partial_failed' ? '部分生效' : c.status;
+              return '<span>#' + c.account_id + ' ' + escapeHtml(c.account_name || '') + ': P' + c.old_priority + '→P' + c.new_priority + schedTxt + ' [' + escapeHtml(stLabel) + ']</span>';
             }).join('') + '</div>'
           : '';
-        resultBannerHtml = '<div class="s2p-aq-apply-result ' + cls + '"><strong>' + escapeHtml(title) + '</strong>' + changesHtml + '</div>';
+        resultBannerHtml =
+          '<div class="s2p-aq-apply-result ' + cls + '" data-s2p-apply-result="1">' +
+            '<div class="s2p-aq-apply-result-head">' +
+              '<strong>' + escapeHtml(title) + '</strong>' +
+              '<button type="button" class="s2p-aq-apply-dismiss-btn" data-s2p-apply-dismiss="1" aria-label="关闭同步结果">×</button>' +
+            '</div>' +
+            changesHtml +
+            renderResponseWarningsHtml(r.persistence_warnings, r.guardrail_warnings) +
+          '</div>';
       }
 
       var filterCtx = filterOverviewAccounts(ov);
@@ -12502,6 +13312,12 @@
         loadScoringOverview(true);
         return;
       }
+      if (target.closest('[data-s2p-apply-dismiss]')) {
+        sched.applyResult = null;
+        sched.applyError = null;
+        renderSchedPanel();
+        return;
+      }
       if (target.closest('[data-s2p-apply-dry]')) {
         runSchedulingApply(true);
         return;
@@ -12820,6 +13636,15 @@
         updateFinExportUIInPlace();
       }
 
+      // Close diagnostic popover on outside click
+      if (state.diagPopoverOpen && state.diagPopoverEl && !state.diagPopoverEl.contains(target)) {
+        var diagPillBtn = state.toolbarEl && state.toolbarEl.querySelector('#s2p-diag-pill-btn');
+        var clickedDiagPill = (diagPillBtn && diagPillBtn.contains(target)) || !!target.closest('[data-s2p-action="diag-popover"]');
+        if (!clickedDiagPill) {
+          closeDiagPopover(false);
+        }
+      }
+
       // Close ranking popover on outside click
       if (state.popoverOpen && state.popoverEl && !state.popoverEl.contains(target)) {
         var rankBtn = state.toolbarEl && state.toolbarEl.querySelector('[data-s2p-action="ranking"]');
@@ -12896,6 +13721,9 @@
         hideFinTrendTip(false);
       } else if (sched.open) {
         closeSchedPanel();
+      } else if (state.diagPopoverOpen) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        closeDiagPopover(true);
       } else if (state.popoverOpen) {
         closePopover();
       }
@@ -12906,6 +13734,7 @@
       hideTooltip();
       hideFinTrendTip(false);
       if (state.popoverOpen) closePopover();
+      if (state.diagPopoverOpen) closeDiagPopover(false);
       scheduleSync();
     }
 
@@ -12923,6 +13752,12 @@
       statusType: 'muted', // 'muted' | 'ok' | 'warn' | 'err'
       draft: cloneDefaultConfig(),
       health: null,
+      diagnostics: null,
+      diagnosticsError: null, // null | 'auth' | 'http' | 'network'
+      diagnosticsUpdatedAt: 0,
+      diagnosticsLoading: false,
+      diagnosticsReqSeq: 0,
+      diagnosticsAbortController: null,
       opsEnabled: null,
       autoApplyReady: false,
       adminKey: {
@@ -13171,8 +14006,19 @@
           }
           return null;
         });
+      var diagReq = apiFetchRaw('/api/plugins/diagnostics', { ignore404: true, ignoreAuthError: true, signal: sig })
+        .then(function (data) {
+          return { ok: true, data: data };
+        })
+        .catch(function (err) {
+          if (err && err.name === 'AbortError') return { aborted: true };
+          var kind = 'network';
+          if (err && (err.code === 401 || err.code === 403)) kind = 'auth';
+          else if (err && typeof err.code === 'number') kind = 'http';
+          return { ok: false, error: kind };
+        });
 
-      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq, alertReq]).then(function (results) {
+      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq, alertReq, diagReq]).then(function (results) {
         if (!settings.mounted) return;
         settings.loading = false;
         var cfgData = results[0];
@@ -13181,8 +14027,22 @@
         var ovData = results[3];
         var keyData = results[4];
         var alertData = results[5];
+        var diagRes = results[6];
         if (alertData) {
           applyAlertConfigResponse(alertData);
+        }
+        if (diagRes && diagRes.ok) {
+          if (isValidDiagnosticsPayload(diagRes.data)) {
+            settings.diagnostics = diagRes.data;
+            settings.diagnosticsError = null;
+            settings.diagnosticsUpdatedAt = Date.now();
+          } else {
+            settings.diagnostics = null;
+            settings.diagnosticsError = null;
+          }
+        } else if (diagRes && !diagRes.aborted) {
+          settings.diagnostics = null;
+          settings.diagnosticsError = diagRes.error || 'http';
         }
 
         state.config = mergeConfig(cfgData);
@@ -14402,6 +15262,217 @@
       return '<button type="button" class="s2p-aq-btn s2p-aq-btn-danger-outline" data-s2p-sp-disable-start="1">停用插件</button>';
     }
 
+    function refreshSettingsDiagnosticsOnly() {
+      if (!settings.mounted) return;
+      var seq = ++settings.diagnosticsReqSeq;
+      if (settings.diagnosticsAbortController) {
+        try { settings.diagnosticsAbortController.abort(); } catch (_) {}
+      }
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      settings.diagnosticsAbortController = ctrl;
+      settings.diagnosticsLoading = true;
+      renderSettingsPanel();
+
+      var sig = ctrl ? ctrl.signal : undefined;
+      var hReq = apiFetchRaw('/api/plugins/health', { noAuth: true, ignore404: true, signal: sig })
+        .catch(function () { return settings.health; });
+      var dReq = apiFetchRaw('/api/plugins/diagnostics', { ignore404: true, ignoreAuthError: true, signal: sig })
+        .then(function (data) { return { ok: true, data: data }; })
+        .catch(function (err) {
+          if (err && err.name === 'AbortError') return { aborted: true };
+          var kind = 'network';
+          if (err && (err.code === 401 || err.code === 403)) kind = 'auth';
+          else if (err && typeof err.code === 'number') kind = 'http';
+          return { ok: false, error: kind };
+        });
+
+      Promise.all([hReq, dReq]).then(function (res) {
+        if (!settings.mounted || seq !== settings.diagnosticsReqSeq) return;
+        settings.diagnosticsLoading = false;
+        if (res[0]) settings.health = res[0];
+        var dRes = res[1];
+        if (dRes && dRes.ok) {
+          if (isValidDiagnosticsPayload(dRes.data)) {
+            settings.diagnostics = dRes.data;
+            settings.diagnosticsError = null;
+            settings.diagnosticsUpdatedAt = Date.now();
+          } else {
+            settings.diagnostics = null;
+            settings.diagnosticsError = null;
+          }
+        } else if (dRes && !dRes.aborted) {
+          settings.diagnostics = null;
+          settings.diagnosticsError = dRes.error || 'http';
+        }
+        renderSettingsPanel();
+      }).catch(function () {
+        if (!settings.mounted || seq !== settings.diagnosticsReqSeq) return;
+        settings.diagnosticsLoading = false;
+        renderSettingsPanel();
+      });
+    }
+
+    function renderSettingsCard1HealthBadgeHtml() {
+      var health = settings.health;
+      if (settings.loading && !settings.diagnostics && !settings.diagnosticsError) {
+        return '<span class="s2p-aq-badge s2p-aq-diag-badge-neutral" data-s2p-sp-health-badge="loading"><span class="s2p-aq-dot-hollow"></span><span>检测状态中...</span></span>';
+      }
+      if (settings.diagnosticsError) {
+        var authTag = settings.diagnosticsError === 'auth'
+          ? '<span class="s2p-aq-diag-subtag s2p-aq-diag-subtag-warn">需管理员鉴权</span>'
+          : '';
+        return '<span class="s2p-aq-badge s2p-aq-diag-badge-unavail" data-s2p-sp-health-badge="unavailable"><span class="s2p-aq-dot-hollow"></span><span>状态暂不可用</span></span>' + authTag;
+      }
+      var sum = evaluateDiagnosticsSummary(settings.diagnostics);
+      var healthSaysDisabled = !!(health && Array.isArray(health.enabled_plugins) && health.enabled_plugins.indexOf(PLUGIN_ID) === -1);
+      if ((sum && sum.pluginDisabled) || healthSaysDisabled) {
+        return '<span class="s2p-aq-badge s2p-aq-diag-badge-neutral" data-s2p-sp-health-badge="disabled"><span class="s2p-aq-dot-hollow"></span><span>已停用</span></span>';
+      }
+      if (!sum) {
+        if (health && health.status === 'degraded') {
+          return '<span class="s2p-aq-badge s2p-aq-diag-badge-warn" data-s2p-sp-health-badge="degraded"><span class="s2p-aq-dot"></span><span>降级运行</span></span>';
+        }
+        return '<span class="s2p-aq-badge s2p-aq-diag-badge-unavail" data-s2p-sp-health-badge="unavailable"><span class="s2p-aq-dot-hollow"></span><span>状态暂不可用</span></span>';
+      }
+      if (sum.isHealthy) {
+        return '<span class="s2p-aq-badge s2p-aq-badge-healthy" data-s2p-sp-health-badge="ok"><span class="s2p-aq-dot"></span><span>运行正常</span></span>';
+      }
+      var badgeCls = sum.isCrit ? 's2p-aq-diag-badge-crit' : 's2p-aq-diag-badge-warn';
+      var subtagsHtml = sum.subtags.map(function (st) {
+        var tagCls = st.level === 'crit' ? 's2p-aq-diag-subtag-crit' : 's2p-aq-diag-subtag-warn';
+        return '<span class="s2p-aq-diag-subtag ' + tagCls + '">' + escapeHtml(st.text) + '</span>';
+      }).join('');
+      return '<span class="s2p-aq-badge ' + badgeCls + '" data-s2p-sp-health-badge="degraded"><span class="s2p-aq-dot"></span><span>降级运行</span></span>' + subtagsHtml;
+    }
+
+    function renderSettingsCard1DiagnosticsBlockHtml() {
+      var sum = evaluateDiagnosticsSummary(settings.diagnostics);
+      var unavail = !sum;
+      var spinCls = settings.diagnosticsLoading ? ' s2p-aq-spin' : '';
+
+      var items;
+      if (unavail) {
+        var subText = settings.loading ? '正在检测运行时诊断...' : '诊断接口暂不可用';
+        items = [
+          { label: '调度引擎', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
+          { label: '本地持久化', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
+          { label: '只读库与舱壁', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText },
+          { label: '主动告警', tone: '', dotCls: 's2p-aq-diag-dot-neutral', val: '—', sub: subText }
+        ];
+      } else {
+        var sc = sum.sc;
+        var pe = sum.pe;
+        var db = sum.db;
+        var al = sum.al;
+
+        // 1. 调度引擎
+        var scTone = '';
+        var scDot = 's2p-aq-diag-dot-ok';
+        var scVal = '观察模式';
+        if (sum.pluginDisabled || sc.mode === 'disabled') {
+          scDot = 's2p-aq-diag-dot-neutral';
+          scVal = '已停用';
+        } else if (sum.schedFails > 0) {
+          scTone = sum.schedFails >= 3 ? ' s2p-aq-diag-sp-item-crit' : ' s2p-aq-diag-sp-item-warn';
+          scDot = sum.schedFails >= 3 ? 's2p-aq-diag-dot-crit' : 's2p-aq-diag-dot-warn';
+          scVal = '异常 ×' + (sum.schedFails > 99 ? '99+' : String(sum.schedFails));
+        } else if (sc.mode === 'auto') {
+          if (sc.auto_apply_ready === false) {
+            scTone = ' s2p-aq-diag-sp-item-warn';
+            scDot = 's2p-aq-diag-dot-warn';
+            scVal = '自动调权 (未就绪)';
+          } else {
+            scVal = '自动调权';
+          }
+        } else {
+          scDot = 's2p-aq-diag-dot-neutral';
+          scVal = '观察模式';
+        }
+        var scHeartbeat = sc.last_tick_at ? formatAgeFromIso(sc.last_tick_at) : '—';
+        var scCred = sc.auto_apply_ready ? '凭据就绪' : '未配Key';
+        var scSub = '最近心跳 ' + scHeartbeat + ' · ' + scCred;
+
+        // 2. 本地持久化
+        var peTone = '';
+        var peDot = 's2p-aq-diag-dot-ok';
+        var peVal = '落盘正常';
+        if (sum.safeGuard) {
+          peTone = ' s2p-aq-diag-sp-item-crit';
+          peDot = 's2p-aq-diag-dot-crit';
+          peVal = '落盘保护中';
+        } else if (sum.persistErr) {
+          peTone = ' s2p-aq-diag-sp-item-crit';
+          peDot = 's2p-aq-diag-dot-crit';
+          peVal = '写盘异常';
+        }
+        var peSub = '状态: ' + (pe.state_healthy === false ? '异常' : '正常') + ' · 审计: ' + (pe.audit_healthy === false ? '异常' : '正常');
+
+        // 3. 只读库与舱壁
+        var dbTone = '';
+        var dbDot = 's2p-aq-diag-dot-ok';
+        var dbVal = '—';
+        if (db.status === 'disabled') {
+          dbDot = 's2p-aq-diag-dot-neutral';
+          dbVal = '—';
+        } else if (sum.dbErr) {
+          dbTone = ' s2p-aq-diag-sp-item-crit';
+          dbDot = 's2p-aq-diag-dot-crit';
+          dbVal = '连接异常';
+        } else {
+          if (sum.dbTimeouts > 0 || db.status === 'degraded') {
+            dbTone = ' s2p-aq-diag-sp-item-warn';
+            dbDot = 's2p-aq-diag-dot-warn';
+          }
+          dbVal = '连接 ' + (db.pool_acquired != null ? db.pool_acquired : 0) + '/' + (db.pool_max != null ? db.pool_max : 0);
+        }
+        var dbSub = '重型舱壁 ' + (db.olap_inflight != null ? db.olap_inflight : 0) + '/' + (db.olap_max != null ? db.olap_max : 0) + ' · 1h超时 ' + sum.dbTimeouts;
+
+        // 4. 主动告警
+        var alTone = '';
+        var alDot = 's2p-aq-diag-dot-ok';
+        var alVal = '运行正常';
+        var firingN = Number(al.firing_count) || 0;
+        if (al.enabled === false) {
+          alDot = 's2p-aq-diag-dot-neutral';
+          alVal = '已关闭';
+        } else if (sum.alertDelivFail > 0 || sum.alertDropped > 0) {
+          alTone = ' s2p-aq-diag-sp-item-warn';
+          alDot = 's2p-aq-diag-dot-warn';
+          alVal = '投递异常';
+        } else if (firingN > 0) {
+          alTone = ' s2p-aq-diag-sp-item-warn';
+          alDot = 's2p-aq-diag-dot-warn';
+          alVal = '触发中 ' + firingN;
+        }
+        var alSub = '24h投递失败 ' + sum.alertDelivFail + ' · 队列丢弃 ' + sum.alertDropped;
+
+        items = [
+          { label: '调度引擎', tone: scTone, dotCls: scDot, val: scVal, sub: scSub },
+          { label: '本地持久化', tone: peTone, dotCls: peDot, val: peVal, sub: peSub },
+          { label: '只读库与舱壁', tone: dbTone, dotCls: dbDot, val: dbVal, sub: dbSub },
+          { label: '主动告警', tone: alTone, dotCls: alDot, val: alVal, sub: alSub }
+        ];
+      }
+
+      var cardsHtml = items.map(function (it) {
+        return '<div class="s2p-aq-diag-sp-item' + it.tone + '">' +
+          '<span class="s2p-aq-sp-stat-label">' + escapeHtml(it.label) + '</span>' +
+          '<div class="s2p-aq-diag-sp-val"><span class="s2p-aq-dot ' + it.dotCls + '" aria-hidden="true"></span><span>' + escapeHtml(it.val) + '</span></div>' +
+          '<span class="s2p-aq-diag-sp-sub">' + escapeHtml(it.sub) + '</span>' +
+        '</div>';
+      }).join('');
+
+      return '<div class="s2p-aq-diag-sp-block" data-s2p-sp-diag-block="1">' +
+        '<div class="s2p-aq-diag-sp-head">' +
+          '<span class="s2p-aq-diag-sp-title">运行时诊断摘要</span>' +
+          '<button type="button" class="s2p-aq-diag-sp-refresh" data-s2p-sp-diag-refresh="1"' + (settings.diagnosticsLoading ? ' disabled' : '') + '>' +
+            '<span class="' + spinCls + '" aria-hidden="true">↻</span> 刷新状态' +
+          '</button>' +
+        '</div>' +
+        '<div class="s2p-aq-diag-sp-grid">' + cardsHtml + '</div>' +
+      '</div>';
+    }
+
     function renderSettingsPanel() {
       if (!settings.panelEl) return;
       var prevDetails = settings.panelEl.querySelector('[data-s2p-sp-dim-advanced="1"]');
@@ -14462,7 +15533,7 @@
               '<div class="s2p-aq-sp-title-row">' +
                 '<h2 class="s2p-aq-sp-title">账号质量监控插件</h2>' +
                 '<span class="s2p-aq-sp-ver-badge">v' + escapeHtml(PLUGIN_VERSION) + '</span>' +
-                '<span class="s2p-aq-badge s2p-aq-badge-healthy"><span class="s2p-aq-dot"></span><span>已启用 · 零源码侵入</span></span>' +
+                renderSettingsCard1HealthBadgeHtml() +
               '</div>' +
               '<p class="s2p-aq-sp-desc">通过独立 Sidecar 遥测网关实时聚合 Sub2API 只读数据，不修改 Sub2API 源码与主库表结构。</p>' +
             '</div>' +
@@ -14485,6 +15556,7 @@
                 '<span class="s2p-aq-sp-stat-sub">/admin/accounts, /admin/settings</span>' +
               '</div>' +
             '</div>' +
+            renderSettingsCard1DiagnosticsBlockHtml() +
             '<div class="s2p-aq-sp-quick-bar">' +
               '<button type="button" class="s2p-aq-btn" data-s2p-sp-goto-accounts="1">前往账号管理查看实时指标 →</button>' +
               '<div data-s2p-sp-danger-slot="1">' + renderDisableControlHtml() + '</div>' +
@@ -14915,6 +15987,7 @@
         field === 'scoring.v2.ttft_circuit_break_disable_schedulable' ||
         field === 'scoring.v2.cold_start_explore_enabled'
       ) {
+        if (e.type === 'input') return;
         var v2BKey = field.split('.')[2];
         if (!settings.draft.scoring.v2) {
           settings.draft.scoring.v2 = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG.v2));
@@ -15016,6 +16089,11 @@
           if (inputEl) inputEl.value = String(val);
           updateSettingsLiveFeedbackInPlace();
         }
+        return;
+      }
+
+      if (target.closest('[data-s2p-sp-diag-refresh]')) {
+        refreshSettingsDiagnosticsOnly();
         return;
       }
 
@@ -15396,7 +16474,7 @@
         method: 'POST',
         ignore404: true
       }).then(function () {
-        teardownPermanent();
+        handlePluginDisabledExit('manual');
       }).catch(function (err) {
         if (!settings.mounted) return;
         settings.disabling = false;
@@ -15474,6 +16552,15 @@
         try { settings.abortController.abort(); } catch (_) {}
         settings.abortController = null;
       }
+      settings.diagnosticsReqSeq += 1;
+      if (settings.diagnosticsAbortController) {
+        try { settings.diagnosticsAbortController.abort(); } catch (_) {}
+        settings.diagnosticsAbortController = null;
+      }
+      settings.diagnosticsLoading = false;
+      settings.diagnostics = null;
+      settings.diagnosticsError = null;
+      settings.diagnosticsUpdatedAt = 0;
       if (settings.curveTimer) {
         window.clearTimeout(settings.curveTimer);
         settings.curveTimer = null;
@@ -15623,9 +16710,23 @@
           try { state.configController.abort(); } catch (_) {}
           state.configController = null;
         }
-        if (state.batchController) {
-          try { state.batchController.abort(); } catch (_) {}
-          state.batchController = null;
+        abortAllBatchControllers();
+        state.batchBarrierSeq = 0;
+        state.lastSuccessBatchSeq = 0;
+        if (state.diagController) {
+          try { state.diagController.abort(); } catch (_) {}
+          state.diagController = null;
+        }
+        state.diagReqSeq += 1;
+        state.diagLoading = false;
+        state.diagLastFetchAt = 0;
+        state.diagnostics = null;
+        state.diagnosticsError = null;
+        state.diagnosticsUpdatedAt = 0;
+        state.diagPopoverOpen = false;
+        if (state.diagPopoverEl) {
+          state.diagPopoverEl.remove();
+          state.diagPopoverEl = null;
         }
         if (state.detailController) {
           try { state.detailController.abort(); } catch (_) {}
@@ -15634,6 +16735,13 @@
         closeRollbackModal(true);
         sched.reqSeq += 1;
         sched.auditReqSeq += 1;
+        sched.applySeq += 1;
+        if (sched.applyAbortController && sched.applyIsDryRun) {
+          try { sched.applyAbortController.abort(); } catch (_) {}
+        }
+        sched.applyAbortController = null;
+        sched.applyIsDryRun = false;
+        sched.applying = false;
         if (sched.abortController) {
           try { sched.abortController.abort(); } catch (_) {}
           sched.abortController = null;
@@ -15840,6 +16948,7 @@
       version: '1.0',
       register: function (plugin) {
         if (!plugin || !plugin.id) return;
+        disabledExitHandled = false;
         if (registry[plugin.id]) {
           runtime.unmount(plugin.id);
         }
@@ -15870,6 +16979,8 @@
         for (var i = 0; i < ids.length; i++) {
           runtime.unmount(ids[i]);
         }
+        clearPluginDisabledNotice();
+        disabledExitHandled = false;
       }
     };
 

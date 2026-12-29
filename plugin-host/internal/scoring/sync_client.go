@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,6 +18,8 @@ import (
 const (
 	defaultSyncRequestTimeout = 5 * time.Second
 	defaultSyncConcurrency    = 4
+	maxAdminVerifyBodyBytes   = 256 << 10 // 256 KiB
+	maxCompensationTimeout    = 3 * time.Second
 )
 
 var (
@@ -27,6 +30,10 @@ var (
 	// ErrUpstreamAuthFailed is returned when Sub2API Admin API rejects a priority update
 	// with HTTP 401, 403, or 423, immediately aborting remaining account updates.
 	ErrUpstreamAuthFailed = errors.New("sub2api admin api authentication or compliance failed")
+
+	// ErrUpstreamComplianceLocked is returned when Sub2API Admin API returns HTTP 423 Locked,
+	// indicating an admin compliance acknowledgement is required before automated writes.
+	ErrUpstreamComplianceLocked = errors.New("sub2api admin compliance acknowledgement required")
 
 	// ErrUpstreamUnreachable is returned when Sub2API cannot be reached to verify credentials.
 	ErrUpstreamUnreachable = errors.New("sub2api upstream unreachable")
@@ -42,8 +49,11 @@ func (e *UpstreamAuthError) Error() string {
 	return fmt.Sprintf("%s (status=%d)", ErrUpstreamAuthFailed.Error(), e.StatusCode)
 }
 
-func (e *UpstreamAuthError) Unwrap() error {
-	return ErrUpstreamAuthFailed
+func (e *UpstreamAuthError) Unwrap() []error {
+	if e != nil && e.StatusCode == http.StatusLocked {
+		return []error{ErrUpstreamAuthFailed, ErrUpstreamComplianceLocked}
+	}
+	return []error{ErrUpstreamAuthFailed}
 }
 
 // HTTPStatusCode returns the upstream HTTP status code that triggered this auth error.
@@ -55,6 +65,18 @@ var (
 	_ PrioritySyncClient     = (*Sub2APIAdminClient)(nil)
 	_ RuntimeAdminKeyManager = (*Sub2APIAdminClient)(nil)
 )
+
+func newNoRedirectHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultSyncRequestTimeout
+	}
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // Sub2APIAdminClient safely synchronizes projected account priorities to Sub2API
 // strictly through its official Admin HTTP API (PUT /api/v1/admin/accounts/{id}).
@@ -71,11 +93,9 @@ type Sub2APIAdminClient struct {
 // NewSub2APIAdminClient creates a new Sub2API Admin API priority sync client.
 func NewSub2APIAdminClient(upstreamURL, defaultAPIKey string) *Sub2APIAdminClient {
 	return &Sub2APIAdminClient{
-		upstreamURL:   strings.TrimRight(strings.TrimSpace(upstreamURL), "/"),
-		defaultAPIKey: strings.TrimSpace(defaultAPIKey),
-		httpClient: &http.Client{
-			Timeout: defaultSyncRequestTimeout,
-		},
+		upstreamURL:    strings.TrimRight(strings.TrimSpace(upstreamURL), "/"),
+		defaultAPIKey:  strings.TrimSpace(defaultAPIKey),
+		httpClient:     newNoRedirectHTTPClient(defaultSyncRequestTimeout),
 		requestTimeout: defaultSyncRequestTimeout,
 		maxConcurrency: defaultSyncConcurrency,
 	}
@@ -109,6 +129,15 @@ func (c *Sub2APIAdminClient) HasDefaultAPIKey() bool {
 	return c.effectiveDefaultAPIKey() != ""
 }
 
+// VerifyDefaultAPIKey probes Sub2API using the currently active default (UI or env) Admin API key.
+func (c *Sub2APIAdminClient) VerifyDefaultAPIKey(ctx context.Context) error {
+	key := c.effectiveDefaultAPIKey()
+	if key == "" {
+		return ErrAdminCredentialRequired
+	}
+	return c.VerifyAdminAPIKey(ctx, key)
+}
+
 // AdminKeyInfo reports non-sensitive status metadata about configured Admin API keys.
 func (c *Sub2APIAdminClient) AdminKeyInfo() (source string, masked string, uiConfigured bool, envConfigured bool) {
 	if c == nil {
@@ -130,7 +159,62 @@ func (c *Sub2APIAdminClient) AdminKeyInfo() (source string, masked string, uiCon
 	}
 }
 
+func isJSONContentType(headerVal string) bool {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(headerVal))
+	return err == nil && strings.EqualFold(mediaType, "application/json")
+}
+
+func parseBoundedJSONObject(r io.Reader) (map[string]json.RawMessage, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxAdminVerifyBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxAdminVerifyBodyBytes {
+		return nil, errors.New("response body exceeds limit")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("response body is not a JSON object")
+	}
+	var obj map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("null JSON object")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON token")
+	}
+	return obj, nil
+}
+
+func validateAdminAccountsJSON200(obj map[string]json.RawMessage) error {
+	if rawCode, hasCode := obj["code"]; hasCode {
+		var code int
+		if err := json.Unmarshal(rawCode, &code); err != nil || code != 0 {
+			return errors.New("unexpected non-zero code")
+		}
+	}
+	if rawData, hasData := obj["data"]; hasData {
+		trimmed := bytes.TrimSpace(rawData)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+	}
+	if rawItems, hasItems := obj["items"]; hasItems {
+		trimmed := bytes.TrimSpace(rawItems)
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			return nil
+		}
+	}
+	return errors.New("missing data or items payload")
+}
+
 // VerifyAdminAPIKey validates a candidate Sub2API Admin API Key against Sub2API's admin accounts endpoint.
+// Rejects 3xx redirects, non-JSON responses, malformed/non-accounts 200 payloads, and HTTP 423 compliance locks.
 func (c *Sub2APIAdminClient) VerifyAdminAPIKey(ctx context.Context, apiKey string) error {
 	trimmed := strings.TrimSpace(apiKey)
 	if trimmed == "" {
@@ -159,7 +243,7 @@ func (c *Sub2APIAdminClient) VerifyAdminAPIKey(ctx context.Context, apiKey strin
 
 	client := c.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = newNoRedirectHTTPClient(timeout)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -170,11 +254,33 @@ func (c *Sub2APIAdminClient) VerifyAdminAPIKey(ctx context.Context, apiKey strin
 		_ = resp.Body.Close()
 	}()
 
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusLocked {
-		return nil
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("%w (unexpected redirect status=%d)", ErrUpstreamUnreachable, resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return &UpstreamAuthError{StatusCode: resp.StatusCode}
+	}
+	if resp.StatusCode == http.StatusLocked {
+		if !isJSONContentType(resp.Header.Get("Content-Type")) {
+			return fmt.Errorf("%w (non-json status=423)", ErrUpstreamUnreachable)
+		}
+		if _, parseErr := parseBoundedJSONObject(resp.Body); parseErr != nil {
+			return fmt.Errorf("%w (invalid json status=423)", ErrUpstreamUnreachable)
+		}
+		return &UpstreamAuthError{StatusCode: http.StatusLocked}
+	}
+	if resp.StatusCode == http.StatusOK {
+		if !isJSONContentType(resp.Header.Get("Content-Type")) {
+			return fmt.Errorf("%w (non-json status=200)", ErrUpstreamUnreachable)
+		}
+		obj, parseErr := parseBoundedJSONObject(resp.Body)
+		if parseErr != nil {
+			return fmt.Errorf("%w (invalid json status=200)", ErrUpstreamUnreachable)
+		}
+		if err := validateAdminAccountsJSON200(obj); err != nil {
+			return fmt.Errorf("%w (unexpected json shape status=200)", ErrUpstreamUnreachable)
+		}
+		return nil
 	}
 	return fmt.Errorf("%w (status=%d)", ErrUpstreamUnreachable, resp.StatusCode)
 }
@@ -197,6 +303,10 @@ type priorityUpdatePayload struct {
 
 type schedulableUpdatePayload struct {
 	Schedulable bool `json:"schedulable"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 // ExecutePriorityPlan executes a priority change plan in either dry-run or live mode.
@@ -333,8 +443,11 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 			// and gradual recovery ON (priority=150 then schedulable=true):
 			// 1) Update priority FIRST (when priority changes or no schedulable toggle is requested),
 			// 2) Toggle schedulable SECOND (only after priority succeeds).
-			// If step 2 fails transiently, priority is already safe and the next tick retries step 2 cleanly.
+			// If Step 1 mutated priority and Step 2 fails, perform exactly 1 best-effort compensation
+			// PUT back to OldPriority; if compensation fails, record status="partial_failed" with
+			// PriorityApplied=true & SchedulableApplied=false so RollbackScheduling can cleanly undo Step 1.
 			needPriority := item.NewPriority != item.OldPriority || item.TargetSchedulable == nil
+			priorityMutated := false
 			lastStatusCode := 0
 
 			if needPriority {
@@ -342,6 +455,10 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 				if err != nil {
 					changes[i].Status = "failed"
 					changes[i].HTTPStatus = statusCode
+					changes[i].PriorityApplied = boolPtr(false)
+					if item.TargetSchedulable != nil {
+						changes[i].SchedulableApplied = boolPtr(false)
+					}
 					if aborted.Load() {
 						changes[i].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
 					} else if errors.Is(err, context.Canceled) {
@@ -356,6 +473,10 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 				lastStatusCode = statusCode
 				changes[i].HTTPStatus = statusCode
 				if statusCode < 200 || statusCode >= 300 {
+					changes[i].PriorityApplied = boolPtr(false)
+					if item.TargetSchedulable != nil {
+						changes[i].SchedulableApplied = boolPtr(false)
+					}
 					if isFatalUpstreamAuthStatus(statusCode) {
 						changes[i].Status = "failed"
 						changes[i].Reason = fmt.Sprintf("upstream_auth_failed_%d", statusCode)
@@ -366,41 +487,87 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlan(
 					changes[i].Reason = fmt.Sprintf("upstream_http_%d", statusCode)
 					return
 				}
+				if item.NewPriority != item.OldPriority {
+					priorityMutated = true
+				}
 			}
 
 			if item.TargetSchedulable != nil {
 				statusCode, err := c.postAccountSchedulable(runCtx, item.AccountID, *item.TargetSchedulable, headerName, headerValue)
-				if err != nil {
-					changes[i].Status = "failed"
+				step2Failed := err != nil || statusCode < 200 || statusCode >= 300
+				if step2Failed {
 					changes[i].HTTPStatus = statusCode
-					if aborted.Load() {
-						changes[i].Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
-					} else if errors.Is(err, context.Canceled) {
-						changes[i].Reason = "context_canceled"
-					} else if errors.Is(err, context.DeadlineExceeded) {
-						changes[i].Reason = "request_timeout"
+					changes[i].SchedulableApplied = boolPtr(false)
+					var step2Reason string
+					if err != nil {
+						if aborted.Load() {
+							step2Reason = fmt.Sprintf("aborted_upstream_auth_%d", getAbortStatus())
+						} else if errors.Is(err, context.Canceled) {
+							step2Reason = "context_canceled"
+						} else if errors.Is(err, context.DeadlineExceeded) {
+							step2Reason = "request_timeout"
+						} else {
+							step2Reason = "schedulable_request_error"
+						}
 					} else {
-						changes[i].Reason = "schedulable_request_error"
+						if isFatalUpstreamAuthStatus(statusCode) {
+							step2Reason = fmt.Sprintf("upstream_auth_failed_%d", statusCode)
+							recordAbort(statusCode)
+						} else {
+							step2Reason = fmt.Sprintf("schedulable_upstream_http_%d", statusCode)
+						}
 					}
+
+					if !priorityMutated {
+						changes[i].Status = "failed"
+						if needPriority {
+							changes[i].PriorityApplied = boolPtr(false)
+						}
+						changes[i].Reason = step2Reason
+						return
+					}
+
+					// Step 1 mutated priority and Step 2 failed -> strictly 1 best-effort compensation PUT.
+					compTimeout := c.requestTimeout
+					if compTimeout <= 0 || compTimeout > maxCompensationTimeout {
+						compTimeout = maxCompensationTimeout
+					}
+					compCtx, compCancel := context.WithTimeout(context.WithoutCancel(ctx), compTimeout)
+					compStatus, compErr := c.putAccountPriority(compCtx, item.AccountID, item.OldPriority, headerName, headerValue)
+					compCancel()
+
+					if compErr == nil && compStatus >= 200 && compStatus < 300 {
+						changes[i].Status = "failed"
+						changes[i].PriorityApplied = boolPtr(false)
+						changes[i].SchedulableApplied = boolPtr(false)
+						changes[i].Reason = step2Reason + "; priority_compensated"
+						return
+					}
+
+					var compTag string
+					switch {
+					case compErr != nil && errors.Is(compErr, context.DeadlineExceeded):
+						compTag = "timeout"
+					case compErr != nil:
+						compTag = "error"
+					default:
+						compTag = fmt.Sprintf("http_%d", compStatus)
+					}
+					changes[i].Status = "partial_failed"
+					changes[i].PriorityApplied = boolPtr(true)
+					changes[i].SchedulableApplied = boolPtr(false)
+					changes[i].Reason = step2Reason + "; compensation_failed_" + compTag
 					return
 				}
 				lastStatusCode = statusCode
-				changes[i].HTTPStatus = statusCode
-				if statusCode < 200 || statusCode >= 300 {
-					if isFatalUpstreamAuthStatus(statusCode) {
-						changes[i].Status = "failed"
-						changes[i].Reason = fmt.Sprintf("upstream_auth_failed_%d", statusCode)
-						recordAbort(statusCode)
-						return
-					}
-					changes[i].Status = "failed"
-					changes[i].Reason = fmt.Sprintf("schedulable_upstream_http_%d", statusCode)
-					return
-				}
+				changes[i].SchedulableApplied = boolPtr(true)
 			}
 
 			changes[i].HTTPStatus = lastStatusCode
 			changes[i].Status = "applied"
+			if priorityMutated {
+				changes[i].PriorityApplied = boolPtr(true)
+			}
 			changes[i].Reason = defaultPriorityChangeReasonForPlan(item)
 		}(idx, plan[idx])
 	}
@@ -442,7 +609,7 @@ func (c *Sub2APIAdminClient) putAccountPriority(
 
 	client := c.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = newNoRedirectHTTPClient(timeout)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -485,7 +652,7 @@ func (c *Sub2APIAdminClient) postAccountSchedulable(
 
 	client := c.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = newNoRedirectHTTPClient(timeout)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

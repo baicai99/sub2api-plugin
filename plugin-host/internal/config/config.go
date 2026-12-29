@@ -8,7 +8,11 @@ import (
 	"strings"
 )
 
-const HostVersion = "1.0.0"
+const (
+	HostVersion                = "1.0.0"
+	DefaultAuthCacheTTLSeconds = 30
+	MaxAuthCacheTTLSeconds     = 300
+)
 
 // Config holds runtime configuration for sub2api-plugin-host.
 type Config struct {
@@ -59,15 +63,15 @@ func Load() (*Config, error) {
 		PluginSourceDir:     strings.TrimSpace(os.Getenv("PLUGIN_SOURCE_DIR")),
 		AutoEnablePlugins:   parseCSV(os.Getenv("AUTO_ENABLE_PLUGINS")),
 		PluginCtlToken:      strings.TrimSpace(os.Getenv("PLUGIN_CTL_TOKEN")),
-		Sub2APIAdminAPIKey:  strings.TrimSpace(os.Getenv("SUB2API_ADMIN_API_KEY")),
-		AuthCacheTTLSeconds:           envInt("AUTH_CACHE_TTL_SECONDS", 30),
+		Sub2APIAdminAPIKey:            strings.TrimSpace(os.Getenv("SUB2API_ADMIN_API_KEY")),
+		AuthCacheTTLSeconds:           envInt("AUTH_CACHE_TTL_SECONDS", DefaultAuthCacheTTLSeconds),
 		LogLevel:                      strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
 		AlertAllowInsecureHTTP:        envBool("ALERT_ALLOW_INSECURE_HTTP", false),
 		AlertWebhookAllowPrivateHosts: parseCSV(os.Getenv("ALERT_WEBHOOK_ALLOW_PRIVATE_HOSTS")),
 	}
 
-	if _, err := url.ParseRequestURI(cfg.Sub2APIUpstreamURL); err != nil {
-		return nil, fmt.Errorf("invalid SUB2API_UPSTREAM_URL %q: %w", cfg.Sub2APIUpstreamURL, err)
+	if err := validateUpstreamURL(cfg.Sub2APIUpstreamURL); err != nil {
+		return nil, fmt.Errorf("invalid SUB2API_UPSTREAM_URL: %w", err)
 	}
 	if cfg.DatabaseMaxConns < 1 {
 		cfg.DatabaseMaxConns = 10
@@ -78,10 +82,34 @@ func Load() (*Config, error) {
 	if cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
 		cfg.DatabaseMinConns = cfg.DatabaseMaxConns
 	}
-	if cfg.AuthCacheTTLSeconds <= 0 {
-		cfg.AuthCacheTTLSeconds = 30
+	if cfg.AuthCacheTTLSeconds < 0 {
+		cfg.AuthCacheTTLSeconds = DefaultAuthCacheTTLSeconds
+	} else if cfg.AuthCacheTTLSeconds > MaxAuthCacheTTLSeconds {
+		cfg.AuthCacheTTLSeconds = MaxAuthCacheTTLSeconds
 	}
 	return cfg, nil
+}
+
+func validateUpstreamURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("empty URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported scheme %q (expected http or https)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("missing host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("embedded credentials are not permitted")
+	}
+	return nil
 }
 
 // BuildDatabaseDSN constructs the PostgreSQL connection string.

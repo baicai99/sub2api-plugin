@@ -18,9 +18,11 @@ func TestVerifier_BearerAPIKeyAndCtlToken(t *testing.T) {
 			meCalls.Add(1)
 			switch r.Header.Get("Authorization") {
 			case "Bearer admin-jwt":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":1,"role":"admin"}}`))
 			case "Bearer user-jwt":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"id":2,"role":"user"}}`))
 			default:
@@ -30,9 +32,13 @@ func TestVerifier_BearerAPIKeyAndCtlToken(t *testing.T) {
 			apiKeyCalls.Add(1)
 			switch r.Header.Get("x-api-key") {
 			case "admin-key-200":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"items":[]}}`))
 			case "admin-key-423":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusLocked) // 423 ADMIN_COMPLIANCE_ACK_REQUIRED means admin auth passed
+				_, _ = w.Write([]byte(`{"code":423,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED","message":"compliance acknowledgement required"}`))
 			default:
 				w.WriteHeader(http.StatusUnauthorized)
 			}
@@ -101,5 +107,236 @@ func TestVerifier_BearerAPIKeyAndCtlToken(t *testing.T) {
 	protected.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for wrong ctl token, got %d", rec.Code)
+	}
+}
+
+func TestVerifier_Hardening_NoRedirectStrictJSONAndZeroTTL(t *testing.T) {
+	var loginHits atomic.Int32
+	var apiKeyHits atomic.Int32
+	var revoked atomic.Bool
+
+	oversizedJSON := `{"code":0,"data":{"pad":"` + string(make([]byte, maxAuthVerifyBodyBytes+128)) + `"}}`
+	// Replace NUL bytes with 'a' so it's valid JSON, only failing the size limit.
+	oversizedBytes := []byte(oversizedJSON)
+	for i := range oversizedBytes {
+		if oversizedBytes[i] == 0 {
+			oversizedBytes[i] = 'a'
+		}
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			loginHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"role":"admin","items":[]}}`))
+		case "/api/v1/auth/me":
+			switch r.Header.Get("Authorization") {
+			case "Bearer redirect-jwt":
+				http.Redirect(w, r, "/login", http.StatusFound)
+			case "Bearer html-jwt":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body>login</body></html>`))
+			case "Bearer trailing-jwt":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":{"role":"admin"}}{"extra":1}`))
+			case "Bearer bad-code-jwt":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":500,"data":{"role":"admin"}}`))
+			case "Bearer valid-jwt":
+				if revoked.Load() {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":{"role":"admin"}}`))
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		case "/api/v1/admin/accounts":
+			apiKeyHits.Add(1)
+			switch r.Header.Get("x-api-key") {
+			case "redirect-key":
+				http.Redirect(w, r, "/login", http.StatusFound)
+			case "html-200-key":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<!doctype html><html><body>SPA Login</body></html>`))
+			case "empty-json-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			case "null-data-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":null}`))
+			case "nonzero-code-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":401,"data":{"items":[]}}`))
+			case "string-code-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":"0","data":{"items":[]}}`))
+			case "array-body-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`[{"id":1}]`))
+			case "trailing-json-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":{}} {"junk":true}`))
+			case "oversized-200":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(oversizedBytes)
+			case "items-array-200":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			case "html-423":
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`<html>Locked</html>`))
+			case "empty-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{}`))
+			case "bad-code-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":500,"reason":"LOCKED"}`))
+			case "missing-msg-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"detail":"not-standard"}`))
+			case "valid-423":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"reason":"ADMIN_COMPLIANCE_ACK_REQUIRED"}`))
+			case "revocable-key":
+				if revoked.Load() {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":0,"data":{"items":[]}}`))
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	// 1. Default clamping checks on NewVerifier
+	vNeg := NewVerifier(upstream.URL, "", -5*time.Second)
+	if vNeg.cacheTTL != 30*time.Second {
+		t.Fatalf("negative cacheTTL should default to 30s, got %v", vNeg.cacheTTL)
+	}
+	vOver := NewVerifier(upstream.URL, "", 999*time.Second)
+	if vOver.cacheTTL != 300*time.Second {
+		t.Fatalf("over-max cacheTTL should clamp to 300s, got %v", vOver.cacheTTL)
+	}
+
+	v := NewVerifier(upstream.URL, "", 30*time.Second)
+	protected := v.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 2. All spoofed / redirected / malformed responses must return 502 and NEVER be cached.
+	rejectedKeys := []string{
+		"redirect-key",
+		"html-200-key",
+		"empty-json-200",
+		"null-data-200",
+		"nonzero-code-200",
+		"string-code-200",
+		"array-body-200",
+		"trailing-json-200",
+		"oversized-200",
+		"html-423",
+		"empty-423",
+		"bad-code-423",
+		"missing-msg-423",
+	}
+	for _, k := range rejectedKeys {
+		before := apiKeyHits.Load()
+		for attempt := 0; attempt < 2; attempt++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
+			req.Header.Set("x-api-key", k)
+			rec := httptest.NewRecorder()
+			protected.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("key %q attempt %d: expected 502 AUTH_UPSTREAM_ERROR, got %d (%s)", k, attempt, rec.Code, rec.Body.String())
+			}
+		}
+		if got := apiKeyHits.Load() - before; got != 2 {
+			t.Fatalf("key %q: rejected response must never be cached (expected 2 upstream hits, got %d)", k, got)
+		}
+	}
+
+	if loginHits.Load() != 0 {
+		t.Fatalf("verifier must never follow 3xx redirects, got %d hits on /login", loginHits.Load())
+	}
+
+	// 3. Bearer redirect / HTML / trailing JSON / bad code rejected with 502.
+	for _, tok := range []string{"redirect-jwt", "html-jwt", "trailing-jwt", "bad-code-jwt"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("bearer %q: expected 502, got %d", tok, rec.Code)
+		}
+	}
+	if loginHits.Load() != 0 {
+		t.Fatalf("bearer verifier must never follow 3xx redirects, got %d hits on /login", loginHits.Load())
+	}
+
+	// 4. Valid items-array 200 and valid JSON 423 pass.
+	for _, k := range []string{"items-array-200", "valid-423"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
+		req.Header.Set("x-api-key", k)
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("key %q: expected 200, got %d (%s)", k, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. cacheTTL == 0 disables caching completely: revoked key/JWT rejected immediately on 2nd call.
+	vZero := NewVerifier(upstream.URL, "", 0)
+	if vZero.cacheTTL != 0 {
+		t.Fatalf("expected cacheTTL == 0 to disable cache, got %v", vZero.cacheTTL)
+	}
+	protectedZero := vZero.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	revoked.Store(false)
+	for _, hdr := range [][2]string{{"x-api-key", "revocable-key"}, {"Authorization", "Bearer valid-jwt"}} {
+		req1 := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
+		req1.Header.Set(hdr[0], hdr[1])
+		rec1 := httptest.NewRecorder()
+		protectedZero.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("zero-ttl first call (%s): expected 200, got %d", hdr[0], rec1.Code)
+		}
+	}
+	revoked.Store(true)
+	for _, hdr := range [][2]string{{"x-api-key", "revocable-key"}, {"Authorization", "Bearer valid-jwt"}} {
+		req2 := httptest.NewRequest(http.MethodGet, "/api/plugins", nil)
+		req2.Header.Set(hdr[0], hdr[1])
+		rec2 := httptest.NewRecorder()
+		protectedZero.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusUnauthorized {
+			t.Fatalf("zero-ttl revoked second call (%s): expected immediate 401 (0s cache), got %d", hdr[0], rec2.Code)
+		}
 	}
 }

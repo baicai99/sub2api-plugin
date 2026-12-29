@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,10 +66,13 @@ func TestAdminKeyHandlers_VerifySavePrecedenceRestartAndDelete(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/admin/accounts"):
 			switch gotKey {
 			case validKey:
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"code":0,"data":{"items":[]}}`))
 			case lockedKey:
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusLocked)
+				_, _ = w.Write([]byte(`{"code":423,"message":"compliance acknowledgement required"}`))
 			default:
 				w.WriteHeader(http.StatusUnauthorized)
 			}
@@ -171,9 +175,15 @@ func TestAdminKeyHandlers_VerifySavePrecedenceRestartAndDelete(t *testing.T) {
 		t.Fatalf("expected reloaded UI key status, got %+v", st)
 	}
 
-	// 5. HTTP 423 from Sub2API also counts as valid admin auth
-	if err := syncClient.VerifyAdminAPIKey(context.Background(), lockedKey); err != nil {
-		t.Fatalf("expected 423 Locked to pass verification, got %v", err)
+	// 5. HTTP 423 from Sub2API is rejected for auto-apply key verification (ErrUpstreamComplianceLocked)
+	// and mapped to HTTP 423 ADMIN_COMPLIANCE_ACK_REQUIRED by PUT /admin-key without overwriting old key.
+	if err := syncClient.VerifyAdminAPIKey(context.Background(), lockedKey); !errors.Is(err, ErrUpstreamComplianceLocked) || !errors.Is(err, ErrUpstreamAuthFailed) {
+		t.Fatalf("expected 423 Locked to return ErrUpstreamComplianceLocked & ErrUpstreamAuthFailed, got %v", err)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/plugins/account-quality/scheduling/admin-key", bytes.NewBufferString(`{"api_key":"`+lockedKey+`"}`)))
+	if rec.Code != http.StatusLocked || !strings.Contains(rec.Body.String(), "ADMIN_COMPLIANCE_ACK_REQUIRED") {
+		t.Fatalf("PUT locked key expected 423 ADMIN_COMPLIANCE_ACK_REQUIRED, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 6. DELETE clears UI key and falls back to env key

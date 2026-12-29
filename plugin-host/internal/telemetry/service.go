@@ -440,12 +440,13 @@ func (s *Service) computeAccountDetail(
 	exemptEnabled := cfg.EffectiveScoring().Reliability.EffectiveExemptNonUpstream()
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(detailMaxConcurrentQueries)
-	qctx := withExemptNonUpstream(gctx, exemptEnabled)
+	olapCtx := WithPGClass(gctx, PGClassOLAP)
+	qctx := withExemptNonUpstream(olapCtx, exemptEnabled)
 	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
+		if err := olapCtx.Err(); err != nil {
 			return err
 		}
-		v, err := s.repo.IsOpsMonitoringEnabled(gctx)
+		v, err := s.repo.IsOpsMonitoringEnabled(olapCtx)
 		if err != nil {
 			return err
 		}
@@ -453,104 +454,142 @@ func (s *Service) computeAccountDetail(
 		return nil
 	})
 	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
+		if err := olapCtx.Err(); err != nil {
 			return err
 		}
-		v, err := s.repo.QueryAccountsRuntime(gctx, ids)
+		v, err := s.repo.QueryAccountsRuntime(olapCtx, ids)
 		if err != nil {
 			return err
 		}
 		accounts = v
 		return nil
 	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryUsageBatch(gctx, ids, windowStart, windowEnd)
-		if err != nil {
-			return err
-		}
-		usageMap = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryErrorsBatch(qctx, ids, windowStart, windowEnd, includeRecovered)
-		if err != nil {
-			return err
-		}
-		errorMap = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryTimeseriesUsage(gctx, accountID, windowStart, windowEnd, bucketSeconds)
-		if err != nil {
-			return err
-		}
-		tsUsage = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryTimeseriesErrors(qctx, accountID, windowStart, windowEnd, bucketSeconds, includeRecovered)
-		if err != nil {
-			return err
-		}
-		tsErrors = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryErrorBreakdown(qctx, accountID, windowStart, windowEnd, includeRecovered)
-		if err != nil {
-			return err
-		}
-		errorBreakdown = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryModelUsage(gctx, accountID, windowStart, windowEnd)
-		if err != nil {
-			return err
-		}
-		modelUsage = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryModelErrors(qctx, accountID, windowStart, windowEnd, includeRecovered)
-		if err != nil {
-			return err
-		}
-		modelErrors = v
-		return nil
-	})
-	g.Go(func() error {
-		if err := gctx.Err(); err != nil {
-			return err
-		}
-		v, err := s.repo.QueryRecentErrors(qctx, accountID, windowStart, windowEnd, includeRecovered, 20)
-		if err != nil {
-			return err
-		}
-		recentErrors = v
-		return nil
-	})
+	if usageProvider, ok := s.repo.(accountDetailUsageProvider); ok {
+		g.Go(func() error {
+			if err := olapCtx.Err(); err != nil {
+				return err
+			}
+			bundle, err := usageProvider.QueryAccountDetailUsage(olapCtx, accountID, windowStart, windowEnd, bucketSeconds)
+			if err != nil {
+				return err
+			}
+			if bundle != nil {
+				usageMap = map[int64]UsageAggRow{accountID: bundle.Summary}
+				tsUsage = bundle.Timeseries
+				modelUsage = bundle.Models
+			}
+			return nil
+		})
+	} else {
+		g.Go(func() error {
+			if err := olapCtx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryUsageBatch(olapCtx, ids, windowStart, windowEnd)
+			if err != nil {
+				return err
+			}
+			usageMap = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := olapCtx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryTimeseriesUsage(olapCtx, accountID, windowStart, windowEnd, bucketSeconds)
+			if err != nil {
+				return err
+			}
+			tsUsage = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := olapCtx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryModelUsage(olapCtx, accountID, windowStart, windowEnd)
+			if err != nil {
+				return err
+			}
+			modelUsage = v
+			return nil
+		})
+	}
+	if errProvider, ok := s.repo.(accountDetailErrorsProvider); ok {
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			bundle, err := errProvider.QueryAccountDetailErrors(qctx, accountID, windowStart, windowEnd, bucketSeconds, includeRecovered, 20)
+			if err != nil {
+				return err
+			}
+			if bundle != nil {
+				errorMap = map[int64]ErrorAggRow{accountID: bundle.Summary}
+				tsErrors = bundle.Timeseries
+				errorBreakdown = bundle.Breakdown
+				modelErrors = bundle.Models
+				recentErrors = bundle.Recent
+			}
+			return nil
+		})
+	} else {
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryErrorsBatch(qctx, ids, windowStart, windowEnd, includeRecovered)
+			if err != nil {
+				return err
+			}
+			errorMap = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryTimeseriesErrors(qctx, accountID, windowStart, windowEnd, bucketSeconds, includeRecovered)
+			if err != nil {
+				return err
+			}
+			tsErrors = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryErrorBreakdown(qctx, accountID, windowStart, windowEnd, includeRecovered)
+			if err != nil {
+				return err
+			}
+			errorBreakdown = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryModelErrors(qctx, accountID, windowStart, windowEnd, includeRecovered)
+			if err != nil {
+				return err
+			}
+			modelErrors = v
+			return nil
+		})
+		g.Go(func() error {
+			if err := qctx.Err(); err != nil {
+				return err
+			}
+			v, err := s.repo.QueryRecentErrors(qctx, accountID, windowStart, windowEnd, includeRecovered, 20)
+			if err != nil {
+				return err
+			}
+			recentErrors = v
+			return nil
+		})
+	}
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}

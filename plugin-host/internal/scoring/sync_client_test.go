@@ -344,6 +344,7 @@ func TestScheduler_DoubleGateAndGracefulShutdown(t *testing.T) {
 	runner := &mockSchedulerRunner{tickC: make(chan struct{}, 10)}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sched := NewScheduler(runner, cfgStore, logger)
+	sched.SetPluginEnabled(func() bool { return true })
 	sched.overrideInterval = 15 * time.Millisecond
 
 	// Gate test 1: default mode="dry_run", AutoApplyReady=true -> MUST NOT run tick.

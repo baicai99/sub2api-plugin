@@ -2,7 +2,10 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -10,8 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestInstallFromPath_FourAttackClassesAndZeroOracle(t *testing.T) {
@@ -457,5 +463,371 @@ func TestHandleInstall_SizeCapsAndSanitizedLifecycle500s(t *testing.T) {
 		if e["reason"] != tc.reason || e["message"] != tc.msg {
 			t.Fatalf("%s %s: expected sanitized %s/%q, got %v", tc.method, tc.path, tc.reason, tc.msg, e)
 		}
+	}
+}
+
+func TestHandler_HotUpgradeConcurrentAssetZero404(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makePayload := func(i int) string {
+		return fmt.Sprintf("console.log('hot-upgrade-v%02d');/*%s*/", i, strings.Repeat("x", 1024))
+	}
+	if _, err := mgr.InstallFromArchiveBytes(buildSampleZipArchive(t, makePayload(0)), true); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	NewHandler(mgr, nil).RegisterPublicRoutes(mux)
+
+	const (
+		numReaders  = 8
+		numUpgrades = 30
+	)
+	stopCh := make(chan struct{})
+	var totalReqs atomic.Int64
+	var non200 atomic.Int64
+	var corruptBody atomic.Int64
+
+	var wg sync.WaitGroup
+	wg.Add(numReaders)
+	for r := 0; r < numReaders; r++ {
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/plugins/account-quality/assets/loader.js?v=live", nil)
+				mux.ServeHTTP(rec, req)
+				totalReqs.Add(1)
+				if rec.Code != http.StatusOK {
+					non200.Add(1)
+					continue
+				}
+				body := rec.Body.String()
+				if !strings.HasPrefix(body, "console.log('hot-upgrade-v") || !strings.HasSuffix(body, "*/") {
+					corruptBody.Add(1)
+				}
+			}
+		}()
+	}
+
+	for u := 1; u <= numUpgrades; u++ {
+		archive := buildSampleZipArchive(t, makePayload(u))
+		if _, err := mgr.InstallFromArchiveBytes(archive, true); err != nil {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("hot upgrade %d failed: %v", u, err)
+		}
+	}
+	close(stopCh)
+	wg.Wait()
+
+	if totalReqs.Load() == 0 {
+		t.Fatal("expected concurrent asset readers to execute requests during hot upgrades")
+	}
+	if non200.Load() != 0 {
+		t.Fatalf("expected 0 non-200 (0%% 404) responses across %d concurrent reads during %d hot upgrades, got %d",
+			totalReqs.Load(), numUpgrades, non200.Load())
+	}
+	if corruptBody.Load() != 0 {
+		t.Fatalf("expected 0 truncated/corrupt asset bodies, got %d", corruptBody.Load())
+	}
+}
+
+type stubDBHealthChecker struct {
+	err atomic.Pointer[error]
+}
+
+func (s *stubDBHealthChecker) SetErr(err error) {
+	if err == nil {
+		s.err.Store(nil)
+		return
+	}
+	s.err.Store(&err)
+}
+
+func (s *stubDBHealthChecker) Ping(ctx context.Context) error {
+	if p := s.err.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func TestHandler_DualLayerHealthAndDiagnostics(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.InstallFromArchiveBytes(buildSampleZipArchive(t, "console.log('diag');"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	db := &stubDBHealthChecker{}
+	h := NewHandler(mgr, db)
+
+	now := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	schedState := SchedulerDiagnostics{
+		PluginEnabled:       true,
+		Mode:                "auto",
+		AutoApplyReady:      true,
+		LastTickAt:          &now,
+		LastSuccessAt:       &now,
+		ConsecutiveFailures: 0,
+	}
+	persistState := PersistenceDiagnostics{
+		StateHealthy: true,
+		AuditHealthy: true,
+	}
+	dbState := DatabaseDiagnostics{
+		Status:       "ok",
+		PoolAcquired: 2,
+		PoolMax:      10,
+		OLAPInflight: 1,
+		OLAPMax:      4,
+		Timeouts1h:   0,
+	}
+	alertState := AlertingDiagnostics{
+		Enabled:             true,
+		FiringCount:         0,
+		QueueDroppedTotal:   0,
+		DeliveryFailures24h: 0,
+	}
+
+	h.SetDiagnosticsProviders(DiagnosticsProviders{
+		Scheduler: func() SchedulerDiagnostics {
+			mu.Lock()
+			defer mu.Unlock()
+			return schedState
+		},
+		Persistence: func() PersistenceDiagnostics {
+			mu.Lock()
+			defer mu.Unlock()
+			return persistState
+		},
+		Database: func() DatabaseDiagnostics {
+			mu.Lock()
+			defer mu.Unlock()
+			return dbState
+		},
+		Alerting: func() AlertingDiagnostics {
+			mu.Lock()
+			defer mu.Unlock()
+			return alertState
+		},
+	})
+
+	requireAdmin := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Admin-Test") != "ok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	mux := http.NewServeMux()
+	h.RegisterPublicRoutes(mux)
+	h.RegisterAdminRoutes(mux, requireAdmin)
+
+	// 1. Healthy baseline on public /api/plugins/health
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health expected 200, got %d", rec.Code)
+	}
+	var env struct {
+		Code int            `json:"code"`
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Data["status"] != "ok" || env.Data["database"] != "ok" {
+		t.Fatalf("expected healthy status/database ok, got %v", env.Data)
+	}
+	subs := env.Data["subsystems"].(map[string]any)
+	if subs["scheduler"] != "ok" || subs["persistence"] != "ok" || subs["alerting"] != "ok" {
+		t.Fatalf("expected all subsystems ok, got %v", subs)
+	}
+
+	// 2. Unauthenticated /api/plugins/diagnostics -> 401
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/diagnostics", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("diagnostics without auth expected 401, got %d", rec.Code)
+	}
+
+	// 3. Degraded subsystems + raw sensitive string injection into provider error codes
+	mu.Lock()
+	schedState.ConsecutiveFailures = 2
+	schedState.LastErrorCode = "persistence_save_failed"
+	persistState.StateHealthy = false
+	persistState.SafeGuardActive = true
+	persistState.SafeGuardReason = "state_save_failed"
+	persistState.LastErrorCode = "/data/scoring/state.json: permission denied" // must be sanitized to internal_error
+	persistState.LastErrorOp = "save_state"
+	persistState.LastErrorAt = &now
+	dbState.Timeouts1h = 3
+	alertState.FiringCount = 2
+	alertState.QueueDroppedTotal = 1
+	alertState.DeliveryFailures24h = 4
+	mu.Unlock()
+
+	// Public /api/plugins/health: ALWAYS HTTP 200, status="degraded", strictly enum subsystems, ZERO sensitive leaks!
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("degraded public health must still return HTTP 200, got %d", rec.Code)
+	}
+	rawHealth := rec.Body.String()
+	for _, forbidden := range []string{
+		"persistence_save_failed",
+		"state_save_failed",
+		"/data/scoring",
+		"permission denied",
+		"internal_error",
+		"firing_count",
+		"pool_acquired",
+		"timeouts_1h",
+		"consecutive_failures",
+		"last_error",
+		"safe_guard",
+		"queue_dropped",
+	} {
+		if strings.Contains(rawHealth, forbidden) {
+			t.Fatalf("public /api/plugins/health leaked forbidden detail %q in body: %s", forbidden, rawHealth)
+		}
+	}
+	env = struct {
+		Code int            `json:"code"`
+		Data map[string]any `json:"data"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Data["status"] != "degraded" {
+		t.Fatalf("expected public health status=degraded, got %v", env.Data["status"])
+	}
+	subs = env.Data["subsystems"].(map[string]any)
+	if subs["scheduler"] != "degraded" || subs["persistence"] != "degraded" || subs["alerting"] != "degraded" {
+		t.Fatalf("expected degraded subsystems, got %v", subs)
+	}
+
+	// Admin /api/plugins/diagnostics: returns full structured schema + sanitized error code whitelist
+	req := httptest.NewRequest(http.MethodGet, "/api/plugins/diagnostics", nil)
+	req.Header.Set("X-Admin-Test", "ok")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin diagnostics expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "/data/scoring") {
+		t.Fatalf("diagnostics must sanitize raw path error codes: %s", rec.Body.String())
+	}
+	var diagEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Status         string                 `json:"status"`
+			Version        string                 `json:"version"`
+			UptimeSec      int64                  `json:"uptime_sec"`
+			EnabledPlugins []string               `json:"enabled_plugins"`
+			Subsystems     map[string]string      `json:"subsystems"`
+			Scheduler      SchedulerDiagnostics   `json:"scheduler"`
+			Persistence    PersistenceDiagnostics `json:"persistence"`
+			Database       DatabaseDiagnostics    `json:"database"`
+			Alerting       AlertingDiagnostics    `json:"alerting"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &diagEnv); err != nil {
+		t.Fatal(err)
+	}
+	if diagEnv.Data.Status != "degraded" {
+		t.Fatalf("expected diag status=degraded, got %q", diagEnv.Data.Status)
+	}
+	if diagEnv.Data.Scheduler.ConsecutiveFailures != 2 || diagEnv.Data.Scheduler.LastErrorCode != "persistence_save_failed" {
+		t.Fatalf("unexpected scheduler diagnostics: %+v", diagEnv.Data.Scheduler)
+	}
+	if diagEnv.Data.Persistence.LastErrorCode != "internal_error" || diagEnv.Data.Persistence.SafeGuardReason != "state_save_failed" || diagEnv.Data.Persistence.LastErrorOp != "save_state" {
+		t.Fatalf("unexpected persistence diagnostics: %+v", diagEnv.Data.Persistence)
+	}
+	if diagEnv.Data.Database.Status != "degraded" || diagEnv.Data.Database.Timeouts1h != 3 || diagEnv.Data.Database.OLAPMax != 4 {
+		t.Fatalf("unexpected database diagnostics: %+v", diagEnv.Data.Database)
+	}
+	if diagEnv.Data.Alerting.FiringCount != 2 || diagEnv.Data.Alerting.QueueDroppedTotal != 1 || diagEnv.Data.Alerting.DeliveryFailures24h != 4 {
+		t.Fatalf("unexpected alerting diagnostics: %+v", diagEnv.Data.Alerting)
+	}
+
+	// 4. Plugin disabled: /api/plugins/diagnostics MUST remain accessible (not 404),
+	//    and "disabled" subsystems alone do NOT mark overall health as "degraded".
+	if _, err := mgr.Disable("account-quality"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	schedState = SchedulerDiagnostics{PluginEnabled: false, Mode: "auto", AutoApplyReady: false}
+	persistState = PersistenceDiagnostics{StateHealthy: true, AuditHealthy: true}
+	dbState = DatabaseDiagnostics{Status: "ok", PoolAcquired: 0, PoolMax: 10, OLAPMax: 4}
+	alertState = AlertingDiagnostics{Enabled: false}
+	mu.Unlock()
+
+	req = httptest.NewRequest(http.MethodGet, "/api/plugins/diagnostics", nil)
+	req.Header.Set("X-Admin-Test", "ok")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("diagnostics must NOT be blocked when plugin is disabled, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health expected 200 when plugin disabled, got %d", rec.Code)
+	}
+	var disabledEnv struct {
+		Data struct {
+			Status         string            `json:"status"`
+			Database       string            `json:"database"`
+			EnabledPlugins []string          `json:"enabled_plugins"`
+			Subsystems     map[string]string `json:"subsystems"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &disabledEnv); err != nil {
+		t.Fatal(err)
+	}
+	if disabledEnv.Data.Status != "ok" {
+		t.Fatalf("disabled subsystems must not trigger degraded overall status, got %+v", disabledEnv.Data)
+	}
+	if disabledEnv.Data.Subsystems["scheduler"] != "disabled" || disabledEnv.Data.Subsystems["alerting"] != "disabled" || disabledEnv.Data.Subsystems["persistence"] != "ok" {
+		t.Fatalf("unexpected subsystems when plugin disabled: %+v", disabledEnv.Data.Subsystems)
+	}
+	if disabledEnv.Data.EnabledPlugins == nil || len(disabledEnv.Data.EnabledPlugins) != 0 {
+		t.Fatalf("expected non-nil empty enabled_plugins slice, got %#v", disabledEnv.Data.EnabledPlugins)
+	}
+
+	// 5. DB Ping failure -> public health still HTTP 200, database="error", status="degraded"
+	db.SetErr(errors.New("dial tcp: connection refused"))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health on DB failure must still return HTTP 200, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "connection refused") {
+		t.Fatalf("health leaked DB error string: %s", rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &disabledEnv); err != nil {
+		t.Fatal(err)
+	}
+	if disabledEnv.Data.Status != "degraded" || disabledEnv.Data.Database != "error" {
+		t.Fatalf("expected status=degraded database=error on DB ping failure, got %+v", disabledEnv.Data)
 	}
 }

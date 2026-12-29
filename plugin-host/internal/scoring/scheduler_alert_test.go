@@ -110,6 +110,7 @@ func TestScheduler_DryRunHealthInspectZeroWritesAndAutoSingleQuery(t *testing.T)
 	svc.SetTickObserver(obs)
 
 	sched := NewScheduler(svc, cfgStore, logger)
+	sched.SetPluginEnabled(func() bool { return true })
 	sched.SetHealthInspectEnabled(func() bool { return true })
 
 	// Case 1: dry_run mode (default) -> runs RunHealthInspectTick with ZERO Sub2API writes,

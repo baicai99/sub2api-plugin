@@ -79,8 +79,8 @@ func TestRace_ConcurrentOperationsPurgeAndGracefulShutdown(t *testing.T) {
 		}(g)
 	}
 
-	// Concurrent config/channel updates, history reads, and tests
-	wg.Add(3)
+	// Concurrent config/channel updates, history reads, diagnostics, converge, and tests
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
@@ -102,8 +102,18 @@ func TestRace_ConcurrentOperationsPurgeAndGracefulShutdown(t *testing.T) {
 			_, _ = eng.ListHistory(HistoryFilter{Limit: 20})
 		}
 	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			_ = eng.Diagnostics(time.Now().UTC())
+			_ = eng.IsEntityFiring(EventAutoApplyFailure, autoApplyEntityKey)
+			eng.ConvergeAutoApplyFailure("race_test")
+			disp.PurgePending()
+		}
+	}()
 
 	wg.Wait()
+	_ = disp.WaitIdle(3 * time.Second)
 
 	// Graceful shutdown MUST drain cleanly without panic or deadlock.
 	disp.Shutdown(5 * time.Second)

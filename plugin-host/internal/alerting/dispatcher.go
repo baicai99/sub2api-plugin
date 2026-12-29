@@ -12,13 +12,6 @@ import (
 	"time"
 )
 
-// DispatchJob represents one channel-specific outbound alert batch queued for async delivery.
-type DispatchJob struct {
-	Channel  Channel
-	Batch    AlertBatch
-	PurgeGen uint64
-}
-
 // DeliveryOutcome is emitted after a synchronous or asynchronous delivery completes.
 type DeliveryOutcome struct {
 	Entry      HistoryEntry
@@ -36,20 +29,25 @@ type Dispatcher struct {
 	httpClient *http.Client
 	logger     *slog.Logger
 
-	jobs           chan DispatchJob
-	retryBackoffs  []time.Duration // default [1s, 3s]; overridable in tests
-	nowFunc        func() time.Time
-	onDelivered    func(HistoryEntry)
-	onDeliveredMu  sync.RWMutex
+	jobs          chan DispatchJob
+	retryBackoffs []time.Duration // default [1s, 3s]; overridable in tests
+	nowFunc       func() time.Time
+	onDelivered   func(DispatchJob, HistoryEntry)
+	onDeliveredMu sync.RWMutex
 
-	mu        sync.Mutex
-	started   bool
-	closing   bool
-	closed    bool
-	drainCtx  context.Context
-	drainStop context.CancelFunc
-	wg        sync.WaitGroup
-	inFlight  atomic.Int64
+	mu                sync.Mutex
+	started           bool
+	closing           bool
+	closed            bool
+	drainCtx          context.Context
+	drainStop         context.CancelFunc
+	wg                sync.WaitGroup
+	inFlight          atomic.Int64
+	queueDroppedTotal atomic.Int64
+
+	idleMu  sync.Mutex
+	pending int64
+	idleCh  chan struct{}
 }
 
 // NewDispatcher constructs a bounded Dispatcher with cap=256 and 2 workers.
@@ -75,18 +73,77 @@ func NewDispatcher(store *Store, guard *SSRFGuard, logger *slog.Logger) *Dispatc
 }
 
 // SetOnDelivered registers a callback invoked after each delivery outcome is recorded.
-func (d *Dispatcher) SetOnDelivered(fn func(HistoryEntry)) {
+func (d *Dispatcher) SetOnDelivered(fn func(DispatchJob, HistoryEntry)) {
 	d.onDeliveredMu.Lock()
 	d.onDelivered = fn
 	d.onDeliveredMu.Unlock()
 }
 
-func (d *Dispatcher) notifyDelivered(entry HistoryEntry) {
+func (d *Dispatcher) notifyDelivered(job DispatchJob, entry HistoryEntry) {
 	d.onDeliveredMu.RLock()
 	fn := d.onDelivered
 	d.onDeliveredMu.RUnlock()
 	if fn != nil {
-		fn(entry)
+		fn(job, entry)
+	}
+}
+
+// QueueDroppedTotal returns the cumulative number of jobs dropped due to a full queue.
+func (d *Dispatcher) QueueDroppedTotal() int64 {
+	if d == nil {
+		return 0
+	}
+	return d.queueDroppedTotal.Load()
+}
+
+func (d *Dispatcher) addPending(delta int64) {
+	d.idleMu.Lock()
+	if d.pending == 0 && delta > 0 {
+		d.idleCh = make(chan struct{})
+	}
+	d.pending += delta
+	if d.pending <= 0 {
+		d.pending = 0
+		if d.idleCh != nil {
+			select {
+			case <-d.idleCh:
+			default:
+				close(d.idleCh)
+			}
+		}
+	}
+	d.idleMu.Unlock()
+}
+
+func (d *Dispatcher) markJobDone() {
+	d.addPending(-1)
+}
+
+// WaitIdle blocks until all queued and in-flight jobs finish delivery AND their
+// onDelivered callbacks return, or until timeout expires.
+func (d *Dispatcher) WaitIdle(timeout time.Duration) bool {
+	if d == nil {
+		return true
+	}
+	d.idleMu.Lock()
+	if d.pending == 0 {
+		d.idleMu.Unlock()
+		return true
+	}
+	ch := d.idleCh
+	d.idleMu.Unlock()
+
+	if timeout <= 0 {
+		<-ch
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -126,6 +183,7 @@ func (d *Dispatcher) Start() {
 }
 
 // PurgePending drains queued unstarted jobs without closing the channel.
+// Strictly lock-free of Engine.mu and Dispatcher.mu.
 func (d *Dispatcher) PurgePending() {
 	if d == nil {
 		return
@@ -136,6 +194,7 @@ func (d *Dispatcher) PurgePending() {
 			if !ok {
 				return
 			}
+			d.markJobDone()
 		default:
 			return
 		}
@@ -153,6 +212,8 @@ func (d *Dispatcher) Enqueue(job DispatchJob) bool {
 		d.mu.Unlock()
 		return false
 	}
+	// Increment pending BEFORE sending so a worker cannot decrement before we increment.
+	d.addPending(1)
 	// Hold lock only around the non-blocking select so Shutdown() cannot close d.jobs concurrently.
 	select {
 	case d.jobs <- job:
@@ -160,6 +221,8 @@ func (d *Dispatcher) Enqueue(job DispatchJob) bool {
 		return true
 	default:
 		d.mu.Unlock()
+		d.markJobDone()
+		d.queueDroppedTotal.Add(1)
 		d.recordQueueFull(job)
 		return false
 	}
@@ -174,11 +237,6 @@ func (d *Dispatcher) recordQueueFull(job DispatchJob) {
 		if err := d.store.AppendHistoryIfGen(job.PurgeGen, entry); err != nil {
 			d.logger.Warn("failed to append queue-full alert history", "error", err)
 		}
-		if d.store.PurgeGen() == job.PurgeGen {
-			d.notifyDelivered(entry)
-		}
-	} else {
-		d.notifyDelivered(entry)
 	}
 	d.logger.Warn("alert dispatch queue full; dropped batch",
 		"delivery_id", job.Batch.DeliveryID,
@@ -233,25 +291,30 @@ func (d *Dispatcher) Shutdown(timeout time.Duration) {
 func (d *Dispatcher) worker() {
 	defer d.wg.Done()
 	for job := range d.jobs {
-		if d.drainCtx.Err() != nil {
-			return
+		d.processJob(job)
+	}
+}
+
+func (d *Dispatcher) processJob(job DispatchJob) {
+	defer d.markJobDone()
+	if d.drainCtx.Err() != nil {
+		return
+	}
+	if d.store != nil && d.store.PurgeGen() != job.PurgeGen {
+		return
+	}
+	d.inFlight.Add(1)
+	entry := d.deliverWithRetries(d.drainCtx, job.Channel, job.Batch, len(d.retryBackoffs))
+	d.inFlight.Add(-1)
+	if d.store != nil {
+		if err := d.store.AppendHistoryIfGen(job.PurgeGen, entry); err != nil {
+			d.logger.Warn("failed to persist alert history entry", "delivery_id", entry.DeliveryID, "error", err)
 		}
-		if d.store != nil && d.store.PurgeGen() != job.PurgeGen {
-			continue
+		if d.store.PurgeGen() == job.PurgeGen {
+			d.notifyDelivered(job, entry)
 		}
-		d.inFlight.Add(1)
-		entry := d.deliverWithRetries(d.drainCtx, job.Channel, job.Batch, len(d.retryBackoffs))
-		d.inFlight.Add(-1)
-		if d.store != nil {
-			if err := d.store.AppendHistoryIfGen(job.PurgeGen, entry); err != nil {
-				d.logger.Warn("failed to persist alert history entry", "delivery_id", entry.DeliveryID, "error", err)
-			}
-			if d.store.PurgeGen() == job.PurgeGen {
-				d.notifyDelivered(entry)
-			}
-		} else {
-			d.notifyDelivered(entry)
-		}
+	} else {
+		d.notifyDelivered(job, entry)
 	}
 }
 
@@ -270,15 +333,20 @@ func (d *Dispatcher) SendSyncWithGen(ctx context.Context, ch Channel, batch Aler
 	defer cancel()
 
 	entry := d.deliverWithRetries(reqCtx, ch, batch, 0)
+	syncJob := DispatchJob{
+		Channel:  ch,
+		Batch:    batch,
+		PurgeGen: gen,
+	}
 	if d.store != nil {
 		if err := d.store.AppendHistoryIfGen(gen, entry); err != nil {
 			d.logger.Warn("failed to persist test alert history entry", "delivery_id", entry.DeliveryID, "error", err)
 		}
 		if d.store.PurgeGen() == gen {
-			d.notifyDelivered(entry)
+			d.notifyDelivered(syncJob, entry)
 		}
 	} else {
-		d.notifyDelivered(entry)
+		d.notifyDelivered(syncJob, entry)
 	}
 	return DeliveryOutcome{
 		Entry:      entry,

@@ -13,8 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const sampleManifestJSON = `{
@@ -877,4 +879,339 @@ func TestManager_UninstallPurgeConcurrentReinstallSkipsPurgeHook(t *testing.T) {
 	if err != nil || string(rawJS) != "console.log('v2');" {
 		t.Fatalf("reinstalled v2 assets must be intact, got raw=%q err=%v", string(rawJS), err)
 	}
+}
+
+func TestManager_DisableAndUninstallHooksAndGenGuard(t *testing.T) {
+	dataDir := t.TempDir()
+	mgr, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zipBytes := buildSampleZipArchive(t, "console.log('hooks');")
+	if _, err := mgr.InstallFromArchiveBytes(zipBytes, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var disableCalls atomic.Int32
+	var purgeCalls atomic.Int32
+	mgr.SetOnDisable(func(pluginID string) {
+		if pluginID != "account-quality" {
+			t.Errorf("unexpected pluginID in onDisable: %q", pluginID)
+		}
+		// Must be invoked outside m.mu so re-entrant read locks do not deadlock.
+		if mgr.IsEnabled(pluginID) {
+			t.Errorf("plugin must not be enabled when onDisable runs")
+		}
+		disableCalls.Add(1)
+	})
+	mgr.SetOnPurgeConfig(func(pluginID string) {
+		if pluginID != "account-quality" {
+			t.Errorf("unexpected pluginID in onPurgeConfig: %q", pluginID)
+		}
+		purgeCalls.Add(1)
+	})
+
+	// 1. Disable fires onDisable once and not onPurgeConfig.
+	if _, err := mgr.Disable("account-quality"); err != nil {
+		t.Fatalf("Disable failed: %v", err)
+	}
+	if disableCalls.Load() != 1 || purgeCalls.Load() != 0 {
+		t.Fatalf("expected disable=1 purge=0, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	}
+
+	// 2. Disable when already disabled is a no-op (no duplicate hook).
+	if _, err := mgr.Disable("account-quality"); err != nil {
+		t.Fatalf("idempotent Disable failed: %v", err)
+	}
+	if disableCalls.Load() != 1 {
+		t.Fatalf("expected idempotent Disable not to re-fire onDisable, got %d", disableCalls.Load())
+	}
+
+	// 3. Re-enable, then simulate saveStateLocked failure during Disable -> rollback & no onDisable.
+	if _, err := mgr.Enable("account-quality"); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dataDir, "plugin-state.json")
+	savedState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(statePath)
+	if err := os.MkdirAll(filepath.Join(statePath, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Disable("account-quality"); err == nil {
+		t.Fatal("expected Disable to fail when state save fails")
+	}
+	if disableCalls.Load() != 1 {
+		t.Fatalf("failed Disable must not fire onDisable, got %d", disableCalls.Load())
+	}
+	_ = os.RemoveAll(statePath)
+	if err := os.WriteFile(statePath, savedState, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Generation guard on Disable: concurrent Enable after unlock suppresses stale onDisable.
+	mgr.beforeDisableHook = func() {
+		if _, err := mgr.Enable("account-quality"); err != nil {
+			t.Errorf("concurrent Enable failed: %v", err)
+		}
+	}
+	if _, err := mgr.Disable("account-quality"); err != nil {
+		t.Fatalf("Disable with concurrent Enable failed: %v", err)
+	}
+	mgr.beforeDisableHook = nil
+	if !mgr.IsEnabled("account-quality") {
+		t.Fatal("plugin should be enabled after concurrent Enable")
+	}
+	if disableCalls.Load() != 1 {
+		t.Fatalf("stale Disable must not fire onDisable after concurrent Enable, got %d", disableCalls.Load())
+	}
+
+	// 5. Uninstall(purge=false) fires onDisable (not onPurgeConfig).
+	if err := mgr.Uninstall("account-quality", false); err != nil {
+		t.Fatalf("Uninstall(purge=false) failed: %v", err)
+	}
+	if disableCalls.Load() != 2 || purgeCalls.Load() != 0 {
+		t.Fatalf("Uninstall(purge=false): expected disable=2 purge=0, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	}
+
+	// 6. Uninstall(purge=false) generation guard: concurrent reinstall suppresses stale onDisable.
+	if _, err := mgr.InstallFromArchiveBytes(zipBytes, true); err != nil {
+		t.Fatal(err)
+	}
+	mgr.beforePurgeHook = func() {
+		if _, err := mgr.InstallFromArchiveBytes(zipBytes, true); err != nil {
+			t.Errorf("concurrent reinstall failed: %v", err)
+		}
+	}
+	if err := mgr.Uninstall("account-quality", false); err != nil {
+		t.Fatalf("Uninstall(purge=false) with concurrent reinstall failed: %v", err)
+	}
+	mgr.beforePurgeHook = nil
+	if disableCalls.Load() != 2 {
+		t.Fatalf("stale Uninstall(purge=false) must not fire onDisable after concurrent reinstall, got %d", disableCalls.Load())
+	}
+
+	// 7. Uninstall(purge=true) fires onPurgeConfig (not onDisable).
+	if err := mgr.Uninstall("account-quality", true); err != nil {
+		t.Fatalf("Uninstall(purge=true) failed: %v", err)
+	}
+	if disableCalls.Load() != 2 || purgeCalls.Load() != 1 {
+		t.Fatalf("Uninstall(purge=true): expected disable=2 purge=1, got disable=%d purge=%d", disableCalls.Load(), purgeCalls.Load())
+	}
+}
+
+func TestManager_StartupCrashRecoveryFromBackupAndUninstalling(t *testing.T) {
+	// Helper to build a valid archive for an arbitrary plugin ID and JS body.
+	buildPluginZip := func(id, version, jsBody string) []byte {
+		mf := strings.Replace(sampleManifestJSON, `"account-quality"`, `"`+id+`"`, 1)
+		mf = strings.Replace(mf, `"1.0.0"`, `"`+version+`"`, 1)
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		writeFile := func(name, content string) {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile("plugin.json", mf)
+		writeFile("assets/loader.js", jsBody)
+		writeFile("assets/loader.css", ".s2p{}")
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// Case A1: Crash after Rename(targetDir -> .backup-*) before new dir activated;
+	// plus prefix-colliding backup for "account-quality-extra" must be ignored.
+	t.Run("case_A_recover_from_backup_and_prevent_prefix_collision", func(t *testing.T) {
+		dataDir := t.TempDir()
+		mgr, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1Rec, err := mgr.InstallFromArchiveBytes(buildPluginZip("account-quality", "1.0.0", "console.log('v1-committed');"), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pluginsDir := filepath.Join(dataDir, "plugins")
+		targetDir := filepath.Join(pluginsDir, "account-quality")
+		backupDir := filepath.Join(pluginsDir, ".backup-account-quality-00000000000000000001-deadbeef")
+		if err := os.Rename(targetDir, backupDir); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a prefix-colliding backup belonging to another plugin ID "account-quality-extra" with newer mtime.
+		collidingDir := filepath.Join(pluginsDir, ".backup-account-quality-extra-99999999999999999999-cafebabe")
+		if err := os.MkdirAll(filepath.Join(collidingDir, "assets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		otherManifest := strings.Replace(sampleManifestJSON, `"account-quality"`, `"account-quality-extra"`, 1)
+		if err := os.WriteFile(filepath.Join(collidingDir, "plugin.json"), []byte(otherManifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(collidingDir, "assets", "loader.js"), []byte("console.log('wrong-plugin');"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(collidingDir, "assets", "loader.css"), []byte(".x{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(time.Minute)
+		_ = os.Chtimes(collidingDir, future, future)
+
+		// Restart Manager -> must recover targetDir BEFORE orphan cleanup!
+		restarted, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatalf("NewManager restart failed: %v", err)
+		}
+		if !restarted.IsEnabled("account-quality") {
+			t.Fatal("plugin must remain enabled after restart")
+		}
+		f, fi, baseName, err := restarted.OpenEnabledAsset("account-quality", "loader.js")
+		if err != nil {
+			t.Fatalf("OpenEnabledAsset failed after crash recovery: %v", err)
+		}
+		defer f.Close()
+		if baseName != "loader.js" || fi.Size() == 0 {
+			t.Fatalf("unexpected asset metadata: base=%q size=%d", baseName, fi.Size())
+		}
+		raw, err := os.ReadFile(filepath.Join(targetDir, "assets", "loader.js"))
+		if err != nil || string(raw) != "console.log('v1-committed');" {
+			t.Fatalf("expected recovered v1 asset, got raw=%q err=%v", string(raw), err)
+		}
+		gotChecksum, err := computeDirChecksum(targetDir)
+		if err != nil || gotChecksum != v1Rec.Checksum {
+			t.Fatalf("recovered checksum mismatch: got=%q want=%q err=%v", gotChecksum, v1Rec.Checksum, err)
+		}
+
+		// Orphan cleanup must have removed collidingDir and any residual work dirs.
+		entries, err := os.ReadDir(pluginsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				t.Fatalf("unexpected leftover hidden dir after startup recovery: %s", e.Name())
+			}
+		}
+	})
+
+	// Case A2: Crash during Uninstall after Rename(targetDir -> .uninstalling-*) before state persisted.
+	t.Run("case_A_recover_from_uninstalling_dir", func(t *testing.T) {
+		dataDir := t.TempDir()
+		mgr, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.InstallFromArchiveBytes(buildPluginZip("account-quality", "1.0.0", "console.log('from-uninstalling');"), true); err != nil {
+			t.Fatal(err)
+		}
+		pluginsDir := filepath.Join(dataDir, "plugins")
+		if err := os.Rename(
+			filepath.Join(pluginsDir, "account-quality"),
+			filepath.Join(pluginsDir, ".uninstalling-account-quality-12345678"),
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatalf("NewManager restart failed: %v", err)
+		}
+		f, _, _, err := restarted.OpenEnabledAsset("account-quality", "loader.js")
+		if err != nil {
+			t.Fatalf("expected OpenEnabledAsset to succeed after .uninstalling-* recovery: %v", err)
+		}
+		_ = f.Close()
+		raw, err := os.ReadFile(filepath.Join(pluginsDir, "account-quality", "assets", "loader.js"))
+		if err != nil || string(raw) != "console.log('from-uninstalling');" {
+			t.Fatalf("unexpected recovered content: raw=%q err=%v", string(raw), err)
+		}
+	})
+
+	// Case B: Uncommitted upgrade crash (targetDir holds v2 while plugin-state.json still has v1 checksum;
+	// v1 sits in .backup-account-quality-*). Restart must roll back targetDir to committed v1!
+	t.Run("case_B_rollback_uncommitted_upgrade_to_committed_backup", func(t *testing.T) {
+		dataDir := t.TempDir()
+		mgr, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1Rec, err := mgr.InstallFromArchiveBytes(buildPluginZip("account-quality", "1.0.0", "console.log('v1-safe');"), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pluginsDir := filepath.Join(dataDir, "plugins")
+		targetDir := filepath.Join(pluginsDir, "account-quality")
+		backupV1 := filepath.Join(pluginsDir, ".backup-account-quality-00000000000000000010-aaaabbbb")
+		if err := os.Rename(targetDir, backupV1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Place uncommitted v2 into targetDir without updating plugin-state.json.
+		if err := os.MkdirAll(filepath.Join(targetDir, "assets"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v2Manifest := strings.Replace(sampleManifestJSON, `"1.0.0"`, `"2.0.0"`, 1)
+		if err := os.WriteFile(filepath.Join(targetDir, "plugin.json"), []byte(v2Manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "assets", "loader.js"), []byte("console.log('v2-uncommitted');"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "assets", "loader.css"), []byte(".v2{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatalf("NewManager restart failed: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(targetDir, "assets", "loader.js"))
+		if err != nil || string(raw) != "console.log('v1-safe');" {
+			t.Fatalf("expected uncommitted v2 rolled back to v1-safe, got raw=%q err=%v", string(raw), err)
+		}
+		gotChecksum, err := computeDirChecksum(targetDir)
+		if err != nil || gotChecksum != v1Rec.Checksum {
+			t.Fatalf("checksum mismatch after Case B rollback: got=%q want=%q err=%v", gotChecksum, v1Rec.Checksum, err)
+		}
+		if !restarted.IsEnabled("account-quality") {
+			t.Fatal("plugin must remain enabled after Case B rollback")
+		}
+		entries, err := os.ReadDir(pluginsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				t.Fatalf("expected all staging/backup dirs cleaned after Case B, found %q", e.Name())
+			}
+		}
+	})
+
+	// Case C: Missing targetDir with NO valid backup must NOT block NewManager startup.
+	t.Run("missing_target_without_backup_does_not_block_startup", func(t *testing.T) {
+		dataDir := t.TempDir()
+		mgr, err := NewManager(dataDir, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.InstallFromArchiveBytes(buildPluginZip("account-quality", "1.0.0", "console.log('x');"), true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(dataDir, "plugins", "account-quality")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewManager(dataDir, ""); err != nil {
+			t.Fatalf("NewManager must not fail startup when backup is absent, got: %v", err)
+		}
+	})
 }

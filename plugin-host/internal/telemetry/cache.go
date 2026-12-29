@@ -8,6 +8,7 @@ import (
 type ttlItem[T any] struct {
 	val       T
 	expiresAt time.Time
+	seq       uint64
 }
 
 // TTLCache is a bounded in-memory TTL cache safe for concurrent use.
@@ -17,9 +18,10 @@ type TTLCache[T any] struct {
 	// beforeEvictLock is an optional test hook invoked after RUnlock and before Lock on expiry.
 	beforeEvictLock func()
 
-	mu    sync.RWMutex
-	gen   uint64
-	items map[string]ttlItem[T]
+	mu      sync.RWMutex
+	gen     uint64
+	nextSeq uint64
+	items   map[string]ttlItem[T]
 }
 
 // NewTTLCache creates a bounded TTL cache.
@@ -105,19 +107,39 @@ func (c *TTLCache[T]) SetIfGen(key string, val T, ttl time.Duration, expectedGen
 }
 
 func (c *TTLCache[T]) setLocked(key string, val T, ttl time.Duration, now time.Time) {
-	if len(c.items) >= c.maxEntries {
+	if _, exists := c.items[key]; !exists && len(c.items) >= c.maxEntries {
+		// Pass 1: evict all expired entries first.
 		for k, it := range c.items {
 			if now.After(it.expiresAt) {
 				delete(c.items, k)
 			}
 		}
+		// Pass 2: if still at capacity, evict only 1 entry with earliest expiresAt (tie-break lowest seq).
 		if len(c.items) >= c.maxEntries {
-			clear(c.items)
+			var (
+				victimKey string
+				victim    ttlItem[T]
+				hasVictim bool
+			)
+			for k, it := range c.items {
+				if !hasVictim ||
+					it.expiresAt.Before(victim.expiresAt) ||
+					(it.expiresAt.Equal(victim.expiresAt) && it.seq < victim.seq) {
+					victimKey = k
+					victim = it
+					hasVictim = true
+				}
+			}
+			if hasVictim {
+				delete(c.items, victimKey)
+			}
 		}
 	}
+	c.nextSeq++
 	c.items[key] = ttlItem[T]{
 		val:       val,
 		expiresAt: now.Add(ttl),
+		seq:       c.nextSeq,
 	}
 }
 

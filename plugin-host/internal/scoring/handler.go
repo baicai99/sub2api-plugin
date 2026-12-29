@@ -128,6 +128,12 @@ func (h *Handler) handleApplyScheduling(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, ErrAdminCredentialRequired):
 			httpx.WriteError(w, http.StatusPreconditionFailed, "ADMIN_CREDENTIAL_REQUIRED",
 				"live priority apply requires Sub2API admin Bearer token, x-api-key, or SUB2API_ADMIN_API_KEY")
+		case errors.Is(err, ErrStateLoadDegraded):
+			httpx.WriteError(w, http.StatusServiceUnavailable, "STATE_LOAD_DEGRADED",
+				"scoring state is temporarily unreadable; live priority apply blocked to prevent state loss")
+		case errors.Is(err, ErrPersistenceUnavailable):
+			httpx.WriteError(w, http.StatusServiceUnavailable, "PERSISTENCE_UNAVAILABLE",
+				"scoring persistence storage is unavailable; live priority apply blocked")
 		case isUpstreamAuthError(err):
 			httpx.WriteError(w, http.StatusBadGateway, "UPSTREAM_AUTH_FAILED", err.Error())
 		default:
@@ -170,6 +176,12 @@ func (h *Handler) handleRollbackScheduling(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, ErrAdminCredentialRequired):
 			httpx.WriteError(w, http.StatusPreconditionFailed, "ADMIN_CREDENTIAL_REQUIRED",
 				"live priority rollback requires Sub2API admin Bearer token, x-api-key, or SUB2API_ADMIN_API_KEY")
+		case errors.Is(err, ErrStateLoadDegraded):
+			httpx.WriteError(w, http.StatusServiceUnavailable, "STATE_LOAD_DEGRADED",
+				"scoring state is temporarily unreadable; live rollback blocked to prevent state loss")
+		case errors.Is(err, ErrPersistenceUnavailable):
+			httpx.WriteError(w, http.StatusServiceUnavailable, "PERSISTENCE_UNAVAILABLE",
+				"scoring persistence storage is unavailable; live rollback blocked")
 		case isUpstreamAuthError(err):
 			httpx.WriteErrorData(w, http.StatusBadGateway, "UPSTREAM_AUTH_FAILED", err.Error(), resp)
 		default:
@@ -367,6 +379,8 @@ func (h *Handler) handlePutAdminKey(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, telemetry.ErrInvalidArgument):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		case errors.Is(err, ErrUpstreamComplianceLocked):
+			httpx.WriteError(w, http.StatusLocked, "ADMIN_COMPLIANCE_ACK_REQUIRED", "Sub2API 要求管理员先完成合规确认（HTTP 423），暂不可保存为自动调权 Admin API Key")
 		case errors.Is(err, ErrUpstreamAuthFailed):
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ADMIN_KEY", "Sub2API 拒绝了该 Admin API Key（请确认 Key 正确且具备管理员权限）")
 		case errors.Is(err, ErrUpstreamUnreachable):
