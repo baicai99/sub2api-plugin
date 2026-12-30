@@ -551,6 +551,7 @@ func previewIntervention(q AccountInterventionRequest, pool *poolEvalResult, st 
 		next.PendingTargetTier = ""
 		next.PendingTargetPrio = 0
 		next.PendingDwellTicks = 0
+		next.PendingCacheOnly = false
 		next.PendingTTFTCircuitBreakTicks = 0
 		next.CanaryStartedAt = nil
 		next.CanaryCooldownUntil = nil

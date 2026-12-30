@@ -10,11 +10,12 @@ import (
 
 // V2TierCandidate holds one account's Stage 2 & Stage 3 results for pool-wide group tiering.
 type V2TierCandidate struct {
-	Account  telemetry.AccountRuntimeRow
-	GroupIDs []int64
-	Eval     V2EvalOutput
-	PrevTier string
-	IsPinned bool
+	Account       telemetry.AccountRuntimeRow
+	GroupIDs      []int64
+	Eval          V2EvalOutput
+	PrevTier      string
+	IsPinned      bool
+	CircuitBroken bool
 }
 
 // V2TierAssignment holds the resolved discrete tier slot and group-pool diagnostics for one account.
@@ -53,6 +54,7 @@ type v2GroupPoolInfo struct {
 	HasOnlineProven bool
 	GroupP50        float64
 	LeaderScore     float64
+	FallbackID      int64
 	T1Cut           float64
 	HasT1           bool
 	T2Cut           float64
@@ -391,6 +393,23 @@ func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pure
 		eligibleT1 = append(eligibleT1, m)
 	}
 
+	// Reuse the sorted pool and k2 accounting. Keep the original shortboard
+	// intact so only the chosen account can bypass it. Below 40% the cache
+	// loss response is active and even a strong EMA cannot justify fallback.
+	if len(eligibleT1) == 0 {
+		for _, m := range members {
+			b := m.Eval.Eval.Breakdown
+			reasons := info.Shortboard[m.Account.ID]
+			if len(reasons) == 1 && reasons[0] == "t1_shortboard_cache_rate" &&
+				m.Account.Schedulable && !m.IsPinned && !m.CircuitBroken && v2CandidateHasOnlineEvidence(m) &&
+				m.Eval.Eval.DynamicScore >= v2.HeadMinScore && v2CacheOnlyHealthy(m.Eval) &&
+				b.CacheHitRatePct != nil && *b.CacheHitRatePct >= 40 {
+				info.FallbackID = m.Account.ID
+				eligibleT1 = append(eligibleT1, m)
+				break
+			}
+		}
+	}
 	t1BaseCount := 0
 	if len(eligibleT1) > 0 {
 		info.HasT1 = true
@@ -542,6 +561,9 @@ func v2ResolvePoolTierInGroup(
 		return TierDegraded, tiers.Degraded, nil
 	}
 
+	if info.FallbackID != 0 && info.FallbackID == c.Account.ID {
+		return TierPrimary, tiers.Primary, []string{"t1_fallback_group_best"}
+	}
 	shortboardReasons := info.Shortboard[c.Account.ID]
 
 	// 3. T1 Primary (top ~25% quantile of pool, passing multi-dimension short-board gate).
@@ -564,6 +586,9 @@ func v2ResolvePoolTierInGroup(
 	t2Floor := math.Max(60.0, info.T2Cut-stayBonus2)
 	if score >= t2Floor {
 		reasons := append([]string(nil), shortboardReasons...)
+		if len(reasons) == 1 && reasons[0] == "t1_shortboard_cache_rate" && info.HasT1 && score < info.T1Cut-stayBonus2 {
+			reasons = append(reasons, "t1_below_group_cut")
+		}
 		reasons = append(reasons, "v2_pool_rank_t2")
 		return TierSecondary, tiers.Secondary, reasons
 	}
@@ -749,4 +774,16 @@ func SimulateV2TierImpact(
 		ImpactSummary:     summary,
 		SimulatedAccounts: simItems,
 	}
+}
+
+// A cache exception must never mask a physical or non-cache failure.
+func v2CacheOnlyHealthy(e V2EvalOutput) bool {
+	h, b := e.Health, e.Eval.Breakdown
+	return h.State == HealthStateHealthy && h.IsProven && !h.IsFatal && !h.ConfirmedAuthDead &&
+		!h.IsBalanceExhausted && !h.ProbeAllFailed && !h.BurstFastDemote && !h.SevereTTFTCircuitBreak &&
+		!h.OperationalDegraded && !h.HasHardCap && h.RuntimePenalty == 0 &&
+		b.CacheRateEnabled && b.CacheRateAvailable && b.TPSPenalty == 0 && b.TTFTPenalty == 0 &&
+		b.ReliabilityAvailable && b.ReliabilityScore >= 90 && b.TTFTAvailable && b.TTFTScore >= 76 &&
+		(!b.StabilityAvailable || b.StabilityScore >= 35) &&
+		(!(b.ProbeAvailable || b.DurationAvailable) || b.LatencyCombinedScore >= 74)
 }

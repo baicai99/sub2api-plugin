@@ -24,7 +24,8 @@ const (
 	// cacheTotalInputTokensExprSQL computes total non-negative input tokens eligible for prompt caching.
 	cacheTotalInputTokensExprSQL = `GREATEST(COALESCE(input_tokens, 0), 0) + GREATEST(COALESCE(cache_creation_tokens, 0), 0) + GREATEST(COALESCE(cache_read_tokens, 0), 0)`
 
-	// cacheEligiblePredSQL matches requests with >= 1024 total input tokens or explicit prompt-cache activity.
+	// Large, <10% hit inputs are candidate cold starts, not automatically exempt.
+	largeColdSQL         = `((` + cacheTotalInputTokensExprSQL + `) >= 65536 AND 10 * GREATEST(COALESCE(cache_read_tokens,0),0)::bigint < (` + cacheTotalInputTokensExprSQL + `))`
 	cacheEligiblePredSQL = `((` + cacheTotalInputTokensExprSQL + `) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0)`
 )
 
@@ -837,6 +838,9 @@ SELECT
   COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)) FILTER (WHERE created_at >= $5), 0)::BIGINT AS s_cc_tok,
   COUNT(*) FILTER (WHERE created_at >= $5 AND ` + cacheEligiblePredSQL + `) AS s_ce_reqs,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS s_ce_in_tok,
+  COUNT(*) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `) AS s_cold_n,
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `),0)::BIGINT AS s_cold_input,
+  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `),0)::BIGINT AS s_cold_read,
   -- Medium window
   COUNT(*) FILTER (WHERE created_at >= $4) AS m_success,
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS m_ttft_n,
@@ -858,6 +862,9 @@ SELECT
   COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)) FILTER (WHERE created_at >= $4), 0)::BIGINT AS m_cc_tok,
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + cacheEligiblePredSQL + `) AS m_ce_reqs,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS m_ce_in_tok,
+  COUNT(*) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `) AS m_cold_n,
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `),0)::BIGINT AS m_cold_input,
+  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `),0)::BIGINT AS m_cold_read,
   -- Long window
   COUNT(*) AS l_success,
   COUNT(*) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS l_ttft_n,
@@ -879,6 +886,9 @@ SELECT
   COALESCE(SUM(GREATEST(COALESCE(cache_creation_tokens, 0), 0)), 0)::BIGINT AS l_cc_tok,
   COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `) AS l_ce_reqs,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS l_ce_in_tok,
+  COUNT(*) FILTER (WHERE ` + largeColdSQL + `) AS l_cold_n,
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + largeColdSQL + `),0)::BIGINT AS l_cold_input,
+  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE ` + largeColdSQL + `),0)::BIGINT AS l_cold_read,
   -- 5m burst window (for sudden-outage & fresh-5m TTFT corroboration without extra SQL scan)
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes')) AS b_success,
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS b_ttft_n,
@@ -924,6 +934,7 @@ GROUP BY account_id`
 			&row.Short.CacheCreationTokens,
 			&row.Short.CacheEligibleRequests,
 			&row.Short.CacheEligibleInputTokens,
+			&row.Short.LargeCold.Requests, &row.Short.LargeCold.Input, &row.Short.LargeCold.Read,
 			&row.Medium.SuccessCount,
 			&row.Medium.TTFTSampleCount,
 			&row.Medium.TTFTAvgMs,
@@ -944,6 +955,7 @@ GROUP BY account_id`
 			&row.Medium.CacheCreationTokens,
 			&row.Medium.CacheEligibleRequests,
 			&row.Medium.CacheEligibleInputTokens,
+			&row.Medium.LargeCold.Requests, &row.Medium.LargeCold.Input, &row.Medium.LargeCold.Read,
 			&row.Long.SuccessCount,
 			&row.Long.TTFTSampleCount,
 			&row.Long.TTFTAvgMs,
@@ -964,6 +976,7 @@ GROUP BY account_id`
 			&row.Long.CacheCreationTokens,
 			&row.Long.CacheEligibleRequests,
 			&row.Long.CacheEligibleInputTokens,
+			&row.Long.LargeCold.Requests, &row.Long.LargeCold.Input, &row.Long.LargeCold.Read,
 			&row.BurstSuccessCount,
 			&row.BurstTTFTSampleCount,
 			&row.BurstTTFTAvgMs,

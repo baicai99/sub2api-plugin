@@ -1214,8 +1214,19 @@ func (c AccountQualityConfig) Clone() AccountQualityConfig {
 	return cp
 }
 
+// TierTransition describes a deferred move. AssignedTier retains its target semantics.
+type TierTransition struct {
+	Effective    string `json:"effective"`
+	Target       string `json:"target"`
+	Status       string `json:"status"`
+	RemainingSec int64  `json:"remaining_sec,omitempty"`
+	Progress     string `json:"progress,omitempty"`
+}
+
 // ScoreBreakdownLite carries compact per-dimension dynamic score breakdown inside AccountQualityMetric.
 type ScoreBreakdownLite struct {
+	Transition *TierTransition `json:"tier_transition,omitempty"`
+
 	Reliability            float64  `json:"reliability"`
 	TTFT                   float64  `json:"ttft"`
 	Latency                float64  `json:"latency"`

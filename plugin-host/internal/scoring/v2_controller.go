@@ -98,6 +98,11 @@ func ApplyV2Control(
 	c := newV2ControlCtx(in, prev, cfg, now)
 
 	next := prev
+	if prev.PendingCacheOnly {
+		// Only the matching dwell branch may carry cache confirmation forward.
+		next.PendingTargetTier, next.PendingTargetPrio, next.PendingDwellTicks = "", 0, 0
+		next.PendingCacheOnly = false
+	}
 	next.AccountID = in.AccountID
 	next.HealthState = in.Eval.Health.State
 	reasons := make([]string, 0, 5)
@@ -1212,6 +1217,7 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 		elapsed := c.nowUTC.Sub(c.prev.LastPriorityChangeAt.UTC())
 		if elapsed >= 0 && elapsed < cd {
 			remSec := maxInt64(1, int64(math.Ceil((cd - elapsed).Seconds())))
+			next.PendingTargetTier, next.PendingTargetPrio, next.PendingDwellTicks = "", 0, 0
 			reasons = append(reasons, "cooldown_active")
 			next.LastProjectedPriority = c.currP
 			return V2ControlOutput{
@@ -1236,6 +1242,12 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 	if isDemote {
 		reqTicks = c.v2.DemoteConfirmTicks
 	}
+	cacheOnly := c.currP == c.tiers.Primary && c.targetTier == TierSecondary && c.targetP == c.tiers.Secondary &&
+		c.runtimeClean && !c.prev.CircuitBrokenByPlugin && in.ShortWindowHardErrors == 0 && in.BurstHardErrors == 0 && in.LongWindowHardErrors == 0 &&
+		v2CacheOnlyHealthy(in.Eval) && cacheOnlyDemotion(in.Assignment.TierReasons)
+	if cacheOnly {
+		reqTicks = max(6, reqTicks)
+	}
 	if isFastOutageDemote {
 		reqTicks = 1
 	}
@@ -1244,7 +1256,7 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 	}
 
 	dwell := 1
-	if c.prev.PendingTargetTier == c.targetTier && c.prev.PendingTargetPrio == c.targetP {
+	if c.prev.PendingCacheOnly == cacheOnly && c.prev.PendingTargetTier == c.targetTier && c.prev.PendingTargetPrio == c.targetP {
 		dwell = c.prev.PendingDwellTicks + 1
 	}
 
@@ -1253,6 +1265,7 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 		next.PendingTargetTier = c.targetTier
 		next.PendingTargetPrio = c.targetP
 		next.PendingDwellTicks = dwell
+		next.PendingCacheOnly = cacheOnly
 		progress := fmt.Sprintf("%d/%d", dwell, reqTicks)
 		if isDemote {
 			reasons = append(reasons, "dwell_confirming_demote_"+progress)
@@ -1337,4 +1350,18 @@ func v2ActionForDelta(delta int) string {
 		return PriorityActionDemote
 	}
 	return PriorityActionKeep
+}
+
+func cacheOnlyDemotion(reasons []string) bool {
+	found := false
+	for _, r := range reasons {
+		switch r {
+		case "t1_shortboard_cache_rate":
+			found = true
+		case "v2_pool_rank_t2":
+		default:
+			return false
+		}
+	}
+	return found
 }

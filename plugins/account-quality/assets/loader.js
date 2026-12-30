@@ -1465,6 +1465,10 @@
         return { level: 'info', text: 'T1 实战门控：仅测速无真实流量，待实战验证 TTFT / 报错 / 缓存后再晋升 T1（当前限制在 T2）' };
       case 't1_shortboard_reliability':
         return { level: 'degraded', text: 'T1 短板门控：可靠性子分明显落后同组中位数，限制在 T2（不能仅凭延迟占 T1）' };
+      case 't1_fallback_group_best':
+        return { level: 'neutral', text: '组内无全维达标账号，缓存短板下择优保留一名健康主力' };
+      case 't1_below_group_cut':
+        return { level: 'degraded', text: '综合分低于组内主力分界' };
       case 't1_shortboard_cache_rate':
         return { level: 'degraded', text: 'T1 短板门控：缓存命中子分明显落后同组中位数，限制在 T2（不能仅凭延迟占 T1）' };
       case 't1_shortboard_ttft':
@@ -4020,7 +4024,23 @@
       } else if (m.dynamic_score != null && m.projected_priority != null) {
         var projHtml = formatPriorityProjHtml(m.current_priority, m.projected_priority, m.priority_delta);
         var tierBadgeHtml = '';
-        var mTierMeta = getV2TierMeta(m.assigned_tier || (m.score_breakdown && m.score_breakdown.assigned_tier));
+        var breakdown = m.score_breakdown || {};
+        var mTierMeta = getV2TierMeta(m.assigned_tier || breakdown.assigned_tier);
+        var move = breakdown.tier_transition;
+        if (move && mTierMeta && move.target === mTierMeta.code && m.current_priority === m.projected_priority && !m.priority_delta) {
+          var effective = getV2TierMeta(move.effective);
+          var hint = '';
+          if (move.status === 'cooldown' && Number.isFinite(move.remaining_sec) && move.remaining_sec > 0) {
+            hint = '冷却 ' + Math.ceil(move.remaining_sec / 60) + 'm';
+          } else if (move.status === 'dwell_confirming' && typeof move.progress === 'string' && /^[0-9]{1,6}\/[0-9]{1,6}$/.test(move.progress)) {
+            hint = '确认 ' + move.progress;
+          }
+          if (effective && effective.code !== mTierMeta.code && hint) {
+            var pending = escapeHtml('→' + mTierMeta.code + ' · ' + hint);
+            statusMain += '<span class="s2p-aq-sub-truncate s2p-aq-failover-tag" title="' + pending + '">' + pending + '</span>';
+            mTierMeta = effective;
+          }
+        }
         if (mTierMeta) {
           var mHsMeta = getV2HealthStateMeta(m.health_state || (m.score_breakdown && m.score_breakdown.health_state));
           var mTierTip = 'Engine v2 离散档位: ' + mTierMeta.label + (mHsMeta ? (' · 健康态: ' + mHsMeta.label) : '');
@@ -4029,7 +4049,8 @@
         dynLineHtml =
           '<div class="s2p-aq-dyn-line">' +
             tierBadgeHtml +
-            '<span class="s2p-aq-dyn-score">动态 ' + escapeHtml(Math.round(m.dynamic_score)) + '</span>' +
+            '<span class="s2p-aq-dyn-score" title="动态（15m/1h/6h 周期评估 · ' +
+              (Array.isArray(breakdown.disabled_dimensions) && breakdown.disabled_dimensions.indexOf('cache_rate') >= 0 ? '缓存已关闭' : '含缓存') + '）">动态 ' + escapeHtml(Math.round(m.dynamic_score)) + '</span>' +
             '<span class="s2p-aq-slash">·</span>' +
             projHtml +
             probeHtml +
@@ -4038,7 +4059,7 @@
       cellMap.status.innerHTML =
         '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
           '<div class="s2p-aq-cell-main">' + statusMain + '</div>' +
-          '<div class="s2p-aq-cell-sub">' + statusSubHtml + '</div>' +
+          '<div class="s2p-aq-cell-sub" title="评分（当前窗口 · 不含缓存）">' + statusSubHtml + '</div>' +
           dynLineHtml +
         '</div>';
       cellMap.status.setAttribute('data-s2p-has-data', '1');
@@ -10311,7 +10332,7 @@
       if (highRiskCount > 0) {
         modCls = 's2p-aq-grp-tb-critical';
         iconHtml = '<svg class="s2p-aq-grp-tb-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><line x1="8" y1="6.2" x2="8" y2="9.3"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/></svg>';
-        label = highRiskCount + ' 组容量高危';
+        label = '全局 ' + highRiskCount + ' 组容量高危';
       } else if (sum.warning_groups > 0) {
         modCls = 's2p-aq-grp-tb-warning';
         iconHtml = '<span class="s2p-aq-grp-tb-dot" aria-hidden="true"></span>';

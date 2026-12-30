@@ -963,6 +963,34 @@ test('Scenario 1 & 2: Late-rendered 50 rows do NOT starve debounce; active + idl
   }
 });
 
+test('deferred tier shows the effective slot and bounded hint, live moves retain arrows', async () => {
+  const moves = [
+    [50, 50, 'T2', {effective:'T3', target:'T2', status:'cooldown', remaining_sec:240}],
+    [10, 10, 'T3', {effective:'T2', target:'T3', status:'dwell_confirming', progress:'1/2'}],
+    [10, 50, 'T3'], [10, 1, 'T1'],
+    [10, 10, 'T3', {effective:'T2', target:'T3', status:'dwell_confirming', progress:'1/2<img onerror=x>'}],
+  ];
+  const items = Object.fromEntries(moves.map(([current, projected, tier, move], i) => [101+i, {
+    account_id:101+i, health_grade:'healthy', health_score:98, total_requests:38, dynamic_score:87,
+    current_priority:current, projected_priority:projected, priority_delta:projected-current,
+    score_breakdown:{assigned_tier:tier, tier_transition:move},
+  }]));
+  const h = createHarness({fetchImpl:async url => jsonResponse({code:0, data:url.endsWith('/metrics/batch')
+    ? {window:'1h', items, data_completeness:{ops_monitoring_enabled:true}} : {default_window:'1h', auto_refresh_seconds:30}})});
+  try {
+    h.boot();
+    h.setAccountRows(moves.map((_,i) => ({id:101+i,name:'acc-'+i})));
+    await wait(300);
+    const html = i => h.tbody.children[i].querySelector('td[data-s2p-col="status"]').innerHTML;
+    assert.match(html(0), /→T2 · 冷却 4m.*>T3<.*>P50</);
+    assert.match(html(1), /→T3 · 确认 1\/2.*>T2<.*>P10</);
+    assert.match(html(0), /当前窗口 · 不含缓存.*15m\/1h\/6h 周期评估 · 含缓存/);
+    assert.match(html(2), /P10→P50 ↓/);
+    assert.match(html(3), /P10→P1 ↑/);
+    assert.doesNotMatch(html(4), /onerror|<img|确认/);
+  } finally { h.teardown(); }
+});
+
 test('Scenario 3: HTTP 500 error exits skeleton into retryable error state and recovers on click', async () => {
   let shouldFail = true;
   let attempts = 0;
@@ -5802,7 +5830,7 @@ test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/w
     toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
     await wait(120);
     assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-critical/, 'critical toolbar pill class rendered');
-    assert.match(toolbar.innerHTML, /2 组容量高危/, 'critical+spof combined count shown');
+    assert.match(toolbar.innerHTML, /全局 2 组容量高危/, 'critical+spof combined count shown');
 
     // State 2: Warning only
     overviewPayload = {

@@ -136,7 +136,11 @@ type WindowUsageStats struct {
 	CacheCreationTokens      int64
 	CacheEligibleRequests    int64
 	CacheEligibleInputTokens int64
+	LargeCold                CacheColdStats
 }
+
+// CacheColdStats counts large low-hit requests without changing raw usage totals.
+type CacheColdStats struct{ Requests, Input, Read int64 }
 
 // MultiWindowUsageRow holds short/medium/long usage_logs stats from a single index scan.
 type MultiWindowUsageRow struct {
@@ -465,6 +469,7 @@ type WindowTelemetry struct {
 	CacheCreationTokens      int64
 	CacheEligibleRequests    int64
 	CacheEligibleInputTokens int64
+	LargeCold                CacheColdStats
 }
 
 // TotalRequests returns success_count + error_count.
@@ -562,6 +567,8 @@ type ScoreBreakdown struct {
 	RawScore             float64  `json:"raw_score"`
 	EMAScore             float64  `json:"ema_score"`
 	EMAAlphaUsed         float64  `json:"ema_alpha_used"`
+
+	Transition *telemetry.TierTransition `json:"tier_transition,omitempty"`
 }
 
 // ToLite converts the detailed ScoreBreakdown into the compact AccountQualityMetric representation.
@@ -600,6 +607,7 @@ func (b ScoreBreakdown) ToLite() *telemetry.ScoreBreakdownLite {
 		TTFTPenaltyAvgMs:       ttftPenAvg,
 		HealthState:            b.HealthState,
 		AssignedTier:           b.AssignedTier,
+		Transition:             b.Transition,
 		ActiveDimensions:       active,
 		DisabledDimensions:     disabled,
 	}
@@ -659,6 +667,7 @@ type AccountScoringState struct {
 	HealthState            string     `json:"health_state,omitempty"`
 	PendingTargetTier      string     `json:"pending_target_tier,omitempty"`
 	PendingTargetPrio      int        `json:"pending_target_prio,omitempty"`
+	PendingCacheOnly       bool       `json:"pending_cache_only,omitempty"`
 	PendingDwellTicks      int        `json:"pending_dwell_ticks,omitempty"`
 	CanaryStartedAt        *time.Time `json:"canary_started_at,omitempty"`
 	CanaryCooldownUntil    *time.Time `json:"canary_cooldown_until,omitempty"`

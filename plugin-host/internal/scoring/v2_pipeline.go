@@ -159,6 +159,7 @@ func evaluatePoolFromSnapshotV2(
 			prevState.PendingTargetTier = ""
 			prevState.PendingTargetPrio = 0
 			prevState.PendingDwellTicks = 0
+			prevState.PendingCacheOnly = false
 			prevState.PendingTTFTCircuitBreakTicks = 0
 		}
 
@@ -220,11 +221,12 @@ func evaluatePoolFromSnapshotV2(
 		})
 
 		tierCandidates = append(tierCandidates, V2TierCandidate{
-			Account:  acc,
-			GroupIDs: groupMap[acc.ID],
-			Eval:     v2Out,
-			PrevTier: prevState.AssignedTier,
-			IsPinned: pinnedSet[acc.ID],
+			Account:       acc,
+			GroupIDs:      groupMap[acc.ID],
+			Eval:          v2Out,
+			PrevTier:      prevState.AssignedTier,
+			IsPinned:      pinnedSet[acc.ID],
+			CircuitBroken: prevState.CircuitBrokenByPlugin,
 		})
 	}
 
@@ -466,6 +468,9 @@ func evaluatePoolFromSnapshotV2(
 			p.evalOut.Eval.Breakdown.AssignedTier = displayTier
 		}
 
+		if displayHealthState != HealthStateDead && displayHealthState != HealthStateQuarantined {
+			p.evalOut.Eval.Breakdown.Transition = v2DeferredTransition(acc.Priority, displayTier, ctrlOut, v2Cfg.Tiers)
+		}
 		seenAt := now
 		finalState.AccountID = acc.ID
 		finalState.LastSeenActiveAt = &seenAt
@@ -494,10 +499,12 @@ func evaluatePoolFromSnapshotV2(
 				obsState.PendingTargetTier = p.prevState.PendingTargetTier
 				obsState.PendingTargetPrio = p.prevState.PendingTargetPrio
 				obsState.PendingDwellTicks = p.prevState.PendingDwellTicks
+				obsState.PendingCacheOnly = p.prevState.PendingCacheOnly
 			} else {
 				obsState.PendingTargetTier = finalState.PendingTargetTier
 				obsState.PendingTargetPrio = finalState.PendingTargetPrio
 				obsState.PendingDwellTicks = finalState.PendingDwellTicks
+				obsState.PendingCacheOnly = finalState.PendingCacheOnly
 			}
 			// When a confirmed circuit-break action is pending apply, preserve prev confirmation count in
 			// obsState so dry-run previews stay stably confirmed and transient Admin API failures retry promptly.
@@ -799,4 +806,16 @@ func v2HeadTierIndex(tier string) int {
 	default:
 		return -1
 	}
+}
+
+func v2DeferredTransition(priority int, target string, out V2ControlOutput, tiers telemetry.V2TierPrioritiesCfg) *telemetry.TierTransition {
+	h := out.Hysteresis
+	if priority <= 0 || h.ProjectedPriority != priority || h.PriorityDelta != 0 || (h.HysteresisStatus != HysteresisCooldown && h.HysteresisStatus != HysteresisDwellConfirming) {
+		return nil
+	}
+	effective := v2InferTierFromPriority(priority, tiers)
+	if effective == target || effective == "" || target == "" {
+		return nil
+	}
+	return &telemetry.TierTransition{Effective: effective, Target: target, Status: h.HysteresisStatus, RemainingSec: h.CooldownRemainingSec, Progress: out.DwellProgress}
 }

@@ -2174,6 +2174,7 @@ func resetStateForRollback(st *AccountScoringState, ch, orig PriorityApplyChange
 	st.PendingTargetTier = ""
 	st.PendingTargetPrio = 0
 	st.PendingDwellTicks = 0
+	st.PendingCacheOnly = false
 	st.PendingTTFTCircuitBreakTicks = 0
 
 	clearCircuitBreakFields(st)
@@ -4627,6 +4628,7 @@ func combineWindowTelemetry(u WindowUsageStats, e WindowErrorStats) WindowTeleme
 		CacheCreationTokens:      u.CacheCreationTokens,
 		CacheEligibleRequests:    u.CacheEligibleRequests,
 		CacheEligibleInputTokens: u.CacheEligibleInputTokens,
+		LargeCold:                u.LargeCold,
 	}
 }
 

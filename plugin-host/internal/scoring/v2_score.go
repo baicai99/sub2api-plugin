@@ -754,14 +754,32 @@ func EvaluateAccountV2(
 	for i := 0; i < 3; i++ {
 		if windows[i].CacheEligibleRequests > 0 && windows[i].CacheEligibleInputTokens > 0 {
 			cacheCounts[i] = windows[i].CacheEligibleRequests
-			cacheRateVals[i] = clampFloat(
-				float64(windows[i].CacheReadTokens)*100.0/float64(windows[i].CacheEligibleInputTokens),
-				0,
-				100,
-			)
+			cacheRateVals[i] = v2CacheRate(windows[i])
 		}
 	}
 	hatWCache, hasAnyCacheWindow := v2AdaptiveWindowWeights(cacheCounts, 50.0)
+	// Nested windows: bound short-window dominance only for cache. A sustained
+	// short-window failure must still be visible even against warm history.
+	if hatWCache[0] > .2 && (cacheCounts[1] > 0 || cacheCounts[2] > 0) {
+		extra := hatWCache[0] - .2
+		hatWCache[0] = .2
+		switch {
+		case cacheCounts[1] == 0:
+			hatWCache[2] += extra
+		case cacheCounts[2] == 0:
+			hatWCache[1] += extra
+		default:
+			hatWCache[1] += .65 * extra
+			hatWCache[2] += .35 * extra
+		}
+	}
+	// Fade back to the recent rate for a widespread loss, without a rate cliff.
+	if cacheCounts[0] > 0 {
+		loss := clampFloat((40-cacheRateVals[0])/20, 0, 1) * clampFloat(float64(cacheCounts[0])/float64(max(cacheMinReqs, 8)), 0, 1)
+		hatWCache[1] *= 1 - loss
+		hatWCache[2] *= 1 - loss
+		hatWCache[0] = 1 - hatWCache[1] - hatWCache[2]
+	}
 	var cacheHitRatePctPtr *float64
 	if hasAnyCacheWindow {
 		r := round2(clampFloat(engWeightedSum(hatWCache, cacheRateVals), 0, 100))
@@ -785,13 +803,7 @@ func EvaluateAccountV2(
 			if p75Bench <= 0 {
 				p75Bench = peerCacheMed
 			}
-			p75Cap := math.Max(p75Bench, 75.0)
-			if p75Cap < effCacheGood {
-				effCacheGood = p75Cap
-			}
-			if effCacheWarn >= effCacheGood {
-				effCacheWarn = math.Max(effCacheGood*0.80, 20.0)
-			}
+			effCacheGood, effCacheWarn = v2CacheThresholds(cacheGood, cacheWarn, p75Bench)
 		}
 	}
 	cacheAvail := cacheModelSupportsCaching && hasAnyCacheWindow && longEligReqs >= int64(cacheMinReqs) && longEligInput >= cacheMinInput
@@ -1006,47 +1018,47 @@ func EvaluateAccountV2(
 
 	// 10. Stage 2 Orthogonal Health State Machine (Physical Safety Guardrails ALWAYS active!).
 	health := AssessV2Health(V2HealthInput{
-		Account:                    base.Account,
-		OpsMonitoringEnabled:       base.OpsMonitoringEnabled,
-		ReliabilityEnabled:         dims.Reliability,
-		TTFTEnabled:                dims.TTFT,
-		LatencyEnabled:             dims.Latency,
-		AuthImmediateUnhealthy:     base.AuthImmediateUnhealthy,
-		Short:                      windows[0],
-		Medium:                     windows[1],
-		Long:                       windows[2],
-		BurstSuccesses:             in.BurstSuccesses,
-		BurstTTFTSampleCount:       in.BurstTTFTSampleCount,
-		BurstTTFTAvgMs:             in.BurstTTFTAvgMs,
-		BurstHardErrors:            in.BurstHardErrors,
-		BurstVisibleHardErrors:     in.BurstVisibleHardErrors,
+		Account:                        base.Account,
+		OpsMonitoringEnabled:           base.OpsMonitoringEnabled,
+		ReliabilityEnabled:             dims.Reliability,
+		TTFTEnabled:                    dims.TTFT,
+		LatencyEnabled:                 dims.Latency,
+		AuthImmediateUnhealthy:         base.AuthImmediateUnhealthy,
+		Short:                          windows[0],
+		Medium:                         windows[1],
+		Long:                           windows[2],
+		BurstSuccesses:                 in.BurstSuccesses,
+		BurstTTFTSampleCount:           in.BurstTTFTSampleCount,
+		BurstTTFTAvgMs:                 in.BurstTTFTAvgMs,
+		BurstHardErrors:                in.BurstHardErrors,
+		BurstVisibleHardErrors:         in.BurstVisibleHardErrors,
 		TTFTCircuitBreakEnabled:        v2Cfg.EffectiveTTFTCircuitBreakEnabled(),
 		TTFTCircuitBreakAvgMs:          v2Cfg.TTFTCircuitBreakAvgMs,
 		TTFTCircuitBreakMinSamples:     v2Cfg.TTFTCircuitBreakMinSamples,
 		TTFTCircuitBreakMinSlowCount:   v2Cfg.TTFTCircuitBreakMinSlowCount,
 		TTFTCircuitBreakMinSpanSeconds: v2Cfg.TTFTCircuitBreakMinSpanSeconds,
-		Latency:                base.Latency,
-		EffectiveOnlineSamples: pool.effTotal,
-		EffectiveRawErrors:     pool.effRawErrors,
-		EffectiveSeverityRate:  rSev,
-		ProbeAvail:             probeAvail,
-		ProbeSuccess:           probeSuccess,
-		ProbeFailedRecent:      probeFailedRecent,
-		ProbeAuthFailedRecent:  probeAuthFailedRecent,
-		LatencyFreshness:       freshness,
-		TPSEnabled:             tpsEnabled,
-		TPSAvail:               tpsAvail,
-		TPSValue:                   tpsValPtr,
-		TPSPenalty:                 tpsPen,
-		TTFTPenalty:                ttftPen,
-		HasActiveEvidence:          hasActiveEvidence,
-		PureProbeMode:          pureProbeMode,
-		PreCapScore:            bayesScore,
-		FailCapAuth:            failCapAuth,
-		FailCapNonAuth:         failCapNonAuth,
-		FailRecentHours:        failRecentH,
-		OnlineRecoverySucc:     onlineRecSucc,
-		MinProvenSamples:       v2Cfg.MinProvenSamples,
+		Latency:                        base.Latency,
+		EffectiveOnlineSamples:         pool.effTotal,
+		EffectiveRawErrors:             pool.effRawErrors,
+		EffectiveSeverityRate:          rSev,
+		ProbeAvail:                     probeAvail,
+		ProbeSuccess:                   probeSuccess,
+		ProbeFailedRecent:              probeFailedRecent,
+		ProbeAuthFailedRecent:          probeAuthFailedRecent,
+		LatencyFreshness:               freshness,
+		TPSEnabled:                     tpsEnabled,
+		TPSAvail:                       tpsAvail,
+		TPSValue:                       tpsValPtr,
+		TPSPenalty:                     tpsPen,
+		TTFTPenalty:                    ttftPen,
+		HasActiveEvidence:              hasActiveEvidence,
+		PureProbeMode:                  pureProbeMode,
+		PreCapScore:                    bayesScore,
+		FailCapAuth:                    failCapAuth,
+		FailCapNonAuth:                 failCapNonAuth,
+		FailRecentHours:                failRecentH,
+		OnlineRecoverySucc:             onlineRecSucc,
+		MinProvenSamples:               v2Cfg.MinProvenSamples,
 	}, nowUTC)
 	reasons = append(reasons, health.Reasons...)
 
@@ -1426,4 +1438,37 @@ func v2AdaptiveWindowWeights(counts [3]int64, targetBudget float64) ([3]float64,
 		return [3]float64{}, false
 	}
 	return [3]float64{c1 / tot, c2 / tot, c3 / tot}, true
+}
+
+// Inputs have already been validated by EvaluateAccountV2. Scaling both
+// endpoints keeps the configured ratio even as P75 crosses the old warning.
+func v2CacheThresholds(good, warn, p75 float64) (float64, float64) {
+	if !(good > 0 && good <= 100) {
+		good = 90
+	}
+	if !(warn >= 0 && warn < good) {
+		warn = good * .85
+	}
+	if !(p75 > 0 && p75 <= 100) {
+		p75 = good
+	}
+	effective := math.Min(good, math.Max(75, p75))
+	return effective, warn * (effective / good)
+}
+
+func v2CacheRate(w WindowTelemetry) float64 {
+	total, read := float64(w.CacheEligibleInputTokens), float64(w.CacheReadTokens)
+	if total <= 0 {
+		return 0
+	}
+	c := w.LargeCold
+	// Retain at least 5% of isolated cold traffic. Taper relief continuously
+	// between 20% and 40% of requests, never discount a cold-only window.
+	if c.Requests > 0 && c.Requests < w.CacheEligibleRequests && c.Input > 0 && c.Input < w.CacheEligibleInputTokens && c.Read >= 0 && c.Read <= w.CacheReadTokens && c.Read <= c.Input && w.CacheReadTokens-c.Read <= w.CacheEligibleInputTokens-c.Input {
+		fraction := float64(c.Requests) / float64(w.CacheEligibleRequests)
+		discount := .95 * clampFloat((.4-fraction)/.2, 0, 1)
+		total -= discount * float64(c.Input)
+		read -= discount * float64(c.Read)
+	}
+	return clampFloat(100*read/total, 0, 100)
 }
