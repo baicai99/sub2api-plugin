@@ -33,4 +33,5 @@ type ModelProbeSignal struct {
 	ConsecutiveFailures                   int
 	Success24h, Fail24h, Traffic7dSuccess int64
 	DiagnosisCode                         string
+	BalanceInsufficient                   bool
 }

@@ -48,6 +48,8 @@ func NewService(groups *scoring.PostgresFeatureRepo, store *telemetry.ConfigStor
 }
 
 func (s *Service) InvalidateCache() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.matrices.Clear()
 	s.probes.Clear()
 	s.refreshes.Clear()
@@ -121,7 +123,9 @@ func lookup[T any](s *Service, cache *telemetry.TTLCache[*T], key string, refres
 func fetch[T any](ctx context.Context, s *Service, cache *telemetry.TTLCache[*T], scope string, q query, cfg telemetry.AccountQualityConfig, selectResult func(*ModelMatrixResponse, *ModelProbesResponse) *T) (cached[T], error) {
 	policy := s.policy()
 	key := cacheKey(scope, q, cfg, policy)
+	s.mu.Lock()
 	gen, refreshGen := cache.Gen(), s.refreshes.Gen()
+	s.mu.Unlock()
 	if found := lookup(s, cache, key, q.refresh); found.hit {
 		return found, nil
 	}

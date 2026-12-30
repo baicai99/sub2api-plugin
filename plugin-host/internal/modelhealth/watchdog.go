@@ -123,7 +123,7 @@ func (w *ModelHealthWatchdog) run(ctx context.Context) {
 	policy := s.policy()
 	work, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	matrix, probes, err := s.compute(work, query{recovered: true}, now.Add(-time.Duration(mh.WindowMinutes)*time.Minute), now, cfg, policy, true)
+	matrix, probes, err := s.compute(work, query{recovered: true, probeAudit: true}, now.Add(-time.Duration(mh.WindowMinutes)*time.Minute), now, cfg, policy, true)
 	if ctx.Err() != nil || !w.enabled() || w.generation.Load() != gen || s.config().ConfigVersion != cfg.ConfigVersion {
 		return
 	}
@@ -175,7 +175,8 @@ func evaluation(now time.Time, version int64, minSamples int, m *ModelMatrixResp
 	}
 	for _, a := range p.Plans {
 		e.Plans = append(e.Plans, telemetry.ModelProbeSignal{AccountID: a.AccountID, PlanID: a.PlanID, AccountName: a.AccountName, Platform: a.Platform, Model: a.ModelID,
-			GroupKeys: a.GroupKeys, Enabled: a.Enabled, ConsecutiveFailures: a.ConsecutiveFailures, Success24h: a.Success24h, Fail24h: a.Fail24h, Traffic7dSuccess: a.Traffic7dSuccess, DiagnosisCode: a.DiagnosisCode})
+			GroupKeys: a.GroupKeys, Enabled: a.Enabled, ConsecutiveFailures: a.ConsecutiveFailures, Success24h: a.Success24h, Fail24h: a.Fail24h, Traffic7dSuccess: a.Traffic7dSuccess, DiagnosisCode: a.DiagnosisCode,
+			BalanceInsufficient: a.DiagnosisCode == telemetry.ExemptReasonBalanceInsufficient})
 	}
 	return e
 }

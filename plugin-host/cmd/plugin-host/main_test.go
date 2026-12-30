@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -454,4 +455,31 @@ func TestModelHealthBridgeRejectsStalePolicyAndDisabledPlugin(t *testing.T) {
 	assertFiring(false)
 	enabled.Store(true)
 	assertFiring(true)
+}
+
+func TestWaitForSchedulerExhaustedBudget(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	done := make(chan struct{})
+	close(done)
+	for _, timeout := range []time.Duration{0, -time.Second, time.Nanosecond} {
+		logs.Reset()
+		for range 100 {
+			if !waitForScheduler(done, timeout, logger) || logs.Len() != 0 {
+				t.Fatal("closed worker must win", logs.String())
+			}
+		}
+		pending := make(chan struct{})
+		result := make(chan bool, 1)
+		go func() { result <- waitForScheduler(pending, timeout, logger) }()
+		select {
+		case ok := <-result:
+			if ok || !bytes.Contains(logs.Bytes(), []byte("WARN")) {
+				t.Fatal(ok, logs.String())
+			}
+		case <-time.After(time.Second):
+			close(pending)
+			t.Fatal("shutdown blocked")
+		}
+	}
 }

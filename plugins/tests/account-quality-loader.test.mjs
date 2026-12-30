@@ -9267,11 +9267,12 @@ test('R8 watchdog precedence, honest degradation, evidence and history R6 previe
   assert.ok(h.document.querySelector('[data-s2p-itv-backdrop]'));
 });
 
-async function r8SettingsFixture(t, conflict = false) {
+async function r8SettingsFixture(t, conflict = false, diagnostics = {}) {
   const writes = [];
   const h = createHarness({
     pathname: '/admin/settings', hash: '#plugin-account-quality',
     fetchImpl: async (url, opts) => {
+      if (url.endsWith('/api/plugins/diagnostics')) return itvOk(diagnostics);
       if (url.endsWith('/alerts/config')) {
         const policy = { enabled: true, policy_version: 10, rules: {} };
         if (opts.method === 'PUT') {
@@ -9562,6 +9563,44 @@ test('R9 AC-S1: authenticated Blob exports pin four views, never force refresh',
   assert.equal(h.blobDownloads.length,4);
 });
 
+test('R9 QA P2-10 Card 5 Zone D shows both degraded capabilities and only suspends probe rules', async t => {
+  const {panel} = await r8SettingsFixture(t, false, {
+    status: "degraded", alerting: {},
+    model_health_watchdog: {ops_available: false, probes_available: false}
+  });
+  assert.match(panel.innerHTML, /Ops 未开启（仅延迟生效） · 探针表不可用（僵尸规则已挂起）/);
+  assert.match(panel.innerHTML, /Ops 未开启 · 仅延迟口径/);
+  assert.match(panel.innerHTML, /探针表不可用 · 已挂起/);
+  assert.equal(panel.querySelector('[data-s2p-alert-rule="account_model_degraded"]').disabled, false);
+  assert.equal(panel.querySelector('[data-s2p-alert-rule="probe_zombie_storm"]').disabled, true);
+});
+
+test('R9 QA P2-8 signed micro margins, probe count and removable chips', async t => {
+  const {panel, click, matrix} = await r9Harness(t);
+  matrix.models[0].gross_margin = -0.001;
+  matrix.models[1].gross_margin = 12345.67;
+  click('sched-tab', 'models');
+  await wait(25);
+  assert.match(panel.innerHTML, /&lt;-\$0\.01/);
+  assert.match(panel.innerHTML, /\+\$12,345\.67/);
+  assert.doesNotMatch(panel.innerHTML, /-\$0\.00/);
+  assert.match(panel.innerHTML, /探针与僵尸治理 3/);
+  click('mh-only', 1);
+  assert.doesNotMatch(panel.innerHTML, /data-s2p-mh-reset=/);
+  click('mh-view', 'probes');
+  await wait(25);
+  assert.match(panel.innerHTML, /探针与僵尸治理 3/);
+});
+
+test('R9 empty matrix has neutral KPI cards without false success messages', async t => {
+  const {panel, click, matrix} = await r9Harness(t);
+  Object.assign(matrix, {models: [], cells: [], summary: {total_cells: 0, probes_available: true, ops_available: true}});
+  click('sched-tab', 'models');
+  await wait(25);
+  assert.equal((panel.innerHTML.match(/s2p-aq-mh-kpi-card s2p-aq-mh-muted/g) || []).length, 4);
+  assert.doesNotMatch(panel.innerHTML, /探针运行洁净|无隐形切流热点|当前窗口无撕裂/);
+});
+
 test('R9 Card 5 Zone D validates exact bounds and persists with policy version', async t => {
   const {panel,fire,writes}=await r8SettingsFixture(t);
   assert.match(panel.innerHTML,/模型健康与探针治理告警 · 2 项/);
@@ -9595,6 +9634,7 @@ test('R9 Tab 4 history routes both model and plan entities before burn fallback'
   assert.doesNotMatch(panel.innerHTML,/1h —/);
   click('alert-h-toggle','evt0');
   click('alert-h-toggle','evt1');
+  assert.doesNotMatch(panel.innerHTML, /s2p-aq-alert-entity-snap">—/);
   assert.match(panel.innerHTML,/data-s2p-mh-jump="ft:gpt:org"/);
   assert.match(panel.innerHTML,/data-s2p-mh-plan="42"/);
   click('mh-plan','42');

@@ -396,7 +396,10 @@ func classify(p ProbePlanAuditItem, streak int) (string, string, string) {
 	if !p.Enabled {
 		return "disabled", "plan_disabled", "计划已停用"
 	}
-	if p.ConsecutiveFailures >= streak && p.Success24h == 0 && !telemetry.IsBalanceInsufficientMessage(p.LatestErrorSummary) {
+	if p.ConsecutiveFailures > 0 && telemetry.IsBalanceInsufficientMessage(p.LatestErrorSummary) {
+		return "failing", telemetry.ExemptReasonBalanceInsufficient, "余额或配额不足"
+	}
+	if p.ConsecutiveFailures >= streak && p.Success24h == 0 && p.Fail24h > 0 {
 		if p.Traffic7dSuccess == 0 {
 			if unsupported.MatchString(p.LatestErrorSummary) {
 				return "zombie", "model_not_supported_zero_traffic", "模型或接口不支持 · 7d 零真流量"
@@ -405,7 +408,7 @@ func classify(p ProbePlanAuditItem, streak int) (string, string, string) {
 				return "zombie", "auth_or_waf_blocked_zero_traffic", "鉴权或网关拦截 · 7d 零真流量"
 			}
 		}
-		if p.ConsecutiveFailures >= max(10, streak) && p.Fail24h > 0 {
+		if p.ConsecutiveFailures >= max(10, streak) {
 			return "zombie", "persistent_100pct_failure", "持续连败 · 24h 无成功"
 		}
 	}
@@ -584,7 +587,7 @@ func coverage(result *ModelMatrixResponse, out *ModelProbesResponse, covered map
 			}
 		}
 	}
-	if out.ProbesAvailable && s.ActiveModelsCount > 0 {
+	if out.ProbesAvailable && requests > 0 {
 		s.CoverageBasis = "requests"
 		s.RequestCoveragePct = percent(monitoredRequests, requests)
 		s.UncoveredRequestPct = complement(s.RequestCoveragePct)

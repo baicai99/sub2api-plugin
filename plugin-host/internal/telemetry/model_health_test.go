@@ -116,3 +116,13 @@ func TestAccountDetailModelsOver10AndRecoveredCounts(t *testing.T) {
 		t.Fatalf("bad breakdown: %+v", m)
 	}
 }
+
+func TestStoredModelHealthNullRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "account-quality.json")
+	if err := os.WriteFile(path, []byte(`{"model_health":null}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewConfigStore(path); err == nil {
+		t.Fatal("accepted explicit null in persisted config")
+	}
+}

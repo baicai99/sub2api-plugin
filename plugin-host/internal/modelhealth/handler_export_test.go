@@ -86,10 +86,10 @@ func TestModelsExportCSVFormulaInjectionAndCap(t *testing.T) {
 	s := testService(t, &fakeSource{})
 	p, _ := parse("scope=matrix&format=csv", "export", true)
 	key := cacheKey("matrix", p.query, s.config(), s.policy())
-	s.matrices.Set(key, &ModelMatrixResponse{Cells: []AccountModelCell{{Model: strings.Repeat("x", MaxExportBytes+1)}}}, time.Minute)
+	s.matrices.Set(key, &ModelMatrixResponse{Summary: ModelMatrixSummary{Truncated: true, FinOpsCapability: "full"}, Cells: []AccountModelCell{{Model: strings.Repeat("x", MaxExportBytes+1)}}}, time.Minute)
 	for _, format := range []string{"json", "csv"} {
 		w := request(s, "export?scope=matrix&format="+format)
-		if w.Code != 413 || !strings.Contains(w.Body.String(), "EXPORT_TOO_LARGE") {
+		if w.Header().Get("X-ModelHealth-Truncated") != "" || w.Header().Get("X-FinOps-Capability") != "" || w.Header().Get("Content-Disposition") != "" || w.Code != 413 || !strings.Contains(w.Body.String(), "EXPORT_TOO_LARGE") {
 			t.Fatal(w.Code, w.Body.Len())
 		}
 	}
@@ -105,5 +105,42 @@ func TestModelHandlerRejectsInvalidArguments(t *testing.T) {
 	}
 	if f.calls.Load() != 0 {
 		t.Fatal("invalid requests reached source")
+	}
+}
+
+func TestExportFloatDecimalPrecision(t *testing.T) {
+	for v, want := range map[float64]string{0.0000000123456789: "0.0000000123456789", 123456789.123456: "123456789.123456", -0.00000001: "-0.00000001"} {
+		if got := number(&v); got != want {
+			t.Errorf("%s want %s", got, want)
+		}
+	}
+}
+
+func TestModelMethodsStayBehindAdminWithProxyFallback(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(http.ResponseWriter, *http.Request) { t.Fatal("reached proxy") })
+	s := testService(t, &fakeSource{data: sampleData()})
+	NewHandler(s, enabledPlugin(true)).RegisterRoutes(mux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Role") != "admin" {
+				w.WriteHeader(401)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	for _, path := range []string{"matrix", "probes", "export?scope=matrix&format=json"} {
+		for _, tc := range []struct {
+			method, role string
+			status       int
+		}{{"POST", "", 401}, {"POST", "admin", 405}, {"PUT", "admin", 405}, {"GET", "admin", 200}, {"HEAD", "admin", 200}} {
+			req := httptest.NewRequest(tc.method, "/api/plugins/account-quality/models/"+path, nil)
+			req.Header.Set("X-Test-Role", tc.role)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, req)
+			if w.Code != tc.status || tc.status == 405 && w.Header().Get("Allow") != "GET, HEAD" {
+				t.Fatal(path, tc, w.Code, w.Header())
+			}
+		}
 	}
 }

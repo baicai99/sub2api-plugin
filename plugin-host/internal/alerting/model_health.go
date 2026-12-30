@@ -141,11 +141,13 @@ type modelHealthTick struct {
 	cells       map[string]evaluatedCandidate
 	plans       map[string]telemetry.ModelProbeSignal
 	incidents   map[int64]modelIncident
+	unresolved  map[int64]bool
 }
 
 type modelIncident struct {
-	worst  evaluatedCandidate
-	active []evaluatedCandidate
+	hasNonLatency bool
+	worst         evaluatedCandidate
+	active        []evaluatedCandidate
 }
 
 // EvaluateModelHealth computes all percentiles and thresholds outside Engine.mu.
@@ -163,7 +165,7 @@ func (e *Engine) EvaluateModelHealth(s telemetry.ModelHealthEvaluation) {
 	t := modelHealthTick{
 		version: p.PolicyVersion, ops: s.OpsAvailable, probes: s.ProbesAvailable,
 		cells: make(map[string]evaluatedCandidate, len(s.Cells)),
-		plans: map[string]telemetry.ModelProbeSignal{}, incidents: map[int64]modelIncident{},
+		plans: map[string]telemetry.ModelProbeSignal{}, incidents: map[int64]modelIncident{}, unresolved: map[int64]bool{},
 	}
 	rule := p.Rules.AccountModelDegraded
 	if rule.Enabled {
@@ -179,8 +181,12 @@ func (e *Engine) EvaluateModelHealth(s telemetry.ModelHealthEvaluation) {
 		for _, v := range s.Cells {
 			cand := modelCandidate(v, pool[v.Model], rule, s.OpsAvailable, s.MinSamples)
 			t.cells[cand.entityKey] = cand
+			if !cand.resolvedOK {
+				t.unresolved[v.AccountID] = true
+			}
 			if cand.active {
 				inc := t.incidents[v.AccountID]
+				inc.hasNonLatency = inc.hasNonLatency || cand.observation.TriggerBasis != "latency"
 
 				inc.active = append(inc.active, cand)
 				if len(inc.active) == 1 || cand.confirmTicksRequired < inc.worst.confirmTicksRequired {
@@ -268,13 +274,19 @@ func modelCandidate(v telemetry.ModelHealthSignal, peers []int, rule RuleConfig,
 		if v.TearingTTFTRatio != nil {
 			details["tearing_ttft_ratio"] = *v.TearingTTFTRatio
 		}
-		clean = clean && p95*5 < *rule.TTFTP95Ms*4
-		if enough && v.TTFTP50Ms != nil && *v.TTFTP50Ms > 0 && p95 >= *rule.TTFTP95Ms {
+		if v.TTFTP50Ms != nil && *v.TTFTP50Ms > 0 && p95 >= (*rule.TTFTP95Ms*4+4)/5 {
 			baseline := peerMedian(peers, *v.TTFTP50Ms)
 			details["pool_p50_ms"], _ = baseline.Float64()
 			bound := new(big.Rat).Mul(baseline, decimalThreshold(*rule.TTFTPoolP50Ratio))
 			limit := max(45000, *rule.TTFTP95Ms*2)
-			if big.NewRat(int64(p95), 1).Cmp(bound) >= 0 || len(peers) == 1 && min(p95, *v.TTFTP50Ms) >= limit {
+			// Apply the same absolute and relative gates at 80% for recovery.
+			observed := big.NewRat(int64(p95), 1)
+			solo := len(peers) == 1 && min(p95, *v.TTFTP50Ms) >= limit
+			if observed.Cmp(new(big.Rat).Mul(bound, big.NewRat(4, 5))) >= 0 ||
+				len(peers) == 1 && min(p95, *v.TTFTP50Ms) >= (limit*4+4)/5 {
+				clean = false
+			}
+			if enough && p95 >= *rule.TTFTP95Ms && (observed.Cmp(bound) >= 0 || solo) {
 				if !c.active {
 					c.observation.TriggerBasis = "latency"
 				}
@@ -292,7 +304,9 @@ func modelCandidate(v telemetry.ModelHealthSignal, peers []int, rule RuleConfig,
 // suspended data source must preserve the entire episode (including counters).
 func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCandidate {
 	var out []evaluatedCandidate
-	folded := map[int64]bool{}
+	// Index of the receiving whole-account candidate. A suspended whole
+	// incident has no candidate and must not be split on partial data.
+	folded := map[int64]int{}
 	rules := e.policy.Rules
 	for id, inc := range t.incidents {
 		key := modelAccountKey(id)
@@ -301,12 +315,24 @@ func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCand
 			continue
 		}
 		wasFolded := prev.State == EntityStateFiring || prev.PendingConfirmTicks > 0
+		if wasFolded && !t.ops && prev.TriggerBasis != "latency" {
+			folded[id] = -1
+			continue
+		}
 		if len(inc.active) < 5 && !(len(inc.active) >= 3 && wasFolded) {
+			if prev.State == EntityStateFiring {
+				for i := range inc.active {
+					inc.active[i].confirmTicksRequired = 1
+				}
+			}
 			out = append(out, inc.active...)
 			continue
 		}
-		folded[id] = true
+		folded[id] = len(out)
 		cand := inc.worst
+		if inc.hasNonLatency {
+			cand.observation.TriggerBasis = ""
+		}
 		cand.entityKey = key
 		cand.summary = fmt.Sprintf("#%d · %d 个模型同时异常，已折叠为整号告警", id, len(inc.active))
 		cand.details = map[string]any{"account_id": id, "affected_models": len(inc.active)}
@@ -334,10 +360,17 @@ func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCand
 			continue
 		}
 		whole := st.EntityKey == modelAccountKey(id)
-		if folded[id] && whole {
-			continue
+		idx, isFolded := folded[id]
+		if isFolded {
+			if whole {
+				continue
+			}
+			// Transfer an existing confirmed incident without losing a tick.
+			if idx >= 0 && st.State == EntityStateFiring {
+				out[idx].confirmTicksRequired = 1
+			}
 		}
-		suppress := !rules.AccountModelDegraded.Enabled || e.isAccountAuthDeadFiringLocked(id) || folded[id] || whole && len(t.incidents[id].active) > 0
+		suppress := !rules.AccountModelDegraded.Enabled || e.isAccountAuthDeadFiringLocked(id) || isFolded || whole && len(t.incidents[id].active) > 0
 		if !suppress {
 			if t.cells[st.EntityKey].active {
 				continue
@@ -350,7 +383,7 @@ func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCand
 		if !ok {
 			c = evaluatedCandidate{
 				eventType: st.EventType, entityKey: st.EntityKey, entityName: st.EntityName,
-				platform: st.Platform, groupKeys: st.GroupKeys, resolvedOK: true, resolveTicksRequired: 2,
+				platform: st.Platform, groupKeys: st.GroupKeys, resolvedOK: !whole || !t.unresolved[id], resolveTicksRequired: 2,
 				summary: fmt.Sprintf("#%d · %s · 窗口内无持续异常", id, nonEmpty(st.Model, "整号")),
 				details: map[string]any{"model": st.Model, "total_requests": 0},
 			}
@@ -360,12 +393,19 @@ func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCand
 	}
 	rule := rules.ProbeZombieStorm
 	for key, v := range t.plans {
-		active := v.Enabled && v.Success24h == 0 && v.ConsecutiveFailures >= *rule.MinConsecutiveFailures
-		if !active && e.state.Entities[EventProbeZombieStorm+":"+key].State != EntityStateFiring {
-			continue
+		resolved := !v.Enabled || v.Success24h > 0 || (v.ConsecutiveFailures == 0 && v.Fail24h == 0)
+		if !resolved {
+			if v.BalanceInsufficient || v.DiagnosisCode == "balance_insufficient" {
+				continue
+			}
+			hardMismatch := v.DiagnosisCode == "model_not_supported_zero_traffic" || v.DiagnosisCode == "auth_or_waf_blocked_zero_traffic"
+			if !hardMismatch && (e.isAccountAuthDeadFiringLocked(v.AccountID) ||
+				e.state.Entities[EventAccountBalanceExhausted+":account:"+strconv.FormatInt(v.AccountID, 10)].State == EntityStateFiring) {
+				continue
+			}
 		}
-		if v.Enabled && v.Success24h == 0 && e.isAccountAuthDeadFiringLocked(v.AccountID) &&
-			v.DiagnosisCode != "model_not_supported_zero_traffic" && v.DiagnosisCode != "auth_or_waf_blocked_zero_traffic" {
+		active := !resolved && v.Fail24h > 0 && v.ConsecutiveFailures >= *rule.MinConsecutiveFailures
+		if !active && e.state.Entities[EventProbeZombieStorm+":"+key].State != EntityStateFiring {
 			continue
 		}
 		model := SanitizeModelName(v.Model)
@@ -376,7 +416,7 @@ func (e *Engine) modelHealthCandidatesLocked(t *modelHealthTick) []evaluatedCand
 		out = append(out, evaluatedCandidate{
 			eventType: EventProbeZombieStorm, entityKey: key, entityName: modelLabel(v.AccountName),
 			platform: v.Platform, groupKeys: v.GroupKeys, severity: rule.Severity,
-			active: active, resolvedOK: !v.Enabled || v.Success24h > 0, summary: summary,
+			active: active, resolvedOK: resolved, summary: summary,
 			details: map[string]any{
 				"model": model, "account_id": v.AccountID, "plan_id": v.PlanID,
 				"consecutive_failures": v.ConsecutiveFailures, "success_24h": v.Success24h,

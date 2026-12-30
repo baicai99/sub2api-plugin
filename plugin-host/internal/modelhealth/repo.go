@@ -396,7 +396,7 @@ func (r *repository) plans(ctx context.Context, args []any) ([]ProbePlanAuditIte
 }
 
 // The audit table exposes exact seven-day traffic for every plan. The
-// matrix and watchdog only need to cross-check accounts with failures.
+// matrix only needs to cross-check accounts with failures.
 func (r *repository) traffic(ctx context.Context, start, end time.Time, plans []ProbePlanAuditItem, usage []AccountModelCell, allPlans bool) error {
 	traffic := map[key]int64{}
 	for _, c := range usage {

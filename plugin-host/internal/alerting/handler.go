@@ -71,16 +71,12 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if values := r.Header.Values("If-Match"); len(values) > 0 {
-		raw := strings.TrimSpace(values[0])
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-			raw = raw[1 : len(raw)-1]
-		}
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if len(values) != 1 || err != nil || v < 1 || req.ExpectedPolicyVersion != nil && *req.ExpectedPolicyVersion != v {
+		v, err := telemetry.ResolveExpectedConfigVersion(req.ExpectedPolicyVersion, "", values[0])
+		if len(values) != 1 || values[0] == "" || err != nil || v == nil {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "invalid or inconsistent If-Match")
 			return
 		}
-		req.ExpectedPolicyVersion = &v
+		req.ExpectedPolicyVersion = v
 	}
 	if len(req.SilencedUntilRaw) > 0 {
 		req.SilencedUntilSet = true

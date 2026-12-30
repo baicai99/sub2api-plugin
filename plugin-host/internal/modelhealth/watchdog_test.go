@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"sub2api-plugin-host/internal/alerting"
 	"sub2api-plugin-host/internal/telemetry"
 )
 
@@ -40,7 +41,7 @@ func TestWatchdogOLAPPoliteDeferralAndGracefulShutdown(t *testing.T) {
 	s.diagnostics = func(time.Time) telemetry.DBDiagnostics { return telemetry.DBDiagnostics{OLAPMax: 4} }
 	started := make(chan struct{})
 	f.hook = func(ctx context.Context, q query, bg bool) {
-		if !bg || !q.recovered {
+		if !bg || !q.recovered || !q.probeAudit {
 			t.Error("invalid watchdog query")
 		}
 		close(started)
@@ -106,5 +107,39 @@ func TestDetachedFlightDrained(t *testing.T) {
 	case <-done:
 	default:
 		t.Fatal("flight outlived shutdown")
+	}
+}
+
+func TestBalanceFailureMatrixWatchdogEngine(t *testing.T) {
+	store, err := alerting.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := alerting.NewEngine(store, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if _, err = engine.UpdatePolicy(alerting.PolicyUpdateRequest{Enabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		message string
+		zombie  bool
+	}{{"余额不足 404", false}, {"404", true}} {
+		d := sampleData()
+		d.plans = []ProbePlanAuditItem{{AccountID: 1, PlanID: 9, ModelID: "old", Enabled: true, ConsecutiveFailures: 10, Fail24h: 10, Total24h: 10, LatestErrorSummary: tc.message}}
+		m, p, err := buildMatrix(d, query{}, telemetry.DefaultConfig(), 2)
+		if err != nil || len(p.Plans) != 1 {
+			t.Fatal(err, p)
+		}
+		e := evaluation(time.Now(), engine.ModelHealthPolicy().Version, 5, &m, &p)
+		if !tc.zombie && (p.Plans[0].Status != "failing" || m.Summary.ZombiePlanCount != 0 || !e.Plans[0].BalanceInsufficient || e.Plans[0].DiagnosisCode != "balance_insufficient") {
+			t.Fatal(p, e)
+		}
+		engine.EvaluateModelHealth(e)
+		if engine.IsEntityFiring(alerting.EventProbeZombieStorm, "probe_zombie:account:1:plan:9") != tc.zombie {
+			t.Fatal(tc, e)
+		}
 	}
 }

@@ -339,6 +339,224 @@ func TestModelHealthAdapters(t *testing.T) {
 			if err != nil || !strings.Contains(string(raw), "ft:gpt-4:org") {
 				t.Fatal(kind, err)
 			}
+			if kind == ChannelTypeFeishu && !strings.Contains(string(raw), `\n  测试模型`) {
+				t.Fatal("missing Feishu markdown indentation", string(raw))
+			}
+		}
+	}
+}
+
+func TestModelHealthPeerMedianRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		p50, p95, clean int
+		errors          int64
+	}{
+		{"slow_pool", 20000, 25000, 25000, 10},
+		{"latency", 8000, 22000, 15000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := mhEngine(t)
+			run := func(errs int64, p95, want int) {
+				t.Helper()
+				tick := mhTick(errs)
+				for i := range 2 {
+					peer := mhTick(0).Cells[0]
+					peer.AccountID += int64(i + 1)
+					tick.Cells = append(tick.Cells, peer)
+				}
+				for i := range tick.Cells {
+					tick.Cells[i].TTFTP50Ms = &tc.p50
+					tick.Cells[i].TTFTSampleCount = 25
+				}
+				tick.Cells[0].TTFTP95Ms = &p95
+				e.EvaluateModelHealth(tick)
+				if n := e.GetConfig().Runtime.ModelHealthFiringCount; n != want {
+					t.Fatalf("%dms: firing=%d want %d", p95, n, want)
+				}
+			}
+			run(tc.errors, tc.p95, 0)
+			run(tc.errors, tc.p95, 1)
+			if tc.name == "latency" {
+				run(0, 17000, 1)
+				run(0, 17000, 1)
+				run(0, 16000, 1)
+			}
+			run(0, tc.clean, 1)
+			run(0, tc.clean, 0)
+		})
+	}
+}
+
+func mhMultiTick(count int, errors int64) telemetry.ModelHealthEvaluation {
+	tick := mhTick(errors)
+	for i := 1; i < count; i++ {
+		cell := tick.Cells[0]
+		cell.Model = fmt.Sprintf("other-%d", i)
+		tick.Cells = append(tick.Cells, cell)
+	}
+	return tick
+}
+
+func TestModelHealthFoldedDeadBandNoPrematureRecovery(t *testing.T) {
+	now := time.Now().UTC()
+	cap := new(capturedWebhook)
+	e, d, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		cap.add(data)
+		w.WriteHeader(200)
+	}, &now)
+	for i, errors := range []int64{8, 8, 0, 5, 5, 5, 0, 0} {
+		e.EvaluateModelHealth(mhMultiTick(5, errors))
+		if !d.WaitIdle(3 * time.Second) {
+			t.Fatal("pending delivery")
+		}
+		want := []int{0, 1, 1, 1, 1, 1, 1, 2}[i]
+		if cap.count() != want || e.IsEntityFiring(EventAccountModelDegraded, modelAccountKey(122)) != (want == 1) {
+			t.Fatalf("tick %d deliveries=%d, want %d", i, cap.count(), want)
+		}
+	}
+	if !strings.Contains(fmt.Sprint(cap.last()), "resolved") {
+		t.Fatal(cap.last())
+	}
+}
+
+func TestModelHealthFoldedMixedOpsSuspension(t *testing.T) {
+	e := mhEngine(t)
+	tick := mhMultiTick(5, 8)
+	first := &tick.Cells[0]
+	first.VisibleErrorCount, first.SuccessCount = 0, 25
+	first.TTFTSampleCount = 25
+	first.TTFTP50Ms, first.TTFTP95Ms = valuePtr(8000), valuePtr(22000)
+	for range 2 {
+		e.EvaluateModelHealth(tick)
+	}
+	tick.OpsAvailable = false
+	e.EvaluateModelHealth(tick)
+	if !e.IsEntityFiring(EventAccountModelDegraded, modelAccountKey(122)) || e.GetConfig().Runtime.ModelHealthFiringCount != 1 {
+		t.Fatal("one remaining visible latency incident split the suspended account")
+	}
+	first.TTFTP95Ms = valuePtr(10000)
+	for range 3 {
+		e.EvaluateModelHealth(tick)
+	}
+	if !e.IsEntityFiring(EventAccountModelDegraded, modelAccountKey(122)) {
+		t.Fatal("mixed incident resolved while Ops disabled")
+	}
+}
+
+func TestModelHealthP1FoldAndUnfoldContinuity(t *testing.T) {
+	e := mhEngine(t)
+	for _, tc := range []struct{ count, want int }{{4, 0}, {4, 4}, {5, 1}, {3, 1}, {2, 2}, {0, 2}, {0, 0}} {
+		tick := mhMultiTick(tc.count, 8)
+		if tc.count == 0 {
+			tick.Cells = nil
+		}
+		e.EvaluateModelHealth(tick)
+		if n := e.GetConfig().Runtime.ModelHealthFiringCount; n != tc.want {
+			t.Fatalf("%d affected: %d firing want %d", tc.count, n, tc.want)
+		}
+		if tc.count > 0 {
+			for _, st := range e.state.Entities {
+				if st.LastResolvedAt != nil {
+					t.Fatal("false recovery", st)
+				}
+			}
+		}
+	}
+}
+
+func TestModelHealthProbeBalanceSuspension(t *testing.T) {
+	e := mhEngine(t)
+	tick := mhTick(0)
+	tick.Plans = []telemetry.ModelProbeSignal{mhPlan()}
+	p := &tick.Plans[0]
+	run := func(want bool) {
+		t.Helper()
+		e.EvaluateModelHealth(tick)
+		if e.IsEntityFiring(EventProbeZombieStorm, "probe_zombie:account:122:plan:42") != want {
+			t.Fatal(*p, want)
+		}
+	}
+	p.BalanceInsufficient = true
+	run(false)
+	p.BalanceInsufficient = false
+	p.DiagnosisCode = "balance_insufficient"
+	run(false)
+	p.DiagnosisCode = "persistent_100pct_failure"
+	e.EvaluateRuntimeTick(HealthSnapshot{Accounts: []AccountSignal{{AccountID: 122, IsBalanceExhausted: true}}})
+	if !e.IsEntityFiring(EventAccountBalanceExhausted, "account:122") {
+		t.Fatal("balance incident missing")
+	}
+	run(false)
+	p.DiagnosisCode = "model_not_supported_zero_traffic"
+	run(true)
+	p.DiagnosisCode = "persistent_100pct_failure"
+	run(true)
+	p.Success24h = 1
+	run(false)
+}
+
+func TestModelHealthProbeIdleWindowRecovery(t *testing.T) {
+	e := mhEngine(t)
+	tick := mhTick(0)
+	tick.Plans = []telemetry.ModelProbeSignal{mhPlan()}
+	for _, tc := range []struct {
+		failures     int64
+		streak, want int
+	}{{0, 10, 0}, {10, 10, 1}, {2, 2, 1}, {0, 0, 0}} {
+		tick.Plans[0].Fail24h, tick.Plans[0].ConsecutiveFailures = tc.failures, tc.streak
+		e.EvaluateModelHealth(tick)
+		if e.GetConfig().Runtime.ModelHealthFiringCount != tc.want {
+			t.Fatal(tc)
+		}
+	}
+}
+
+func TestModelHealthPruneStateInMemoryAndOnDisk(t *testing.T) {
+	e := mhEngine(t)
+	now := time.Now().UTC()
+	stale := now.Add(-time.Duration(StatePruneDays+1) * 24 * time.Hour)
+	for key, st := range map[string]EntityAlertState{
+		"stale":   {State: EntityStateOK, LastEvaluatedAt: stale},
+		"recent":  {State: EntityStateOK, LastEvaluatedAt: now},
+		"pending": {State: EntityStateOK, LastEvaluatedAt: stale, PendingConfirmTicks: 1},
+		"open":    {State: EntityStateFiring, LastEvaluatedAt: stale},
+	} {
+		st.EventType = EventAccountAuthDead
+		st.EntityKey = key
+		e.state.Entities[key] = st
+	}
+	e.EvaluateModelHealth(mhTick(8))
+	if len(e.state.Entities) != 4 {
+		t.Fatal(e.state.Entities)
+	}
+	e.EvaluateModelHealth(mhTick(0))
+	for _, states := range []map[string]EntityAlertState{e.state.Entities, e.store.LoadState(nil).Entities} {
+		if len(states) != 3 || states["recent"].State != EntityStateOK || states["pending"].PendingConfirmTicks != 1 || states["open"].State != EntityStateFiring {
+			t.Fatal(states)
+		}
+	}
+}
+
+func TestModelHealthLegacyEmptyEventsMigration(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ensureDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(st.ChannelsPath(), []byte(`{"channels":[{"id":"legacy","events":[]}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	channels, err := st.LoadChannels()
+	if err != nil || len(channels) != 1 || len(channels[0].Events) != 9 {
+		t.Fatal(err, channels)
+	}
+	for _, event := range channels[0].Events {
+		if IsModelHealthDomainEventType(event) {
+			t.Fatal(event)
 		}
 	}
 }

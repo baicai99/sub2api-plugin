@@ -315,6 +315,16 @@ func (s *Store) SaveStateIfGenSeq(gen, seq uint64, st StateFile, now time.Time) 
 	return nil
 }
 
+// The caller owns the map or holds Engine.mu. Keep pending confirmations,
+// firing episodes and recent cooldown history, but discard unconfirmed noise.
+func pruneEntity(st EntityAlertState, cutoff time.Time) bool {
+	if st.State != EntityStateOK || st.PendingConfirmTicks != 0 {
+		return false
+	}
+	return !st.LastEvaluatedAt.IsZero() && st.LastEvaluatedAt.Before(cutoff) ||
+		IsModelHealthDomainEventType(st.EventType) && st.FireCount == 0 && st.FirstFiredAt == nil && st.LastNotifiedAt == nil && !st.NotifiedInEpisode
+}
+
 func (s *Store) saveStateLocked(st StateFile, now time.Time) error {
 	if err := s.ensureDir(); err != nil {
 		return err
@@ -341,7 +351,7 @@ func (s *Store) saveStateLocked(st StateFile, now time.Time) error {
 		st.Entities = make(map[string]EntityAlertState)
 	} else {
 		for k, v := range st.Entities {
-			if v.State == EntityStateOK && !v.LastEvaluatedAt.IsZero() && v.LastEvaluatedAt.Before(entityCutoff) && v.PendingConfirmTicks == 0 {
+			if pruneEntity(v, entityCutoff) {
 				delete(st.Entities, k)
 			}
 		}

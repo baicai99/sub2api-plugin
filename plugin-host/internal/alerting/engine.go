@@ -1745,7 +1745,13 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 
 	// Silently close firing entities that disappeared from the snapshot (e.g. soft-deleted account or vanished group),
 	// ONLY for event types evaluated in this tick (never touch account entities on a credential-only auto_apply_failure snapshot!).
+	entityCutoff := now.Add(-time.Duration(StatePruneDays) * 24 * time.Hour)
 	for stateKey, st := range e.state.Entities {
+		if pruneEntity(st, entityCutoff) {
+			delete(e.state.Entities, stateKey)
+			stateDirty = true
+			continue
+		}
 		if DomainOfEventType(st.EventType) != domain || !evaluatedTypes[st.EventType] || finance != nil && finance.Preserve[st.EntityKey] {
 			continue
 		}

@@ -155,3 +155,48 @@ func TestRepoProbeAuditChecksHealthy7d(t *testing.T) {
 		t.Fatal(err, plans, calls)
 	}
 }
+
+func TestFaultScanRecoveredSwitchAndProbeFallback(t *testing.T) {
+	r := &repository{}
+	attempts := 0
+	r.read = func(_ context.Context, sql string, _ []any, scan func(pgx.Rows) error) error {
+		switch sql {
+		case errorSQL:
+			return scan(mockRows{scan: func(dst ...any) error {
+				all, visible := 502, 429
+				*dst[2].(*int64) = 1
+				*dst[3].(*int64) = 2
+				*dst[5].(**int) = &all
+				*dst[6].(*string) = "gateway"
+				*dst[7].(**int) = &visible
+				*dst[8].(*string) = "limit"
+				return nil
+			}})
+		case planSQL(0):
+			attempts++
+			return &pgconn.PgError{Code: "42703"}
+		case planSQL(1):
+			return scan(mockRows{scan: func(dst ...any) error {
+				*dst[0].(*int64) = 42
+				*dst[2].(*string) = "model"
+				*dst[4].(*bool) = true
+				return nil
+			}})
+		}
+		return errors.New("unexpected SQL")
+	}
+	for _, tc := range []struct {
+		rec    bool
+		status int
+		kind   string
+	}{{true, 502, "gateway"}, {false, 429, "limit"}} {
+		rows, err := r.faults(context.Background(), nil, tc.rec)
+		if err != nil || len(rows) != 1 || rows[0].TopErrorStatus == nil || *rows[0].TopErrorStatus != tc.status || rows[0].TopErrorType != tc.kind || rows[0].VisibleErrorCount != 1 || rows[0].RecoveredErrorCount != 2 {
+			t.Fatal(rows, err)
+		}
+		plans, ok, err := r.plans(context.Background(), nil)
+		if err != nil || !ok || len(plans) != 1 || plans[0].PlanID != 42 || plans[0].ModelID != "model" || !plans[0].Enabled || r.probeLevel.Load() != 1 || attempts != 1 {
+			t.Fatal(plans, ok, err)
+		}
+	}
+}

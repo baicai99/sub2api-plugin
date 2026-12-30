@@ -260,9 +260,9 @@ func main() {
 		logger.Warn("model queries did not finish before shutdown deadline", "error", err)
 	}
 	cancelDrain()
-	waitForScheduler(scoringScheduler.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
-	waitForScheduler(watchdog.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
-	waitForScheduler(modelHealthWatchdog.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
+	waitForScheduler(scoringScheduler.Done(), time.Until(deadline), logger)
+	waitForScheduler(watchdog.Done(), time.Until(deadline), logger)
+	waitForScheduler(modelHealthWatchdog.Done(), time.Until(deadline), logger)
 	// [3] Drain bounded alert dispatcher queue (up to 10s) before closing PG pool
 	alertDispatcher.Shutdown(10 * time.Second)
 
@@ -492,21 +492,24 @@ func waitForScheduler(done <-chan struct{}, timeout time.Duration, logger *slog.
 	if done == nil {
 		return true
 	}
-	if timeout <= 0 {
-		<-done
-		return true
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case <-done:
 		return true
-	case <-timer.C:
-		if logger != nil {
-			logger.Warn("timed out waiting for background worker to stop before closing database pool", "timeout", timeout)
-		}
-		return false
+	default:
 	}
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+		}
+	}
+	if logger != nil {
+		logger.Warn("timed out waiting for background worker to stop before closing database pool", "timeout", timeout)
+	}
+	return false
 }
 
 func initLogger(level string) *slog.Logger {

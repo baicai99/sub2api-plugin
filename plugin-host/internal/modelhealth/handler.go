@@ -31,6 +31,11 @@ func (h *Handler) enabled(fn http.HandlerFunc) http.Handler {
 			httpx.WriteError(w, 404, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			httpx.WriteError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "expected GET or HEAD")
+			return
+		}
 		fn(w, r)
 	})
 }
@@ -38,7 +43,7 @@ func (h *Handler) enabled(fn http.HandlerFunc) http.Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
 	for _, endpoint := range []string{"matrix", "probes", "export"} {
 		protected := adminWrap(h.enabled(func(w http.ResponseWriter, r *http.Request) { h.serve(w, r, endpoint) }))
-		mux.HandleFunc("GET /api/plugins/account-quality/models/"+endpoint, func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("/api/plugins/account-quality/models/"+endpoint, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Pragma", "no-cache")
 			w.Header().Set("X-Content-Type-Options", "nosniff")

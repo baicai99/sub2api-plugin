@@ -31,11 +31,9 @@ func writeExport(w http.ResponseWriter, p params, data any) error {
 	switch v := data.(type) {
 	case *ModelMatrixResponse:
 		start, end, capability = v.WindowStart, v.WindowEnd, v.Summary.FinOpsCapability
-		w.Header().Set("X-ModelHealth-Truncated", strconv.FormatBool(v.Summary.Truncated))
 	case *ModelProbesResponse:
 		start, end, capability = v.WindowStart, v.WindowEnd, v.FinOpsCapability
 	}
-	w.Header().Set("X-FinOps-Capability", capability)
 	if p.format == "json" {
 		doc := map[string]any{"export_schema_version": 1, "exported_at": now.Format(time.RFC3339), "scope": p.scope, "view": p.view, "window": p.window, "window_start": start, "window_end": end, "data": data}
 		if err := json.NewEncoder(&b).Encode(doc); err != nil {
@@ -57,6 +55,10 @@ func writeExport(w http.ResponseWriter, p params, data any) error {
 		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	}
+	if v, ok := data.(*ModelMatrixResponse); ok {
+		w.Header().Set("X-ModelHealth-Truncated", strconv.FormatBool(v.Summary.Truncated))
+	}
+	w.Header().Set("X-FinOps-Capability", capability)
 	// All name components are enums checked by parse(), never operator text.
 	name := fmt.Sprintf("sub2api-model-%s-%s-%s-%s.%s", p.scope, p.window, p.view, now.Format("20060102"), p.format)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
@@ -67,6 +69,9 @@ func writeExport(w http.ResponseWriter, p params, data any) error {
 func number[T int | float64 | scoring.MicroUSD](v *T) string {
 	if v == nil {
 		return ""
+	}
+	if f, ok := any(*v).(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
 	}
 	return fmt.Sprint(*v)
 }

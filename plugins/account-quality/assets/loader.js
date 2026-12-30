@@ -9993,6 +9993,7 @@
               '</div>';
             }
 
+            var evidence = histEvidence(entry);
             var entityExpandHtml = '';
             if (expanded) {
               var entList = Array.isArray(entry.entities) && entry.entities.length > 0
@@ -10012,7 +10013,8 @@
                           (ent.entity_key ? '<span class="s2p-aq-alert-entity-key">' + escapeHtml(ent.entity_key) + '</span>' : '') +
                           (ent.group_label ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.group_label) + '</span>' : (ent.platform ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.platform) + '</span>' : '')) +
                         '</div>' +
-                        '<span class="s2p-aq-alert-entity-snap">' + escapeHtml(ent.summary || '—') + '</span>' + wdActions(ent, true) +
+                        (ent.summary || evidence.indexOf('s2p-aq-alert-mh-snap') < 0 ?
+                          '<span class="s2p-aq-alert-entity-snap">' + escapeHtml(ent.summary || '—') + '</span>' : '') + wdActions(ent, true) +
                       '</div>';
                     }).join('') + '</div>'
                   : '<div class="s2p-aq-alert-entity-more">无受影响实体明细</div>') +
@@ -10035,7 +10037,7 @@
                 '</div>' +
                 '<div class="s2p-aq-alert-meta-row">' + chBadgeHtml + metaParts.join('<span class="s2p-aq-alert-meta-sep" aria-hidden="true">·</span>') + '</div>' +
               '</button>' +
-              histEvidence(entry) + reasonStripHtml +
+              evidence + reasonStripHtml +
               entityExpandHtml +
             '</article>';
           }).join('');
@@ -13469,9 +13471,14 @@
       var uncovered = basis === 'requests' ? s.uncovered_request_pct : basis === 'revenue' ? s.uncovered_revenue_pct : null;
       var available = s.probes_available && uncovered != null && s.probe_coverage_pct != null;
       function card(key, label, val, hint, tone, disabled, bar) {
+        if (empty && !(key === 'plans' && s.zombie_plan_count)) {
+          tone = 'muted';
+          if (!disabled) hint = '当前窗口暂无模型请求';
+          disabled = true;
+        }
         return '<button type="button" class="s2p-aq-mh-kpi-card s2p-aq-mh-' + tone + '" data-s2p-mh-kpi="' + key +
           '" aria-pressed="' + (sched.mhFlag === key) + '"' + (disabled ? ' disabled' : '') + '><span>' + label +
-          '</span><strong>' + (empty || disabled ? '—' : escapeHtml(val)) + '</strong><small>' + escapeHtml(hint) + '</small>' +
+          '</span><strong>' + (disabled ? '—' : escapeHtml(val)) + '</strong><small title="' + escapeHtml(hint) + '">' + escapeHtml(hint) + '</small>' +
           (bar && !empty && !disabled ? mhBar(s.probe_coverage_pct, tone) : '') + '</button>';
       }
       return '<div class="s2p-aq-mh-kpi-grid">' +
@@ -13498,7 +13505,10 @@
     function mhToolbar(s, cells, probes) {
       var p = sched.mhProbesData || {};
       var c = p.coverage_summary || {};
-      var blind = (p.uncovered_models || []).length + (c.zombie_plans || 0);
+      var blind = sched.mhProbesData ? (p.uncovered_models || []).length + (c.zombie_plans || 0) :
+        ((sched.mhMatrixData || {}).models || []).filter(function (m) {
+          return m.probe_coverage_status === 'uncovered';
+        }).length + (s.zombie_plan_count || 0);
       var groups = Object.create(null), platforms = Object.create(null);
       cells.concat(p.plans || []).forEach(function (cell) {
         if (cell.platform) platforms[cell.platform] = cell.platform;
@@ -13508,7 +13518,7 @@
       if (sched.mhLockedModel) chips += mhButton('unlock', 1, '锁定模型: ' + sched.mhLockedModel + ' ×');
       if (sched.mhSearch) chips += mhButton('clear', 1, '搜索: ' + sched.mhSearch + ' ×');
       if (sched.mhFlag) chips += mhButton('kpi', sched.mhFlag, '快捷筛选 ×');
-      if (chips || sched.mhOnly || sched.mhGroup || sched.mhPlatform) chips += mhButton('reset', 1, '重置全部');
+      if (chips) chips += mhButton('reset', 1, '重置全部');
       return '<div class="s2p-aq-mh-toolbar"><div class="s2p-aq-mh-tools"><div role="tablist" aria-label="模型视角" class="s2p-aq-mh-views">' +
         [['models','按模型聚合','按模型',s.total_models],['cells','账号×模型明细','明细矩阵',s.truncated ? '1000+' : s.returned_cells],['probes','探针与僵尸治理','探针治理',blind || '']].map(function (view) {
           return '<button type="button" role="tab" aria-selected="' + (sched.mhView === view[0]) + '" data-s2p-mh-view="' + view[0] +
@@ -13561,7 +13571,7 @@
 
     function mhProfit(m, s) {
       if (s.finops_capability !== 'full' || m.gross_margin == null) return '—';
-      return '<b class="s2p-aq-mh-' + (m.gross_margin < 0 ? 'crit' : 'ok') + '">' + (m.gross_margin > 0 ? '+' : '') + wdUSD(m.gross_margin) + '</b>';
+      return '<b class="s2p-aq-mh-' + (m.gross_margin < 0 ? 'crit' : 'ok') + '">' + escapeHtml(formatFinUsd(m.gross_margin, { signed: true })) + '</b>';
     }
 
     function mhProbe(m, s, cell) {
@@ -13591,7 +13601,7 @@
       }
       if (flags.indexOf('model_margin_inversion') >= 0) {
         tags.push(mhTag('毛利倒挂', 'crit'));
-        note = note || '单模型 ' + wdUSD(m.gross_margin);
+        note = note || '单模型 ' + formatFinUsd(m.gross_margin, { signed: true });
       }
       if (!tags.length) {
         if (m.cell_status === 'critical') return mhTag('高危', 'crit');
@@ -13621,7 +13631,7 @@
     function mhCellTable(cells, data, nested) {
       var s = data.summary, noCost = s.finops_capability === 'unavailable';
       var cols = nested ? [['账号',182],['诊断对比',132],['请求 / 错误率',112],['TTFT P95 / TPS',104],['缓存 / 毛利',96],['探针',58],['操作',108]] :
-        [['账号 / 模型',214],['诊断与撕裂对比',172],['错误率',84,'error_rate_pct'],['TTFT P95',82,'ttft_p95_ms'],['缓存 / TPS',80],['毛利',70,'gross_margin'],['探针',46],['操作',68]];
+        [['账号 / 模型',194],['诊断与撕裂对比',172],['错误率',84,'error_rate_pct'],['TTFT P95',82,'ttft_p95_ms'],['缓存 / TPS',80],['毛利',70,'gross_margin'],['探针',46],['操作',88]];
       var sorted = cells.slice().sort(function (a, b) {
         var k = !nested && sched.mhSort;
         if (!k) return mhCompare(a, b);
@@ -13652,7 +13662,7 @@
           return '<tr' + (tone ? ' class="s2p-aq-mh-risk s2p-aq-mh-' + tone + '"' : '') + '>' +
             mhTD('账号', mhName(account + (nested ? '' : ' · ' + m.platform)) + mhSmall(nested ? [m.platform].concat(m.group_names || []).join(' · ') : m.model), 'entity') +
             mhTD('诊断', mhRisk(m, nested) + latest, 'diagnosis') +
-            mhTD('错误率', (s.ops_available ? '<b class="' + getErrorRateColorClass(m, mhMinSamples()) + '">' + mhNum(m.error_rate_pct, '%') + '</b>' : '未开启 Ops') +
+            mhTD('错误率', (s.ops_available ? '<b class="' + getErrorRateColorClass(m, mhMinSamples()) + '">' + mhNum(m.error_rate_pct, '%') + '</b>' : '<span class="s2p-aq-mh-muted">未开启 Ops</span>') +
               mhSmall((s.ops_available ? errors + '错/' : '') + Number(m.total_requests) + '总')) +
             mhTD('TTFT P95', '<b class="' + getTtftColorClass(m, mhMinSamples()) + '">' + mhTime(m.ttft_p95_ms) + '</b>' + mhSmall(nested ? tps : 'P50 ' + mhTime(m.ttft_p50_ms))) +
             mhTD(nested ? '缓存 / 毛利' : '缓存 / TPS', mhCache(m) + (nested ? '<div>' + mhProfit(m, s) + '</div>' : mhSmall(tps))) +
@@ -13681,10 +13691,11 @@
           var badge = badges.length ? mhTag(badges[0] + (badges.length > 1 ? ' +' + (badges.length - 1) : ''), badges[0] === '高危' ? 'crit' : 'silent', badges.join(' · ')) : '';
           var row = '<tr data-s2p-mh-expand="' + escapeHtml(name) + '">' +
             mhTD('模型', '<button type="button" class="s2p-aq-mh-model-btn" aria-expanded="' + expanded + '">' + (expanded ? '▾ ' : '▸ ') +
-              mhName(name) + badge + '</button>' + mhSmall(m.account_count + ' 个账号承接' + (m.tearing_account_count ? ' · ' + m.tearing_account_count + ' 号撕裂' : '')), 'entity') +
+              mhName(name) + badge + '</button>' + '<small class="s2p-aq-mh-secondary">' + Number(m.account_count) + ' 个账号承接' +
+              (m.tearing_account_count ? ' · <span class="s2p-aq-mh-crit">' + Number(m.tearing_account_count) + ' 号撕裂</span>' : '') + '</small>', 'entity') +
             mhTD('请求数', escapeHtml(formatCompactCount(m.total_requests))) +
             mhTD('错误率', s.ops_available ? '<b class="' + getErrorRateColorClass(m, mhMinSamples()) + '">' + mhNum(m.error_rate_pct, '%') + '</b>' +
-              (m.recovered_error_count ? mhSmall((data.include_recovered ? '含切流 +' : '另有切流 ') + m.recovered_error_count,'silent') : '') : '未开启 Ops') +
+              (m.recovered_error_count ? mhSmall((data.include_recovered ? '含切流 +' : '另有切流 ') + m.recovered_error_count,'silent') : '') : '<span class="s2p-aq-mh-muted">未开启 Ops</span>') +
             mhTD('TTFT P95', '<b class="' + getTtftColorClass(m, mhMinSamples()) + '">' + mhTime(m.ttft_p95_ms) + '</b>' + mhSmall('P50 ' + mhTime(m.ttft_p50_ms))) +
             mhTD('缓存率', mhCache(m)) +
             (noCost ? '' : mhTD('净毛利', mhProfit(m, s) + (s.finops_capability === 'full' ? mhSmall(mhNum(m.gross_margin_pct,'%')) : ''))) +
@@ -13729,7 +13740,7 @@
         return '<tr data-s2p-mh-plan-row="' + escapeHtml(p.plan_id) + '" class="' + (failed ? 's2p-aq-mh-risk s2p-aq-mh-' + tone[p.status] : '') + '">' +
           mhTD('状态', mhTag(status[p.status],tone[p.status]) + mhSmall('Plan #' + p.plan_id)) +
           mhTD('账号 / 测试模型', mhName(p.account_name + ' #' + p.account_id) + mhSmall(p.model_id) + mhSmall(p.cron_expression), 'entity') +
-          mhTD('连败与真流量', '<b>连败 ' + Number(p.consecutive_failures) + ' 次</b>' + mhSmall('24h 败 ' + p.fail_24h + '/' + p.total_24h) +
+          mhTD('连败与真流量', (p.consecutive_failures === 0 ? '<span class="s2p-aq-mh-muted">连败 0 次</span>' : '<b>连败 ' + Number(p.consecutive_failures) + ' 次</b>') + mhSmall('24h 败 ' + p.fail_24h + '/' + p.total_24h) +
             (p.traffic_7d_success === 0 ? mhTag('7d 零真流量','zombie','近 7 天该模型无成功请求，请核查测试计划') : mhSmall('7d 真流量 ' + p.traffic_7d_success + ' 次'))) +
           mhTD('错误摘要 / 延迟', failed ? '<b>' + escapeHtml(p.diagnosis_reason) + '</b><div class="s2p-aq-mh-clamp" title="' + escapeHtml(p.latest_error_summary) + '">' +
             escapeHtml(p.latest_error_summary) + '</div>' : '最近延迟 ' + wdNumber(p.latest_latency_ms,'ms') + mhSmall('最后运行 ' + formatAlertRelativeTime(p.last_run_at))) +
@@ -13740,7 +13751,7 @@
         (cards || '<div class="s2p-aq-empty-box">' + (sched.mhSearch ? '当前筛选条件无匹配单元' : c.active_models_count ? '✓ 当前活跃主力模型均已配置启用探针' : '当前窗口暂无活跃模型') + '</div>') +
         '</section><section class="s2p-aq-mh-probe-plans" data-s2p-mh-zone="plans"><div class="s2p-aq-mh-head">现有定时探针健康与僵尸审计<div>' + totals + '</div></div>' +
         (planRows ? '<table class="s2p-aq-mh-table s2p-aq-mh-card-list">' +
-          mhHeader([['状态',76],['账号 / 测试模型',196],['连败与真流量',150],['脱敏错误摘要 / 延迟',264],['直达操作',130]]) + '<tbody>' + planRows + '</tbody></table>' :
+          mhHeader([['状态',76],['账号 / 测试模型',196],['连败与真流量',150],['脱敏错误摘要 / 延迟',250],['直达操作',144]]) + '<tbody>' + planRows + '</tbody></table>' :
           '<div class="s2p-aq-empty-box">暂无匹配探针计划</div>') + '</section>';
     }
 
@@ -13761,8 +13772,9 @@
         return grouped[m.model] || mhMatches(m);
       });
       var flat = sched.mhView === 'cells';
-      var banner = s.truncated ? '<div class="s2p-aq-mh-trunc-banner">当前共 ' + Number(s.total_cells) + ' 个账号×模型单元，已按严重度优先展示前 ' +
-        Number(s.returned_cells) + ' 条；请使用平台、分组或模型筛选缩小范围。' + (sched.mhOnly ? '' : mhButton('only',1,'仅看异常/撕裂')) + '</div>' : '';
+      var banner = s.truncated ? '<div class="s2p-aq-mh-trunc-banner"><span>当前共 ' + Number(s.total_cells) + ' 个账号×模型单元，已按严重度优先展示前 ' +
+        Number(s.returned_cells) + ' 条；请使用平台、分组或模型筛选缩小范围。</span>' +
+        (sched.mhOnly ? '' : '<span class="s2p-aq-mh-banner-actions">' + mhButton('only',1,'仅看异常/撕裂') + '</span>') + '</div>' : '';
       if (!(flat ? cells : models).length) {
         return banner + '<div class="s2p-aq-empty-box">' + (s.total_cells || sched.mhLockedModel || sched.mhGroup || sched.mhPlatform || sched.mhSearch ?
           '当前筛选条件无匹配单元 ' + mhButton('reset',1,'重置筛选') : '当前窗口暂无模型请求数据，建议切换至 7d') + '</div>';
@@ -13781,9 +13793,9 @@
       if (s.finops_capability && s.finops_capability !== 'full') caps.push('成本口径降级（毛利不可用' + (s.coverage_basis === 'requests' ? '，按请求量计算覆盖率' : '') + '）');
       var body = '';
       if (sched.mhError) {
-        body += '<div class="s2p-aq-mh-busy-banner" role="alert">' + escapeHtml(sched.mhError) +
+        body += '<div class="s2p-aq-mh-busy-banner" role="alert"><span>' + escapeHtml(sched.mhError) +
           (data ? '，当前继续展示 ' + escapeHtml(formatAlertRelativeTime(data.generated_at)) + ' 的缓存快照' : '') +
-          mhButton('retry',1,'重试') + mhButton('dismiss',1,'×',' aria-label="关闭提示"') + '</div>';
+          '</span><span class="s2p-aq-mh-banner-actions">' + mhButton('retry',1,'重试') + mhButton('dismiss',1,'×',' aria-label="关闭提示"') + '</span></div>';
       }
       if (data) {
         if (caps.length) body += '<div class="s2p-aq-mh-cap-strip">' + caps.join(' · ') + '</div>';

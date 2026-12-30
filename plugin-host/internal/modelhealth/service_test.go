@@ -274,3 +274,94 @@ func TestModelHealthSanitizeBeforeTruncation(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestCoverageBelowActionThreshold(t *testing.T) {
+	d := sampleData()
+	d.usage = nil
+	d.faults = nil
+	for _, name := range []string{"A", "B", "C"} {
+		// Mirror both grouping sets emitted by the repository.
+		row := AccountModelCell{AccountID: 1, Model: name, SuccessCount: 5, ActualCost: scoring.MicroUSDPtr(10_000_000)}
+		d.usage = append(d.usage, row)
+		row.AccountID = 0
+		d.usage = append(d.usage, row)
+	}
+	for _, tc := range []struct{ cap, basis string }{{"full", "revenue"}, {"unavailable", "requests"}} {
+		d.capability = tc.cap
+		m, p, err := buildMatrix(d, query{}, telemetry.DefaultConfig(), 2)
+		s := m.Summary
+		if err != nil || s.CoverageBasis != tc.basis || s.ProbeCoveragePct == nil || *s.ProbeCoveragePct != 0 || s.UncoveredRequestPct == nil || *s.UncoveredRequestPct != 100 || p.CoverageSummary.ActiveModelsCount != 0 || len(p.UncoveredModels) != 0 {
+			t.Fatal(s, p, err)
+		}
+		if tc.basis == "revenue" && (s.UncoveredRevenuePct == nil || *s.ProbeCoveragePct+*s.UncoveredRevenuePct != 100) {
+			t.Fatal(s)
+		}
+	}
+	for _, tc := range []dataset{{probes: true}, {usage: d.usage, accounts: d.accounts}} {
+		m, _, err := buildMatrix(tc, query{}, telemetry.DefaultConfig(), 2)
+		if err != nil || m.Summary.CoverageBasis != "none" || m.Summary.ProbeCoveragePct != nil || m.Summary.UncoveredRequestPct != nil {
+			t.Fatal(m.Summary, err)
+		}
+	}
+}
+
+func TestModelSingleSiblingNineSamplesAndSmallLoss(t *testing.T) {
+	for _, single := range []bool{true, false} {
+		d := sampleData()
+		d.usage[1].SuccessCount = 4
+		d.usage[1].ActualCost = scoring.MicroUSDPtr(1)
+		d.usage[1].AccountCost = scoring.MicroUSDPtr(2_000_000)
+		d.faults[0].VisibleErrorCount = 5
+		d.faults[0].RecoveredErrorCount = 0
+		if single {
+			d.usage = d.usage[1:]
+			d.usage[0].SuccessCount = 10
+		}
+		m, _, err := buildMatrix(d, query{}, telemetry.DefaultConfig(), 2)
+		if err != nil || len(m.Cells) != len(d.usage) || m.Summary.TearingCells != 0 || m.Summary.MarginInversionCells != 0 {
+			t.Fatal(err, m)
+		}
+		for _, c := range m.Cells {
+			if c.Model == "B" && (c.GrossMargin == nil || *c.GrossMargin != -1_999_999 || !single && c.TotalRequests != 9) {
+				t.Fatal(c)
+			}
+		}
+	}
+	if _, _, err := margin(scoring.MicroUSDPtr(math.MinInt64), scoring.MicroUSDPtr(0)); err != scoring.ErrMicroUSDOverflow {
+		t.Fatal("negating MinInt64 must be rejected", err)
+	}
+}
+
+func TestCacheInvalidationAtomicRefreshGeneration(t *testing.T) {
+	f := &fakeSource{data: sampleData()}
+	s := testService(t, f)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 10000 {
+			s.InvalidateCache()
+		}
+	}()
+	for range 10000 {
+		s.mu.Lock()
+		m, p, r := s.matrices.Gen(), s.probes.Gen(), s.refreshes.Gen()
+		s.mu.Unlock()
+		if m != p || p != r {
+			t.Fatalf("mixed generations %d/%d/%d", m, p, r)
+		}
+	}
+	wg.Wait()
+	q := query{window: "1h", refresh: true}
+	f.hook = func(context.Context, query, bool) { s.InvalidateCache() }
+	if _, err := s.matrix(context.Background(), q, s.config()); err != nil {
+		t.Fatal(err)
+	}
+	f.hook = nil
+	for _, throttled := range []bool{false, true} {
+		m, err := s.matrix(context.Background(), q, s.config())
+		if err != nil || m.Throttled != throttled || f.calls.Load() != 2 {
+			t.Fatal(m, err, f.calls.Load())
+		}
+	}
+}
