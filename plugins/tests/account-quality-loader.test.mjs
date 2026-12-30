@@ -938,6 +938,9 @@ test('Scenario 1 & 2: Late-rendered 50 rows do NOT starve debounce; active + idl
 
     // Verify idle row (122) AND omitted row (169) render 无流量 + 窗口内无请求
     const row122 = h.tbody.children[2];
+    for (const row of [h.tbody.children[1], row122]) {
+      assert.doesNotMatch(row.querySelector('td[data-s2p-col="status"]').innerHTML, /评分（当前窗口 · 不含缓存）/);
+    }
     const row169 = h.tbody.children[49];
     assert.match(row122.querySelector('td[data-s2p-col="status"]').innerHTML, /s2p-aq-badge-idle/);
     assert.match(row122.querySelector('td[data-s2p-col="status"]').innerHTML, /无流量/);
@@ -975,6 +978,9 @@ test('deferred tier shows the effective slot and bounded hint, live moves retain
     current_priority:current, projected_priority:projected, priority_delta:projected-current,
     score_breakdown:{assigned_tier:tier, tier_transition:move},
   }]));
+  items[103].last_error_at = '2026-12-30T07:00:00Z';
+  items[103].last_error_status = 502;
+  items[104].health_score = null;
   const h = createHarness({fetchImpl:async url => jsonResponse({code:0, data:url.endsWith('/metrics/batch')
     ? {window:'1h', items, data_completeness:{ops_monitoring_enabled:true}} : {default_window:'1h', auto_refresh_seconds:30}})});
   try {
@@ -985,6 +991,9 @@ test('deferred tier shows the effective slot and bounded hint, live moves retain
     assert.match(html(0), /→T2 · 冷却 4m.*>T3<.*>P50</);
     assert.match(html(1), /→T3 · 确认 1\/2.*>T2<.*>P10</);
     assert.match(html(0), /当前窗口 · 不含缓存.*15m\/1h\/6h 周期评估 · 含缓存/);
+    assert.match(html(2), /502/);
+    assert.doesNotMatch(html(2), /评分（当前窗口/);
+    assert.doesNotMatch(html(3), /评分（当前窗口/);
     assert.match(html(2), /P10→P50 ↓/);
     assert.match(html(3), /P10→P1 ↑/);
     assert.doesNotMatch(html(4), /onerror|<img|确认/);
@@ -5846,7 +5855,7 @@ test('Scenario 30 (R3): Toolbar group capacity summary pill 5 states (critical/w
     toolbar.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-action': 'refresh' }) });
     await wait(120);
     assert.match(toolbar.innerHTML, /s2p-aq-grp-tb-warning/, 'warning toolbar pill class rendered');
-    assert.match(toolbar.innerHTML, /1 组容量预警/, 'warning count shown');
+    assert.match(toolbar.innerHTML, /全局 1 组容量预警/, 'warning count shown');
 
     // State 3: Healthy minimal
     overviewPayload = {
@@ -6748,7 +6757,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.8\.0/, 'drawer header shows v1.8.0');
+    assert.match(drawer.innerHTML, /v1\.8\.1/, 'drawer header shows v1.8.1');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -7282,15 +7291,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.8.0 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.8.1 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.8.0', 'plugin.json version is 1.8.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.8\.0';/, 'loader.js PLUGIN_VERSION is 1.8.0');
+  assert.equal(manifest.version, '1.8.1', 'plugin.json version is 1.8.1');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.8\.1';/, 'loader.js PLUGIN_VERSION is 1.8.1');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);

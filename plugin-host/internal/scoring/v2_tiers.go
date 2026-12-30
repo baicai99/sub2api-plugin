@@ -403,7 +403,7 @@ func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pure
 			if len(reasons) == 1 && reasons[0] == "t1_shortboard_cache_rate" &&
 				m.Account.Schedulable && !m.IsPinned && !m.CircuitBroken && v2CandidateHasOnlineEvidence(m) &&
 				m.Eval.Eval.DynamicScore >= v2.HeadMinScore && v2CacheOnlyHealthy(m.Eval) &&
-				b.CacheHitRatePct != nil && *b.CacheHitRatePct >= 40 {
+				!m.Eval.RecentCacheLoss && b.CacheHitRatePct != nil && *b.CacheHitRatePct >= 40 {
 				info.FallbackID = m.Account.ID
 				eligibleT1 = append(eligibleT1, m)
 				break

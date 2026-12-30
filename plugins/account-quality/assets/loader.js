@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.8.0';
+  var PLUGIN_VERSION = '1.8.1';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
   var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
@@ -3978,6 +3978,7 @@
         (rtTag ? '<span class="s2p-aq-rt-tag ' + rtTag.cls + '">' + escapeHtml(rtTag.label) + '</span>' : '');
 
       var statusSubHtml = '';
+      var scoreTitle = '';
       if (m.runtime_recover_at) {
         statusSubHtml = '<span class="s2p-aq-val-degraded s2p-aq-sub-truncate">' +
           escapeHtml(formatRecoveryCountdown(m.runtime_recover_at, state.generatedAt)) + '</span>';
@@ -3996,6 +3997,7 @@
         statusSubHtml = '<span class="s2p-aq-sub-truncate ' + textCls + '">' +
           escapeHtml(ageStr + ' · ' + codeLabel + extraTag) + recTag + '</span>';
       } else if (m.health_grade === 'healthy') {
+        if (m.health_score != null) scoreTitle = ' title="评分（当前窗口 · 不含缓存）"';
         statusSubHtml = escapeHtml(m.health_score != null ? ('评分 ' + m.health_score + ' · 稳定') : '窗口内无异常');
       } else if (m.health_grade === 'insufficient') {
         statusSubHtml = escapeHtml(!opsEnabled ? 'Ops 监控未开' : ('仅 ' + (m.total_requests || 0) + ' 次请求'));
@@ -4059,7 +4061,7 @@
       cellMap.status.innerHTML =
         '<div class="s2p-aq-cell" data-s2p-state="' + ((m.total_requests || 0) === 0 ? 'idle' : 'ready') + '">' +
           '<div class="s2p-aq-cell-main">' + statusMain + '</div>' +
-          '<div class="s2p-aq-cell-sub" title="评分（当前窗口 · 不含缓存）">' + statusSubHtml + '</div>' +
+          '<div class="s2p-aq-cell-sub"' + scoreTitle + '>' + statusSubHtml + '</div>' +
           dynLineHtml +
         '</div>';
       cellMap.status.setAttribute('data-s2p-has-data', '1');
@@ -10336,7 +10338,7 @@
       } else if (sum.warning_groups > 0) {
         modCls = 's2p-aq-grp-tb-warning';
         iconHtml = '<span class="s2p-aq-grp-tb-dot" aria-hidden="true"></span>';
-        label = sum.warning_groups + ' 组容量预警';
+        label = '全局 ' + sum.warning_groups + ' 组容量预警';
       } else if (topo.degraded) {
         modCls = 's2p-aq-grp-tb-degraded';
         iconHtml = '<span class="s2p-aq-grp-tb-dot-hollow" aria-hidden="true"></span>';

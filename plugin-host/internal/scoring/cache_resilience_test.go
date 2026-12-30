@@ -124,6 +124,13 @@ func TestCacheFallbackAndDwell(t *testing.T) {
 	if m[143].Tier != TierPrimary || !slices.Contains(m[143].TierReasons, "t1_fallback_group_best") || m[120].Tier != TierSecondary {
 		t.Fatal(m)
 	}
+	for _, pct := range []float64{39.9, 40} {
+		x := a
+		x.Eval.Eval.Breakdown.CacheHitRatePct = &pct
+		if v2BuildGroupPoolInfo([]V2TierCandidate{x}, v, false).HasT1 != (pct >= 40) {
+			t.Fatalf("fallback at %.1f", pct)
+		}
+	}
 	for _, mutate := range []func(*V2TierCandidate){
 		func(c *V2TierCandidate) { c.Eval.Eval.Breakdown.TTFTScore = 40 },
 		func(c *V2TierCandidate) { c.Eval.Eval.Breakdown.ReliabilityScore = 65 },
@@ -147,6 +154,8 @@ func TestCacheFallbackAndDwell(t *testing.T) {
 	}
 	now := time.Now()
 	in := V2ControlInput{CurrentPriority: 1, AccountID: 143, Schedulable: true, Eval: a.Eval, Assignment: V2TierAssignment{Tier: TierSecondary, TargetPriority: 10, TierReasons: []string{"t1_shortboard_cache_rate", "v2_pool_rank_t2"}}}
+	in.LongWindowHardErrors = 1 // a recovered timeout outside the recent windows
+	in.Eval.Eval.Breakdown.ReliabilityScore = 90
 	st := AccountScoringState{AssignedTier: TierPrimary}
 	for i := 1; i <= 6; i++ {
 		out, next := ApplyV2Control(in, st, cfg, now)
@@ -162,6 +171,11 @@ func TestCacheFallbackAndDwell(t *testing.T) {
 			fault := in
 			fault.ShortWindowHardErrors = 1
 			fast, reset := ApplyV2Control(fault, next, cfg, now)
+			if fast.DwellProgress != "1/2" || reset.PendingCacheOnly {
+				t.Fatal(fast)
+			}
+			fault.ShortWindowHardErrors, fault.BurstHardErrors = 0, 1
+			fast, reset = ApplyV2Control(fault, next, cfg, now)
 			if fast.DwellProgress != "1/2" || reset.PendingCacheOnly {
 				t.Fatal(fast)
 			}
@@ -227,6 +241,47 @@ func TestCacheColdSingleScan(t *testing.T) {
 		}
 		if cand != nil && (alt[143].Short.LargeCold != r.Short.LargeCold || alt[143].BurstTTFTSlowCount != 5) {
 			t.Fatal(alt)
+		}
+	}
+}
+
+func TestCacheLossAgainstWarmHistory(t *testing.T) {
+	cfg := telemetry.DefaultScoringConfig()
+	now := time.Now()
+	acc := cacheCandidate(143, 94).Account
+	acc.Priority = 1
+	win := func(n, pct int64) WindowTelemetry {
+		return WindowTelemetry{SuccessCount: n, TTFTSampleCount: n, TTFTAvgMs: v2IntPtr(1780), TTFTP50Ms: v2IntPtr(1770), TTFTP95Ms: v2IntPtr(2321),
+			CacheEligibleRequests: n, CacheEligibleInputTokens: n * 25000, CacheReadTokens: n * 250 * pct}
+	}
+	malformed := win(50, 80)
+	malformed.LargeCold = CacheColdStats{Requests: 1, Input: malformed.CacheEligibleInputTokens + 1, Read: 500}
+	if got := v2CacheRate(malformed); got != 80 {
+		t.Fatal(got)
+	}
+	for pct := int64(20); pct <= 35; pct++ {
+		input := V2EvalInput{Base: AccountEvalInput{Account: acc, OpsMonitoringEnabled: true, Thresholds: telemetry.DefaultConfig().Thresholds,
+			Short: win(50, pct), Medium: win(1000, 88), Long: win(5000, 90)},
+			AccountModelStats:  []AccountModelStatsRow{{Model: "sol", CacheEligibleRequests: 5000, CacheEligibleInputTokens: 125000000}},
+			ModelPeerBaselines: ModelPeerBaselines{ByModel: map[string]ModelPeerRef{"sol": {CacheAccountCount: 5, RefCacheHitRatePct: 78, RefCacheP75Pct: 80.95}}}}
+		prev := AccountScoringState{AssignedTier: TierPrimary, HasEMA: true, EMAScore: 94}
+		for tick := 0; tick < 6; tick++ {
+			at := now.Add(time.Duration(tick) * 30 * time.Second)
+			ev, st := EvaluateAccountV2(input, prev, cfg, at)
+			b := ev.Eval.Breakdown
+			a := AssignV2GroupTiers([]V2TierCandidate{{Account: acc, GroupIDs: []int64{21}, PrevTier: TierPrimary, Eval: ev}}, cfg)[143]
+			if !b.CacheRateAvailable || b.CacheRateScore >= 75.5 || a.Tier == TierPrimary || !slices.Contains(a.TierReasons, "t1_shortboard_cache_rate") {
+				t.Errorf("short=%d score=%.2f tier=%s reasons=%v", pct, b.CacheRateScore, a.Tier, a.TierReasons)
+				break
+			}
+			out, next := ApplyV2Control(V2ControlInput{AccountID: 143, CurrentPriority: 1, Schedulable: true, Assignment: a, Eval: ev}, st, cfg, at)
+			if out.Hysteresis.ProjectedPriority > 1 {
+				break
+			}
+			if tick == 5 {
+				t.Fatalf("short=%d still P1", pct)
+			}
+			prev = next
 		}
 	}
 }

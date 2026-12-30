@@ -1243,7 +1243,7 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 		reqTicks = c.v2.DemoteConfirmTicks
 	}
 	cacheOnly := c.currP == c.tiers.Primary && c.targetTier == TierSecondary && c.targetP == c.tiers.Secondary &&
-		c.runtimeClean && !c.prev.CircuitBrokenByPlugin && in.ShortWindowHardErrors == 0 && in.BurstHardErrors == 0 && in.LongWindowHardErrors == 0 &&
+		c.runtimeClean && !c.prev.CircuitBrokenByPlugin && in.ShortWindowHardErrors == 0 && in.BurstHardErrors == 0 &&
 		v2CacheOnlyHealthy(in.Eval) && cacheOnlyDemotion(in.Assignment.TierReasons)
 	if cacheOnly {
 		reqTicks = max(6, reqTicks)

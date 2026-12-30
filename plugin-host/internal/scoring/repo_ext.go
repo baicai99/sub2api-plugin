@@ -840,7 +840,7 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS s_ce_in_tok,
   COUNT(*) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `) AS s_cold_n,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `),0)::BIGINT AS s_cold_input,
-  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `),0)::BIGINT AS s_cold_read,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE created_at >= $5 AND ` + largeColdSQL + `),0)::BIGINT AS s_cold_read,
   -- Medium window
   COUNT(*) FILTER (WHERE created_at >= $4) AS m_success,
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS m_ttft_n,
@@ -864,7 +864,7 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + cacheEligiblePredSQL + `), 0)::BIGINT AS m_ce_in_tok,
   COUNT(*) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `) AS m_cold_n,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `),0)::BIGINT AS m_cold_input,
-  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `),0)::BIGINT AS m_cold_read,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE created_at >= $4 AND ` + largeColdSQL + `),0)::BIGINT AS m_cold_read,
   -- Long window
   COUNT(*) AS l_success,
   COUNT(*) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS l_ttft_n,
@@ -888,7 +888,7 @@ SELECT
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS l_ce_in_tok,
   COUNT(*) FILTER (WHERE ` + largeColdSQL + `) AS l_cold_n,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + largeColdSQL + `),0)::BIGINT AS l_cold_input,
-  COALESCE(SUM(GREATEST(cache_read_tokens,0)) FILTER (WHERE ` + largeColdSQL + `),0)::BIGINT AS l_cold_read,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE ` + largeColdSQL + `),0)::BIGINT AS l_cold_read,
   -- 5m burst window (for sudden-outage & fresh-5m TTFT corroboration without extra SQL scan)
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes')) AS b_success,
   COUNT(*) FILTER (WHERE created_at >= ($3::TIMESTAMPTZ - INTERVAL '5 minutes') AND ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS b_ttft_n,

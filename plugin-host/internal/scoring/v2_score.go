@@ -216,8 +216,10 @@ func ComputeV2ProbeLatencyValue(sig LatencySignal, now time.Time, halfLifeH, max
 
 // V2EvalOutput pairs AccountEvalOutput with Stage 2 orthogonal health assessment.
 type V2EvalOutput struct {
-	Eval   AccountEvalOutput
-	Health V2HealthAssessment
+	// RecentCacheLoss prevents warm history from undoing a recent cache veto via T1 fallback.
+	RecentCacheLoss bool
+	Eval            AccountEvalOutput
+	Health          V2HealthAssessment
 }
 
 type v2AdaptivePool struct {
@@ -1232,8 +1234,9 @@ func EvaluateAccountV2(
 	}
 
 	return V2EvalOutput{
-		Eval:   evalOut,
-		Health: health,
+		RecentCacheLoss: cacheCounts[0] >= int64(max(cacheMinReqs, 8)) && cacheRateVals[0] < 40,
+		Eval:            evalOut,
+		Health:          health,
 	}, nextState
 }
 
