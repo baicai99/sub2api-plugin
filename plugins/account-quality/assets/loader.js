@@ -5962,11 +5962,11 @@
 
     /* -------------------- 560px Account Quality Diagnostic Drawer -------------------- */
 
-    function openDiagnosticDrawer(accountId) {
+    function openDiagnosticDrawer(accountId, notice) {
       hideTooltip();
       closePopover();
       closeDiagnosticDrawer();
-      state.drawerAudit = { entries: [], reqSeq: 0, loading: true };
+      state.drawerAudit = { entries: [], reqSeq: 0, loading: true, notice: notice };
       state.drawerAccountId = String(accountId);
       state.drawerData = null;
       state.drawerLoading = true;
@@ -6134,6 +6134,8 @@
               '</span>' +
             '</div>' +
           '</div>' +
+          (state.drawerAudit && state.drawerAudit.notice
+            ? '<div role="status" class="s2p-aq-wd-notice">' + escapeHtml(state.drawerAudit.notice) + '</div>' : '') +
           runtimeBannerHtml +
           '<div class="s2p-aq-itv-drawer-dock" data-s2p-itv-slot="drawer-control"></div>' +
           '<div class="s2p-aq-drawer-body">' + bodyHtml + '<div data-s2p-itv-slot="drawer-audit"></div></div>' +
@@ -7273,9 +7275,11 @@
         })
         .join('');
     }
-    function finButton(key, text, value) {
+    function finButton(key, text, value, active) {
+      var cls = key === 'reload' ? ' s2p-aq-conflict-btn-primary' : active ? ' s2p-aq-active' : '';
       return (
-        '<button type="button" class="s2p-aq-btn" data-fin-act="' +
+        '<button type="button" class="s2p-aq-btn' + cls + '"' +
+        (active == null ? '' : ' aria-pressed="' + active + '"') + ' data-fin-act="' +
         key +
         '" data-value="' +
         escapeHtml(value || '') +
@@ -7293,6 +7297,10 @@
         '><span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span></label>'
       );
     }
+    function budgetWarningText() {
+      var warnPct = Number(alerts.policyDraft.rules.finops_cost_burn_spike.budget_warn_pct);
+      return '按统计时区自然日累计，达 ' + (isFinite(warnPct) ? warnPct : 80) + '% / 100% 告警';
+    }
     function finField(f, k, group) {
       var b = finBounds[k],
         minute = k.indexOf('minutes') > 0,
@@ -7302,18 +7310,18 @@
         hint = group
           ? k === 'daily_budget_usd'
             ? '不限'
-            : '继承 ' + (usd ? '$' : '') + f.guardrail[k] + (usd ? '' : '%')
+            : '继承 ' + f.guardrail[k]
           : '留空表示不限';
       var chips = minute
         ? (k === 'interval_minutes' ? [5, 10, 15, 30] : [30, 60, 180])
             .map(function (n) {
-              return finButton(k, n + 'm', String(n));
+              return finButton(k, n + 'm', String(n), Number(v) === n);
             })
             .join('')
         : '';
       return (
         '<div class="s2p-aq-fin-field"><label>' +
-        b[0] +
+        '<span class="s2p-aq-fin-field-label">' + b[0] + '</span>' +
         '<span class="s2p-aq-fin-unit-box ' +
         (group ? (v == null ? 's2p-aq-sla-inherit' : 's2p-aq-sla-set') : '') +
         '">' +
@@ -7334,17 +7342,16 @@
         (v == null || !isFinite(v) ? '' : Number(v)) +
         '">' +
         (minute ? '分钟' : usd ? '' : '%') +
+        (k === 'pool_daily_budget_usd'
+          ? '<button type="button" data-fin-act="clear" aria-label="清除全池日预算上限"' +
+            (v == null ? ' hidden' : '') + '>×</button>' : '') +
         '</span></label>' +
         (group
           ? ''
           : chips
             ? '<div class="s2p-aq-fin-flex">' + chips + '</div>'
             : k === 'pool_daily_budget_usd'
-              ? '<button type="button" data-fin-act="clear" aria-label="清除全池日预算上限" ' +
-                (v == null ? 'hidden' : '') +
-                '>×</button><small>按统计时区自然日累计，达 ' +
-                Number(alerts.policyDraft.rules.finops_cost_burn_spike.budget_warn_pct) +
-                '% / 100% 告警</small>'
+              ? '<small data-fin-budget-warning="1">' + budgetWarningText() + '</small>'
               : '<small>' + b[4] + '</small>') +
         '</div>'
       );
@@ -7444,12 +7451,12 @@
           ? '<div class="s2p-aq-fin-ovr-table">' +
             keys
               .map(function (k) {
+                var offline = !finGroups().some(function (g) { return g.group_key === k; });
                 return (
-                  '<div class="s2p-aq-fin-ovr-row"><div><b>' +
-                  escapeHtml(groupName(k)) +
-                  '</b><small>' +
-                  escapeHtml(k) +
-                  '</small></div>' +
+                  '<div class="s2p-aq-fin-ovr-row' + (offline ? ' s2p-aq-sla-row-orphan' : '') + '"><div><b>' +
+                  escapeHtml(offline ? k : groupName(k)) + '</b>' +
+                  (offline ? ' <span class="s2p-aq-alert-instant-badge">已离线</span>'
+                    : '<small>' + escapeHtml(k) + '</small>') + '</div>' +
                   ['thin_margin_pct', 'deep_inversion_loss_usd', 'daily_budget_usd']
                     .map(function (t) {
                       return finField(f, t, k);
@@ -7470,6 +7477,8 @@
         param = t.getAttribute('data-fin-param');
       if (param) {
         alerts.policyDraft.rules[t.getAttribute('data-rule')][param] = t.value === '' ? NaN : Number(t.value);
+        var hint = settings.panelEl.querySelector('[data-fin-budget-warning]');
+        if (param === 'budget_warn_pct' && hint) hint.textContent = budgetWarningText();
         alerts.policyDirty = true;
         alerts.policyStatusType = 'warn';
         updateAlertPolicyFooterInPlace();
@@ -7486,10 +7495,18 @@
       if (!field) return false;
       var k = t.getAttribute('data-group'),
         src = k ? f.watchdog.group_overrides[k] : field in f.guardrail ? f.guardrail : f.watchdog;
-      if (k && t.value === '') delete src[field];
+      if (t.validity && t.validity.badInput) src[field] = NaN;
+      else if (k && t.value === '') delete src[field];
       else src[field] = t.value === '' ? (field === 'pool_daily_budget_usd' ? null : NaN) : Number(t.value);
       settings.dirty = true;
       var root = settings.panelEl;
+      if (field === 'interval_minutes' || field === 'window_minutes') {
+        Array.prototype.forEach.call(root.querySelectorAll('[data-fin-act="' + field + '"]'), function (chip) {
+          var active = Number(chip.getAttribute('data-value')) === src[field];
+          chip.classList.toggle('s2p-aq-active', active);
+          chip.setAttribute('aria-pressed', String(active));
+        });
+      }
       root.querySelector('[data-fin-legend]').innerHTML = marginLegend(f);
       root.querySelector('.s2p-aq-fin-save-hint').innerHTML = finHint(f);
       root.querySelector('[data-fin-act="clear"]').hidden = f.watchdog.pool_daily_budget_usd == null;
@@ -7506,12 +7523,12 @@
             : !!finRangeError(Number(el.value), finBounds[key]) || (key.indexOf('minutes') >= 0 && Number(el.value) % 1 !== 0);
         el.setAttribute(
           'aria-invalid',
-          String(invalid || (high <= thin && (key === 'thin_margin_pct' || key === 'high_roi_margin_pct')))
+          String((el.validity && el.validity.badInput) || invalid || (high <= thin && (key === 'thin_margin_pct' || key === 'high_roi_margin_pct')))
         );
         if (group) {
           el.parentElement.classList.toggle('s2p-aq-sla-inherit', el.value === '');
           el.parentElement.classList.toggle('s2p-aq-sla-set', el.value !== '');
-          if (key !== 'daily_budget_usd') el.placeholder = '继承 ' + (key === 'thin_margin_pct' ? g[key] + '%' : '$' + g[key]);
+          if (key !== 'daily_budget_usd') el.placeholder = '继承 ' + g[key];
         }
       });
       updateSettingsLiveFeedbackInPlace();
@@ -7561,20 +7578,16 @@
             var def = finRules[k],
               r = p.rules[k],
               suspended = (i === 0 && cap === 'actual_only') || (i < 2 && cap === 'unavailable');
-            var msg = suspended
-              ? cap === 'actual_only'
-                ? '数据库缺少上游成本倍率列，负毛利规则已自动挂起'
-                : '缺少成本列 · 已挂起'
-              : i === 1 && cap === 'actual_only'
-                ? 'actual_cost 口径'
-                : i === 2 && cap === 'unavailable'
-                  ? '不依赖成本列 · 正常守护'
-                  : def.desc;
+            var status = cap === 'actual_only' ? ['已自动挂起', 'actual_cost 口径', ''][i]
+              : cap === 'unavailable' ? (suspended ? '缺少成本列 · 已挂起' : '不依赖成本列 · 正常守护') : '';
+            var tone = cap === 'actual_only' ? 'warn' : suspended ? 'muted' : 'ok';
+            var msg = suspended && cap === 'actual_only' ? '数据库缺少上游成本倍率列，负毛利规则已自动挂起' : def.desc;
             return (
               '<div class="s2p-aq-alert-rule-fin' +
               (suspended ? ' s2p-aq-alert-rule-suspended' : '') +
               '"><div class="s2p-aq-alert-rule-row"><div class="s2p-aq-alert-rule-info"><span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p1">P1→P0</span><div class="s2p-aq-alert-rule-text"><span class="s2p-aq-alert-rule-name">' +
               def.label +
+              (status ? ' <span class="s2p-aq-alert-instant-badge" data-fin-tone="' + tone + '">' + status + '</span>' : '') +
               '</span><span class="s2p-aq-alert-rule-desc">' +
               msg +
               '</span></div></div>' +
@@ -7632,13 +7645,12 @@
         include_global_events: !!(s && s.include_global_events)
       };
     }
+    function routePlatformName(v) {
+      return v === 'openai' ? 'OpenAI' : v.charAt(0).toUpperCase() + v.slice(1);
+    }
     function routePill(scope) {
       var r = routeDraft(scope),
-        items = r.platforms
-          .map(function (v) {
-            return v.charAt(0).toUpperCase() + v.slice(1);
-          })
-          .concat(r.group_keys.map(groupName));
+        items = r.platforms.map(routePlatformName).concat(r.group_keys.map(groupName));
       var extra = r.include_global_events ? ' + 全池' : '';
       var text = items.length
         ? items.slice(0, 2).join(' · ') + (items.length > 2 ? ' 等 ' + items.length + ' 项' : '') + extra
@@ -7693,7 +7705,7 @@
               (!on && p.length >= 16 ? 'disabled' : '') +
               '>' +
               (on ? '✓ ' : '') +
-              escapeHtml(v) +
+              escapeHtml(routePlatformName(v)) +
               '</button>'
             );
           })
@@ -7723,7 +7735,7 @@
         note +
         '</div>' +
         (scoped
-          ? '<div class="s2p-aq-fin-flex">接收全池 / 系统级告警' +
+          ? '<div class="s2p-aq-fin-flex s2p-aq-route-global">接收全池 / 系统级告警' +
             finSwitch('data-route-global="1" aria-label="接收全池或系统级告警"', r.include_global_events) +
             '</div><small>包括全池日预算超限与后台自动回填失败。</small>'
           : '') +
@@ -7813,9 +7825,8 @@
           ' → ' +
           wdNumber(m.recent_hit_pct, '%') +
           '</b> · 多耗 ' +
-          wdNumber(m.extra_uncached_tokens) +
-          ' tokens' +
-          (m.estimated_waste_usd != null ? ' · ≈' + wdUSD(m.estimated_waste_usd) + ' 估算' : '')
+          '<span class="s2p-aq-wd-amount">' + (m.extra_uncached_tokens == null ? '—' : formatCompactTokens(m.extra_uncached_tokens)) + ' tokens</span>' +
+          (m.estimated_waste_usd != null ? ' · <span class="s2p-aq-wd-amount">≈' + wdUSD(m.estimated_waste_usd) + ' 估算</span>' : '')
         );
       return (
         (m.spike_ratio != null ? '<b>' + wdNumber(m.spike_ratio, '×') + ' 均耗</b> · ' : '') +
@@ -7981,9 +7992,10 @@
                   escapeHtml(a.entity_name) +
                   '">' +
                   escapeHtml(a.entity_name || a.entity_key) +
-                  '</b> <small>' +
-                  escapeHtml(a.platform || a.group_key || '') +
-                  '</small></div><div>' +
+                  '</b>' +
+                  (a.platform || a.group_key ? ' <span class="s2p-aq-alert-instant-badge">' +
+                    escapeHtml(a.platform ? routePlatformName(a.platform) : a.group_key) + '</span>' : '') +
+                  '</div><div>' +
                   (wdEvidence(a.metrics) || escapeHtml(a.summary)) +
                   '</div>' +
                   wdActions(a, false) +
@@ -8046,14 +8058,17 @@
         acc = (sched.overviewData.accounts || []).filter(function (a) {
           return Number(a.account_id) === id;
         })[0];
-      if (!acc || itvBlocked(acc) || !itvAction(acc)) {
-        openDiagnosticDrawer(id);
-        showFinToast('ok', '该账号当前未在调度池中，已为您打开账号详情');
-        return;
-      }
       var trigger = sched.el.querySelector('[data-s2p-itv-overview="' + id + '"]');
       jumpFlash((trigger && trigger.closest('tr')) || trigger);
-      openIntervention(acc, itvActions[intent.recommendedAction] ? intent.recommendedAction : itvAction(acc), trigger);
+      // Financial shortcuts only offer a drain. Recovery requires a separate, explicit decision.
+      if (acc && !itvBlocked(acc) && acc.schedulable === true &&
+          !acc.manual_drained && !acc.circuit_broken_by_plugin && !acc.auth_locked) {
+        openIntervention(acc, 'manual_drain', trigger);
+        return;
+      }
+      openDiagnosticDrawer(id, acc
+        ? '该账号已摘流、熔断、鉴权锁定或不可调度，请在账号详情核查当前状态。'
+        : '该账号当前未在调度池中，请在账号详情核查当前状态。');
     }
     function watchdogClick(e, t) {
       var btn = t.closest('[data-s2p-wd-intervene-acc]') || t.closest('[data-s2p-wd-goto-group]'),
@@ -8067,7 +8082,6 @@
         e.stopPropagation();
         sched.pendingIntervention = {
           accountId: Number(btn.getAttribute('data-s2p-wd-intervene-acc')),
-          recommendedAction: btn.getAttribute('data-s2p-wd-rec-action'),
           group: btn.getAttribute('data-s2p-wd-goto-group'),
           source: sched.tab === 'alerts' ? 'alert_history' : 'finops_watchdog'
         };
@@ -8508,15 +8522,25 @@
       var silencedUntil = isUnmute ? null : new Date(Date.now() + minutes * 60 * 1000).toISOString();
       apiFetch('/alerts/config', {
         method: 'PUT',
-        body: { silenced_until: silencedUntil, expected_policy_version: alerts.policy.policy_version },
+        body: {
+          silenced_until: silencedUntil,
+          expected_policy_version: (alerts.policyDirty ? alerts.policyDraft : alerts.policy).policy_version
+        },
         ignore404: true
       }).then(function (res) {
         alerts.muteBusy = '';
         applyAlertConfigResponse(res);
+        if (res && res.policy && res.policy.policy_version) {
+          alerts.policyDraft.policy_version = res.policy.policy_version;
+          alerts.policyDraft.silenced_until = res.policy.silenced_until || null;
+          alerts.conflict = null;
+        }
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
         if (sched.open) renderSchedPanel();
       }).catch(function (err) {
         alerts.muteBusy = '';
+        if (err && err.reason === 'ALERT_POLICY_VERSION_CONFLICT')
+          alerts.conflict = (err.data && err.data.current_policy_version) || '未知';
         alerts.policyStatusText = formatAlertActionError(err, isUnmute ? '解除静默失败：' : '设置静默失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();

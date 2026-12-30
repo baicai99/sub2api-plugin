@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -36,7 +37,7 @@ func TestR8FinanceValidationAndVersion(t *testing.T) {
 	codes := make(chan int, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
-			r := put(`{"expected_config_version":1,"finops":{"watchdog":{"pool_daily_budget_usd":10,"group_overrides":{"group:1":{"daily_budget_usd":50}}}}}`)
+			r := put(`{"expected_config_version":1,"finops":{"guardrail":{"thin_margin_pct":8},"watchdog":{"pool_daily_budget_usd":10,"group_overrides":{"group:1":{"daily_budget_usd":50}}}}}`)
 			if r.Code == 409 && !strings.Contains(r.Body.String(), "CONFIG_VERSION_CONFLICT") {
 				t.Error(r.Body)
 			}
@@ -47,6 +48,17 @@ func TestR8FinanceValidationAndVersion(t *testing.T) {
 		t.Fatal(a, b)
 	}
 	cfg := store.Get()
+	if cfg.FinOps.Guardrail.ThinMarginPct != 8 {
+		t.Fatal("missing custom guardrail")
+	}
+	for _, raw := range []string{`null`, `{"guardrail":null}`, `{"watchdog":null}`, `{"watchdog":{"group_overrides":null}}`} {
+		t.Run(raw, func(t *testing.T) {
+			r := put(`{"finops":` + raw + `, "default_window":"6h"}`)
+			if r.Code != 400 || !strings.Contains(r.Body.String(), "INVALID_JSON") || !reflect.DeepEqual(cfg, store.Get()) {
+				t.Errorf("invalid update %s: code %d, config changed %v", raw, r.Code, !reflect.DeepEqual(cfg, store.Get()))
+			}
+		})
+	}
 	*cfg.FinOps.Watchdog.GroupOverrides["group:1"].DailyBudgetUSD = 5
 	if *store.Get().FinOps.Watchdog.GroupOverrides["group:1"].DailyBudgetUSD != 50 {
 		t.Fatal("clone aliases")

@@ -9229,3 +9229,154 @@ test('R8 watchdog precedence, honest degradation, evidence and history R6 previe
   assert.equal(previews.length,1);assert.equal(previews[0].account_id,42);assert.equal(previews[0].dry_run,true);
   assert.ok(h.document.querySelector('[data-s2p-itv-backdrop]'));
 });
+
+async function r8SettingsFixture(t, conflict = false) {
+  const writes = [];
+  const h = createHarness({
+    pathname: '/admin/settings', hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('/alerts/config')) {
+        const policy = { enabled: true, policy_version: 10, rules: {} };
+        if (opts.method === 'PUT') {
+          const body = JSON.parse(opts.body);
+          writes.push(body);
+          if (conflict) return itvError(409, 'ALERT_POLICY_VERSION_CONFLICT', { current_policy_version: 12 });
+          Object.assign(policy, body, { policy_version: 10 + writes.length });
+        }
+        return itvOk({ policy });
+      }
+      if (url.endsWith('/finops/watchdog')) return itvOk({ enabled: true, capability: 'full' });
+      if (url.endsWith('/what-if')) return itvOk({ baseline_config_version: 4, group_sla_diffs: [], account_diffs: [],
+        account_diff_summary: { net_changed_count: 0 }, risk_gate: { requires_confirmation: false } });
+      if (url.endsWith('/config')) return itvOk({ config_version: 4, finops: { watchdog: {
+        pool_daily_budget_usd: 300, group_overrides: { 'group:12': { daily_budget_usd: 100 } }
+      } } });
+      return itvOk({ groups: [{ group_key: 'group:12', display_name: 'VIP', total_accounts: 2 }] });
+    }
+  });
+  t.after(() => h.teardown());
+  h.mountSettingsHostDOM();
+  h.boot();
+  await wait(180);
+  const panel = h.document.querySelector('#settings-panel-account-quality');
+  function fire(selector, value, badInput = false) {
+    const target = panel.querySelector(selector);
+    assert.ok(target, selector);
+    if (value !== undefined) {
+      target.value = String(value);
+      target.validity = { badInput };
+    }
+    panel.dispatchEvent({ type: value === undefined ? 'click' : 'input', target });
+    return target;
+  }
+  return { panel, fire, writes };
+}
+
+test('R8 quick mute advances only local policy version and keeps unsaved loss threshold', async t => {
+  const { panel, fire, writes } = await r8SettingsFixture(t);
+  fire('[data-fin-param="min_loss_usd"]', 4);
+  fire('[data-s2p-alert-mute="60"]');
+  await wait(40);
+  assert.equal(writes[0].expected_policy_version, 10);
+  assert.ok(writes[0].silenced_until);
+  assert.match(panel.innerHTML, /维护静默生效中/);
+  fire('[data-s2p-alert-policy-save]');
+  await wait(40);
+  assert.equal(writes[1].expected_policy_version, 11);
+  assert.equal(writes[1].rules.finops_negative_margin.min_loss_usd, 4);
+});
+
+test('R8 quick mute 409 displays latest version and retains the rule draft', async t => {
+  const { panel, fire } = await r8SettingsFixture(t, true);
+  fire('[data-fin-param="min_loss_usd"]', 4);
+  fire('[data-s2p-alert-mute="60"]');
+  await wait(40);
+  assert.match(panel.innerHTML, /本地 v10 → 线上最新 v12/);
+  assert.match(panel.innerHTML, /s2p-aq-conflict-btn-primary[^>]*>拉取最新告警策略/);
+  assert.match(panel.innerHTML, /data-fin-param="min_loss_usd"[^>]*value="4"/);
+});
+
+test('R8 invalid number editing blocks saving instead of clearing pool and group budgets', async t => {
+  const { panel, fire } = await r8SettingsFixture(t);
+  for (const key of ['pool_daily_budget_usd', 'daily_budget_usd']) {
+    const field = '[data-fin-field="' + key + '"]';
+    const input = fire(field, '', true);
+    assert.equal(panel.querySelector('[data-s2p-sp-save]').disabled, true, key);
+    assert.equal(input.getAttribute('aria-invalid'), 'true');
+    assert.equal(panel.querySelector('[data-fin-act="clear"]').hidden, false);
+    fire(field, 120);
+    assert.equal(panel.querySelector('[data-s2p-sp-save]').disabled, false);
+  }
+  fire('[data-fin-field="daily_budget_usd"]', '');
+  fire('[data-fin-field="pool_daily_budget_usd"]', '');
+  assert.equal(panel.querySelector('[data-fin-act="clear"]').hidden, true);
+  assert.equal(panel.querySelector('[data-s2p-sp-save]').disabled, false);
+});
+
+test('R8 empty budget warning threshold keeps 80 percent helper without NaN', async t => {
+  const { panel, fire } = await r8SettingsFixture(t);
+  fire('[data-fin-param="budget_warn_pct"]', '');
+  assert.equal(panel.querySelector('[data-s2p-alert-policy-save]').disabled, true);
+  fire('[data-fin-act="interval_minutes"]');
+  assert.match(panel.innerHTML, /达 80% \/ 100% 告警/);
+  assert.doesNotMatch(panel.innerHTML, /NaN%/);
+});
+
+test('R8 financial jumps only preview manual_drain on eligible accounts', async t => {
+  for (const [source, flags] of [
+    ['watchdog', { manual_drained: true, schedulable: false }],
+    ['history', { circuit_broken_by_plugin: true }],
+    ['watchdog', { auth_locked: true }],
+    ['history', { schedulable: false }],
+    ['watchdog', {}], ['history', {}]
+  ]) {
+    await t.test(source + ' ' + JSON.stringify(flags), async sub => {
+      const previews = [], paths = [];
+      const entity = { entity_key: 'finops:account:42', event_type: 'finops_negative_margin',
+        account_id: 42, entity_name: 'VIP', severity: 'critical', recommended_action: 'intervene_account' };
+      const account = { account_id: 42, name: 'VIP', status: 'active', schedulable: true, current_priority: 10, ...flags };
+      const h = createHarness({ fetchImpl: async (url, opts) => {
+        paths.push(url);
+        if (url.includes('/finops/watchdog')) return itvOk({ enabled: true, capability: 'full', active_anomalies: [entity] });
+        if (url.includes('/alerts/history')) return itvOk({ entries: [{ delivery_id: 'loss', status: 'sent',
+          event_type: entity.event_type, entities: [entity] }] });
+        if (url.includes('/overview')) return itvOk({ accounts: [account], summary: {} });
+        if (url.includes('/daily') || url.includes('/period')) return itvOk(buildR4FinOpsPeriodFixture());
+        if (url.endsWith('/intervene')) {
+          previews.push(JSON.parse(opts.body));
+          return itvOk({ before: { priority: 10 }, after: { priority: 150 }, group_impacts: [] });
+        }
+        return itvOk({ items: {}, auto_refresh_seconds: 0 });
+      } });
+      sub.after(() => h.teardown());
+      h.setAccountRows([{ id: 42, name: 'VIP' }]);
+      h.boot();
+      await wait(130);
+      function click(root, attr, value) {
+        const target = h.document.createElement('button');
+        target.setAttribute(attr, value);
+        root.dispatchEvent({ type: 'click', target, stopPropagation() {} });
+      }
+      click(h.document.querySelector('[data-s2p-role="toolbar"]'), 'data-s2p-action', 'sched-panel');
+      await wait(100);
+      const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
+      if (source === 'history') {
+        click(drawer, 'data-s2p-sched-tab', 'alerts');
+        await wait(40);
+        click(drawer, 'data-s2p-alert-h-toggle', 'loss');
+      }
+      assert.ok(drawer.innerHTML.includes('data-s2p-wd-intervene-acc="42"'));
+      click(drawer, 'data-s2p-wd-intervene-acc', '42');
+      await wait(60);
+      if (Object.keys(flags).length) {
+        assert.deepEqual(previews, []);
+        assert.ok(paths.some(url => url.includes('/accounts/42/detail')));
+        assert.ok(Array.from(h.document.querySelectorAll('.s2p-aq-drawer-backdrop')).some(el =>
+          el.innerHTML.includes('账号质量诊断') && el.innerHTML.includes('不可调度')));
+        assert.equal(h.document.querySelector('[data-s2p-itv-backdrop]'), null);
+      } else {
+        assert.deepEqual(previews.map(p => [p.account_id, p.action, p.dry_run]), [[42, 'manual_drain', true]]);
+      }
+    });
+  }
+});

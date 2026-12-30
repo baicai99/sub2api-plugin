@@ -588,7 +588,7 @@ func buildDingTalkRequest(ctx context.Context, ch Channel, batch AlertBatch, now
 	}
 
 	var md strings.Builder
-	md.WriteString("### " + batch.Title + "\n\n")
+	md.WriteString("### " + markdownText(batch.Title) + "\n\n")
 	md.WriteString(fmt.Sprintf("> **状态**: %s (%d 项) · **时间**: %s\n\n", batchKindLabel(batch.BatchKind), batch.TotalEvents, now.Format(time.RFC3339)))
 	for _, ev := range batch.Events {
 		name := ev.EntityName

@@ -289,6 +289,15 @@ func (s *Service) UpdateConfigJSONWithOptions(ctx context.Context, raw []byte, o
 			return AccountQualityConfig{}, ErrInvalidJSON
 		}
 	}
+	// A JSON null bypasses UnmarshalJSON on the optional FinOps pointer.
+	for k, b := range m {
+		if strings.EqualFold(k, "finops") {
+			var fo map[string]json.RawMessage
+			if json.Unmarshal(b, &fo) != nil || fo == nil {
+				return AccountQualityConfig{}, ErrInvalidJSON
+			}
+		}
+	}
 	clean, _ := json.Marshal(m)
 	saved, e := s.configStore.CommitConfigChange(ctx, o, s.gate, s.auditor, func(c *AccountQualityConfig) error {
 		if _, ok := sc["group_policies"]; ok && c.Scoring != nil {

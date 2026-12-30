@@ -187,6 +187,9 @@ func TestR8Adapters(t *testing.T) {
 		for _, event := range []string{EventFinOpsNegativeMargin, EventFinOpsCostBurnSpike, EventFinOpsCacheCollapse} {
 			ch := Channel{Type: kind, WebhookURL: "https://example.invalid/hook", ChatID: "1"}
 			b := buildAlertBatch([]AlertEventItem{{EntityKey: "finops:account:42", EntityName: cleanEventText("<x>\n token=private-value"), EventType: event, Severity: SeverityHigh, Action: ActionFiring, GroupKeys: []string{"group:12"}, Summary: "成本 $12.00", Details: map[string]any{"burn_1h_cost": 12}}}, time.Now())
+			if kind == ChannelTypeDingTalk {
+				b.Title = "通道 [VIP](example)\n**通知** @all"
+			}
 			req, err := BuildChannelRequest(context.Background(), ch, b, time.Now())
 			if err != nil {
 				t.Fatal(kind, err)
@@ -196,6 +199,12 @@ func TestR8Adapters(t *testing.T) {
 			body := string(data)
 			if strings.Contains(body, "private-value") || strings.Contains(body, "<x>") || !strings.Contains(body, "12.00") {
 				t.Fatal(kind, body)
+			}
+			if kind == ChannelTypeDingTalk {
+				var card struct{ Markdown struct{ Text string } }
+				if err := json.Unmarshal(data, &card); err != nil || !strings.HasPrefix(card.Markdown.Text, "### 通道 ［VIP］(example) ＊＊通知＊＊ ＠all\n\n") {
+					t.Fatalf("unsafe title %q", card.Markdown.Text)
+				}
 			}
 			if kind == ChannelTypeWebhook && (!strings.Contains(body, "group_keys") || !strings.Contains(body, "s2p.alert.v1")) {
 				t.Fatal(body)

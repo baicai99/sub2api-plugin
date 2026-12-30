@@ -42,15 +42,29 @@ func (c *FinOpsConfig) UnmarshalJSON(raw []byte) error {
 		*c = DefaultFinOpsConfig()
 	}
 	var fields struct {
-		Watchdog struct {
-			Groups json.RawMessage `json:"group_overrides"`
-		} `json:"watchdog"`
+		Guardrail json.RawMessage `json:"guardrail"`
+		Watchdog  json.RawMessage `json:"watchdog"`
 	}
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	if fields.Watchdog.Groups != nil {
-		c.Watchdog.GroupOverrides = nil
+	isNull := func(v json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(v), []byte("null")) }
+	if isNull(fields.Guardrail) || isNull(fields.Watchdog) {
+		return ErrInvalidJSON
+	}
+	if fields.Watchdog != nil {
+		var w struct {
+			Groups json.RawMessage `json:"group_overrides"`
+		}
+		if err := json.Unmarshal(fields.Watchdog, &w); err != nil {
+			return err
+		}
+		if isNull(w.Groups) {
+			return ErrInvalidJSON
+		}
+		if w.Groups != nil {
+			c.Watchdog.GroupOverrides = nil
+		}
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()

@@ -89,7 +89,7 @@ func TestR8Detection(t *testing.T) {
 		t.Fatal(c)
 	}
 	r.Hours = 3
-	if d.cache(r).Active || d.burn(r).Active {
+	if !d.cache(r).Active || d.burn(r).Active {
 		t.Fatal("cold start")
 	}
 	r.Hours = 4
@@ -254,3 +254,27 @@ func TestR8WatchdogAuth(t *testing.T) {
 	}
 }
 func r8Pct(v float64) *float64 { return &v }
+
+func TestR8Detection_NoCrossRuleCoupling(t *testing.T) {
+	d := testDetector()
+	d.policy.MinRequests = 500
+	d.policy.MinActiveHours = 18
+	d.cfg.Watchdog.WindowMinutes = 15
+	r := watchdogRow{Scope: "account", Requests: 2, Hours: 18, Hour: watchdogCost{Account: 60_000_000}, Baseline: watchdogCost{Account: 36_000_000}}
+	if b := d.burn(r); !b.Active || !b.Critical || b.Details["spike_ratio"] != 30.0 {
+		t.Error("fixed hourly spike must survive a quiet 15m window", b)
+	}
+	r.Hours = 2
+	r.Requests = 20
+	r.BaseEligible, r.Eligible = 25, 20
+	r.BaseTokens, r.BaseReads = 100000, 65000
+	r.Tokens, r.Reads = 100000, 8000
+	d.snapshot.Capability = "unavailable"
+	if c := d.cache(r); !c.Active || c.Details["estimated_waste_usd"] != nil {
+		t.Error("cache eligibility is independent of cost and margin rules", c)
+	}
+	r.BaseEligible = 19
+	if d.cache(r).Active {
+		t.Fatal("cache baseline minimum bypassed")
+	}
+}

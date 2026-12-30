@@ -130,7 +130,7 @@ func (d detector) burn(r watchdogRow) telemetry.FinOpsSignal {
 			if minimum := units(thresholdMoney(p.MinSpikeCostUSD)); floor.Cmp(minimum) < 0 {
 				floor = minimum
 			}
-			rate = r.Requests >= int64(p.MinRequests) && units(hour).Cmp(floor) >= 0
+			rate = units(hour).Cmp(floor) >= 0
 			rateOK = units(hour).Cmp(new(big.Rat).Mul(floor, big.NewRat(7, 10))) < 0
 			s.Critical = rate && ratio.Cmp(new(big.Rat).Mul(mult, big.NewRat(2, 1))) >= 0
 		}
@@ -180,7 +180,7 @@ func (d detector) cache(r watchdogRow) telemetry.FinOpsSignal {
 	p := d.policy
 	baseline, recent := hitPct(r.BaseReads, r.BaseTokens), hitPct(r.Reads, r.Tokens)
 	drop := new(big.Rat).Sub(baseline, recent)
-	s.Active = r.Hours >= p.MinActiveHours && r.Requests >= int64(p.MinRequests) && r.BaseEligible >= 20 && r.BaseTokens > 0 && baseline.Cmp(decimalRat(p.MinBaselineHitPct)) >= 0 && r.Eligible >= int64(p.MinEligibleReqs) && r.Tokens >= int64(p.MinEligibleTokens) && recent.Cmp(decimalRat(p.CollapseHitPct)) <= 0 && drop.Cmp(decimalRat(p.MinDropPP)) >= 0
+	s.Active = r.BaseEligible >= 20 && r.BaseTokens > 0 && baseline.Cmp(decimalRat(p.MinBaselineHitPct)) >= 0 && r.Eligible >= int64(p.MinEligibleReqs) && r.Tokens >= int64(p.MinEligibleTokens) && recent.Cmp(decimalRat(p.CollapseHitPct)) <= 0 && drop.Cmp(decimalRat(p.MinDropPP)) >= 0
 	s.Resolved = r.Eligible == 0 || recent.Cmp(new(big.Rat).Add(decimalRat(p.CollapseHitPct), big.NewRat(10, 1))) >= 0
 	s.Critical = recent.Cmp(big.NewRat(5, 1)) < 0 && r.Tokens >= 500000
 	expected := new(big.Rat).Mul(baseline, big.NewRat(r.Tokens, 100))
