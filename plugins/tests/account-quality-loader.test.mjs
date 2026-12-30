@@ -6757,7 +6757,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.8\.1/, 'drawer header shows v1.8.1');
+    assert.match(drawer.innerHTML, /v1\.9\.0/, 'drawer header shows v1.9.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -6810,7 +6810,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
   }
 });
 
-test('Scenario 37 (R4): Three-view switching (7/9/7 cols), colspan=7 subrow with FinOps column, tfoot totals, unassigned/disabled tags, null-sink sorting, & risk filter', async () => {
+test('Scenario 37 (R4): Three-view switching (7/9/8 cols), colspan=7 subrow with FinOps column, tfoot totals, unassigned/disabled tags, null-sink sorting, & risk filter', async () => {
   const h = createHarness({
     fetchImpl: async (url) => {
       const u = String(url);
@@ -6890,11 +6890,11 @@ test('Scenario 37 (R4): Three-view switching (7/9/7 cols), colspan=7 subrow with
     assert.match(resEl.innerHTML, /74\.4%/, 'group margin share computed from gross_margin / pool_summary.gross_margin * 100');
     assert.match(resEl.innerHTML, /<tfoot>[\s\S]*合计（3 个分组）/, 'groups table renders tfoot summary row');
 
-    // 5. View 3 (models): 7 columns, unknown model tag, margin per 1k requests (and — on div-by-zero), tfoot totals
+    // 5. View 3 (models): 8 columns, unknown model tag, margin per 1k requests (and — on div-by-zero), tfoot totals
     drawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-fin-view': 'models' }) });
     await wait(30);
     const modHeaders = (resEl.innerHTML.match(/<th class="s2p-aq-fin-m-/g) || []).length;
-    assert.equal(modHeaders, 7, 'View 3 models table has exactly 7 columns');
+    assert.equal(modHeaders, 8, "View 3 includes R9 health drilldown");
     assert.match(resEl.innerHTML, /s2p-aq-fin-model-unknown[^>]*>未知模型</, 'unknown model renders neutral badge');
     assert.match(resEl.innerHTML, /\+\$210\.00/, 'per-1k margin computed: 2100 / 10000 * 1000 = +$210.00');
     assert.match(resEl.innerHTML, /-\$55\.00/, 'negative per-1k margin computed: -220 / 4000 * 1000 = -$55.00');
@@ -7291,15 +7291,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.8.1 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.9.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.8.1', 'plugin.json version is 1.8.1');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.8\.1';/, 'loader.js PLUGIN_VERSION is 1.8.1');
+  assert.equal(manifest.version, '1.9.0', 'plugin.json version is 1.9.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.9\.0';/, 'loader.js PLUGIN_VERSION is 1.9.0');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
@@ -9417,3 +9417,239 @@ test('R8 financial jumps only preview manual_drain on eligible accounts', async 
     });
   }
 });
+
+async function r9Harness(t, intercept = () => null) {
+  const calls = [], previews = [], matrix = r9Matrix(), probes = r9Probes();
+  const h = createHarness({ fetchImpl: async (url, opts) => {
+    calls.push({ url, opts });
+    const custom = intercept(url, opts);
+    if (custom) return custom;
+    if (url.includes('/models/matrix')) return itvOk(matrix);
+    if (url.includes('/models/probes')) return itvOk(probes);
+    if (url.includes('/daily') || url.includes('/period')) return itvOk(buildR4FinOpsPeriodFixture());
+    if (url.includes('/overview')) return itvOk({ accounts: [{ account_id:479, name:'主力', schedulable:true, status:'active' }], summary:{} });
+    if (url.endsWith('/intervene')) {
+      previews.push(JSON.parse(opts.body));
+      return itvOk({ before:{ priority:10 }, after:{ priority:150 }, group_impacts:[] });
+    }
+    return itvOk({items:{},auto_refresh_seconds:0});
+  }});
+  t.after(() => h.teardown());
+  h.setAccountRows([{id:479,name:'主力'}]);
+  h.boot();
+  await wait(130);
+  function dispatch(root, attr, value, extra = {}, type = 'click') {
+    const target = h.document.createElement(type === 'input' ? 'input' : 'button');
+    target.setAttribute('data-s2p-' + attr, String(value));
+    Object.entries(extra).forEach(([k,v]) => target.setAttribute('data-s2p-' + k,v));
+    if (type === 'input') target.value = extra.text;
+    root.dispatchEvent({type,target,stopPropagation(){}});
+  }
+  dispatch(h.document.querySelector('[data-s2p-role="toolbar"]'),'action','sched-panel');
+  await wait(70);
+  const panel = h.document.querySelector('.s2p-aq-drawer-backdrop');
+  assert.ok(panel.innerHTML.includes('data-s2p-sched-tab="models"'));
+  return {h, panel, matrix, probes, calls, previews, dispatch, click:(...args) => dispatch(panel, ...args)};
+}
+
+test('R9 AC-F1, S1: aggregate → account comparison → guarded R6, matrix and probe text escaped', async t => {
+  const {panel, click, matrix, probes, previews} = await r9Harness(t);
+  matrix.models[5].model = itvAttack;
+  matrix.cells[0].account_name = itvAttack;
+  probes.plans[0].latest_error_summary = itvAttack;
+  click('sched-tab','models');
+  await wait(30);
+  assert.match(panel.innerHTML,/93\.3% 营收模型无探针/);
+  assert.match(panel.innerHTML,/s2p-aq-mh-models/);
+  click('mh-expand','gpt-6.3-astra');
+  assert.match(panel.innerHTML,/同模型账号横向对比/);
+  assert.ok(panel.innerHTML.indexOf('#479') < panel.innerHTML.indexOf('#485'));
+  assert.match(panel.innerHTML,/&lt;img src=x/);
+  assert.doesNotMatch(panel.innerHTML,/<img src=x/);
+  click('mh-view','probes');
+  await wait(30);
+  assert.match(panel.innerHTML,/裸奔主力模型清单/);
+  assert.match(panel.innerHTML,/7d 零真流量/);
+  assert.match(panel.innerHTML,/&lt;img src=x/);
+  assert.doesNotMatch(panel.innerHTML,/<img src=x/);
+  click('mh-view','cells');
+  await wait(30);
+  click('wd-intervene-acc','479');
+  await wait(40);
+  assert.equal(previews.length,1);
+  assert.equal(previews[0].dry_run,true);
+  assert.equal(previews[0].account_id,479);
+});
+
+test('R9 AC-F2: model lock, drawer 11+ highlight, cached probe keyed by account and model', async t => {
+  const model = 'gpt-6.3-astra';
+  const models = Array.from({length:12},(_,i)=>({model:i===11?model:'m'+i,total_requests:100-i,error_rate_pct:i===4?40:0}));
+  const {h, panel, click, matrix, calls, dispatch} = await r9Harness(t, url =>
+    url.includes('/detail?') ? itvOk({account_meta:{name:'VIP'},summary:{},model_breakdown:models}) : null);
+  matrix.cells[0].probe.status='zombie';
+  matrix.cells[1].probe.status='covered_failing';
+  click('model-drilldown',model);
+  await wait(30);
+  assert.ok(calls.some(c=>c.url.includes('model='+model)));
+  assert.match(panel.innerHTML,/锁定模型: gpt-6\.3-astra/);
+  assert.match(panel.innerHTML,/同模型账号横向对比/);
+  click('mh-detail',479,{'mh-model':model});
+  await wait(35);
+  const drawer = h.document.querySelectorAll('.s2p-aq-drawer-backdrop')[1];
+  assert.match(drawer.innerHTML,/收起至前 10 个/);
+  assert.ok(drawer.innerHTML.indexOf('data-s2p-drawer-model="m4"') < drawer.innerHTML.indexOf('data-s2p-drawer-model="m0"'));
+  assert.match(drawer.innerHTML,/僵尸探针/);
+  assert.doesNotMatch(drawer.innerHTML,/探针败/);
+  dispatch(drawer,'drawer-models-toggle',1);
+  assert.equal((drawer.innerHTML.match(/data-s2p-drawer-model=/g)||[]).length,10);
+  assert.equal(calls.filter(c=>c.url.includes('/models/')).length,1);
+});
+
+test('R9 AC-F3: 100-row pagination, 200ms debounce, stale requests, 503 cache, unmount', async t => {
+  let slow, busy = false;
+  const {h, panel, dispatch, click, matrix, calls} = await r9Harness(t, url => {
+    if (url.includes('/models/matrix?window=1h')) return new Promise(resolve=>{slow=resolve;});
+    if (busy && url.includes('/models/matrix')) return itvError(503,'SERVICE_BUSY');
+  });
+  matrix.cells = Array.from({length:150},(_,i)=>({...matrix.cells[2], account_id:100+i}));
+  Object.assign(matrix.summary,{truncated:true,total_cells:7500,returned_cells:150,coverage_basis:'requests'});
+  click('sched-tab','models');
+  await wait(20);
+  click('mh-view','cells');
+  assert.match(panel.innerHTML,/87\.4% 请求模型无探针/);
+  assert.match(panel.innerHTML,/当前共 7500/);
+  assert.match(panel.innerHTML,/40\.0% vs 同号最优 1\.6%/);
+  assert.equal((panel.innerHTML.match(/data-s2p-mh-detail=/g)||[]).length,100);
+  click('mh-page',1);
+  assert.equal((panel.innerHTML.match(/data-s2p-mh-detail=/g)||[]).length,150);
+  dispatch(panel,'sched-search','models',{text:'nothing'},'input');
+  await wait(80);
+  assert.match(panel.innerHTML,/已展示 150/);
+  await wait(150);
+  assert.match(panel.innerHTML,/当前筛选条件无匹配单元/);
+  click('mh-clear',1);
+  click('mh-window','1h');
+  click('mh-window','7d');
+  await wait(20);
+  assert.equal(calls.find(c=>c.url.includes('/models/matrix?window=1h')).opts.signal.aborted,true);
+  slow(itvOk({summary:{},models:[],cells:[]}));
+  await wait(20);
+  assert.match(panel.innerHTML,/已展示 100/);
+  busy=true;
+  click('mh-refresh',1);
+  await wait(20);
+  assert.match(panel.innerHTML,/分析查询通道繁忙（503）/);
+  assert.match(panel.innerHTML,/已展示 100/);
+  h.teardown();
+  assert.equal(h.document.querySelectorAll('[data-s2p-plugin="account-quality"]').length,0);
+});
+
+test('R9 AC-S1: authenticated Blob exports pin four views, never force refresh', async t => {
+  const {h,click,calls} = await r9Harness(t);
+  click('sched-tab','models');
+  await wait(20);
+  for (const [key,view] of [['matrix-csv','cells'],['matrix-json','full'],['probes-csv','plans'],['probes-json','full']]) {
+    click('fin-export-toggle',1);
+    click('fin-export-type',key);
+    await wait(20);
+    const {url,opts}=calls.filter(c=>c.url.includes('/models/export?')).at(-1);
+    const q=new URL(url,'https://example.invalid').searchParams;
+    const [scope,format]=key.split('-');
+    assert.deepEqual(['scope','format','view','refresh'].map(k=>q.get(k)),[scope,format,view,'false']);
+    assert.equal(opts.credentials,'same-origin');
+    assert.equal(opts.headers.Accept,'*/*');
+  }
+  assert.equal(h.blobDownloads.length,4);
+});
+
+test('R9 Card 5 Zone D validates exact bounds and persists with policy version', async t => {
+  const {panel,fire,writes}=await r8SettingsFixture(t);
+  assert.match(panel.innerHTML,/模型健康与探针治理告警 · 2 项/);
+  assert.match(panel.innerHTML,/data-fin-param="ttft_p95_ms"[^>]*value="20000" min="3000" max="120000"/);
+  fire('[data-fin-param="ttft_p95_ms"]',2999);
+  assert.equal(panel.querySelector('[data-s2p-alert-policy-save]').disabled,true);
+  fire('[data-fin-param="ttft_p95_ms"]',120000);
+  fire('[data-fin-param="min_consecutive_failures"]',20);
+  fire('[data-s2p-alert-policy-save]');
+  await wait(30);
+  assert.equal(writes[0].expected_policy_version,10);
+  assert.equal(writes[0].rules.account_model_degraded.ttft_p95_ms,120000);
+  assert.equal(writes[0].rules.probe_zombie_storm.min_consecutive_failures,20);
+});
+
+test('R9 Tab 4 history routes both model and plan entities before burn fallback', async t => {
+  const events = [
+    ['account_model_degraded','model_health:account:479:ft:gpt:org',{error_rate_pct:40,tearing_error_gap_pp:38.4}],
+    ['probe_zombie_storm','probe_zombie:account:479:plan:42',{consecutive_failures:50,traffic_7d_success:0}]
+  ];
+  const {panel,click,calls}=await r9Harness(t,url=>url.includes('/alerts/history')?itvOk({
+    entries:events.map(([event_type,entity_key,metrics],i)=>({event_type,delivery_id:'evt'+i,status:'sent',entities:[{entity_key,metrics}]}))
+  }):null);
+  click('sched-tab','alerts');
+  await wait(25);
+  click('alert-h-model-health',1);
+  await wait(25);
+  assert.ok(calls.some(c=>c.url.includes('event_type=model_health')));
+  assert.match(panel.innerHTML,/撕裂 \+38\.4pp/);
+  assert.match(panel.innerHTML,/Plan #42/);
+  assert.doesNotMatch(panel.innerHTML,/1h —/);
+  click('alert-h-toggle','evt0');
+  click('alert-h-toggle','evt1');
+  assert.match(panel.innerHTML,/data-s2p-mh-jump="ft:gpt:org"/);
+  assert.match(panel.innerHTML,/data-s2p-mh-plan="42"/);
+  click('mh-plan','42');
+  await wait(25);
+  assert.match(panel.innerHTML,/现有定时探针健康与僵尸审计/);
+  assert.match(panel.innerHTML,/93\.3% 营收模型无探针/);
+});
+
+test('R9 AC-F3: semantic tokens, strict alpha ceilings, keyboard and motion guards',()=>{
+  const css=fs.readFileSync(path.join(path.dirname(LOADER_PATH),'loader.css'),'utf8');
+  const dark=css.match(/html\.dark\s*\{([^}]*)\}/)[1];
+  const tokens=[...dark.matchAll(/(--s2p-mh-[\w-]+):\s*rgba\([^)]*,\s*([.\d]+)\)/g)];
+  assert.equal(tokens.length,12);
+  for (const [,key,alpha] of tokens) assert.ok(+alpha <= (key.endsWith('-border') ? .36 : .16),key);
+  assert.match(css,/prefers-reduced-motion: reduce[\s\S]*s2p-aq-mh-row-pulse/);
+  assert.match(LOADER_SOURCE,/role="tab"[^>]+aria-controls="s2p-aq-panel-models"/);
+});
+
+// R9 data fixtures follow the public matrix and probe response shapes.
+function r9Matrix() {
+  const models = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'deepseek-v4.1-flash', 'gemini-pro', 'opus'].map((model, i) => ({
+    model, platforms:['openai'], account_count:2, anomaly_account_count: i < 3 ? 1 : 0, critical_account_count:i < 2 ? 1 : 0,
+    tearing_account_count:i < 2 ? 1 : 0, total_requests:[12192,5044,912,751,247,86][i], success_count:[12024,5022,899,751,247,86][i],
+    visible_error_count:[134,22,0,0,0,0][i], recovered_error_count:[34,0,13,0,0,0][i], error_rate_pct:[1.38,0.44,1.43,0,0,0][i],
+    ttft_sample_count:50,ttft_p50_ms:3640+i*180,ttft_p95_ms:13240-i*1200,cache_hit_rate_pct:68.4,cache_eligible_requests:56,large_cold_start_requests:3,
+    actual_cost:120.18,gross_margin:i===2?-4.2:42.18,gross_margin_pct:i===2?-3.49:35.1,
+    probe_coverage_status:['uncovered','uncovered','has_zombie','covered_ok','covered_failing','covered_ok'][i],probe_covered_accounts:i<3?0:1
+  }));
+  const cells = models.flatMap((m,i)=>[0,1].map(j=>{
+    const bad=!j&&i<3;
+    return {...m, account_id: j?485:[479,122,482,148,176,201][i], account_name:j?'稳定通道':('主力通道 '+(i+1)),
+      group_names:['生产组'],group_keys:['group:63'],platform:'openai',status:'active',priority:10,schedulable:true,
+      total_requests:bad?[228,55,27][i]:m.total_requests-(i<3?[228,55,27][i]:43),visible_error_count:bad?m.visible_error_count:0,
+      recovered_error_count:bad?m.recovered_error_count:0,error_rate_pct:bad?[73.68,40,48.15][i]:0,
+      cell_status:bad?(i<2?'critical':'degraded'):'healthy',flags:bad?(i===2?['silent_failover_hotspot','model_margin_inversion']:['tearing_error','tearing_latency']):[],
+      sibling_best_error_rate_pct:bad?1.6:null,tearing_error_gap_pp:bad?38.4:null,tearing_ttft_ratio:bad?13.04:null,
+      sibling_best_ttft_p95_ms:5557,ttft_p95_ms:bad?72480:5557,tps_effective:38.4,probe:{status:i===2&&!j?'zombie':i<2?'uncovered':'covered_ok'}
+    };
+  }));
+  return {window:'24h',include_recovered:true,generated_at:new Date().toISOString(),models,cells,summary:{
+    total_models:6,total_accounts:7,total_cells:12,returned_cells:12,critical_cells:2,degraded_cells:1,tearing_accounts:2,silent_failover_cells:1,
+    coverage_basis:'revenue',probe_coverage_pct:6.7,uncovered_revenue_pct:93.3,uncovered_request_pct:87.4,zombie_plan_count:1,zombie_fail_24h_total:50,
+    ops_available:true,probes_available:true,finops_capability:'full',warnings:[]
+  }};
+}
+
+function r9Probes() {
+  const {models,cells}=r9Matrix();
+  return {window:'24h',generated_at:new Date().toISOString(),probes_available:true,finops_capability:'full',
+    coverage_summary:{coverage_basis:'revenue',ok_plans:1,failing_plans:1,zombie_plans:1,disabled_plans:1,uncovered_revenue_pct:93.3},
+    uncovered_models:models.slice(0,2).map((m,i)=>({...m,revenue_share_pct:i?10.9:82.4,request_share_pct:i?25.6:61.8,
+      active_account_count:3,recommended_accounts:cells.slice(0,3)})),
+    plans:['zombie','failing','ok','disabled'].map((status,i)=>({...cells[i],status,plan_id:42+i,model_id:models[i+2].model,
+      enabled:i!==3,cron_expression:'*/5 * * * *',consecutive_failures:[50,2,0,0][i],fail_24h:[50,4,0,0][i],total_24h:50,
+      latest_latency_ms:543,last_run_at:new Date().toISOString(),traffic_7d_success:i?125:0,
+      diagnosis_reason:i?'间歇性失败':'404 模型不支持',latest_error_summary:i?'Service temporarily unavailable':'404 model_not_found. The selected channel does not support this model or endpoint. Please check the configured model identifier and plan.'}))
+  };
+}

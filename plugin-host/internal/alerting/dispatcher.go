@@ -517,8 +517,11 @@ func buildBaseHistoryEntry(ch Channel, batch AlertBatch, now time.Time) HistoryE
 			entityKeys = append(entityKeys, ev.EntityKey)
 		}
 		if len(entities) < MaxHistoryEntitiesStored {
-			id, key := historyIdentity(ev.EntityKey)
-			entities = append(entities, HistoryEntitySnapshot{AccountID: id, GroupKey: key, EventType: ev.EventType, Metrics: historyMetrics(ev),
+			id, key, model, planID := parseHistoryIdentity(ev.EntityKey)
+			if m, ok := ev.Details["model"].(string); ok && m != "" && IsModelHealthDomainEventType(ev.EventType) {
+				model = SanitizeModelName(m)
+			}
+			entities = append(entities, HistoryEntitySnapshot{AccountID: id, Model: model, PlanID: planID, GroupKey: key, EventType: ev.EventType, Metrics: historyMetrics(ev),
 				EntityKey:  ev.EntityKey,
 				EntityName: ev.EntityName,
 				Platform:   ev.Platform,

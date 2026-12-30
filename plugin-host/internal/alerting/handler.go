@@ -66,6 +66,22 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := validateModelRuleJSON(body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "model health rules and thresholds cannot be null")
+		return
+	}
+	if values := r.Header.Values("If-Match"); len(values) > 0 {
+		raw := strings.TrimSpace(values[0])
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			raw = raw[1 : len(raw)-1]
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if len(values) != 1 || err != nil || v < 1 || req.ExpectedPolicyVersion != nil && *req.ExpectedPolicyVersion != v {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "invalid or inconsistent If-Match")
+			return
+		}
+		req.ExpectedPolicyVersion = &v
+	}
 	if len(req.SilencedUntilRaw) > 0 {
 		req.SilencedUntilSet = true
 		trimmed := bytes.TrimSpace(req.SilencedUntilRaw)
@@ -263,7 +279,7 @@ func (h *Handler) handleGetHistory(w http.ResponseWriter, r *http.Request) {
 	evType := strings.ToLower(strings.TrimSpace(q.Get("event_type")))
 	if evType == "" {
 		evType = "all"
-	} else if evType != "all" && evType != "finops" && !IsValidEventType(evType) {
+	} else if evType != "all" && evType != "finops" && evType != "model_health" && !IsValidEventType(evType) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid event_type filter")
 		return
 	}

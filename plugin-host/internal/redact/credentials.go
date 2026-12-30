@@ -13,7 +13,11 @@ var credentials = regexp.MustCompile(`(?i)\bbearer\s+[^\s&;,"']+|[a-z0-9_-]*(?:a
 
 // Credentials preserves word boundaries across lines and removes invisible format controls.
 func Credentials(text string) string {
-	text = strings.Map(func(r rune) rune {
+	return credentials.ReplaceAllString(normalizeText(text), Placeholder)
+}
+
+func normalizeText(text string) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case unicode.Is(unicode.Cf, r):
 			return -1
@@ -22,5 +26,16 @@ func Credentials(text string) string {
 		}
 		return r
 	}, text)
-	return credentials.ReplaceAllString(text, Placeholder)
+}
+
+var (
+	reQuerySecretParam = regexp.MustCompile(`(?i)((?:[?&]|\\u0026)(?:access_token|token|sign|secret|key|api_key|apikey|auth|password|passwd|sig|signature|webhook_key)=)[^&\s"'\\]+`)
+	reUserInfo         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s]+@`)
+)
+
+// SanitizeText strips credentials from operator-visible messages.
+func SanitizeText(raw string) string {
+	raw = reUserInfo.ReplaceAllString(normalizeText(raw), "${1}"+Placeholder+"@")
+	raw = reQuerySecretParam.ReplaceAllString(raw, "${1}"+Placeholder)
+	return credentials.ReplaceAllString(raw, Placeholder)
 }

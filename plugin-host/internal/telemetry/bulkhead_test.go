@@ -133,12 +133,12 @@ func TestBulkhead_OLAPSaturationZeroRealTimeStarvation(t *testing.T) {
 	// and RealTime queries always acquire connections with zero starvation.
 	poolSem := make(chan struct{}, poolMax)
 	var (
-		poolAcquired   atomic.Int32
-		olapActive     atomic.Int64
-		maxOLAPActive  atomic.Int64
-		rtCompleted    atomic.Int64
-		olapEnteredCh  = make(chan struct{}, olapLaunch)
-		releaseOLAPCh  = make(chan struct{})
+		poolAcquired  atomic.Int32
+		olapActive    atomic.Int64
+		maxOLAPActive atomic.Int64
+		rtCompleted   atomic.Int64
+		olapEnteredCh = make(chan struct{}, olapLaunch)
+		releaseOLAPCh = make(chan struct{})
 	)
 
 	b.poolStatFn = func() (int32, int32) {
@@ -539,4 +539,66 @@ func TestBulkhead_PanicRecoveryReleasesOLAPSlot(t *testing.T) {
 	expectRecoveredPanic(t, "bulkheadTx.Rollback panic", func() {
 		_ = tx2.Rollback(olapCtx)
 	})
+}
+
+func TestBulkheadAcquireWithWaitNoSelfDeadlockAndBusy(t *testing.T) {
+	b := NewPGBulkhead(nil, 1)
+	b.queryFn = func(context.Context, string, ...any) (pgx.Rows, error) { return &fakePGXRows{}, nil }
+	b.queryRowScanFn = func(context.Context, string, []any, ...any) error { return nil }
+	b.beginTxFn = func(_ context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+		if opts.AccessMode != pgx.ReadOnly {
+			t.Fatal("expected read only")
+		}
+		return &fakePGXTx{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	held, release, err := b.Acquire(ctx, PGClassOLAP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	rows, err := b.Query(held, "SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	if err = b.QueryRowScan(held, "SELECT 1", nil); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := b.BeginReadOnlyTx(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(held); err != nil {
+		t.Fatal(err)
+	}
+	_, done, err := b.Acquire(ctx, PGClassRealTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if _, _, err = b.AcquireWithWait(ctx, PGClassOLAP, time.Millisecond); !errors.Is(err, ErrOLAPBulkheadBusy) {
+		t.Fatalf("expected busy, got %v", err)
+	}
+	if d := b.Diagnostics(time.Now()); d.OLAPInflight != 1 || d.Timeouts1h != 0 {
+		t.Fatalf("wrong diagnostics %+v", d)
+	}
+	release()
+	release()
+	if b.olapSlotHeld(held) {
+		t.Fatal("released lease remained active")
+	}
+	_, done, err = b.AcquireWithWait(held, PGClassOLAP, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.olapInflight.Load() != 1 {
+		t.Fatal("stale lease bypass")
+	}
+	done()
+	cancel()
+	if _, _, err = b.Acquire(ctx, PGClassOLAP); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
 }

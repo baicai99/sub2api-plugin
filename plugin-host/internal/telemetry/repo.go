@@ -150,9 +150,10 @@ type ModelUsageRow struct {
 
 // ModelErrorRow holds per-model error counts for an account.
 type ModelErrorRow struct {
-	Model            string
-	ErrorCount       int64
-	ExemptErrorCount int64
+	VisibleErrorCount, RecoveredErrorCount int64
+	Model                                  string
+	ErrorCount                             int64
+	ExemptErrorCount                       int64
 }
 
 type exemptNonUpstreamCtxKey struct{}
@@ -942,12 +943,14 @@ func (r *PostgresRepo) QueryModelErrors(ctx context.Context, accountID int64, st
 	const suffix = `
 SELECT
   model,
-  COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL)) AS error_count,
-  COUNT(*) FILTER (WHERE is_exempt AND $5::BOOL) AS exempt_error_count
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND ($6::BOOL OR NOT is_recovered)) AS error_count,
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND NOT is_recovered) AS visible_error_count,
+  COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND is_recovered) AS recovered_error_count,
+  COUNT(*) FILTER (WHERE is_exempt AND $5::BOOL AND ($6::BOOL OR NOT is_recovered)) AS exempt_error_count
 FROM classified
 GROUP BY model`
 
-	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, includeRecovered, exemptEnabled)
+	rows, err := r.query(ctx, classifiedEventsCTE+suffix, []int64{accountID}, start, end, true, exemptEnabled, includeRecovered)
 	if err != nil {
 		return nil, err
 	}
@@ -956,7 +959,7 @@ GROUP BY model`
 	var out []ModelErrorRow
 	for rows.Next() {
 		var item ModelErrorRow
-		if err := rows.Scan(&item.Model, &item.ErrorCount, &item.ExemptErrorCount); err != nil {
+		if err := rows.Scan(&item.Model, &item.ErrorCount, &item.VisibleErrorCount, &item.RecoveredErrorCount, &item.ExemptErrorCount); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -1025,6 +1028,8 @@ var (
 	_ accountDetailUsageProvider  = (*PostgresRepo)(nil)
 )
 
+// Keep recovered events for model flags even when excluded from the legacy
+// detail projections. $4 includes both kinds in the shared scan, $8 controls totals.
 const accountDetailErrorsSQL = classifiedEventsCTE + `,
 summary_agg AS (
   SELECT
@@ -1039,6 +1044,7 @@ summary_agg AS (
     COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND err_category = 'other') AS error_other_count,
     COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
   FROM classified
+  WHERE $8::BOOL OR NOT is_recovered
 ),
 latest_err AS (
   SELECT
@@ -1048,7 +1054,7 @@ latest_err AS (
     is_recovered,
     err_msg
   FROM classified
-  WHERE NOT (is_exempt AND $6::BOOL)
+  WHERE ($8::BOOL OR NOT is_recovered) AND NOT (is_exempt AND $6::BOOL)
   ORDER BY created_at DESC
   LIMIT 1
 ),
@@ -1059,6 +1065,7 @@ ts_agg AS (
     COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND is_recovered) AS recovered_failover_count,
     COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
   FROM classified
+  WHERE $8::BOOL OR NOT is_recovered
   GROUP BY bucket_idx
   ORDER BY bucket_idx ASC
 ),
@@ -1072,6 +1079,7 @@ breakdown_agg AS (
     COUNT(*) AS cnt,
     COUNT(*) FILTER (WHERE is_recovered) AS recovered_cnt
   FROM classified
+  WHERE $8::BOOL OR NOT is_recovered
   GROUP BY
     err_category,
     err_status,
@@ -1084,8 +1092,10 @@ breakdown_agg AS (
 model_agg AS (
   SELECT
     model,
-    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL)) AS error_count,
-    COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL) AS exempt_error_count
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND ($8::BOOL OR NOT is_recovered)) AS error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND NOT is_recovered) AS visible_error_count,
+    COUNT(*) FILTER (WHERE NOT (is_exempt AND $6::BOOL) AND is_recovered) AS recovered_error_count,
+    COUNT(*) FILTER (WHERE is_exempt AND $6::BOOL AND ($8::BOOL OR NOT is_recovered)) AS exempt_error_count
   FROM classified
   GROUP BY model
 ),
@@ -1102,6 +1112,7 @@ recent_agg AS (
     CASE WHEN $6::BOOL THEN exempt_reason ELSE '' END AS eff_exempt_reason,
     err_msg
   FROM classified
+  WHERE $8::BOOL OR NOT is_recovered
   ORDER BY created_at DESC
   LIMIT $7
 )
@@ -1273,9 +1284,11 @@ type detailTimeseriesErrorJSON struct {
 }
 
 type detailModelErrorJSON struct {
-	Model            string `json:"model"`
-	ErrorCount       int64  `json:"error_count"`
-	ExemptErrorCount int64  `json:"exempt_error_count"`
+	VisibleErrorCount   int64  `json:"visible_error_count"`
+	RecoveredErrorCount int64  `json:"recovered_error_count"`
+	Model               string `json:"model"`
+	ErrorCount          int64  `json:"error_count"`
+	ExemptErrorCount    int64  `json:"exempt_error_count"`
 }
 
 type detailRecentErrorJSON struct {
@@ -1407,9 +1420,11 @@ func decodeAccountDetailErrorsJSON(
 	models := make([]ModelErrorRow, len(rawModels))
 	for i, m := range rawModels {
 		models[i] = ModelErrorRow{
-			Model:            m.Model,
-			ErrorCount:       m.ErrorCount,
-			ExemptErrorCount: m.ExemptErrorCount,
+			VisibleErrorCount:   m.VisibleErrorCount,
+			RecoveredErrorCount: m.RecoveredErrorCount,
+			Model:               m.Model,
+			ErrorCount:          m.ErrorCount,
+			ExemptErrorCount:    m.ExemptErrorCount,
 		}
 	}
 
@@ -1576,7 +1591,7 @@ func (r *PostgresRepo) QueryAccountDetailErrors(
 	err := r.queryRowScan(
 		ctx,
 		accountDetailErrorsSQL,
-		[]any{[]int64{accountID}, start, end, includeRecovered, bucketSeconds, exemptEnabled, recentLimit},
+		[]any{[]int64{accountID}, start, end, true, bucketSeconds, exemptEnabled, recentLimit, includeRecovered},
 		&summaryJSON,
 		&tsJSON,
 		&breakdownJSON,

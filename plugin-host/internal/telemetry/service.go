@@ -586,7 +586,7 @@ func (s *Service) computeAccountDetail(
 		}
 	}
 	timeseries := buildZeroFilledTimeseries(windowStart, spec, tsUsage, tsErrors, opsEnabled, exemptEnabled)
-	modelBreakdown := buildTopModelBreakdown(modelUsage, modelErrors, opsEnabled, exemptEnabled, 10)
+	modelBreakdown := buildTopModelBreakdown(modelUsage, modelErrors, opsEnabled, exemptEnabled, 100, cfg.EffectiveModelHealth())
 
 	if errorBreakdown == nil {
 		errorBreakdown = make([]ErrorBreakdownItem, 0)
@@ -851,6 +851,7 @@ func buildTopModelBreakdown(
 	opsEnabled bool,
 	exemptEnabled bool,
 	topN int,
+	mh ModelHealthConfig,
 ) []ModelBreakdownItem {
 	merged := make(map[string]*ModelBreakdownItem, len(usageRows)+len(errorRows))
 	for _, u := range usageRows {
@@ -884,12 +885,15 @@ func buildTopModelBreakdown(
 			CacheEligibleRequests: u.CacheEligibleRequests,
 		}
 	}
+	if !opsEnabled {
+		errorRows = nil
+	}
 	for _, e := range errorRows {
 		errCnt := e.ErrorCount
 		if !exemptEnabled && e.ExemptErrorCount > 0 {
 			errCnt += e.ExemptErrorCount
 		}
-		if errCnt == 0 {
+		if errCnt == 0 && e.RecoveredErrorCount == 0 {
 			continue
 		}
 		name := e.Model
@@ -902,6 +906,12 @@ func buildTopModelBreakdown(
 			merged[name] = item
 		}
 		item.ErrorCount += errCnt
+		item.VisibleErrorCount += e.VisibleErrorCount
+		item.RecoveredErrorCount += e.RecoveredErrorCount
+		// Older repositories only supplied ErrorCount.
+		if e.VisibleErrorCount == 0 && e.RecoveredErrorCount == 0 {
+			item.VisibleErrorCount += errCnt
+		}
 	}
 
 	list := make([]ModelBreakdownItem, 0, len(merged))
@@ -910,6 +920,7 @@ func buildTopModelBreakdown(
 		item.ErrorRatePct = ComputeSingleErrorRate(item.TotalRequests, item.ErrorCount, opsEnabled)
 		list = append(list, *item)
 	}
+	markDetailModelFlags(list, mh, opsEnabled)
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].TotalRequests != list[j].TotalRequests {
 			return list[i].TotalRequests > list[j].TotalRequests

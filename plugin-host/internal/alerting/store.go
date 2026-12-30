@@ -117,6 +117,16 @@ func (s *Store) LoadChannels() ([]Channel, error) {
 	if file.Channels == nil {
 		return []Channel{}, nil
 	}
+	// A legacy wildcard subscribed to the nine pre-model events only.
+	for i := range file.Channels {
+		if len(file.Channels[i].Events) == 0 {
+			for _, event := range AllRuntimeEventTypes {
+				if !IsModelHealthDomainEventType(event) {
+					file.Channels[i].Events = append(file.Channels[i].Events, event)
+				}
+			}
+		}
+	}
 	return file.Channels, nil
 }
 
@@ -161,6 +171,12 @@ func (s *Store) LoadPolicy() (PolicyConfig, error) {
 	p := DefaultPolicy()
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return DefaultPolicy(), fmt.Errorf("parse policy.json: %w", err)
+	}
+	if err := validateModelRuleJSON(raw); err != nil {
+		return DefaultPolicy(), err
+	}
+	if err := validateModelHealthRules(&p); err != nil {
+		return DefaultPolicy(), err
 	}
 	if err := validateFinOpsRules(&p); err != nil {
 		return DefaultPolicy(), err
@@ -613,11 +629,11 @@ func (s *Store) ComputeRecentMetrics(now time.Time) (map[string]ChannelLastDeliv
 }
 
 func entryMatchesEventType(entry HistoryEntry, target string) bool {
-	if target == "finops" && IsFinOpsDomainEventType(entry.EventType) || strings.EqualFold(entry.EventType, target) {
+	if target == "finops" && IsFinOpsDomainEventType(entry.EventType) || target == "model_health" && IsModelHealthDomainEventType(entry.EventType) || strings.EqualFold(entry.EventType, target) {
 		return true
 	}
 	for _, et := range entry.EventTypes {
-		if target == "finops" && IsFinOpsDomainEventType(et) || strings.EqualFold(et, target) {
+		if target == "finops" && IsFinOpsDomainEventType(et) || target == "model_health" && IsModelHealthDomainEventType(et) || strings.EqualFold(et, target) {
 			return true
 		}
 	}

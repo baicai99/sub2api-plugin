@@ -125,7 +125,7 @@ func (e *TestRateLimitError) Unwrap() error {
 	return ErrTestRateLimited
 }
 
-// AllRuntimeEventTypes lists the 9 automatically evaluated alert event types in canonical order.
+// AllRuntimeEventTypes lists the 11 automatically evaluated alert event types in canonical order.
 var AllRuntimeEventTypes = []string{
 	EventAccountAuthDead,
 	EventAccountBalanceExhausted,
@@ -134,9 +134,10 @@ var AllRuntimeEventTypes = []string{
 	EventBurstHardError,
 	EventAutoApplyFailure,
 	EventFinOpsNegativeMargin, EventFinOpsCostBurnSpike, EventFinOpsCacheCollapse,
+	EventAccountModelDegraded, EventProbeZombieStorm,
 }
 
-// AllEventTypes lists all 10 event types including test_alert.
+// AllEventTypes lists all 12 event types including test_alert.
 var AllEventTypes = []string{
 	EventAccountAuthDead,
 	EventAccountBalanceExhausted,
@@ -145,6 +146,7 @@ var AllEventTypes = []string{
 	EventBurstHardError,
 	EventAutoApplyFailure,
 	EventFinOpsNegativeMargin, EventFinOpsCostBurnSpike, EventFinOpsCacheCollapse,
+	EventAccountModelDegraded, EventProbeZombieStorm,
 	EventTestAlert,
 }
 
@@ -230,6 +232,10 @@ func EventDisplayName(eventType string) string {
 		return "突发硬错误"
 	case EventAutoApplyFailure:
 		return "自动调权失败"
+	case EventAccountModelDegraded:
+		return "单账号单模型暗病与跨模型撕裂"
+	case EventProbeZombieStorm:
+		return "僵尸 / 连败定时探针"
 	case EventFinOpsNegativeMargin:
 		return "毛利倒挂失血"
 	case EventFinOpsCostBurnSpike:
@@ -248,6 +254,12 @@ func EventDisplayName(eventType string) string {
 // -----------------------------------------------------------------------------
 
 type RuleConfig struct {
+	ErrorRatePct           *float64 `json:"error_rate_pct,omitempty"`
+	MinErrors              *int     `json:"min_errors,omitempty"`
+	TTFTP95Ms              *int     `json:"ttft_p95_ms,omitempty"`
+	TTFTPoolP50Ratio       *float64 `json:"ttft_pool_p50_ratio,omitempty"`
+	MinConsecutiveFailures *int     `json:"min_consecutive_failures,omitempty"`
+
 	MinRequests       *int     `json:"min_requests,omitempty"`
 	MinLossUSD        *float64 `json:"min_loss_usd,omitempty"`
 	SpikeMultiplier   *float64 `json:"spike_multiplier,omitempty"`
@@ -270,6 +282,8 @@ type RuleConfig struct {
 }
 
 type RulesConfig struct {
+	AccountModelDegraded RuleConfig `json:"account_model_degraded"`
+	ProbeZombieStorm     RuleConfig `json:"probe_zombie_storm"`
 	FinOpsNegativeMargin RuleConfig `json:"finops_negative_margin"`
 	FinOpsCostBurnSpike  RuleConfig `json:"finops_cost_burn_spike"`
 	FinOpsCacheCollapse  RuleConfig `json:"finops_cache_collapse"`
@@ -305,9 +319,12 @@ func DefaultPolicy() PolicyConfig {
 		SendRecovery:     true,
 		BatchAggregate:   &agg,
 		SilencedUntil:    nil,
-		Rules: RulesConfig{FinOpsNegativeMargin: RuleConfig{Enabled: true, Severity: SeverityHigh, MinRequests: valuePtr(10), MinLossUSD: valuePtr(2.0)},
-			FinOpsCostBurnSpike: RuleConfig{Enabled: true, Severity: SeverityHigh, SpikeMultiplier: valuePtr(3.0), MinSpikeCostUSD: valuePtr(5.0), MinActiveHours: valuePtr(4), BudgetWarnPct: valuePtr(80.0)},
-			FinOpsCacheCollapse: RuleConfig{Enabled: true, Severity: SeverityHigh, MinBaselineHitPct: valuePtr(40.0), CollapseHitPct: valuePtr(15.0), MinDropPP: valuePtr(25.0), MinEligibleReqs: valuePtr(15), MinEligibleTokens: valuePtr(50000)},
+		Rules: RulesConfig{
+			AccountModelDegraded: RuleConfig{Enabled: true, Severity: SeverityHigh, MinRequests: valuePtr(10), MinErrors: valuePtr(5), ErrorRatePct: valuePtr(25.0), TTFTP95Ms: valuePtr(20000), TTFTPoolP50Ratio: valuePtr(2.5)},
+			ProbeZombieStorm:     RuleConfig{Enabled: true, Severity: SeverityHigh, MinConsecutiveFailures: valuePtr(10)},
+			FinOpsNegativeMargin: RuleConfig{Enabled: true, Severity: SeverityHigh, MinRequests: valuePtr(10), MinLossUSD: valuePtr(2.0)},
+			FinOpsCostBurnSpike:  RuleConfig{Enabled: true, Severity: SeverityHigh, SpikeMultiplier: valuePtr(3.0), MinSpikeCostUSD: valuePtr(5.0), MinActiveHours: valuePtr(4), BudgetWarnPct: valuePtr(80.0)},
+			FinOpsCacheCollapse:  RuleConfig{Enabled: true, Severity: SeverityHigh, MinBaselineHitPct: valuePtr(40.0), CollapseHitPct: valuePtr(15.0), MinDropPP: valuePtr(25.0), MinEligibleReqs: valuePtr(15), MinEligibleTokens: valuePtr(50000)},
 
 			AccountAuthDead: RuleConfig{
 				Enabled:  true,
@@ -343,6 +360,24 @@ func DefaultPolicy() PolicyConfig {
 
 func (p PolicyConfig) Clone() PolicyConfig {
 	cp := p
+	if v := p.Rules.AccountModelDegraded.ErrorRatePct; v != nil {
+		cp.Rules.AccountModelDegraded.ErrorRatePct = valuePtr(*v)
+	}
+	if v := p.Rules.AccountModelDegraded.MinErrors; v != nil {
+		cp.Rules.AccountModelDegraded.MinErrors = valuePtr(*v)
+	}
+	if v := p.Rules.AccountModelDegraded.TTFTP95Ms; v != nil {
+		cp.Rules.AccountModelDegraded.TTFTP95Ms = valuePtr(*v)
+	}
+	if v := p.Rules.AccountModelDegraded.TTFTPoolP50Ratio; v != nil {
+		cp.Rules.AccountModelDegraded.TTFTPoolP50Ratio = valuePtr(*v)
+	}
+	if v := p.Rules.ProbeZombieStorm.MinConsecutiveFailures; v != nil {
+		cp.Rules.ProbeZombieStorm.MinConsecutiveFailures = valuePtr(*v)
+	}
+	if v := p.Rules.AccountModelDegraded.MinRequests; v != nil {
+		cp.Rules.AccountModelDegraded.MinRequests = valuePtr(*v)
+	}
 	if v := p.Rules.FinOpsNegativeMargin.MinRequests; v != nil {
 		cp.Rules.FinOpsNegativeMargin.MinRequests = valuePtr(*v)
 	}
@@ -400,6 +435,10 @@ func (p PolicyConfig) EffectiveBatchAggregate() bool {
 
 func (p *PolicyConfig) RuleByType(eventType string) (RuleConfig, bool) {
 	switch eventType {
+	case EventAccountModelDegraded:
+		return p.Rules.AccountModelDegraded, true
+	case EventProbeZombieStorm:
+		return p.Rules.ProbeZombieStorm, true
 	case EventFinOpsNegativeMargin:
 		return p.Rules.FinOpsNegativeMargin, true
 	case EventFinOpsCostBurnSpike:
@@ -494,7 +533,10 @@ func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 	if err := validateFinOpsRules(p); err != nil {
 		return err
 	}
-	rules := []*RuleConfig{&p.Rules.FinOpsNegativeMargin, &p.Rules.FinOpsCostBurnSpike, &p.Rules.FinOpsCacheCollapse,
+	if err := validateModelHealthRules(p); err != nil {
+		return err
+	}
+	rules := []*RuleConfig{&p.Rules.AccountModelDegraded, &p.Rules.ProbeZombieStorm, &p.Rules.FinOpsNegativeMargin, &p.Rules.FinOpsCostBurnSpike, &p.Rules.FinOpsCacheCollapse,
 		&p.Rules.AccountAuthDead,
 		&p.Rules.AccountBalanceExhausted,
 		&p.Rules.TTFTCircuitBreak,
@@ -546,6 +588,12 @@ type PolicyUpdateRequest struct {
 }
 
 type RulePatchInput struct {
+	ErrorRatePct           *float64 `json:"error_rate_pct,omitempty"`
+	MinErrors              *int     `json:"min_errors,omitempty"`
+	TTFTP95Ms              *int     `json:"ttft_p95_ms,omitempty"`
+	TTFTPoolP50Ratio       *float64 `json:"ttft_pool_p50_ratio,omitempty"`
+	MinConsecutiveFailures *int     `json:"min_consecutive_failures,omitempty"`
+
 	MinRequests       *int     `json:"min_requests,omitempty"`
 	MinLossUSD        *float64 `json:"min_loss_usd,omitempty"`
 	SpikeMultiplier   *float64 `json:"spike_multiplier,omitempty"`
@@ -659,6 +707,7 @@ type ChannelUpsertRequest struct {
 
 // RuntimeStatus reports live alert engine metrics in GET/PUT /alerts/config.
 type RuntimeStatus struct {
+	ModelHealthFiringCount          int   `json:"model_health_firing_count"`
 	FinOpsFiringCount               int   `json:"finops_firing_count"`
 	UnroutedEvents24h               int64 `json:"unrouted_events_24h"`
 	AlertingActive                  bool  `json:"alerting_active"`
@@ -713,6 +762,7 @@ type ConfigResponse struct {
 // -----------------------------------------------------------------------------
 
 type EntityAlertState struct {
+	Model                   string     `json:"model,omitempty"`
 	LastObservedMetricInt64 *int64     `json:"last_observed_metric_int64,omitempty"`
 	LastObservedDayKey      string     `json:"last_observed_day_key,omitempty"`
 	TriggerBasis            string     `json:"trigger_basis,omitempty"`
@@ -826,6 +876,8 @@ type AlertBatch struct {
 
 // HistoryEntitySnapshot stores concise, secret-free Top 5 affected entity details for drawer display.
 type HistoryEntitySnapshot struct {
+	Model      string         `json:"model,omitempty"`
+	PlanID     int64          `json:"plan_id,omitempty"`
 	AccountID  int64          `json:"account_id,omitempty"`
 	GroupKey   string         `json:"group_key,omitempty"`
 	EventType  string         `json:"event_type,omitempty"`

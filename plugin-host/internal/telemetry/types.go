@@ -1161,15 +1161,16 @@ func (sc ScoringConfig) ScoringProfileHash() string {
 
 // AccountQualityConfig is the persisted plugin configuration (GET/PUT /config).
 type AccountQualityConfig struct {
-	FinOps                      *FinOpsConfig  `json:"finops,omitempty"`
-	ConfigVersion               int64          `json:"config_version"`
-	DefaultWindow               string         `json:"default_window"`
-	AutoRefreshSeconds          int            `json:"auto_refresh_seconds"`
-	IncludeRecoveredFailovers   bool           `json:"include_recovered_failovers"`
-	AuthErrorImmediateUnhealthy bool           `json:"auth_error_immediate_unhealthy"`
-	MinSampleCount              int            `json:"min_sample_count"`
-	Thresholds                  Thresholds     `json:"thresholds"`
-	Scoring                     *ScoringConfig `json:"scoring,omitempty"`
+	ModelHealth                 *ModelHealthConfig `json:"model_health,omitempty"`
+	FinOps                      *FinOpsConfig      `json:"finops,omitempty"`
+	ConfigVersion               int64              `json:"config_version"`
+	DefaultWindow               string             `json:"default_window"`
+	AutoRefreshSeconds          int                `json:"auto_refresh_seconds"`
+	IncludeRecoveredFailovers   bool               `json:"include_recovered_failovers"`
+	AuthErrorImmediateUnhealthy bool               `json:"auth_error_immediate_unhealthy"`
+	MinSampleCount              int                `json:"min_sample_count"`
+	Thresholds                  Thresholds         `json:"thresholds"`
+	Scoring                     *ScoringConfig     `json:"scoring,omitempty"`
 }
 
 // DefaultConfig returns the signed-off default configuration from docs/metrics-product-spec.md
@@ -1177,7 +1178,10 @@ type AccountQualityConfig struct {
 func DefaultConfig() AccountQualityConfig {
 	sc := DefaultScoringConfig()
 	f := DefaultFinOpsConfig()
-	return AccountQualityConfig{FinOps: &f,
+	mh := DefaultModelHealthConfig()
+	return AccountQualityConfig{
+		FinOps:                      &f,
+		ModelHealth:                 &mh,
 		ConfigVersion:               1,
 		DefaultWindow:               "1h",
 		AutoRefreshSeconds:          30,
@@ -1207,6 +1211,8 @@ func (c AccountQualityConfig) Clone() AccountQualityConfig {
 	cp := c
 	f := c.EffectiveFinOps()
 	cp.FinOps = &f
+	mh := c.EffectiveModelHealth()
+	cp.ModelHealth = &mh
 	if c.Scoring != nil {
 		sc := c.Scoring.Clone()
 		cp.Scoring = &sc
@@ -1434,8 +1440,11 @@ type ErrorBreakdownItem struct {
 	ExemptReason   string `json:"exempt_reason,omitempty"`
 }
 
-// ModelBreakdownItem aggregates quality metrics per model (Top 10).
+// ModelBreakdownItem aggregates quality metrics per model (up to 100).
 type ModelBreakdownItem struct {
+	VisibleErrorCount     int64    `json:"visible_error_count,omitempty"`
+	RecoveredErrorCount   int64    `json:"recovered_error_count,omitempty"`
+	Flags                 []string `json:"flags,omitempty"`
 	Model                 string   `json:"model"`
 	TotalRequests         int64    `json:"total_requests"`
 	SuccessCount          int64    `json:"success_count"`

@@ -11,6 +11,10 @@ type EvaluationDomain uint8
 const (
 	DomainRuntime EvaluationDomain = iota + 1
 	DomainFinOps
+	DomainModelHealth
+)
+
+const (
 	EventFinOpsNegativeMargin = "finops_negative_margin"
 	EventFinOpsCostBurnSpike  = "finops_cost_burn_spike"
 	EventFinOpsCacheCollapse  = "finops_cache_collapse"
@@ -27,6 +31,9 @@ func IsFinOpsDomainEventType(v string) bool {
 	return v == EventFinOpsNegativeMargin || v == EventFinOpsCostBurnSpike || v == EventFinOpsCacheCollapse
 }
 func DomainOfEventType(v string) EvaluationDomain {
+	if IsModelHealthDomainEventType(v) {
+		return DomainModelHealth
+	}
 	if IsFinOpsDomainEventType(v) {
 		return DomainFinOps
 	}
@@ -72,7 +79,7 @@ func (e *Engine) EvaluateFinOpsSnapshot(s FinOpsAlertSnapshot) map[string]teleme
 		return nil
 	}
 	states := map[string]telemetry.FinOpsState{}
-	e.applyCandidatesAndDispatch(HealthSnapshot{ObservedAt: s.ObservedAt}, nil, DomainFinOps, &s, states)
+	e.applyCandidatesAndDispatch(HealthSnapshot{ObservedAt: s.ObservedAt}, nil, DomainFinOps, &s, states, nil)
 	return states
 }
 func finOpsCandidates(s *FinOpsAlertSnapshot, p PolicyConfig) ([]evaluatedCandidate, map[string]bool) {

@@ -51,6 +51,7 @@ type Engine struct {
 
 	mu                 sync.Mutex
 	pluginEnabled      func() bool
+	onPolicyChanged    func()
 	policy             PolicyConfig
 	channels           []Channel
 	state              StateFile
@@ -539,11 +540,14 @@ func (e *Engine) GetConfig() ConfigResponse {
 	for i, c := range e.channels {
 		channels[i] = c.Clone()
 	}
-	firingCount, finCount := 0, 0
+	firingCount, finCount, modelCount := 0, 0, 0
 	unrouted := e.countUnrouted24hLocked(now)
 	for _, st := range e.state.Entities {
 		if st.State == EntityStateFiring {
 			firingCount++
+			if IsModelHealthDomainEventType(st.EventType) {
+				modelCount++
+			}
 			if IsFinOpsDomainEventType(st.EventType) {
 				finCount++
 			}
@@ -590,7 +594,7 @@ func (e *Engine) GetConfig() ConfigResponse {
 	return ConfigResponse{
 		Policy:   policy,
 		Channels: views,
-		Runtime: RuntimeStatus{FinOpsFiringCount: finCount, UnroutedEvents24h: unrouted,
+		Runtime: RuntimeStatus{ModelHealthFiringCount: modelCount, FinOpsFiringCount: finCount, UnroutedEvents24h: unrouted,
 			AlertingActive:                  policy.Enabled && activeChannels > 0 && !silenced,
 			Silenced:                        silenced,
 			FiringCount:                     firingCount,
@@ -659,6 +663,10 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 	for ruleName, patch := range req.Rules {
 		var dst *RuleConfig
 		switch strings.TrimSpace(ruleName) {
+		case EventAccountModelDegraded:
+			dst = &next.Rules.AccountModelDegraded
+		case EventProbeZombieStorm:
+			dst = &next.Rules.ProbeZombieStorm
 		case EventFinOpsNegativeMargin:
 			dst = &next.Rules.FinOpsNegativeMargin
 		case EventFinOpsCostBurnSpike:
@@ -682,8 +690,12 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 			e.mu.Unlock()
 			return ConfigResponse{}, fmt.Errorf("%w: unknown rule %q", ErrInvalidAlertConfig, ruleName)
 		}
+		if err := patchModelHealthRule(&next.Rules, dst, patch); err != nil {
+			e.mu.Unlock()
+			return ConfigResponse{}, err
+		}
 		if v := patch.MinRequests; v != nil {
-			if dst != &next.Rules.FinOpsNegativeMargin {
+			if dst != &next.Rules.FinOpsNegativeMargin && dst != &next.Rules.AccountModelDegraded {
 				e.mu.Unlock()
 				return ConfigResponse{}, ErrInvalidAlertConfig
 			}
@@ -794,7 +806,11 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 		return ConfigResponse{}, err
 	}
 	e.policy = next
+	changed := e.onPolicyChanged
 	e.mu.Unlock()
+	if changed != nil {
+		changed()
+	}
 
 	return e.GetConfig(), nil
 }
@@ -1364,23 +1380,26 @@ func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
 	e.EvaluateRuntimeTick(snap)
 }
 func (e *Engine) EvaluateRuntimeTick(snap HealthSnapshot) {
-	e.applyCandidatesAndDispatch(snap, nil, DomainRuntime, nil, nil)
+	e.applyCandidatesAndDispatch(snap, nil, DomainRuntime, nil, nil, nil)
 }
 
 // EmitGroupCapacityRiskOverride shares delivery, silence and quota handling,
 // but never marks a whole event type as evaluated for the missing-entity sweep.
 func (e *Engine) EmitGroupCapacityRiskOverride(sig BlackoutOverrideSignal) {
-	e.applyCandidatesAndDispatch(HealthSnapshot{ObservedAt: sig.ObservedAt}, &sig, DomainRuntime, nil, nil)
+	e.applyCandidatesAndDispatch(HealthSnapshot{ObservedAt: sig.ObservedAt}, &sig, DomainRuntime, nil, nil, nil)
 }
 
-func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *BlackoutOverrideSignal, domain EvaluationDomain, finance *FinOpsAlertSnapshot, states map[string]telemetry.FinOpsState) {
+func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *BlackoutOverrideSignal, domain EvaluationDomain, finance *FinOpsAlertSnapshot, states map[string]telemetry.FinOpsState, health *modelHealthTick) {
 	if e == nil {
 		return
 	}
 
 	e.mu.Lock()
 	pluginEnabledFn := e.pluginEnabled
-	if (pluginEnabledFn != nil && !pluginEnabledFn()) || domain == DomainRuntime && !e.policy.Enabled || finance != nil && finance.PolicyVersion != 0 && finance.PolicyVersion != e.policy.PolicyVersion {
+	if (pluginEnabledFn != nil && !pluginEnabledFn()) ||
+		domain != DomainFinOps && !e.policy.Enabled ||
+		health != nil && health.version != e.policy.PolicyVersion ||
+		finance != nil && finance.PolicyVersion != 0 && finance.PolicyVersion != e.policy.PolicyVersion {
 		e.mu.Unlock()
 		return
 	}
@@ -1420,7 +1439,9 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 	// Build candidate evaluations for this tick.
 	var candidates []evaluatedCandidate
 	var evaluatedTypes map[string]bool
-	if finance != nil {
+	if health != nil {
+		candidates = e.modelHealthCandidatesLocked(health)
+	} else if finance != nil {
 		candidates, evaluatedTypes = finOpsCandidates(finance, policy)
 	} else if override == nil {
 		candidates, evaluatedTypes = e.buildTickCandidates(snap, policy)
@@ -1473,6 +1494,9 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 		prev, existed := e.state.Entities[stateKey]
 		next := prev
 		next.EventType = cand.eventType
+		if model, ok := cand.details["model"].(string); ok {
+			next.Model = model
+		}
 		next.EntityKey = cand.entityKey
 		next.EntityName = cand.entityName
 		next.Platform = cand.platform
@@ -1501,7 +1525,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 			continue
 		}
 
-		// Both domains use the same consecutive observation and dead-band rules.
+		// All domains use the same consecutive observation and dead-band rules.
 		if domain == DomainFinOps {
 			next.LastObservedDayKey = cand.observation.DayKey
 			next.LastObservedMetricInt64 = valuePtr(cand.observation.TodayLoss)
@@ -1545,6 +1569,10 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 			stateDirty = true
 		}
 		if activeNow {
+			if domain == DomainModelHealth && next.TriggerBasis != cand.observation.TriggerBasis {
+				next.TriggerBasis = cand.observation.TriggerBasis
+				stateDirty = true
+			}
 			next.Severity = cand.severity
 			next.LastSummary = cand.summary
 			next.ConsecutiveCleanTicks = 0

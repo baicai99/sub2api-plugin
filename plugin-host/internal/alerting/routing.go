@@ -105,25 +105,58 @@ func normalizeEventGroupKeys(keys []string, ids []int64, platform string) []stri
 	slices.Sort(out)
 	return slices.Compact(out)
 }
-func historyIdentity(key string) (int64, string) {
+func parseHistoryIdentity(key string) (accountID int64, groupKey, model string, planID int64) {
+	if rest, ok := strings.CutPrefix(key, "model_health:account:"); ok {
+		parts := strings.SplitN(rest, ":", 2)
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || id <= 0 {
+			return
+		}
+		if len(parts) == 2 {
+			model = SanitizeModelName(parts[1])
+		}
+		return id, "", model, 0
+	}
+	if rest, ok := strings.CutPrefix(key, "probe_zombie:account:"); ok {
+		parts := strings.SplitN(rest, ":plan:", 2)
+		if len(parts) != 2 {
+			return
+		}
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		plan, perr := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || perr != nil || id <= 0 || plan <= 0 {
+			return
+		}
+		return id, "", "", plan
+	}
 	if strings.HasPrefix(key, "finops:group:") {
 		key = strings.TrimPrefix(key, "finops:group:")
 	}
 	if telemetry.ReCanonicalGroupKey.MatchString(key) {
-		return 0, key
+		groupKey = key
+		return
 	}
 	if k := strings.TrimPrefix(key, "finops:"); strings.HasPrefix(k, "account:") {
-		id, _ := strconv.ParseInt(strings.TrimPrefix(k, "account:"), 10, 64)
-		return id, ""
+		accountID, _ = strconv.ParseInt(strings.TrimPrefix(k, "account:"), 10, 64)
 	}
-	return 0, ""
+	return
 }
+
+func historyIdentity(key string) (int64, string) {
+	id, group, _, _ := parseHistoryIdentity(key)
+	return id, group
+}
+
 func historyMetrics(ev AlertEventItem) map[string]any {
-	if !IsFinOpsDomainEventType(ev.EventType) {
+	if !IsFinOpsDomainEventType(ev.EventType) && !IsModelHealthDomainEventType(ev.EventType) {
 		return nil
 	}
 	m := map[string]any{}
-	for _, k := range strings.Fields("window_minutes requests actual_cost account_cost gross_margin gross_margin_pct today_loss is_deep_inversion burn_1h_cost baseline_hourly_avg_cost baseline_active_hours spike_ratio today_cost daily_budget_usd budget_used_pct baseline_hit_pct recent_hit_pct drop_pp recent_eligible_reqs recent_eligible_input_tokens extra_uncached_tokens estimated_waste_usd estimated_waste_is_estimate") {
+	fields := "window_minutes requests actual_cost account_cost gross_margin gross_margin_pct today_loss is_deep_inversion burn_1h_cost baseline_hourly_avg_cost baseline_active_hours spike_ratio today_cost daily_budget_usd budget_used_pct baseline_hit_pct recent_hit_pct drop_pp recent_eligible_reqs recent_eligible_input_tokens extra_uncached_tokens estimated_waste_usd estimated_waste_is_estimate"
+	if IsModelHealthDomainEventType(ev.EventType) {
+		fields = "total_requests error_rate_pct visible_error_count recovered_error_count silent_failover_rate_pct ttft_p95_ms pool_p50_ms tearing_error_gap_pp tearing_ttft_ratio affected_models consecutive_failures traffic_7d_success fail_24h success_24h"
+	}
+	for _, k := range strings.Fields(fields) {
 		if v, ok := ev.Details[k]; ok {
 			switch v.(type) {
 			case int, int64, float64, bool, json.Number, nil:

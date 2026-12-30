@@ -165,7 +165,7 @@ func (b *PGBulkhead) Query(ctx context.Context, sql string, args ...any) (pgx.Ro
 	}
 
 	var release func()
-	if PGClassFromContext(ctx) == PGClassOLAP {
+	if PGClassFromContext(ctx) == PGClassOLAP && !b.olapSlotHeld(ctx) {
 		var err error
 		release, err = b.acquireOLAP(ctx)
 		if err != nil {
@@ -211,7 +211,7 @@ func (b *PGBulkhead) QueryRowScan(ctx context.Context, sql string, args []any, d
 		ctx = context.Background()
 	}
 
-	if PGClassFromContext(ctx) == PGClassOLAP {
+	if PGClassFromContext(ctx) == PGClassOLAP && !b.olapSlotHeld(ctx) {
 		release, err := b.acquireOLAP(ctx)
 		if err != nil {
 			return err
@@ -243,7 +243,7 @@ func (b *PGBulkhead) BeginReadOnlyTx(ctx context.Context) (pgx.Tx, error) {
 	}
 
 	var release func()
-	if PGClassFromContext(ctx) == PGClassOLAP {
+	if PGClassFromContext(ctx) == PGClassOLAP && !b.olapSlotHeld(ctx) {
 		var err error
 		release, err = b.acquireOLAP(ctx)
 		if err != nil {
@@ -435,4 +435,60 @@ func (t *bulkheadTx) Rollback(ctx context.Context) error {
 	err := t.Tx.Rollback(ctx)
 	t.bulkhead.RecordError(err)
 	return err
+}
+
+var ErrOLAPBulkheadBusy = errors.New("pg olap bulkhead busy")
+
+type olapSlotHeldCtxKey struct{}
+type olapLease struct {
+	owner    *PGBulkhead
+	released atomic.Bool
+}
+
+func (b *PGBulkhead) olapSlotHeld(ctx context.Context) bool {
+	l, _ := ctx.Value(olapSlotHeldCtxKey{}).(*olapLease)
+	return l != nil && l.owner == b && !l.released.Load()
+}
+
+// Acquire leases one slot for sequential queries. Parallel queries need separate leases.
+func (b *PGBulkhead) Acquire(ctx context.Context, class PGClass) (context.Context, func(), error) {
+	return b.AcquireWithWait(ctx, class, 1500*time.Millisecond)
+}
+
+func (b *PGBulkhead) AcquireWithWait(ctx context.Context, class PGClass, maxWait time.Duration) (context.Context, func(), error) {
+	ctx = WithPGClass(ctx, class)
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	if class != PGClassOLAP || b.olapSlotHeld(ctx) {
+		return ctx, func() {}, nil
+	}
+	if b == nil {
+		return ctx, nil, errors.New("pg bulkhead is nil")
+	}
+	// A zero wait still permits acquisition of an immediately available slot.
+	select {
+	case b.olapSem <- struct{}{}:
+	default:
+		if maxWait <= 0 {
+			return ctx, nil, ErrOLAPBulkheadBusy
+		}
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx, nil, ctx.Err()
+		case <-timer.C:
+			return ctx, nil, ErrOLAPBulkheadBusy
+		case b.olapSem <- struct{}{}:
+		}
+	}
+	b.olapInflight.Add(1)
+	lease := &olapLease{owner: b}
+	return context.WithValue(ctx, olapSlotHeldCtxKey{}, lease), func() {
+		if !lease.released.Swap(true) {
+			b.olapInflight.Add(-1)
+			<-b.olapSem
+		}
+	}, nil
 }

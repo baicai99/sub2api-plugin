@@ -289,9 +289,9 @@ func (s *Service) UpdateConfigJSONWithOptions(ctx context.Context, raw []byte, o
 			return AccountQualityConfig{}, ErrInvalidJSON
 		}
 	}
-	// A JSON null bypasses UnmarshalJSON on the optional FinOps pointer.
+	// A JSON null bypasses UnmarshalJSON on the optional configuration pointers.
 	for k, b := range m {
-		if strings.EqualFold(k, "finops") {
+		if strings.EqualFold(k, "finops") || strings.EqualFold(k, "model_health") {
 			var fo map[string]json.RawMessage
 			if json.Unmarshal(b, &fo) != nil || fo == nil {
 				return AccountQualityConfig{}, ErrInvalidJSON

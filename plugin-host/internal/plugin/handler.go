@@ -192,19 +192,26 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	ev := h.evaluateRuntimeDiagnostics(r.Context())
 	var wd FinOpsWatchdogDiagnostics
-	if f := h.getDiagnosticsProviders().FinOpsWatchdog; f != nil {
+	providers := h.getDiagnosticsProviders()
+	if f := providers.FinOpsWatchdog; f != nil {
 		wd = sanitizeWatchdog(f())
 	}
-	httpx.WriteJSON(w, map[string]any{"finops_watchdog": wd,
-		"status":          ev.diagStatus,
-		"version":         config.HostVersion,
-		"uptime_sec":      ev.uptimeSec,
-		"enabled_plugins": ev.enabledPlugins,
-		"subsystems":      ev.subsystems,
-		"scheduler":       ev.scheduler,
-		"persistence":     ev.persistence,
-		"database":        ev.database,
-		"alerting":        ev.alerting,
+	mh := ModelHealthWatchdogDiagnostics{LastStatus: "disabled"}
+	if f := providers.ModelHealthWatchdog; f != nil {
+		mh = sanitizeModelHealthWatchdog(f())
+	}
+	httpx.WriteJSON(w, map[string]any{
+		"model_health_watchdog": mh,
+		"finops_watchdog":       wd,
+		"status":                ev.diagStatus,
+		"version":               config.HostVersion,
+		"uptime_sec":            ev.uptimeSec,
+		"enabled_plugins":       ev.enabledPlugins,
+		"subsystems":            ev.subsystems,
+		"scheduler":             ev.scheduler,
+		"persistence":           ev.persistence,
+		"database":              ev.database,
+		"alerting":              ev.alerting,
 	})
 }
 

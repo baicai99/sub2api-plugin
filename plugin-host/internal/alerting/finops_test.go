@@ -17,7 +17,7 @@ func TestR8RouteMatrix(t *testing.T) {
 	p := []string{"anthropic"}
 	g := []string{"group:12"}
 	scopes := []*RouteScope{nil, {Platforms: p}, {GroupKeys: g}, {Platforms: p, GroupKeys: g}, {Platforms: p, GroupKeys: g, IncludeGlobalEvents: true}}
-	if len(AllRuntimeEventTypes) != 9 {
+	if len(AllRuntimeEventTypes) != 11 {
 		t.Fatal(AllRuntimeEventTypes)
 	}
 	for _, typ := range AllRuntimeEventTypes {

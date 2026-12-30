@@ -103,11 +103,12 @@ type AlertingDiagnostics struct {
 
 // DiagnosticsProviders injects pure-value runtime diagnostics providers into Handler without reverse imports.
 type DiagnosticsProviders struct {
-	FinOpsWatchdog func() FinOpsWatchdogDiagnostics
-	Scheduler      func() SchedulerDiagnostics
-	Persistence    func() PersistenceDiagnostics
-	Database       func() DatabaseDiagnostics
-	Alerting       func() AlertingDiagnostics
+	ModelHealthWatchdog func() ModelHealthWatchdogDiagnostics
+	FinOpsWatchdog      func() FinOpsWatchdogDiagnostics
+	Scheduler           func() SchedulerDiagnostics
+	Persistence         func() PersistenceDiagnostics
+	Database            func() DatabaseDiagnostics
+	Alerting            func() AlertingDiagnostics
 }
 
 type subsystemStatuses struct {
@@ -342,5 +343,37 @@ func sanitizeWatchdog(d FinOpsWatchdogDiagnostics) FinOpsWatchdogDiagnostics {
 	default:
 		d.LastStatus = "error"
 	}
+	return d
+}
+
+// ModelHealthWatchdogDiagnostics contains only admin-visible snapshot fields.
+type ModelHealthWatchdogDiagnostics struct {
+	Enabled           bool       `json:"enabled"`
+	OpsAvailable      bool       `json:"ops_available"`
+	ProbesAvailable   bool       `json:"probes_available"`
+	LastRunAt         *time.Time `json:"last_run_at"`
+	LastStatus        string     `json:"last_status"`
+	LastErrorCode     string     `json:"last_error_code"`
+	OLAPDeferredCount int64      `json:"olap_deferred_count"`
+	ActiveAnomalies   int        `json:"active_anomalies"`
+	ZombiePlans       int        `json:"zombie_plans"`
+	Stale             bool       `json:"stale"`
+}
+
+func sanitizeModelHealthWatchdog(d ModelHealthWatchdogDiagnostics) ModelHealthWatchdogDiagnostics {
+	switch d.LastStatus {
+	case "idle", "ok", "deferred_olap", "timeout", "error", "degraded", "disabled":
+	default:
+		d.LastStatus = "error"
+	}
+	switch d.LastErrorCode {
+	case "", "olap_busy_deferred", "query_timeout", "query_error", "ops_unavailable", "probes_unavailable", "ops_and_probes_unavailable", "schema_cost_degraded", "micro_usd_overflow", "policy_version_changed", "internal_error":
+	default:
+		d.LastErrorCode = "internal_error"
+	}
+	d.LastRunAt = normalizeUTCTimePtr(d.LastRunAt)
+	d.OLAPDeferredCount = max(0, d.OLAPDeferredCount)
+	d.ActiveAnomalies = max(0, d.ActiveAnomalies)
+	d.ZombiePlans = max(0, d.ZombiePlans)
 	return d
 }

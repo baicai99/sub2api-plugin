@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.8.1';
+  var PLUGIN_VERSION = '1.9.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
   var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
@@ -330,9 +330,28 @@
       }
     }
   };
-  Object.keys(finRules).forEach(function (k) {
-    ALERT_EVENT_LABELS[k] = finRules[k].label;
-    DEFAULT_ALERT_POLICY.rules[k] = Object.assign({ enabled: true, severity: 'high' }, finRules[k].defaults);
+  var mhRules = {
+    account_model_degraded: {
+      label: '单账号单模型暗病与跨模型撕裂',
+      desc: '单模型高错、静默切流风暴或严重延迟撕裂，连续 2 轮确认。错误率达到 60% 且至少 15 次错误直升 P0，单号 5 个以上故障模型自动折叠。',
+      defaults: { min_requests: 10, error_rate_pct: 25, ttft_p95_ms: 20000, min_errors: 5, ttft_pool_p50_ratio: 2.5 },
+      fields: {
+        min_requests: ['最小样本（次）', 5, 500, 1],
+        error_rate_pct: ['错误率红线（%）', 10, 90],
+        ttft_p95_ms: ['TTFT P95 红线（ms）', 3000, 120000, 1]
+      }
+    },
+    probe_zombie_storm: {
+      label: '僵尸 / 连败定时探针告警',
+      desc: '仅对已启用且近 24h 连续失败、无成功记录的计划告警。未配探针的模型仅在控制台展示。',
+      defaults: { min_consecutive_failures: 10 },
+      fields: { min_consecutive_failures: ['连续失败触发（次）', 3, 100, 1] }
+    }
+  };
+  var configurableRules = Object.assign({}, finRules, mhRules);
+  Object.keys(configurableRules).forEach(function (k) {
+    ALERT_EVENT_LABELS[k] = configurableRules[k].label;
+    DEFAULT_ALERT_POLICY.rules[k] = Object.assign({ enabled: true, severity: 'high' }, configurableRules[k].defaults);
   });
   function cloneFinConfig(raw) {
     var f = raw || {};
@@ -380,10 +399,11 @@
   }
   function financialPolicyError(p) {
     var err = '';
-    Object.keys(finRules).forEach(function (k) {
-      var fields = finRules[k].fields;
+    Object.keys(configurableRules).forEach(function (k) {
+      var fields = configurableRules[k].fields;
       Object.keys(fields).forEach(function (t) {
         err = err || finRangeError(p.rules[k][t], fields[t]);
+        if (fields[t][3] && p.rules[k][t] % 1) err = err || fields[t][0] + '须为整数';
       });
     });
     var c = p.rules.finops_cache_collapse;
@@ -1209,6 +1229,7 @@
     var cfg = cloneDefaultConfig();
     if (!raw || typeof raw !== 'object') return cfg;
     cfg.finops = cloneFinConfig(raw.finops);
+    if (raw.model_health) cfg.model_health = Object.assign({}, raw.model_health);
     if (raw.config_version > 0) cfg.config_version=raw.config_version;
     if (WINDOWS.indexOf(raw.default_window) !== -1) cfg.default_window = raw.default_window;
     if (typeof raw.auto_refresh_seconds === 'number' && isFinite(raw.auto_refresh_seconds)) {
@@ -1552,7 +1573,7 @@
       if (!btnEl || (owner && !btnEl.isConnected)) return;
       var orig = btnEl.getAttribute('data-s2p-orig-text') || btnEl.textContent;
       btnEl.setAttribute('data-s2p-orig-text', orig);
-      btnEl.textContent = '已复制';
+      btnEl.textContent = btnEl.getAttribute('data-s2p-mh-copy-probe') ? '已复制 ✓' : '已复制';
       if (owner) window.clearTimeout(owner.copyTimer);
       var timer = window.setTimeout(function () {
         if (btnEl.isConnected) btnEl.textContent = orig;
@@ -2509,6 +2530,7 @@
             var msg = (parsed && parsed.message) ? parsed.message : ('HTTP ' + res.status);
             var errHttp = new Error(msg);
             errHttp.code = res.status;
+            if (res.status === 503 && res.headers && res.headers.get) errHttp.retryAfter = Number(res.headers.get('Retry-After'));
             if (parsed && typeof parsed === 'object') {
               if (parsed.reason) errHttp.reason = parsed.reason;
               if ('data' in parsed) errHttp.data = parsed.data;
@@ -2713,7 +2735,8 @@
       a.href = objUrl;
       a.setAttribute('download', filename || 'sub2api-finops-export.csv');
       a.style.display = 'none';
-      document.body.appendChild(a);
+      a.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      ensurePortal().appendChild(a);
       try {
         if (typeof a.click === 'function') a.click();
       } finally {
@@ -3652,8 +3675,8 @@
       cellMap.status.removeAttribute('data-s2p-has-data');
     }
 
-    function getTtftColorClass(m) {
-      var minSample = state.thresholds.min_sample_count || 8;
+    function getTtftColorClass(m, minSamples) {
+      var minSample = minSamples || state.thresholds.min_sample_count || 8;
       if (!m || m.ttft_p95_ms === null || m.ttft_p95_ms === undefined) return 's2p-aq-val-muted';
       if ((m.ttft_sample_count || 0) < minSample) return 's2p-aq-val-normal';
       if (m.ttft_p95_ms >= state.thresholds.ttft_p95_warn_ms) return 's2p-aq-val-unhealthy';
@@ -3661,8 +3684,8 @@
       return 's2p-aq-val-normal';
     }
 
-    function getErrorRateColorClass(m) {
-      var minSample = state.thresholds.min_sample_count || 8;
+    function getErrorRateColorClass(m, minSamples) {
+      var minSample = minSamples || state.thresholds.min_sample_count || 8;
       if (!m || m.error_rate_pct === null || m.error_rate_pct === undefined) return 's2p-aq-val-muted';
       if ((m.total_requests || 0) < minSample) return 's2p-aq-val-normal';
       if (m.error_rate_pct >= state.thresholds.error_rate_warn_pct) return 's2p-aq-val-unhealthy';
@@ -5989,6 +6012,12 @@
       hideTooltip();
       closePopover();
       closeDiagnosticDrawer();
+      if (notice && typeof notice === 'object') {
+        state.drawerHighlightModel = String(notice.highlightModel || '');
+        state.drawerRecovered = notice.includeRecovered;
+        if (WINDOWS.indexOf(notice.window) >= 0) state.drawerWindow = notice.window;
+        notice = notice.notice;
+      }
       state.drawerAudit = { entries: [], reqSeq: 0, loading: true, notice: notice };
       state.drawerAccountId = String(accountId);
       state.drawerData = null;
@@ -5999,6 +6028,10 @@
     }
 
     function closeDiagnosticDrawer() {
+      window.clearTimeout(state.drawerPulseTimer);
+      state.drawerHighlightModel = state.drawerWindow = '';
+      state.drawerRecovered = null;
+      state.drawerModelsExpanded = false;
       if (state.drawerAccountId) closeIntervention(true);
       state.detailSeq++;
       if (state.drawerAudit) {
@@ -6035,8 +6068,8 @@
       state.drawerError = null;
       if (!silent) renderDrawer();
 
-      var qs = '?window=' + encodeURIComponent(state.window) +
-        '&include_recovered_failovers=' + (state.includeRecovered ? 'true' : 'false');
+      var qs = '?window=' + encodeURIComponent(state.drawerWindow || state.window) +
+        '&include_recovered_failovers=' + ((state.drawerRecovered == null ? state.includeRecovered : state.drawerRecovered) ? 'true' : 'false');
 
       apiFetch('/accounts/' + encodeURIComponent(accountId) + '/detail' + qs, {
         signal: controller ? controller.signal : undefined,
@@ -6091,7 +6124,7 @@
         : state.dataCompleteness.ops_monitoring_enabled !== false;
 
       var winBtns = WINDOWS.map(function (w) {
-        var active = w === state.window ? ' s2p-aq-active' : '';
+        var active = w === (state.drawerWindow || state.window) ? ' s2p-aq-active' : '';
         return '<button type="button" class="s2p-aq-seg-btn' + active + '" data-s2p-drawer-win="' + w + '">' + w + '</button>';
       }).join('');
 
@@ -6153,7 +6186,7 @@
             '<div class="s2p-aq-drawer-controls">' +
               '<div class="s2p-aq-seg">' + winBtns + '</div>' +
               '<span class="s2p-aq-section-hint">' +
-                (state.drawerLoading ? '刷新中...' : ('口径: ' + (state.includeRecovered ? '含已恢复切流' : '仅客户端可见错误'))) +
+                (state.drawerLoading ? '刷新中...' : ('口径: ' + ((state.drawerRecovered == null ? state.includeRecovered : state.drawerRecovered) ? '含已恢复切流' : '仅客户端可见错误'))) +
               '</span>' +
             '</div>' +
           '</div>' +
@@ -6167,6 +6200,7 @@
       renderDrawerControlSlot();
       renderDrawerAuditSlot();
       if (scroll) state.drawerEl.querySelector('.s2p-aq-drawer-body').scrollTop = scroll;
+      if (data && state.drawerHighlightModel) mhPulse(mhFind(state.drawerEl, 'data-s2p-drawer-model', state.drawerHighlightModel), true);
     }
 
     function renderRuntimeBannerHtml(meta, summary, genAt) {
@@ -6498,7 +6532,7 @@
       var n = series.length;
       var step = plotW / Math.max(1, n);
       var barW = Math.max(4, Math.min(20, step * 0.62));
-      var includeDate = state.window === '7d';
+      var includeDate = (state.drawerWindow || state.window) === '7d';
 
       if (mode === 'tps') {
         var tTop = 10;
@@ -6824,7 +6858,7 @@
       var series = state.drawerData && state.drawerData.timeseries;
       if (!series || !series[idx] || !tip) return;
       var pt = series[idx];
-      var includeDate = state.window === '7d';
+      var includeDate = (state.drawerWindow || state.window) === '7d';
       var ptTot = Number(pt.cache_total_input_tokens) || 0;
       var ptCacheStr = (ptTot > 0 && pt.cache_hit_rate_pct != null && isFinite(Number(pt.cache_hit_rate_pct)))
         ? (Number(pt.cache_hit_rate_pct).toFixed(1) + '% (读 ' + formatCompactTokens(pt.cache_read_tokens) + ' / 总 ' + formatCompactTokens(ptTot) + ')')
@@ -6924,25 +6958,61 @@
       '</div>';
     }
 
+    function mhMinSamples() {
+      return (state.config.model_health || {}).min_samples || 5;
+    }
+
+    function mhDrawerRank(m) {
+      if (m.cell_status) return mhRank(m);
+      var th = state.thresholds;
+      var min = mhMinSamples();
+      if (m.total_requests >= min) {
+        if (m.error_rate_pct != null && m.error_rate_pct >= th.error_rate_warn_pct || m.ttft_sample_count >= min && m.ttft_p95_ms >= th.ttft_p95_warn_ms) return 5;
+        if (m.error_rate_pct != null && m.error_rate_pct >= th.error_rate_good_pct || m.ttft_sample_count >= min && m.ttft_p95_ms >= th.ttft_p95_good_ms) return 4;
+      }
+      return (m.flags || []).length ? mhRank(m) : m.total_requests >= min ? 1 : 0;
+    }
+
+    function mhDrawerName(m) {
+      var tags = [], flags = m.flags || [];
+      var cell = sched.mhMatrixData && (sched.mhMatrixData.cells || []).filter(function (c) {
+        return String(c.account_id) === state.drawerAccountId && c.model === m.model;
+      })[0];
+      var probe = cell && cell.probe && cell.probe.status;
+      var dot = probe === 'covered_ok' ? '<span class="s2p-aq-mh-ok" title="探针正常">● </span>' : '';
+      if (probe === 'zombie') tags.push(mhTag('僵尸探针', 'zombie'));
+      if (probe === 'covered_failing') tags.push(mhTag('探针败','crit'));
+      if (flags.indexOf('tearing_error') >= 0) tags.push(mhTag('撕裂','crit','对比同号最优错误率'));
+      else if (flags.indexOf('tearing_latency') >= 0) tags.push(mhTag('撕裂','silent','对比同号最优延迟'));
+      if (m.recovered_error_count) tags.push(mhTag('切流+' + m.recovered_error_count,'silent'));
+      if (probe === 'uncovered' || probe === 'disabled') tags.push(mhTag(probe === 'disabled' ? '探针停用' : '无探针','warn'));
+      return dot + '<span class="s2p-aq-model-name" title="' + escapeHtml(m.model) + '">' + escapeHtml(m.model || 'unknown') +
+        '</span><div class="s2p-aq-drawer-model-tags">' + tags.slice(0,2).join(' ') + '</div>';
+    }
+
     function renderDrawerModelBreakdownHtml(models) {
       if (!models || models.length === 0) {
         return '<div class="s2p-aq-section">' +
-          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">按模型质量下钻 (Top 10)</span></div>' +
+          '<div class="s2p-aq-section-head"><span class="s2p-aq-section-title">按模型质量下钻</span></div>' +
           '<div class="s2p-aq-empty-box">窗口内暂无模型请求数据</div>' +
         '</div>';
       }
 
+      models = models.slice().sort(function (a,b) {
+        return mhDrawerRank(b) - mhDrawerRank(a) || (b.error_rate_pct || 0) - (a.error_rate_pct || 0) || b.total_requests - a.total_requests;
+      });
+      if (state.drawerHighlightModel && models.slice(10).some(function (m) { return m.model === state.drawerHighlightModel; })) state.drawerModelsExpanded = true;
       var mTh = getCacheThresholds();
       var mTpsTh = getTPSThresholds();
       return '<div class="s2p-aq-section">' +
         '<div class="s2p-aq-section-head">' +
-          '<span class="s2p-aq-section-title">按模型质量下钻 (Top 10)</span>' +
-          '<span class="s2p-aq-section-hint">按请求量降序</span>' +
+          '<span class="s2p-aq-section-title">按模型质量下钻</span>' +
+          '<span class="s2p-aq-section-hint">异常优先置顶 · 共 ' + models.length + ' 个模型</span>' +
         '</div>' +
         '<table class="s2p-aq-mini-table s2p-aq-model-table">' +
           '<thead><tr><th>模型</th><th class="s2p-aq-num">请求</th><th class="s2p-aq-num">错误率</th><th class="s2p-aq-num">P50</th><th class="s2p-aq-num">P95</th><th class="s2p-aq-num">TPS</th><th class="s2p-aq-num">缓存率</th></tr></thead>' +
           '<tbody>' +
-            models.map(function (m) {
+            models.slice(0, state.drawerModelsExpanded ? models.length : 10).map(function (m) {
               var mTot = Number(m.cache_total_input_tokens) || 0;
               var mRead = Number(m.cache_read_tokens) || 0;
               var mCreate = Number(m.cache_creation_tokens) || 0;
@@ -6960,18 +7030,20 @@
               var mTpsTip = mHasTps
                 ? ('有效 ' + formatTPS(m.tps_effective) + ' · P50 ' + formatTPS(m.tps_p50, false) + ' · 均值 ' + formatTPS(m.tps_avg, false) + ' · ' + mTpsN + '样本 · 输出 ' + formatCompactTokens(m.output_tokens || 0))
                 : '无有效文本输出样本';
-              return '<tr>' +
-                '<td><span class="s2p-aq-model-name" title="' + escapeHtml(m.model || '') + '">' + escapeHtml(m.model || 'unknown') + '</span></td>' +
+              return '<tr data-s2p-drawer-model="' + escapeHtml(m.model) + '">' +
+                '<td class="s2p-aq-model-cell">' + mhDrawerName(m) + '</td>' +
                 '<td class="s2p-aq-num">' + (m.total_requests || 0) + '</td>' +
-                '<td class="s2p-aq-num ' + getErrorRateColorClass(m) + '">' + escapeHtml(formatRate(m.error_rate_pct, false)) + '</td>' +
+                '<td class="s2p-aq-num ' + getErrorRateColorClass(m, mhMinSamples()) + '">' + escapeHtml(formatRate(m.error_rate_pct, false)) + '</td>' +
                 '<td class="s2p-aq-num">' + escapeHtml(formatLatency(m.ttft_p50_ms)) + '</td>' +
-                '<td class="s2p-aq-num ' + getTtftColorClass(m) + '">' + escapeHtml(formatLatency(m.ttft_p95_ms)) + '</td>' +
+                '<td class="s2p-aq-num ' + getTtftColorClass(m, mhMinSamples()) + '">' + escapeHtml(formatLatency(m.ttft_p95_ms)) + '</td>' +
                 '<td class="s2p-aq-num ' + mTpsTier.valCls + '" title="' + escapeHtml(mTpsTip) + '">' + escapeHtml(mTpsStr) + '</td>' +
                 '<td class="s2p-aq-num ' + mCacheCls + '" title="' + escapeHtml(mCacheTip) + '">' + escapeHtml(mCacheStr) + '</td>' +
               '</tr>';
             }).join('') +
           '</tbody>' +
         '</table>' +
+        (models.length > 10 ? '<button type="button" class="s2p-aq-btn s2p-aq-drawer-model-more" data-s2p-drawer-models-toggle="1">' +
+          (state.drawerModelsExpanded ? '收起至前 10 个 ▴' : '展开全部 ' + models.length + ' 个模型（另 ' + (models.length - 10) + ' 个）▾') + '</button>' : '') +
       '</div>';
     }
 
@@ -6992,7 +7064,7 @@
         var recBadge = err.recovered_by_failover
           ? '<span class="s2p-aq-rt-tag s2p-aq-rt-warn">Failover 已恢复</span>'
           : '<span class="s2p-aq-rt-tag s2p-aq-rt-error">客户端可见</span>';
-        var timeAbs = formatClockTime(err.occurred_at, true, state.window === '7d');
+        var timeAbs = formatClockTime(err.occurred_at, true, (state.drawerWindow || state.window) === '7d');
         var timeRel = formatAgeFromIso(err.occurred_at, genAt);
         var reqBtn = err.request_id
           ? '<button type="button" class="s2p-aq-copy-btn" data-s2p-copy-req="' + escapeHtml(err.request_id) + '" title="点击复制 Request ID">' +
@@ -7046,10 +7118,19 @@
         closeDiagnosticDrawer();
         return;
       }
+      if (target.closest('[data-s2p-drawer-models-toggle]')) {
+        state.drawerModelsExpanded = !state.drawerModelsExpanded;
+        state.drawerHighlightModel = '';
+        renderDrawer();
+        return;
+      }
       var winBtn = target.closest('[data-s2p-drawer-win]');
       if (winBtn) {
         var w = winBtn.getAttribute('data-s2p-drawer-win');
-        if (w && WINDOWS.indexOf(w) !== -1 && w !== state.window) {
+        if (state.drawerWindow && WINDOWS.indexOf(w) !== -1) {
+          state.drawerWindow = w;
+          fetchDrawerDetail(state.drawerAccountId);
+        } else if (w && WINDOWS.indexOf(w) !== -1 && w !== state.window) {
           onWindowChange(w);
         }
         return;
@@ -7078,6 +7159,12 @@
     /* -------------------- 860px Smart Scheduling & Unified Period Evaluation Panel -------------------- */
 
     var sched = {
+      mhWindow: '24h', mhView: 'models', mhRecovered: true, mhOnly: false,
+      mhGroup: '', mhPlatform: '', mhSearch: '', mhLockedModel: '', mhFlag: '',
+      mhExpandedModels: Object.create(null), mhMore: Object.create(null),
+      mhSort: '', mhDescending: true, mhPageLimit: 100, mhCopy: {},
+      mhMatrixData: null, mhProbesData: null, mhLoading: false, mhError: '',
+      mhReqSeq: 0, mhAbortController: null, mhSearchTimer: null, mhRetryUntil: 0,
       open: false,
       tab: 'daily', // 'daily' | 'overview' | 'audit'
       el: null,
@@ -7237,6 +7324,8 @@
     }
 
     function invalidateSchedCachesAndRefresh() {
+      sched.mhMatrixData = sched.mhProbesData = null;
+      if (sched.tab === 'models' && sched.open) loadModelHealth(false);
       sched.dailyData = null;
       sched.periodData = null;
       sched.overviewData = null;
@@ -7580,7 +7669,10 @@
       settings.dirty = true;
       renderSettingsPanel();
     }
-    function financialRules(p) {
+    function financialRules(p, modelHealth) {
+      var diag = (settings.diagnostics || {}).model_health_watchdog || {};
+      var noOps = diag.ops_available === false;
+      var noProbes = diag.probes_available === false;
       var cap = settings.watchdog && settings.watchdog.capability;
       var title =
         cap === 'full'
@@ -7590,25 +7682,32 @@
             : cap === 'unavailable'
               ? '缺少成本列 · 仅破缓存生效'
               : '成本口径待确认';
+      if (modelHealth) {
+        cap = noOps || noProbes ? 'actual_only' : diag.ops_available && diag.probes_available ? 'full' : '';
+        title = [noOps && 'Ops 未开启（仅延迟生效）', noProbes && '探针表不可用（僵尸规则已挂起）'].filter(Boolean).join(' · ') ||
+          (cap ? 'Ops &amp; 探针就绪' : '能力待确认');
+      }
+      var defs = modelHealth ? mhRules : finRules;
       return (
-        '<div class="s2p-aq-alert-rule-group-head">FinOps 防失血告警 · 3 项 <span class="s2p-aq-fin-cap" data-cap="' +
+        '<div class="s2p-aq-alert-rule-group-head">' + (modelHealth ? '模型健康与探针治理告警 · 2 项' : 'FinOps 防失血告警 · 3 项') + ' <span class="s2p-aq-fin-cap" data-cap="' +
         escapeHtml(cap || '') +
         '">' +
         title +
         '</span></div>' +
-        Object.keys(finRules)
+        Object.keys(defs)
           .map(function (k, i) {
-            var def = finRules[k],
+            var def = defs[k],
               r = p.rules[k],
-              suspended = (i === 0 && cap === 'actual_only') || (i < 2 && cap === 'unavailable');
+              suspended = modelHealth ? i === 1 && noProbes : (i === 0 && cap === 'actual_only') || (i < 2 && cap === 'unavailable');
             var status = cap === 'actual_only' ? ['已自动挂起', 'actual_cost 口径', ''][i]
               : cap === 'unavailable' ? (suspended ? '缺少成本列 · 已挂起' : '不依赖成本列 · 正常守护') : '';
             var tone = cap === 'actual_only' ? 'warn' : suspended ? 'muted' : 'ok';
-            var msg = suspended && cap === 'actual_only' ? '数据库缺少上游成本倍率列，负毛利规则已自动挂起' : def.desc;
+            if (modelHealth) status = suspended ? '探针表不可用 · 已挂起' : i === 0 && noOps ? 'Ops 未开启 · 仅延迟口径' : '';
+            var msg = !modelHealth && suspended && cap === 'actual_only' ? '数据库缺少上游成本倍率列，负毛利规则已自动挂起' : def.desc;
             return (
               '<div class="s2p-aq-alert-rule-fin' +
               (suspended ? ' s2p-aq-alert-rule-suspended' : '') +
-              '"><div class="s2p-aq-alert-rule-row"><div class="s2p-aq-alert-rule-info"><span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p1">P1→P0</span><div class="s2p-aq-alert-rule-text"><span class="s2p-aq-alert-rule-name">' +
+              '"><div class="s2p-aq-alert-rule-row"><div class="s2p-aq-alert-rule-info"><span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p1">' + (modelHealth && i === 1 ? 'P1' : 'P1→P0') + '</span><div class="s2p-aq-alert-rule-text"><span class="s2p-aq-alert-rule-name">' +
               def.label +
               (status ? ' <span class="s2p-aq-alert-instant-badge" data-fin-tone="' + tone + '">' + status + '</span>' : '') +
               '</span><span class="s2p-aq-alert-rule-desc">' +
@@ -7634,11 +7733,11 @@
                         b[1] +
                         '" max="' +
                         b[2] +
-                        '" step="any"></label>'
+                        '" step="' + (b[3] || 'any') + '"></label>'
                       );
                     })
                     .join('') +
-                  (i === 0 ? finButton('anchor', '深度倒挂线沿用上方 FinOps 配置') : '') +
+                  (!modelHealth && i === 0 ? finButton('anchor', '深度倒挂线沿用上方 FinOps 配置') : '') +
                   '</div>'
                 : '') +
               '</div>'
@@ -7793,7 +7892,21 @@
       })[0];
       return ch ? routePill(ch.route_scope) : '';
     }
+    function mhIdentity(ent) {
+      var key = String(ent.entity_key || '');
+      var account = key.match(/^model_health:account:([1-9][0-9]*)(?::(.+))?$/);
+      var probe = key.match(/^probe_zombie:account:([1-9][0-9]*):plan:([1-9][0-9]*)$/);
+      return {
+        id: Number(ent.account_id || (account || probe || [])[1]),
+        model: ent.model || (account && account[2]) || '',
+        plan: ent.plan_id || (probe && probe[2]) || ''
+      };
+    }
     function histEvidence(entry) {
+      if (entry.event_type === 'account_model_degraded' || entry.event_type === 'probe_zombie_storm') {
+        var first = (entry.entities || [])[0];
+        return first ? '<div class="s2p-aq-alert-mh-snap">' + wdEvidence(first.metrics || {}, entry.event_type, first) + '</div>' : '';
+      }
       var ent = (entry.entities || []).filter(function (v) {
         return v.metrics;
       })[0];
@@ -7809,7 +7922,7 @@
             '"' +
             (alerts.histEventType === k ? ' selected' : '') +
             '>' +
-            escapeHtml(k === 'all' ? '全部事件' : k === 'finops' ? '全部财务防失血（3 类汇总）' : ALERT_EVENT_LABELS[k]) +
+            escapeHtml(k === 'all' ? '全部事件' : k === 'model_health' ? '全部模型与探针（2 类汇总）' : k === 'finops' ? '全部财务防失血（3 类汇总）' : ALERT_EVENT_LABELS[k]) +
             '</option>'
           );
         })
@@ -7828,8 +7941,24 @@
     function wdUSD(n) {
       return finNum(n) == null ? '—' : (n < 0 ? '-$' : '$') + Math.abs(Number(n)).toFixed(2);
     }
-    function wdEvidence(m) {
+    function wdEvidence(m, eventType, entity) {
       if (!m) return '';
+      var kind = eventType || m.event_type;
+      var ref = mhIdentity(entity || m);
+      if (kind === 'account_model_degraded') {
+        var evidence = [];
+        if (m.affected_models) evidence.push(wdNumber(m.affected_models, ' 个模型异常'));
+        if (m.error_rate_pct != null) evidence.push('错误率 ' + wdNumber(m.error_rate_pct, '%'));
+        if (m.tearing_error_gap_pp != null) evidence.push('撕裂 +' + wdNumber(m.tearing_error_gap_pp, 'pp'));
+        if (m.ttft_p95_ms != null) evidence.push('TTFT P95 ' + mhTime(m.ttft_p95_ms));
+        if (m.tearing_ttft_ratio != null) evidence.push(wdNumber(m.tearing_ttft_ratio, '×'));
+        if (m.recovered_error_count) evidence.push('静默切流 ' + wdNumber(m.recovered_error_count, ' 次'));
+        return mhTag(ref.model || '整号故障', 'crit') + ' ' + evidence.join(' · ');
+      }
+      if (kind === 'probe_zombie_storm') {
+        return mhTag('Plan #' + ref.plan, 'zombie') + ' ' + mhTag(ref.model, 'pulse') + ' ' +
+          mhTag('连败 ' + wdNumber(m.consecutive_failures, ' 次') + (m.traffic_7d_success === 0 ? ' · 7d 零真流量' : ''), 'zombie');
+      }
       if (m.gross_margin != null)
         return (
           '<b>' +
@@ -7862,6 +7991,14 @@
       );
     }
     function wdActions(a, history) {
+      var ref = mhIdentity(a);
+      if (history && ref.id > 0 && ref.id <= 9007199254740991 && ref.id % 1 === 0 &&
+          (ref.plan || ref.model || /^model_health:/.test(a.entity_key || ''))) {
+        return '<div class="s2p-aq-mh-actions">' +
+          (ref.plan ? mhButton('plan', ref.plan, '探针审计 →') : mhButton('jump', ref.model, '穿透模型 →')) +
+          mhDetail(ref.id, ref.model, '账号详情') +
+          (ref.plan ? '' : mhIntervene(ref.id)) + '</div>';
+      }
       var k = a.entity_key || '',
         match = k.match(/^(?:finops:)?account:([1-9][0-9]*)$/),
         id = Number(a.account_id || (match && match[1]));
@@ -8102,6 +8239,7 @@
         return true;
       }
       if (btn) {
+        if (sched.tab === 'models') clearModelHealth();
         e.stopPropagation();
         sched.pendingIntervention = {
           accountId: Number(btn.getAttribute('data-s2p-wd-intervene-acc')),
@@ -8134,6 +8272,11 @@
       if (t.closest('[data-wd-expand]')) {
         sched.wdExpanded = !sched.wdExpanded;
         renderSchedPanel();
+        return true;
+      }
+      if (t.closest('[data-s2p-alert-h-model-health]')) {
+        alerts.histEventType = alerts.histEventType === 'model_health' ? 'all' : 'model_health';
+        loadAlertHistory(true, false);
         return true;
       }
       if (t.closest('[data-s2p-alert-h-finops]')) {
@@ -9503,7 +9646,7 @@
             ruleBadgeCls = 's2p-aq-alert-sev-p1';
           }
         }
-        return (def.isPolicyFlag ? financialRules(pol) : '') + '<div class="s2p-aq-alert-rule-row">' +
+        return (def.isPolicyFlag ? financialRules(pol) + financialRules(pol, true) : '') + '<div class="s2p-aq-alert-rule-row">' +
           '<div class="s2p-aq-alert-rule-info">' +
             '<span class="s2p-aq-alert-sev-badge ' + ruleBadgeCls + '">' + escapeHtml(ruleBadgeText) + '</span>' +
             '<div class="s2p-aq-alert-rule-text">' +
@@ -9729,13 +9872,15 @@
       '</div>';
 
       var evSelectHtml = '<select class="s2p-aq-select s2p-aq-alert-event-select" data-s2p-alert-h-event="1" aria-label="按事件类型筛选">' +
-        histOptions(['all', 'finops']) + '<optgroup label="FinOps 防失血告警">' + histOptions(Object.keys(finRules)) +
+        histOptions(['all', 'finops', 'model_health']) +
+        '<optgroup label="模型健康与探针治理告警">' + histOptions(Object.keys(mhRules)) + '</optgroup>' + '<optgroup label="FinOps 防失血告警">' + histOptions(Object.keys(finRules)) +
         '</optgroup><optgroup label="可用性与调度告警">' + histOptions(ALERT_RULE_DEFS.slice(0, 6).map(function (v) { return v.key; }).concat(['test_alert'])) + '</optgroup></select>';
 
       var toolbarHtml = '<div class="s2p-aq-alert-toolbar">' +
         segHtml +
         '<div class="s2p-aq-alert-toolbar-right">' +
           '<button type="button" class="s2p-aq-alert-fin-filter-pill" data-s2p-alert-h-finops="1" aria-pressed="' + (alerts.histEventType === 'finops') + '" data-child="' + !!finRules[alerts.histEventType] + '">全部财务防失血</button>' +
+          '<button type="button" class="s2p-aq-alert-fin-filter-pill" data-s2p-alert-h-model-health="1" aria-pressed="' + (alerts.histEventType === 'model_health') + '" data-child="' + !!mhRules[alerts.histEventType] + '">全部模型与探针</button>' +
           evSelectHtml +
           '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-refresh="1"' + (alerts.histLoading ? ' disabled' : '') + '>' +
             '<span class="' + (alerts.histLoading ? 's2p-aq-spin' : '') + '">↻</span> 刷新' +
@@ -10571,6 +10716,7 @@
         sched.auditOnlyReal = sched.auditOnlyIssues = false;
         setAuditAccount(String(opts.auditAccountId), opts.auditAccountName);
       }
+      if (initialTab && sched.tab === 'models' && initialTab !== sched.tab) clearModelHealth();
       if (initialTab) sched.tab = initialTab;
       if (opts && opts.expandTopology) {
         sched.groupTopologyCollapsed = false;
@@ -10583,7 +10729,8 @@
         scrollAndFlashGroupTopologyBand();
       }
       loadAlertConfig(true);
-      if (sched.tab === 'daily') {
+      if (sched.tab === 'models') loadModelHealth(false);
+      else if (sched.tab === 'daily') {
         loadActiveEvalReport(false);
       } else if (sched.tab === 'overview') {
         loadScoringOverview(false);
@@ -10595,6 +10742,7 @@
     }
 
     function closeSchedPanel() {
+      clearModelHealth();
       if (sched.wdAbort) sched.wdAbort.abort();
       sched.wdAbort = null;
       clearJumpFlash();
@@ -12429,7 +12577,7 @@
     }
 
     function updateFinExportUIInPlace() {
-      if (!sched.el || sched.tab !== 'daily') return;
+      if (!sched.el || (sched.tab !== 'daily' && sched.tab !== 'models')) return;
       var wrap = sched.el.querySelector('[data-s2p-fin-export-slot="1"]');
       if (!wrap) {
         renderSchedPanel();
@@ -12458,7 +12606,7 @@
 
     function runFinOpsExport(exportType) {
       if (!state.mounted || !sched.open || sched.finExportBusy) return;
-      var spec = buildFinOpsExportSpec(exportType);
+      var spec = sched.tab === 'models' ? mhExportSpec(exportType) : buildFinOpsExportSpec(exportType);
       if (!spec) return;
 
       var exportSeq = ++sched.finExportSeq;
@@ -12589,13 +12737,13 @@
           'aria-haspopup="menu" aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="s2p-fin-export-menu"' +
           (busy ? ' disabled aria-busy="true"' : '') + '>' +
           iconHtml +
-          '<span>' + (busy ? '导出中…' : '导出对账单') + '</span>' +
+          '<span>' + (busy ? '导出中…' : sched.tab === 'models' ? '导出' : '导出对账单') + '</span>' +
           '<span class="s2p-aq-fin-export-caret" aria-hidden="true">▾</span>' +
         '</button>';
 
       if (!open) return btnHtml;
 
-      var menuItemsHtml = FIN_EXPORT_ITEMS.map(function (it) {
+      var menuItemsHtml = (sched.tab === 'models' ? mhExports : FIN_EXPORT_ITEMS).map(function (it) {
         var sep = it.sepBefore ? '<div class="s2p-aq-fin-export-sep" role="separator"></div>' : '';
         var disabledReason = '';
         if (it.periodOnly && !isPeriod) {
@@ -13055,6 +13203,7 @@
           '<td class="s2p-aq-fin-num ' + mCls + '" title="' + escapeHtml(marginVal !== null ? ('净毛利: ' + formatFinUsd(marginVal, { signed: true, exact4: true })) : '—') + '"><strong>' + escapeHtml(formatFinUsd(marginVal, { signed: true })) + '</strong></td>' +
           '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(pctVal, lowTh) + '</td>' +
           '<td class="s2p-aq-fin-num ' + per1kCls + '" title="' + escapeHtml(per1kTitle) + '"><strong>' + escapeHtml(formatFinUsd(per1k, { signed: true })) + '</strong></td>' +
+          '<td>' + (isUnknown ? '—' : '<button type="button" class="s2p-aq-mh-drill-link" data-s2p-model-drilldown="' + escapeHtml(rawModel) + '">穿透健康 →</button>') + '</td>' +
         '</tr>';
       }).join('');
 
@@ -13078,6 +13227,7 @@
             '<th class="s2p-aq-fin-m-margin s2p-aq-fin-num">净毛利</th>' +
             '<th class="s2p-aq-fin-m-pct s2p-aq-fin-num">毛利率</th>' +
             '<th class="s2p-aq-fin-m-per1k s2p-aq-fin-num">每千请求毛利</th>' +
+            '<th class="s2p-aq-fin-m-drill">健康穿透</th>' +
           '</tr></thead>' +
           '<tbody>' + rowsHtml + '</tbody>' +
           '<tfoot><tr>' +
@@ -13088,7 +13238,7 @@
             '<td class="s2p-aq-fin-num ' + totMCls + '">' + escapeHtml(formatFinUsd(totMargin, { signed: true })) + '</td>' +
             '<td class="s2p-aq-fin-num">' + renderFinPctChipHtml(totPct, lowTh) + '</td>' +
             '<td class="s2p-aq-fin-num ' + totPer1kCls + '">' + escapeHtml(formatFinUsd(totPer1k, { signed: true })) + '</td>' +
-          '</tr></tfoot>' +
+          '<td></td></tr></tfoot>' +
         '</table>' +
       '</div>';
     }
@@ -13125,6 +13275,653 @@
           renderSchedSearchMetaHtml(tabKey, query, matchedCount, totalCount, unitLabel) +
         '</div>' +
       '</div>';
+    }
+
+    /* R9 • Model health and scheduled probes. All reads are user initiated. */
+    var mhExports = [
+      { key: 'matrix-csv', title: '模型健康矩阵 (CSV)', query: 'scope=matrix&format=csv&view=cells' },
+      { key: 'matrix-json', title: '模型健康矩阵 (JSON)', query: 'scope=matrix&format=json&view=full' },
+      { key: 'probes-csv', title: '探针覆盖与僵尸治理 (CSV)', query: 'scope=probes&format=csv&view=plans', sepBefore: true },
+      { key: 'probes-json', title: '探针覆盖与僵尸治理 (JSON)', query: 'scope=probes&format=json&view=full' }
+    ];
+
+    function mhQuery(probes, refresh) {
+      var w = sched.mhWindow;
+      if (probes && w !== '7d') w = '24h';
+      var q = 'window=' + w + '&refresh=' + !!refresh;
+      if (sched.mhGroup) q += '&group_key=' + encodeURIComponent(sched.mhGroup);
+      if (sched.mhPlatform) q += '&platform=' + encodeURIComponent(sched.mhPlatform);
+      if (!probes) {
+        q += '&include_recovered=' + sched.mhRecovered;
+        if (sched.mhLockedModel) q += '&model=' + encodeURIComponent(sched.mhLockedModel);
+        if (sched.mhOnly) q += '&only_anomalies=true';
+      }
+      return q;
+    }
+
+    function mhExportSpec(key) {
+      var item = mhExports.filter(function (i) { return i.key === key; })[0];
+      if (!item) return null;
+      return {
+        path: '/models/export?' + item.query + '&' + mhQuery(key.indexOf('probes') === 0, false),
+        fallbackFilename: 'sub2api-model-' + key.replace('-', '.')
+      };
+    }
+
+    function mhCancelRequest() {
+      sched.mhReqSeq++;
+      if (sched.mhAbortController) sched.mhAbortController.abort();
+      sched.mhAbortController = null;
+      sched.mhLoading = false;
+      window.clearTimeout(sched.mhRetryTimer);
+      sched.mhRetryUntil = 0;
+      sched.mhError = '';
+    }
+
+    function clearModelHealth() {
+      mhCancelRequest();
+      window.clearTimeout(sched.mhSearchTimer);
+      window.clearTimeout(sched.mhPulseTimer);
+      window.clearTimeout(sched.mhCopy.copyTimer);
+      sched.mhFocus = null;
+      if (sched.tab === 'models') clearFinOpsTransientState({ removeTip: true });
+    }
+
+    function mhResetFilters() {
+      sched.mhErrorCell = '';
+      window.clearTimeout(sched.mhSearchTimer);
+      sched.mhSearch = sched.mhLockedModel = sched.mhGroup = sched.mhPlatform = sched.mhFlag = '';
+      sched.mhOnly = false;
+      sched.mhExpandedModels = Object.create(null);
+      sched.mhMore = Object.create(null);
+      sched.mhPageLimit = 100;
+      sched.mhSort = '';
+      sched.mhDescending = true;
+    }
+
+    function mhRestartList() {
+      sched.mhPageLimit = 100;
+      var body = sched.el && sched.el.querySelector('.s2p-aq-sched-body');
+      if (body) body.scrollTop = 0;
+    }
+
+    function mhPulse(el, drawer) {
+      if (!el) return;
+      var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (el.scrollIntoView) el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      el.classList.add('s2p-aq-mh-row-pulse');
+      var owner = drawer ? state : sched;
+      var key = drawer ? 'drawerPulseTimer' : 'mhPulseTimer';
+      window.clearTimeout(owner[key]);
+      owner[key] = window.setTimeout(function () {
+        el.classList.remove('s2p-aq-mh-row-pulse');
+        if (drawer) state.drawerHighlightModel = '';
+      }, 1550);
+    }
+
+    function mhFind(root, attr, value) {
+      return Array.prototype.filter.call(root.querySelectorAll('[' + attr + ']'), function (node) {
+        return node.getAttribute(attr) === String(value);
+      })[0];
+    }
+
+    function mhRetryClock() {
+      if (!sched.el || sched.tab !== 'models') return;
+      var retry = sched.el.querySelector('[data-s2p-mh-retry]');
+      var seconds = Math.ceil((sched.mhRetryUntil - Date.now()) / 1000);
+      if (retry) {
+        retry.disabled = seconds > 0;
+        retry.textContent = seconds > 0 ? seconds + 's 后重试' : '重试';
+      }
+      if (seconds > 0) sched.mhRetryTimer = window.setTimeout(mhRetryClock, 1000);
+    }
+
+    function loadModelHealth(refresh) {
+      if (!sched.open || sched.tab !== 'models' || !state.mounted) return;
+      mhCancelRequest();
+      var seq = sched.mhReqSeq;
+      var probes = sched.mhView === 'probes';
+      var controller = typeof AbortController === 'undefined' ? null : new AbortController();
+      var scope = mhQuery(false, false);
+      var signal = controller ? controller.signal : undefined;
+      sched.mhAbortController = controller;
+      sched.mhLoading = true;
+      renderSchedPanel();
+      // A direct plan link or a probe filter change may have no matching KPI snapshot.
+      // Run the companion read serially so a single interaction stays within two OLAP slots.
+      apiFetch('/models/' + (probes ? 'probes' : 'matrix') + '?' + mhQuery(probes, refresh), { signal: signal }).then(function (data) {
+        if (seq !== sched.mhReqSeq || !probes || (!refresh && sched.mhMatrixData && sched.mhScope === scope)) return data;
+        return apiFetch('/models/matrix?' + mhQuery(false, refresh), { signal: signal }).then(function (matrix) {
+          if (seq === sched.mhReqSeq) {
+            sched.mhMatrixData = matrix;
+            sched.mhScope = scope;
+          }
+          return data;
+        }, function (err) {
+          if (isAlertAuthError(err) || err.code === 404) throw err;
+          if (seq === sched.mhReqSeq && sched.mhScope !== scope) sched.mhMatrixData = null;
+          return data;
+        });
+      }).then(function (data) {
+        if (seq !== sched.mhReqSeq || !sched.open || sched.tab !== 'models') return;
+        sched.mhLoading = false;
+        sched.mhAbortController = null;
+        if (probes) sched.mhProbesData = data;
+        else {
+          sched.mhMatrixData = data;
+          sched.mhScope = scope;
+        }
+        renderSchedPanel();
+        if (data.throttled) showFinToast('ok', '已使用缓存，' + Number(data.retry_after_seconds) + 's 后可刷新');
+        var focus = sched.mhFocus;
+        sched.mhFocus = null;
+        if (focus) mhPulse(mhFind(sched.el, focus.attr, focus.value));
+      }).catch(function (err) {
+        if (seq !== sched.mhReqSeq || !sched.open || sched.tab !== 'models') return;
+        sched.mhLoading = false;
+        sched.mhAbortController = null;
+        if (err.code === 503) {
+          sched.mhError = '分析查询通道繁忙（503）';
+          sched.mhRetryUntil = Date.now() + Math.min(60, Math.max(1, err.retryAfter || 3)) * 1000;
+        } else {
+          sched.mhError = isAlertAuthError(err) ? '管理员会话失效，请重新登录' : '查询失败，请稍后重试';
+          if (isAlertAuthError(err)) sched.mhMatrixData = sched.mhProbesData = null;
+        }
+        renderSchedPanel();
+        mhRetryClock();
+      });
+    }
+
+    function mhNum(v, unit) {
+      return v == null || !isFinite(Number(v)) ? '—' : Number(v).toFixed(1) + (unit || '');
+    }
+    function mhTime(ms) {
+      return ms == null ? '—' : mhNum(Number(ms) / 1000, 's');
+    }
+    function mhTag(text, tone, title) {
+      return '<span class="s2p-aq-mh-tag s2p-aq-mh-' + tone + '" title="' + escapeHtml(title || text) + '">' + escapeHtml(text) + '</span>';
+    }
+    function mhButton(key, value, text, extra) {
+      var cls = key === 'refresh' ? 'refresh-btn' : key === 'copy-probe' ? 'copy-btn' : key;
+      return '<button type="button" class="s2p-aq-btn s2p-aq-mh-' + cls + '" data-s2p-mh-' + key + '="' + escapeHtml(value) + '"' +
+        (extra || '') + '>' + escapeHtml(text) + '</button>';
+    }
+    function mhDetail(id, model, label) {
+      return mhButton('detail', id, label || '诊断', ' data-s2p-mh-model="' + escapeHtml(model) + '"');
+    }
+    function mhIntervene(id, blocked) {
+      return '<button type="button" class="s2p-aq-btn" data-s2p-wd-intervene-acc="' + escapeHtml(id) + '"' +
+        (blocked ? ' disabled title="账号停摆，请先核查详情"' : '') + '>' + (sched.tab === 'alerts' ? '应急处置 →' : '处置') + '</button>';
+    }
+    function mhBar(pct, tone) {
+      return '<span class="s2p-aq-mh-bar s2p-aq-mh-' + tone + '"><span style="width:' + Math.min(100, Math.max(0, Number(pct) || 0)) + '%"></span></span>';
+    }
+
+    function mhBadge() {
+      var s = sched.mhMatrixData && sched.mhMatrixData.summary;
+      var n = s && (Number(s.critical_cells) || 0) + (Number(s.zombie_plan_count) || 0);
+      return n ? '<span class="s2p-aq-mh-tab-badge s2p-aq-mh-' + (s.critical_cells ? 'crit' : 'zombie') + '">' + (n > 99 ? '99+' : n) + '</span>' : '';
+    }
+
+    function mhKPIs(s) {
+      var empty = !s.total_cells;
+      var basis = s.coverage_basis;
+      var uncovered = basis === 'requests' ? s.uncovered_request_pct : basis === 'revenue' ? s.uncovered_revenue_pct : null;
+      var available = s.probes_available && uncovered != null && s.probe_coverage_pct != null;
+      function card(key, label, val, hint, tone, disabled, bar) {
+        return '<button type="button" class="s2p-aq-mh-kpi-card s2p-aq-mh-' + tone + '" data-s2p-mh-kpi="' + key +
+          '" aria-pressed="' + (sched.mhFlag === key) + '"' + (disabled ? ' disabled' : '') + '><span>' + label +
+          '</span><strong>' + (empty || disabled ? '—' : escapeHtml(val)) + '</strong><small>' + escapeHtml(hint) + '</small>' +
+          (bar && !empty && !disabled ? mhBar(s.probe_coverage_pct, tone) : '') + '</button>';
+      }
+      return '<div class="s2p-aq-mh-kpi-grid">' +
+        card('anomaly_or_tearing', '模型异常与撕裂', (s.critical_cells || 0) + ' 个单元',
+          (s.tearing_accounts ? s.tearing_accounts + ' 个账号存在跨模型撕裂' : '当前窗口无撕裂') + (s.ops_available ? '' : ' · 仅延迟口径'), s.critical_cells ? 'crit' : 'ok') +
+        card('silent_failover_hotspot', '静默切流隐患', (s.silent_failover_cells || 0) + ' 个热点',
+          !s.ops_available ? 'Ops 监控未开启' : s.silent_failover_cells ? '客户无感 · 靠 Failover 强撑' : '无隐形切流热点', s.silent_failover_cells ? 'silent' : 'ok', !s.ops_available) +
+        card('uncovered', '主力模型探针覆盖', mhNum(s.probe_coverage_pct, '%'),
+          !available || empty ? '—' : uncovered > 0 ? mhNum(uncovered, '%') + (basis === 'requests' ? ' 请求模型无探针' : ' 营收模型无探针') : '主力模型全覆盖',
+          uncovered >= 50 ? 'crit' : uncovered > 0 ? 'warn' : 'ok', !available, true) +
+        card('plans', '僵尸探针噪音', (s.zombie_plan_count || 0) + ' 条', !s.probes_available ? '探针表不可用' :
+          s.zombie_plan_count ? '24h 产生 ' + (s.zombie_fail_24h_total || 0) + ' 次无效报错' : '探针运行洁净 · 无僵尸计划',
+          s.zombie_plan_count ? 'zombie' : 'ok', !s.probes_available) + '</div>';
+    }
+
+    function mhSelect(key, label, current, options) {
+      if (current && !options[current]) options[current] = current;
+      return '<select class="s2p-aq-mh-' + key + '" aria-label="' + label + '" data-s2p-mh-' + key + '="1"><option value="">' + label + '</option>' +
+        Object.keys(options).sort().map(function (v) {
+          return '<option value="' + escapeHtml(v) + '"' + (v === current ? ' selected' : '') + '>' + escapeHtml(options[v]) + '</option>';
+        }).join('') + '</select>';
+    }
+
+    function mhToolbar(s, cells, probes) {
+      var p = sched.mhProbesData || {};
+      var c = p.coverage_summary || {};
+      var blind = (p.uncovered_models || []).length + (c.zombie_plans || 0);
+      var groups = Object.create(null), platforms = Object.create(null);
+      cells.concat(p.plans || []).forEach(function (cell) {
+        if (cell.platform) platforms[cell.platform] = cell.platform;
+        (cell.group_keys || []).forEach(function (key, i) { groups[key] = (cell.group_names || [])[i] || key; });
+      });
+      var chips = '';
+      if (sched.mhLockedModel) chips += mhButton('unlock', 1, '锁定模型: ' + sched.mhLockedModel + ' ×');
+      if (sched.mhSearch) chips += mhButton('clear', 1, '搜索: ' + sched.mhSearch + ' ×');
+      if (sched.mhFlag) chips += mhButton('kpi', sched.mhFlag, '快捷筛选 ×');
+      if (chips || sched.mhOnly || sched.mhGroup || sched.mhPlatform) chips += mhButton('reset', 1, '重置全部');
+      return '<div class="s2p-aq-mh-toolbar"><div class="s2p-aq-mh-tools"><div role="tablist" aria-label="模型视角" class="s2p-aq-mh-views">' +
+        [['models','按模型聚合','按模型',s.total_models],['cells','账号×模型明细','明细矩阵',s.truncated ? '1000+' : s.returned_cells],['probes','探针与僵尸治理','探针治理',blind || '']].map(function (view) {
+          return '<button type="button" role="tab" aria-selected="' + (sched.mhView === view[0]) + '" data-s2p-mh-view="' + view[0] +
+            '"><span>' + view[1] + ' ' + escapeHtml(view[3]) + '</span><span>' + view[2] + '</span></button>';
+        }).join('') + '</div><div class="s2p-aq-mh-tools"><div class="s2p-aq-seg">' +
+        ['1h','6h','24h','7d'].map(function (w, i) {
+          return '<button type="button" class="s2p-aq-seg-btn' + (sched.mhWindow === w ? ' s2p-aq-active' : '') + '" data-s2p-mh-window="' + w + '"' +
+            (probes && i < 2 ? ' disabled title="探针审计仅支持 24h / 7d 窗口"' : '') + '>' + w + '</button>';
+        }).join('') + '</div><div class="s2p-aq-fin-export-wrap" data-s2p-fin-export-slot="1">' + renderFinExportControlInnerHtml('full', false) + '</div>' +
+        mhButton('refresh', 1, sched.mhLoading ? '刷新中…' : '↻ 刷新', sched.mhLoading ? ' disabled' : '') + '</div></div>' +
+        '<div class="s2p-aq-mh-filters">' + (probes ? '' : mhButton('recovered', 1, '含切流失败', ' aria-pressed="' + sched.mhRecovered + '"' + (!s.ops_available ? ' disabled' : ''))) +
+        mhButton('only', 1, probes ? '仅看盲区与僵尸' : '仅看异常/撕裂', ' aria-pressed="' + sched.mhOnly + '"') +
+        mhSelect('platform','全部平台',sched.mhPlatform,platforms) + mhSelect('group','全部分组',sched.mhGroup,groups) +
+        '<div class="s2p-aq-mh-search"><input type="search" aria-label="搜索模型名 / 账号名 / ID" data-s2p-sched-search="models" placeholder="搜索模型名 / 账号名 / ID…" value="' +
+        escapeHtml(sched.mhSearch) + '">' + (sched.mhSearch ? mhButton('clear', 1, '×', ' aria-label="清空搜索"') : '') + '</div></div></div>' +
+        (chips ? '<div class="s2p-aq-mh-active-chips">' + chips + '</div>' : '');
+    }
+
+    function mhMatches(item) {
+      var term = sched.mhSearch.trim().toLowerCase();
+      return !term || [item.account_name, item.account_id, item.model, item.model_id, item.plan_id].join(' ').toLowerCase().indexOf(term) !== -1;
+    }
+
+    function mhRank(m) {
+      var flags = m.flags || [];
+      if (m.cell_status === 'critical') return 5;
+      if (m.cell_status === 'degraded') return 4;
+      if (flags.indexOf('tearing_error') >= 0 || flags.indexOf('tearing_latency') >= 0) return 3;
+      if (flags.length) return 2;
+      return m.cell_status === 'low_sample' ? 0 : 1;
+    }
+
+    function mhCompare(a, b) {
+      return mhRank(b) - mhRank(a) || (b.error_rate_pct || 0) - (a.error_rate_pct || 0) || (b.ttft_p95_ms || 0) - (a.ttft_p95_ms || 0);
+    }
+
+    function mhSmall(text, tone) {
+      return '<small class="s2p-aq-mh-secondary ' + (tone ? 's2p-aq-mh-' + tone : '') + '" title="' + escapeHtml(text) + '">' + escapeHtml(text) + '</small>';
+    }
+
+    function mhName(text) {
+      return '<span class="s2p-aq-mh-name" title="' + escapeHtml(text) + '">' + escapeHtml(text) + '</span>';
+    }
+
+    function mhCache(m) {
+      var excluded = m.cache_eligible_requests < m.success_count || m.large_cold_start_requests > 0;
+      return mhNum(m.cache_hit_rate_pct, '%') + (excluded ? '<span title="可缓存样本 ' + Number(m.cache_eligible_requests) + '/' +
+        Number(m.success_count) + ' 次，大冷启 ' + Number(m.large_cold_start_requests || 0) + ' 次，冷启/短请求不计入破缓存异常"> ⓘ</span>' : '');
+    }
+
+    function mhProfit(m, s) {
+      if (s.finops_capability !== 'full' || m.gross_margin == null) return '—';
+      return '<b class="s2p-aq-mh-' + (m.gross_margin < 0 ? 'crit' : 'ok') + '">' + (m.gross_margin > 0 ? '+' : '') + wdUSD(m.gross_margin) + '</b>';
+    }
+
+    function mhProbe(m, s, cell) {
+      if (!s.probes_available) return '—';
+      var status = cell ? (m.probe || {}).status : m.probe_coverage_status;
+      if (status === 'covered_ok') return mhTag(cell ? '正常' : '已覆盖 ' + Number(m.probe_covered_accounts) + ' 号', 'ok');
+      if (status === 'covered_failing') return mhTag(cell ? '失败' : '探针连败', 'crit');
+      if (status === 'zombie' || status === 'has_zombie') return mhTag(cell ? '僵尸' : '含僵尸计划', 'zombie');
+      if (status === 'uncovered') return mhTag(cell ? '无' : '无探针裸奔', 'warn');
+      return status === 'disabled' ? '停用' : '—';
+    }
+
+    function mhRisk(m, nested) {
+      var flags = m.flags || [], tags = [], note = '';
+      if (!nested && m.cell_status === 'critical') tags.push(mhTag('高危', 'crit'));
+      if (flags.indexOf('tearing_error') >= 0) {
+        tags.push(mhTag('错误撕裂', 'crit'));
+        note = mhNum(m.error_rate_pct, '%') + ' vs 同号最优 ' + mhNum(m.sibling_best_error_rate_pct, '%');
+      }
+      if (flags.indexOf('tearing_latency') >= 0) {
+        tags.push(mhTag('延迟 ' + mhNum(m.tearing_ttft_ratio, '×'), 'silent'));
+        note = note || mhTime(m.ttft_p95_ms) + ' vs 同号最优 ' + mhTime(m.sibling_best_ttft_p95_ms) + ' (' + mhNum(m.tearing_ttft_ratio, '×') + ')';
+      }
+      if (flags.indexOf('silent_failover_hotspot') >= 0) {
+        tags.push(mhTag('静默切流 ' + Number(m.recovered_error_count), 'silent'));
+        note = note || Number(m.recovered_error_count) + ' 次上游错已静默切流';
+      }
+      if (flags.indexOf('model_margin_inversion') >= 0) {
+        tags.push(mhTag('毛利倒挂', 'crit'));
+        note = note || '单模型 ' + wdUSD(m.gross_margin);
+      }
+      if (!tags.length) {
+        if (m.cell_status === 'critical') return mhTag('高危', 'crit');
+        if (m.cell_status === 'degraded') return mhTag('预警', 'warn');
+        return m.cell_status === 'low_sample' ? '低样本' : mhTag(nested ? '正常对照' : '健康', 'ok');
+      }
+      return tags.slice(0, 2).join(' ') + (!nested && note ? mhSmall(note) : '');
+    }
+
+    function mhTD(label, html, cls) {
+      return '<td data-label="' + label + '"' + (cls ? ' class="s2p-aq-mh-' + cls + '"' : '') + '>' + html + '</td>';
+    }
+
+    function mhHeader(cols, hidden) {
+      var width = cols.reduce(function (n, c) { return n + (c[0] === hidden ? 0 : c[1]); }, 0);
+      return '<thead><tr>' + cols.map(function (col) {
+        if (col[0] === hidden) return '';
+        var active = sched.mhSort === col[2] && col[2];
+        var text = col[0] + (active ? sched.mhDescending ? ' ▼' : ' ▲' : '');
+        var title = col[0].indexOf('缓存') === 0 ? ' title="沿用 v1.8.1 可缓存口径，大上下文冷启去噪"' : '';
+        return '<th style="width:' + (100 * col[1] / width).toFixed(3) + '%"' + title +
+          (active ? ' aria-sort="' + (sched.mhDescending ? 'descending' : 'ascending') + '"' : '') + '>' +
+          (col[2] ? mhButton('sort', col[2], text) : text) + '</th>';
+      }).join('') + '</tr></thead>';
+    }
+
+    function mhCellTable(cells, data, nested) {
+      var s = data.summary, noCost = s.finops_capability === 'unavailable';
+      var cols = nested ? [['账号',182],['诊断对比',132],['请求 / 错误率',112],['TTFT P95 / TPS',104],['缓存 / 毛利',96],['探针',58],['操作',108]] :
+        [['账号 / 模型',214],['诊断与撕裂对比',172],['错误率',84,'error_rate_pct'],['TTFT P95',82,'ttft_p95_ms'],['缓存 / TPS',80],['毛利',70,'gross_margin'],['探针',46],['操作',68]];
+      var sorted = cells.slice().sort(function (a, b) {
+        var k = !nested && sched.mhSort;
+        if (!k) return mhCompare(a, b);
+        if (a[k] == null || b[k] == null) return (a[k] == null) - (b[k] == null);
+        return (a[k] - b[k]) * (sched.mhDescending ? -1 : 1) || mhCompare(a, b);
+      });
+      var model = cells[0] && cells[0].model;
+      var limit = nested ? sched.mhMore[model] || 10 : sched.mhPageLimit;
+      var sort = nested ? '' : '<div class="s2p-aq-mh-sortbar">排序 ' +
+        [['','严重度'],['total_requests','请求数'],['tearing_ttft_ratio','撕裂倍率'],['recovered_error_count','静默切流']].map(function (a) {
+          return mhButton('sort', a[0], a[1] + (a[0] && a[0] === sched.mhSort ? sched.mhDescending ? ' ▼' : ' ▲' : ''), ' aria-pressed="' + (sched.mhSort === a[0]) + '"');
+        }).join('') + '<div class="s2p-aq-mh-mobile-sort">' + cols.filter(function (col) {
+          return col[2] && !(noCost && col[0] === '毛利');
+        }).map(function (col) {
+          var selected = col[2] === sched.mhSort;
+          return mhButton('sort', col[2], col[0] + (selected ? sched.mhDescending ? ' ▼' : ' ▲' : ''), ' aria-pressed="' + selected + '"');
+        }).join('') + '</div></div>';
+      return sort + '<table class="s2p-aq-mh-table s2p-aq-mh-cells s2p-aq-mh-card-list">' + mhHeader(cols, noCost ? '毛利' : '') + '<tbody>' +
+        sorted.slice(0, limit).map(function (m) {
+          var errors = Number(m.visible_error_count || 0) + (data.include_recovered ? Number(m.recovered_error_count || 0) : 0);
+          var tps = mhNum(m.tps_effective, ' t/s');
+          var rank = mhRank(m);
+          var tone = rank === 5 || (m.flags || []).indexOf('tearing_error') >= 0 ? 'crit' : rank > 1 ? 'silent' : '';
+          var account = m.account_name + ' #' + m.account_id + (m.schedulable === false ? ' · 已摘流' : '');
+          var actions = mhDetail(m.account_id, m.model) + mhIntervene(m.account_id, itvBlocked(m));
+          var latest = m.latest_error_summary ? mhButton('error', m.account_id, '最近错误', ' data-s2p-mh-model="' + escapeHtml(m.model) + '"') : '';
+          var opened = latest && sched.mhErrorCell === m.account_id + ':' + m.model;
+          return '<tr' + (tone ? ' class="s2p-aq-mh-risk s2p-aq-mh-' + tone + '"' : '') + '>' +
+            mhTD('账号', mhName(account + (nested ? '' : ' · ' + m.platform)) + mhSmall(nested ? [m.platform].concat(m.group_names || []).join(' · ') : m.model), 'entity') +
+            mhTD('诊断', mhRisk(m, nested) + latest, 'diagnosis') +
+            mhTD('错误率', (s.ops_available ? '<b class="' + getErrorRateColorClass(m, mhMinSamples()) + '">' + mhNum(m.error_rate_pct, '%') + '</b>' : '未开启 Ops') +
+              mhSmall((s.ops_available ? errors + '错/' : '') + Number(m.total_requests) + '总')) +
+            mhTD('TTFT P95', '<b class="' + getTtftColorClass(m, mhMinSamples()) + '">' + mhTime(m.ttft_p95_ms) + '</b>' + mhSmall(nested ? tps : 'P50 ' + mhTime(m.ttft_p50_ms))) +
+            mhTD(nested ? '缓存 / 毛利' : '缓存 / TPS', mhCache(m) + (nested ? '<div>' + mhProfit(m, s) + '</div>' : mhSmall(tps))) +
+            (nested || noCost ? '' : mhTD('毛利', mhProfit(m, s))) +
+            mhTD('探针', mhProbe(m, s, true)) + mhTD('操作', '<div class="s2p-aq-mh-actions">' + actions + '</div>', 'ops') + '</tr>' +
+            (opened ? '<tr><td colspan="' + (nested || noCost ? 7 : 8) + '" class="s2p-aq-mh-summary">' + escapeHtml(m.latest_error_summary) + '</td></tr>' : '');
+        }).join('') + '</tbody></table>' + (nested ? cells.length > limit ? mhButton('more', model, cells.length > 100 ? '加载更多账号' : '展开全部 ' + cells.length + ' 个账号 ▾') : '' :
+          '<div class="s2p-aq-mh-pager">已展示 ' + Math.min(limit, cells.length) + ' / ' + cells.length + ' 条 ' + (cells.length > limit ? mhButton('page', 1, '加载更多 100 条') : '') + '</div>');
+    }
+
+    function mhModels(data, rows, grouped) {
+      var s = data.summary;
+      var noCost = s.finops_capability === 'unavailable';
+      var cols = [['模型名称',220],['请求数',76],['错误率',104],['TTFT P95 / P50',112],['缓存率 ⓘ',76],['净毛利 / 毛利率',104],['探针覆盖',124]];
+      return '<table class="s2p-aq-mh-table s2p-aq-mh-models s2p-aq-mh-card-list">' +
+        mhHeader(cols, noCost ? '净毛利 / 毛利率' : '') + '<tbody>' + rows.slice(0,sched.mhPageLimit).map(function (m) {
+          var name = m.model;
+          var expanded = !!sched.mhExpandedModels[name];
+          var cells = grouped[name] || [];
+          var badges = [];
+          if (m.critical_account_count) badges.push('高危');
+          if (m.tearing_account_count) badges.push('撕裂');
+          if (cells.some(function (a) { return (a.flags || []).indexOf('silent_failover_hotspot') >= 0; })) badges.push('静默切流');
+          if (cells.some(function (a) { return (a.flags || []).indexOf('model_margin_inversion') >= 0; })) badges.push('倒挂');
+          if (!badges.length && m.anomaly_account_count) badges.push('预警');
+          var badge = badges.length ? mhTag(badges[0] + (badges.length > 1 ? ' +' + (badges.length - 1) : ''), badges[0] === '高危' ? 'crit' : 'silent', badges.join(' · ')) : '';
+          var row = '<tr data-s2p-mh-expand="' + escapeHtml(name) + '">' +
+            mhTD('模型', '<button type="button" class="s2p-aq-mh-model-btn" aria-expanded="' + expanded + '">' + (expanded ? '▾ ' : '▸ ') +
+              mhName(name) + badge + '</button>' + mhSmall(m.account_count + ' 个账号承接' + (m.tearing_account_count ? ' · ' + m.tearing_account_count + ' 号撕裂' : '')), 'entity') +
+            mhTD('请求数', escapeHtml(formatCompactCount(m.total_requests))) +
+            mhTD('错误率', s.ops_available ? '<b class="' + getErrorRateColorClass(m, mhMinSamples()) + '">' + mhNum(m.error_rate_pct, '%') + '</b>' +
+              (m.recovered_error_count ? mhSmall((data.include_recovered ? '含切流 +' : '另有切流 ') + m.recovered_error_count,'silent') : '') : '未开启 Ops') +
+            mhTD('TTFT P95', '<b class="' + getTtftColorClass(m, mhMinSamples()) + '">' + mhTime(m.ttft_p95_ms) + '</b>' + mhSmall('P50 ' + mhTime(m.ttft_p50_ms))) +
+            mhTD('缓存率', mhCache(m)) +
+            (noCost ? '' : mhTD('净毛利', mhProfit(m, s) + (s.finops_capability === 'full' ? mhSmall(mhNum(m.gross_margin_pct,'%')) : ''))) +
+            mhTD('探针覆盖', mhProbe(m, s, false)) + '</tr>';
+          if (!expanded) return row;
+          return row + '<tr class="s2p-aq-mh-subrow"><td colspan="' + (noCost ? 6 : 7) + '"><div class="s2p-aq-mh-inset">' +
+            '<div class="s2p-aq-mh-head">同模型账号横向对比 · 共 ' + cells.length + ' 个账号（异常置顶） · 池基准 P50 ' + mhTime(m.ttft_p50_ms) +
+            (m.probe_coverage_status === 'uncovered' ? mhButton('supplement',name,'去补测探针 →') : '') + '</div>' +
+            (cells.length ? mhCellTable(cells, data, true) : mhButton('jump', name, '重新筛选该模型')) + '</div></td></tr>';
+        }).join('') + '</tbody></table>' + (rows.length > sched.mhPageLimit ? mhButton('page', 1, '加载更多 100 条') : '');
+    }
+
+    function mhProbes(data) {
+      if (!data.probes_available) return '<div class="s2p-aq-empty-box">探针表不可用，宿主缺少 scheduled_test_plans 或 model_id 字段，已挂起僵尸探针告警。</div>';
+      var c = data.coverage_summary || {}, revenue = c.coverage_basis === 'revenue';
+      var uncovered = (data.uncovered_models || []).filter(function (m) {
+        return mhMatches(m) || (m.recommended_accounts || []).some(mhMatches);
+      });
+      var rank = { zombie: 4, failing: 3, ok: 2, disabled: 1 };
+      var plans = (data.plans || []).filter(function (m) {
+        return mhMatches(m) && (!sched.mhOnly || m.status === 'zombie');
+      }).sort(function (a, b) {
+        return rank[b.status] - rank[a.status] || b.consecutive_failures - a.consecutive_failures || b.fail_24h - a.fail_24h;
+      });
+      var tone = { zombie:'zombie', failing:'crit', ok:'ok', disabled:'muted' };
+      var status = { zombie:'僵尸', failing:'连败', ok:'正常', disabled:'停用' };
+      var cards = uncovered.map(function (m) {
+        var pct = revenue ? m.revenue_share_pct : m.request_share_pct;
+        var risk = pct >= 30 ? 'crit' : 'warn';
+        return '<div class="s2p-aq-mh-uncovered-card s2p-aq-mh-' + risk + '"><div>' +
+          mhName(m.model) + mhTag('0 有效探针','warn') + mhSmall(m.total_requests + ' 次请求 · ' + m.active_account_count + ' 号活跃') +
+          mhBar(pct,risk) + '<b>占' + (revenue ? '实收 ' : '请求 ') + mhNum(pct, '%') + '</b></div><div>' +
+          mhSmall('推荐优先补测') + (m.recommended_accounts || []).slice(0,3).map(function (a) {
+            return mhDetail(a.account_id, m.model, '#' + a.account_id + ' ' + a.account_name);
+          }).join('') + '</div>' + mhButton('copy-probe',m.model,'复制补测建议') + '</div>';
+      }).join('');
+      var totals = Object.keys(status).map(function (k) {
+        return mhTag(status[k] + ' ' + Number(c[k + '_plans'] || 0), tone[k]);
+      }).join(' ');
+      var planRows = plans.map(function (p) {
+        var failed = p.status === 'zombie' || p.status === 'failing';
+        return '<tr data-s2p-mh-plan-row="' + escapeHtml(p.plan_id) + '" class="' + (failed ? 's2p-aq-mh-risk s2p-aq-mh-' + tone[p.status] : '') + '">' +
+          mhTD('状态', mhTag(status[p.status],tone[p.status]) + mhSmall('Plan #' + p.plan_id)) +
+          mhTD('账号 / 测试模型', mhName(p.account_name + ' #' + p.account_id) + mhSmall(p.model_id) + mhSmall(p.cron_expression), 'entity') +
+          mhTD('连败与真流量', '<b>连败 ' + Number(p.consecutive_failures) + ' 次</b>' + mhSmall('24h 败 ' + p.fail_24h + '/' + p.total_24h) +
+            (p.traffic_7d_success === 0 ? mhTag('7d 零真流量','zombie','近 7 天该模型无成功请求，请核查测试计划') : mhSmall('7d 真流量 ' + p.traffic_7d_success + ' 次'))) +
+          mhTD('错误摘要 / 延迟', failed ? '<b>' + escapeHtml(p.diagnosis_reason) + '</b><div class="s2p-aq-mh-clamp" title="' + escapeHtml(p.latest_error_summary) + '">' +
+            escapeHtml(p.latest_error_summary) + '</div>' : '最近延迟 ' + wdNumber(p.latest_latency_ms,'ms') + mhSmall('最后运行 ' + formatAlertRelativeTime(p.last_run_at))) +
+          mhTD('操作', '<div class="s2p-aq-mh-actions">' + mhDetail(p.account_id,p.model_id,'账号详情') + mhButton('locate',p.account_id,'定位账号') + '</div>', 'ops') + '</tr>';
+      }).join('');
+      return '<section class="s2p-aq-mh-probe-uncovered" data-s2p-mh-zone="uncovered"><div class="s2p-aq-mh-head">裸奔主力模型清单（无有效定时探针）' +
+        mhSmall('按' + (revenue ? '实收' : '请求量') + '占比降序 · 共 ' + uncovered.length + ' 个') + '</div>' +
+        (cards || '<div class="s2p-aq-empty-box">' + (sched.mhSearch ? '当前筛选条件无匹配单元' : c.active_models_count ? '✓ 当前活跃主力模型均已配置启用探针' : '当前窗口暂无活跃模型') + '</div>') +
+        '</section><section class="s2p-aq-mh-probe-plans" data-s2p-mh-zone="plans"><div class="s2p-aq-mh-head">现有定时探针健康与僵尸审计<div>' + totals + '</div></div>' +
+        (planRows ? '<table class="s2p-aq-mh-table s2p-aq-mh-card-list">' +
+          mhHeader([['状态',76],['账号 / 测试模型',196],['连败与真流量',150],['脱敏错误摘要 / 延迟',264],['直达操作',130]]) + '<tbody>' + planRows + '</tbody></table>' :
+          '<div class="s2p-aq-empty-box">暂无匹配探针计划</div>') + '</section>';
+    }
+
+    function mhMatrix(data) {
+      var s = data.summary, grouped = Object.create(null);
+      var cells = (data.cells || []).filter(function (m) {
+        if (sched.mhLockedModel && m.model !== sched.mhLockedModel) return false;
+        if (sched.mhFlag === 'silent_failover_hotspot' && (m.flags || []).indexOf('silent_failover_hotspot') < 0) return false;
+        if (sched.mhOnly && mhRank(m) < 2) return false;
+        if (!mhMatches(m)) return false;
+        if (!grouped[m.model]) grouped[m.model] = [];
+        grouped[m.model].push(m);
+        return true;
+      });
+      var models = (data.models || []).filter(function (m) {
+        if (sched.mhLockedModel && m.model !== sched.mhLockedModel) return false;
+        if (sched.mhOnly && !m.anomaly_account_count && !grouped[m.model]) return false;
+        return grouped[m.model] || mhMatches(m);
+      });
+      var flat = sched.mhView === 'cells';
+      var banner = s.truncated ? '<div class="s2p-aq-mh-trunc-banner">当前共 ' + Number(s.total_cells) + ' 个账号×模型单元，已按严重度优先展示前 ' +
+        Number(s.returned_cells) + ' 条；请使用平台、分组或模型筛选缩小范围。' + (sched.mhOnly ? '' : mhButton('only',1,'仅看异常/撕裂')) + '</div>' : '';
+      if (!(flat ? cells : models).length) {
+        return banner + '<div class="s2p-aq-empty-box">' + (s.total_cells || sched.mhLockedModel || sched.mhGroup || sched.mhPlatform || sched.mhSearch ?
+          '当前筛选条件无匹配单元 ' + mhButton('reset',1,'重置筛选') : '当前窗口暂无模型请求数据，建议切换至 7d') + '</div>';
+      }
+      return banner + (flat ? mhCellTable(cells, data, false) : mhModels(data, models, grouped));
+    }
+
+    function renderSchedModelsTabHtml() {
+      var matrix = sched.mhMatrixData || {}, s = matrix.summary || {};
+      var probes = sched.mhView === 'probes';
+      var data = probes ? sched.mhProbesData : sched.mhMatrixData;
+      var busy = sched.mhLoading;
+      var caps = [];
+      if (s.ops_available === false) caps.push('Ops 未开启（仅延迟口径）');
+      if ((probes ? data || {} : s).probes_available === false) caps.push('探针表不可用（探针告警已挂起）');
+      if (s.finops_capability && s.finops_capability !== 'full') caps.push('成本口径降级（毛利不可用' + (s.coverage_basis === 'requests' ? '，按请求量计算覆盖率' : '') + '）');
+      var body = '';
+      if (sched.mhError) {
+        body += '<div class="s2p-aq-mh-busy-banner" role="alert">' + escapeHtml(sched.mhError) +
+          (data ? '，当前继续展示 ' + escapeHtml(formatAlertRelativeTime(data.generated_at)) + ' 的缓存快照' : '') +
+          mhButton('retry',1,'重试') + mhButton('dismiss',1,'×',' aria-label="关闭提示"') + '</div>';
+      }
+      if (data) {
+        if (caps.length) body += '<div class="s2p-aq-mh-cap-strip">' + caps.join(' · ') + '</div>';
+        body += '<div class="s2p-aq-mh-results' + (busy ? ' s2p-aq-mh-loading' : '') + '">' + (probes ? mhProbes(data) : mhMatrix(data)) + '</div>';
+      } else if (busy) body += new Array(6).join('<div class="s2p-aq-skeleton s2p-aq-mh-placeholder"></div>');
+      return '<div id="s2p-aq-panel-models" class="s2p-aq-mh-panel" role="tabpanel" aria-busy="' + busy + '">' +
+        (!matrix.summary && busy ? '<div class="s2p-aq-mh-kpi-grid">' + new Array(5).join('<div class="s2p-aq-skeleton s2p-aq-mh-placeholder"></div>') + '</div>' : mhKPIs(s)) +
+        mhToolbar(s, matrix.cells || [], probes) + body + '</div>';
+    }
+
+    function mhClick(target) {
+      function find(key) { return target.closest('[data-s2p-mh-' + key + ']'); }
+      function value(key) { return find(key).getAttribute('data-s2p-mh-' + key); }
+      var drill = target.closest('[data-s2p-model-drilldown]');
+      if (drill || find('jump') || find('plan')) {
+        sched.reqSeq++;
+        alerts.histReqSeq++;
+        if (sched.abortController) sched.abortController.abort();
+        if (alerts.histAbortController) alerts.histAbortController.abort();
+        alerts.histLoading = alerts.histLoadingMore = false;
+        clearSchedLoadingFlags();
+        clearModelHealth();
+        clearFinOpsTransientState({ removeTip: true });
+        mhResetFilters();
+        sched.tab = 'models';
+        sched.mhView = find('plan') ? 'probes' : 'models';
+        if (find('plan')) {
+          sched.mhWindow = '24h';
+          sched.mhFocus = {attr:'data-s2p-mh-plan-row', value:value('plan')};
+        } else {
+          sched.mhLockedModel = drill ? drill.getAttribute('data-s2p-model-drilldown') : value('jump');
+          if (sched.mhLockedModel) {
+            sched.mhExpandedModels[sched.mhLockedModel] = true;
+            sched.mhFocus = {attr:'data-s2p-mh-expand', value:sched.mhLockedModel};
+          }
+        }
+        mhRestartList();
+        loadModelHealth(false);
+        return true;
+      }
+      if (find('detail')) {
+        openDiagnosticDrawer(value('detail'), {
+          highlightModel: find('detail').getAttribute('data-s2p-mh-model'),
+          window: sched.mhWindow,
+          includeRecovered: sched.tab === 'alerts' || sched.mhRecovered
+        });
+        return true;
+      }
+      if (sched.tab !== 'models') return false;
+      var probes = sched.mhView === 'probes';
+      var reload = true, restart = true;
+      if (find('view')) {
+        var view = value('view');
+        if (['models','cells','probes'].indexOf(view) < 0 || sched.mhView === view) return true;
+        sched.mhView = view;
+        sched.mhFlag = '';
+        if (probes !== (view === 'probes')) {
+          sched.mhOnly = false;
+          sched.mhLockedModel = '';
+        }
+        reload = probes || view === 'probes';
+      } else if (find('window')) {
+        sched.mhWindow = value('window');
+      } else if (find('recovered')) {
+        sched.mhRecovered = !sched.mhRecovered;
+        sched.mhFlag = '';
+      } else if (find('only')) {
+        sched.mhOnly = !sched.mhOnly;
+        sched.mhFlag = '';
+        reload = !probes;
+      } else if (find('refresh') || find('retry')) {
+        if (Date.now() >= sched.mhRetryUntil) loadModelHealth(true);
+        return true;
+      } else if (find('dismiss')) {
+        sched.mhError = '';
+        reload = restart = false;
+      } else if (find('kpi') || find('supplement')) {
+        var key = find('kpi') ? value('kpi') : 'uncovered';
+        var reset = sched.mhFlag === key && !find('supplement');
+        mhResetFilters();
+        sched.mhFlag = reset ? '' : key;
+        if (reset) sched.mhView = 'models';
+        else if (key === 'uncovered' || key === 'plans') {
+          sched.mhView = 'probes';
+          sched.mhFocus = {attr:'data-s2p-mh-zone', value:key};
+          if (find('supplement')) sched.mhSearch = value('supplement');
+        } else {
+          sched.mhView = 'cells';
+          sched.mhOnly = true;
+          if (key === 'silent_failover_hotspot') sched.mhRecovered = true;
+        }
+      } else if (find('sort')) {
+        var sort = value('sort');
+        sched.mhDescending = !sort || sort !== sched.mhSort || !sched.mhDescending;
+        sched.mhSort = sort;
+        reload = false;
+      } else if (find('reset')) mhResetFilters();
+      else if (find('clear')) {
+        window.clearTimeout(sched.mhSearchTimer);
+        sched.mhSearch = '';
+        reload = false;
+      } else if (find('unlock')) sched.mhLockedModel = '';
+      else if (find('expand')) {
+        var name = value('expand');
+        sched.mhExpandedModels[name] = !sched.mhExpandedModels[name];
+        reload = restart = false;
+      } else if (find('error')) {
+        var cell = value('error') + ':' + find('error').getAttribute('data-s2p-mh-model');
+        sched.mhErrorCell = sched.mhErrorCell === cell ? '' : cell;
+        reload = restart = false;
+      } else if (find('more')) {
+        var more = value('more');
+        sched.mhMore[more] = (sched.mhMore[more] || 0) + 100;
+        reload = restart = false;
+      } else if (find('page')) {
+        sched.mhPageLimit += 100;
+        reload = restart = false;
+      } else if (find('locate')) {
+        var id = value('locate');
+        closeSchedPanel();
+        focusAccountRow(id);
+        return true;
+      } else if (find('copy-probe')) {
+        var data = sched.mhProbesData;
+        var m = data.uncovered_models.filter(function (v) { return v.model === value('copy-probe'); })[0];
+        if (m) {
+          var revenue = data.coverage_summary.coverage_basis === 'revenue';
+          var text = '建议补测 ' + m.model + (revenue ? ' · 占实收 ' + mhNum(m.revenue_share_pct,'%') : ' · 占请求 ' + mhNum(m.request_share_pct,'%')) +
+            ' · 优先账号 ' + m.recommended_accounts.slice(0,3).map(function (a) { return '#' + a.account_id + ' ' + a.account_name; }).join('、') + ' · 建议 Cron */15 * * * *';
+          copyToClipboard(text, find('copy-probe'), sched.mhCopy);
+        }
+        return true;
+      } else return false;
+      if (sched.mhView === 'probes' && sched.mhWindow !== '7d') sched.mhWindow = '24h';
+      if (restart) mhRestartList();
+      if (reload) loadModelHealth(false);
+      else renderSchedPanel();
+      return true;
     }
 
     function renderSchedPanel() {
@@ -13172,7 +13969,7 @@
         }
       } catch (_) {}
 
-      var tabBodyHtml = sched.tab === 'daily'
+      var tabBodyHtml = sched.tab === 'models' ? renderSchedModelsTabHtml() : sched.tab === 'daily'
         ? renderSchedDailyTabHtml()
         : (sched.tab === 'audit'
           ? renderSchedAuditTabHtml()
@@ -13197,12 +13994,13 @@
               '<button type="button" class="s2p-aq-close-btn" data-s2p-sched-close="1" aria-label="关闭">×</button>' +
             '</div>' +
           '</div>' +
-          '<div class="s2p-aq-sched-tabs" role="tablist">' +
+          '<div class="s2p-aq-sched-tabs-wrap"><div class="s2p-aq-sched-tabs" role="tablist">' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'daily' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-daily" class="s2p-aq-sched-tab' + (sched.tab === 'daily' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="daily">周期评估（日 / 周 / 月）</button>' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'overview' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-overview" class="s2p-aq-sched-tab' + (sched.tab === 'overview' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="overview">实时动态评分与优先级调度</button>' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'audit' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-audit" class="s2p-aq-sched-tab' + (sched.tab === 'audit' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="audit">变更审计与回滚</button>' +
             '<button type="button" role="tab" aria-selected="' + (sched.tab === 'alerts' ? 'true' : 'false') + '" aria-controls="s2p-aq-panel-alerts" class="s2p-aq-sched-tab' + (sched.tab === 'alerts' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="alerts"><span>告警投递记录</span>' + failed24hBadge + '</button>' +
-          '</div>' +
+            '<button type="button" role="tab" aria-selected="' + (sched.tab === 'models') + '" aria-controls="s2p-aq-panel-models" class="s2p-aq-sched-tab' + (sched.tab === 'models' ? ' s2p-aq-active' : '') + '" data-s2p-sched-tab="models">模型穿透与探针' + mhBadge() + '</button>' +
+          '</div></div>' +
           '<div class="s2p-aq-sched-body">' + tabBodyHtml + '</div>' +
           renderGroupPinToastHtml() +
           '<div data-s2p-fin-toast-slot="1">' + renderFinToastHtml() + '</div>' +
@@ -13219,14 +14017,9 @@
         }
       } catch (_) {}
 
-      if (sched.tab === 'alerts') {
-        try {
-          var tabsBarEl = sched.el.querySelector('.s2p-aq-sched-tabs');
-          if (tabsBarEl && tabsBarEl.scrollWidth > tabsBarEl.clientWidth) {
-            tabsBarEl.scrollLeft = tabsBarEl.scrollWidth;
-          }
-        } catch (_) {}
-      }
+      var activeTab = sched.el.querySelector('.s2p-aq-sched-tab.s2p-aq-active');
+      if (activeTab && activeTab.scrollIntoView) activeTab.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'auto' });
+      mhTabFade();
 
       if (activeSearchTab) {
         try {
@@ -14730,6 +15523,15 @@
       var target = e.target;
       if (!target || typeof target.getAttribute !== 'function') return;
       var searchTab = target.getAttribute('data-s2p-sched-search');
+      if (searchTab === 'models') {
+        window.clearTimeout(sched.mhSearchTimer);
+        sched.mhSearch = target.value || '';
+        sched.mhSearchTimer = window.setTimeout(function () {
+          mhRestartList();
+          renderSchedPanel();
+        }, 200);
+        return;
+      }
       if (searchTab === 'daily') {
         sched.dailySearch = target.value || '';
         updateSchedResultsInPlace('daily');
@@ -14819,13 +15621,24 @@
       hideFinTrendTip(false);
     }
 
-    function onSchedPanelScroll() {
+    function mhTabFade() {
+      var bar = sched.el && sched.el.querySelector('.s2p-aq-sched-tabs');
+      if (bar && bar.parentElement) bar.parentElement.classList.toggle('s2p-aq-mh-fade', bar.scrollWidth > bar.clientWidth + bar.scrollLeft + 1);
+    }
+
+    function onSchedPanelScroll(e) {
+      if (e && e.target && e.target.classList && e.target.classList.contains('s2p-aq-sched-tabs')) mhTabFade();
       if (sched.finTrendTipDate) hideFinTrendTip(false);
     }
 
     function onSchedPanelClick(e) {
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
+      if (sched.tab === 'models' && sched.finExportOpen && !target.closest('.s2p-aq-fin-export-wrap')) {
+        sched.finExportOpen = false;
+        updateFinExportUIInPlace();
+      }
+      if (mhClick(target)) return;
       if (watchdogClick(e, target)) return;
       if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
         closeSchedPanel();
@@ -14963,6 +15776,7 @@
         return;
       }
       if (target.closest('[data-s2p-alert-jump-tab]')) {
+        clearModelHealth();
         clearFinOpsTransientState({ removeTip: true });
         sched.tab = 'alerts';
         sched.confirmApplyLive = false;
@@ -14970,7 +15784,7 @@
         try {
           var alertTabEl = sched.el && sched.el.querySelector('[data-s2p-sched-tab="alerts"]');
           if (alertTabEl && typeof alertTabEl.scrollIntoView === 'function') {
-            alertTabEl.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+            alertTabEl.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'auto' });
           }
         } catch (_) {}
         loadAlertHistory(true, false);
@@ -15020,6 +15834,7 @@
       if (tabBtn) {
         var nextTab = tabBtn.getAttribute('data-s2p-sched-tab');
         if (nextTab && nextTab !== sched.tab) {
+          clearModelHealth();
           sched.reqSeq += 1;
           sched.auditReqSeq += 1;
           alerts.histReqSeq += 1;
@@ -15043,11 +15858,14 @@
           sched.tab = nextTab;
           sched.confirmApplyLive = false;
           renderSchedPanel();
-          if (nextTab === 'alerts') {
+          if (nextTab === 'models') {
+            mhRestartList();
+            loadModelHealth(false);
+          } else if (nextTab === 'alerts') {
             try {
               var nextTabEl = sched.el && sched.el.querySelector('[data-s2p-sched-tab="alerts"]');
               if (nextTabEl && typeof nextTabEl.scrollIntoView === 'function') {
-                nextTabEl.scrollIntoView({ inline: 'end', block: 'nearest' });
+                nextTabEl.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'auto' });
               }
             } catch (_) {}
             loadAlertHistory(false, false);
@@ -15302,6 +16120,13 @@
     function onSchedPanelChange(e) {
       var target = e.target;
       if (!target || typeof target.getAttribute !== 'function') return;
+      if (target.getAttribute('data-s2p-mh-group') || target.getAttribute('data-s2p-mh-platform')) {
+        if (target.getAttribute('data-s2p-mh-group')) sched.mhGroup = target.value || '';
+        else sched.mhPlatform = target.value || '';
+        mhRestartList();
+        loadModelHealth(false);
+        return;
+      }
       if (target.getAttribute('data-s2p-daily-date-input') === '1') {
         var v = target.value;
         if (v && /^\d{4}-\d{2}-\d{2}$/.test(v) && v !== sched.dailyDate) {
@@ -15486,6 +16311,7 @@
           error_rate_good_pct: parseFloat(form.elements.error_rate_good_pct.value),
           error_rate_warn_pct: parseFloat(form.elements.error_rate_warn_pct.value)
         },
+        model_health: state.config.model_health,
         scoring: scoringClone
       };
 
@@ -18270,7 +19096,7 @@
           if (!alerts.policyDraft.rules) alerts.policyDraft.rules = cloneDefaultAlertPolicy().rules;
           if (!alerts.policyDraft.rules[alertRuleKey]) alerts.policyDraft.rules[alertRuleKey] = { enabled: true, severity: 'high' };
           alerts.policyDraft.rules[alertRuleKey].enabled = !!target.checked;
-          if (finRules[alertRuleKey]) renderSettingsPanel();
+          if (configurableRules[alertRuleKey]) renderSettingsPanel();
         }
         alerts.policyDirty = true;
         alerts.policyStatusType = 'warn';
@@ -19149,6 +19975,12 @@
     }
 
     function unmount(opts) {
+      clearModelHealth();
+      mhResetFilters();
+      sched.mhMatrixData = sched.mhProbesData = null;
+      sched.mhWindow = '24h';
+      sched.mhView = 'models';
+      sched.mhRecovered = true;
       document.removeEventListener('keydown',wiKey,true);
       gateClose();slaClose();wiStop(settings);settings.busy=false;settings.conflict=null;settings.wiData=null;settings.wiPending=false;settings.wiError='';
       var preserveSettingsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.settings);

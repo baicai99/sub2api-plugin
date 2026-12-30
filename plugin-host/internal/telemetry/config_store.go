@@ -704,6 +704,9 @@ func normalizeScoringConfig(sc *ScoringConfig) {
 // ValidateConfig enforces all bounds from docs/metrics-product-spec.md Section 3.1
 // plus incremental scoring configuration bounds when Scoring is present.
 func ValidateConfig(cfg AccountQualityConfig) error {
+	if err := ValidateModelHealthConfig(cfg.EffectiveModelHealth()); err != nil {
+		return err
+	}
 	if cfg.FinOps != nil {
 		if err := ValidateFinOpsConfig(*cfg.FinOps); err != nil {
 			return err
@@ -796,6 +799,9 @@ func (s *ConfigStore) Reload() error {
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return fmt.Errorf("parse config %q: %w", s.path, err)
+	}
+	if cfg.ModelHealth == nil {
+		return fmt.Errorf("invalid persisted config %q: model_health cannot be null", s.path)
 	}
 	if cfg.ConfigVersion < 1 {
 		cfg.ConfigVersion = 1

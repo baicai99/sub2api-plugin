@@ -13,6 +13,7 @@ import (
 	"sub2api-plugin-host/internal/alerting"
 	"sub2api-plugin-host/internal/auth"
 	"sub2api-plugin-host/internal/config"
+	"sub2api-plugin-host/internal/modelhealth"
 	"sub2api-plugin-host/internal/plugin"
 	"sub2api-plugin-host/internal/proxy"
 	"sub2api-plugin-host/internal/scoring"
@@ -125,8 +126,22 @@ func main() {
 	telemetrySvc.SetConfigChangeAuditor(scoringSvc)
 	telemetrySvc.SetScoreEnricher(scoringSvc)
 	watchdog := scoring.NewFinOpsWatchdog(scoringRepo, cfgStore, repo.Bulkhead(), pluginEnabledLockFreeFn, finopsAlertBridge{alertEngine})
-	telemetrySvc.SetOnConfigChanged(func() { scoringSvc.InvalidateCache(); watchdog.NotifyConfigChanged() })
-	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
+	modelHealthSvc := modelhealth.NewService(scoringRepo, cfgStore, repo.Bulkhead(), modelHealthAlertBridge{alertEngine})
+	modelHealthWatchdog := modelhealth.NewModelHealthWatchdog(modelHealthSvc, pluginEnabledLockFreeFn)
+	modelHealthChanged := func() {
+		modelHealthSvc.InvalidateCache()
+		modelHealthWatchdog.NotifyConfigChanged()
+	}
+	alertEngine.SetOnPolicyChanged(modelHealthChanged)
+	telemetrySvc.SetOnConfigChanged(func() {
+		scoringSvc.InvalidateCache()
+		watchdog.NotifyConfigChanged()
+		modelHealthChanged()
+	})
+	scoringSvc.SetOnPriorityApplied(func() {
+		telemetrySvc.InvalidateCache()
+		modelHealthSvc.InvalidateCache()
+	})
 
 	// 3.6 Background scoring & optional opt-in auto-apply / read-only health-inspect scheduler
 	scoringScheduler := scoring.NewScheduler(scoringSvc, cfgStore, logger)
@@ -135,7 +150,11 @@ func main() {
 		return pluginEnabledFn() && alertEngine.IsEnabled()
 	})
 
-	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, scoringScheduler, alertEngine, alertDispatcher, logger, watchdog)
+	resetModels := func() {
+		modelHealthWatchdog.Reset()
+		modelHealthSvc.InvalidateCache()
+	}
+	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, scoringScheduler, alertEngine, alertDispatcher, logger, watchdog, resetModels)
 
 	// 4. Initialize Sub2API admin auth verifier
 	verifier := auth.NewVerifier(
@@ -153,6 +172,15 @@ func main() {
 		s := watchdog.Snapshot()
 		return plugin.FinOpsWatchdogDiagnostics{Enabled: s.Enabled, Capability: s.Capability, LastRunAt: s.LastRunAt, LastStatus: s.LastStatus, OLAPDeferredCount: s.OLAPDeferredCount, ActiveAnomalies: len(s.ActiveAnomalies), Stale: s.Stale}
 	}
+	providers.ModelHealthWatchdog = func() plugin.ModelHealthWatchdogDiagnostics {
+		s := modelHealthWatchdog.Snapshot()
+		return plugin.ModelHealthWatchdogDiagnostics{
+			Enabled: s.Enabled, OpsAvailable: s.OpsAvailable, ProbesAvailable: s.ProbesAvailable,
+			LastRunAt: s.LastRunAt, LastStatus: s.LastStatus, LastErrorCode: s.LastErrorCode,
+			OLAPDeferredCount: s.OLAPDeferredCount, ActiveAnomalies: s.ActiveAnomalies,
+			ZombiePlans: s.ZombiePlans, Stale: s.Stale,
+		}
+	}
 	pluginHandler.SetDiagnosticsProviders(providers)
 	pluginHandler.RegisterPublicRoutes(mux)
 	pluginHandler.RegisterAdminRoutes(mux, verifier.RequireAdmin)
@@ -166,6 +194,7 @@ func main() {
 
 	alertHandler := alerting.NewHandler(alertEngine, pluginMgr)
 	alertHandler.RegisterRoutes(mux, verifier.RequireAdmin)
+	modelhealth.NewHandler(modelHealthSvc, pluginMgr).RegisterRoutes(mux, verifier.RequireAdmin)
 
 	revProxy, err := proxy.NewReverseProxy(cfg.Sub2APIUpstreamURL, pluginMgr, logger)
 	if err != nil {
@@ -186,6 +215,7 @@ func main() {
 	background, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
 	scoringScheduler.Start(background)
 	watchdog.Start(background)
+	modelHealthWatchdog.Start(background)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -222,11 +252,17 @@ func main() {
 
 	// Strict shutdown sequence:
 	// [1] HTTP Server already drained above
-	// [2] Wait for background scoring scheduler to finish last tick & enqueue
+	// [2] Cancel background jobs and drain detached matrix queries within the shared deadline.
 	stopBackground()
 	deadline := time.Now().Add(15 * time.Second)
-	waitForScheduler(scoringScheduler.Done(), time.Until(deadline), logger)
+	drainCtx, cancelDrain := context.WithDeadline(context.Background(), deadline)
+	if err := modelHealthSvc.Shutdown(drainCtx); err != nil {
+		logger.Warn("model queries did not finish before shutdown deadline", "error", err)
+	}
+	cancelDrain()
+	waitForScheduler(scoringScheduler.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
 	waitForScheduler(watchdog.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
+	waitForScheduler(modelHealthWatchdog.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
 	// [3] Drain bounded alert dispatcher queue (up to 10s) before closing PG pool
 	alertDispatcher.Shutdown(10 * time.Second)
 
@@ -330,7 +366,8 @@ func bindPluginLifecycleHooks(
 	alertEngine *alerting.Engine,
 	alertDispatcher *alerting.Dispatcher,
 	logger *slog.Logger,
-	watchdogs ...*scoring.FinOpsWatchdog,
+	watchdog *scoring.FinOpsWatchdog,
+	resetModels func(),
 ) {
 	if pluginMgr == nil {
 		return
@@ -338,6 +375,9 @@ func bindPluginLifecycleHooks(
 	pluginMgr.SetOnDisable(func(pluginID string) {
 		if pluginID != telemetry.PluginIDAccountQuality {
 			return
+		}
+		if resetModels != nil {
+			resetModels()
 		}
 		var purged []alerting.DispatchJob
 		if alertDispatcher != nil {
@@ -366,8 +406,11 @@ func bindPluginLifecycleHooks(
 		if telemetrySvc != nil {
 			telemetrySvc.ReloadConfig()
 		}
-		for _, w := range watchdogs {
-			w.Reset()
+		if watchdog != nil {
+			watchdog.Reset()
+		}
+		if resetModels != nil {
+			resetModels()
 		}
 		if scoringSvc != nil {
 			if purgeErr := scoringSvc.PurgeAll(); purgeErr != nil && logger != nil {
@@ -460,7 +503,7 @@ func waitForScheduler(done <-chan struct{}, timeout time.Duration, logger *slog.
 		return true
 	case <-timer.C:
 		if logger != nil {
-			logger.Warn("timed out waiting for scoring scheduler to stop before closing database pool", "timeout", timeout)
+			logger.Warn("timed out waiting for background worker to stop before closing database pool", "timeout", timeout)
 		}
 		return false
 	}
@@ -512,3 +555,15 @@ func cloneOverrideValue[T any](v *T) *T {
 
 // Embedding forwards only the observer methods required by scoring.
 type finopsAlertBridge struct{ *alerting.Engine }
+
+// The matrix needs only the loss threshold and policy version, never the
+// FinOps observation history or any dispatch credentials.
+type modelHealthAlertBridge struct{ engine *alerting.Engine }
+
+func (b modelHealthAlertBridge) FinOpsPolicy() telemetry.FinOpsPolicySnapshot {
+	return b.engine.ModelHealthPolicy()
+}
+
+func (b modelHealthAlertBridge) EvaluateModelHealth(ev telemetry.ModelHealthEvaluation) {
+	b.engine.EvaluateModelHealth(ev)
+}

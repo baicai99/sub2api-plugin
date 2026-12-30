@@ -9,3 +9,17 @@ func TestR2Credentials(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeText(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://user:pass@host/path?sign=value&ok=1": "https://" + Placeholder + "@host/path?sign=" + Placeholder + "&ok=1",
+		"message?si\u200bgn=value":                    "message?sign=" + Placeholder,
+		`a=1\u0026auth=private`:                       `a=1\u0026auth=` + Placeholder,
+		"error: Bearer sample":                        "error: " + Placeholder,
+		"bad gateway 502":                             "bad gateway 502",
+	} {
+		if got := SanitizeText(raw); got != want || SanitizeText(got) != got {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}

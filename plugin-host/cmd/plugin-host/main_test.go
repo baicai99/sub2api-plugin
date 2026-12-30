@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"sub2api-plugin-host/internal/alerting"
+	"sub2api-plugin-host/internal/auth"
+	"sub2api-plugin-host/internal/modelhealth"
 	"sub2api-plugin-host/internal/plugin"
 	"sub2api-plugin-host/internal/scoring"
 	"sub2api-plugin-host/internal/telemetry"
@@ -202,7 +204,8 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 	sched.SetPluginEnabled(pluginEnabledFn)
 	sched.SetHealthInspectEnabled(func() bool { return pluginEnabledFn() && engine.IsEnabled() })
 
-	bindPluginLifecycleHooks(mgr, nil, nil, sched, engine, dispatcher, logger)
+	var invalidated atomic.Bool
+	bindPluginLifecycleHooks(mgr, nil, nil, sched, engine, dispatcher, logger, nil, func() { invalidated.Store(true) })
 
 	// Trigger auto_apply_failure while plugin is enabled (without starting dispatcher worker so queue holds pending jobs).
 	bridge := newAlertTickBridge(engine, mgr)
@@ -225,6 +228,9 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 		t.Fatalf("Disable: %v", err)
 	}
 
+	if !invalidated.Swap(false) {
+		t.Fatal("disable left matrix snapshots active")
+	}
 	if engine.IsEntityFiring(alerting.EventAutoApplyFailure, "scheduler:auto_apply") {
 		t.Fatal("expected auto_apply_failure to be silently converged after Disable")
 	}
@@ -301,6 +307,9 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 	if err := mgr.Uninstall(telemetry.PluginIDAccountQuality, true); err != nil {
 		t.Fatalf("Uninstall(purge=true): %v", err)
 	}
+	if !invalidated.Load() {
+		t.Fatal("purge left model matrix cached")
+	}
 	if st := sched.Diagnostics(); st.ConsecutiveFailures != 0 || st.LastErrorCode != "" || st.LastTickAt != nil {
 		t.Fatalf("expected scheduler diagnostics reset after purge, got %+v", st)
 	}
@@ -351,4 +360,98 @@ func TestLifecycle_DisableDrainsAlertsConvergesFailureAndStopsAutoTicks(t *testi
 func TestR2BlackoutBridgeNilEngine(t *testing.T) {
 	bridge := alertBlackoutBridge{enabled: func(string) bool { return true }}
 	bridge.ObserveBlackoutOverride(scoring.BlackoutOverrideEvent{})
+}
+
+// Real verifier and plugin manager, with only the upstream role endpoint stubbed.
+// A disabled plugin must not leak its installation state to unauthenticated users.
+func TestModelsEndpointsAuth401_403_404Disabled(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer member":
+			io.WriteString(w, `{"data":{"role":"user"}}`)
+		case "Bearer admin":
+			io.WriteString(w, `{"data":{"role":"admin"}}`)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer upstream.Close()
+	mgr, err := plugin.NewManager(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	verifier := auth.NewVerifier(upstream.URL, "", 0)
+	modelhealth.NewHandler(nil, mgr).RegisterRoutes(mux, verifier.RequireAdmin)
+	for _, route := range []string{"matrix", "probes", "export"} {
+		for _, test := range []struct {
+			role   string
+			status int
+			reason string
+		}{
+			{"", 401, "UNAUTHORIZED"}, {"member", 403, "FORBIDDEN"}, {"admin", 404, "PLUGIN_DISABLED"}, {"unavailable", 502, "AUTH_UPSTREAM_ERROR"},
+		} {
+			t.Run(route+"/"+test.reason, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/api/plugins/account-quality/models/"+route, nil)
+				if test.role != "" {
+					req.Header.Set("Authorization", "Bearer "+test.role)
+				}
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				var body struct {
+					Reason string `json:"reason"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != test.status || body.Reason != test.reason {
+					t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+				}
+				if route == "export" {
+					for k, v := range map[string]string{"Cache-Control": "no-store", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"} {
+						if rec.Header().Get(k) != v {
+							t.Errorf("missing %s on export error", k)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestModelHealthBridgeRejectsStalePolicyAndDisabledPlugin(t *testing.T) {
+	store, err := alerting.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := alerting.NewEngine(store, nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enabled atomic.Bool
+	engine.SetPluginEnabled(enabled.Load)
+	bridge := modelHealthAlertBridge{engine}
+	version := bridge.FinOpsPolicy().Version
+	var notified atomic.Int64
+	engine.SetOnPolicyChanged(func() { notified.Store(bridge.FinOpsPolicy().Version) })
+	on := true
+	if _, err = engine.UpdatePolicy(alerting.PolicyUpdateRequest{Enabled: &on, ExpectedPolicyVersion: &version}); err != nil {
+		t.Fatal(err)
+	}
+	if notified.Load() != version+1 {
+		t.Fatal("change hook missed committed version")
+	}
+	snap := telemetry.ModelHealthEvaluation{Now: time.Now(), PolicyVersion: version, ProbesAvailable: true, Plans: []telemetry.ModelProbeSignal{{AccountID: 1, PlanID: 2, Model: "legacy", Enabled: true, ConsecutiveFailures: 10, Fail24h: 10}}}
+	assertFiring := func(want bool) {
+		t.Helper()
+		bridge.EvaluateModelHealth(snap)
+		if got := engine.IsEntityFiring(alerting.EventProbeZombieStorm, "probe_zombie:account:1:plan:2"); got != want {
+			t.Fatalf("enabled=%v version=%d firing=%v", enabled.Load(), snap.PolicyVersion, got)
+		}
+	}
+	enabled.Store(true)
+	assertFiring(false)
+	enabled.Store(false)
+	snap.PolicyVersion = notified.Load()
+	assertFiring(false)
+	enabled.Store(true)
+	assertFiring(true)
 }

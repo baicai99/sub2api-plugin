@@ -30,7 +30,6 @@ const (
 
 var (
 	reTelegramBotToken = regexp.MustCompile(`(?i)/bot[0-9]+:[A-Za-z0-9_-]+`)
-	reQuerySecretParam = regexp.MustCompile(`(?i)((?:[?&]|\\u0026)(?:access_token|token|sign|secret|key|api_key|apikey|auth|password|passwd|sig|signature|webhook_key)=)[^&\s"'\\]+`)
 	reTelegramChatID   = regexp.MustCompile(`^(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$`)
 )
 
@@ -161,8 +160,7 @@ func SanitizeText(msg string, channelSecrets ...string) string {
 		}
 	}
 	out = reTelegramBotToken.ReplaceAllString(out, "/bot***REDACTED***")
-	out = reQuerySecretParam.ReplaceAllString(out, "${1}***REDACTED***")
-	return redact.Credentials(out)
+	return redact.SanitizeText(out)
 }
 
 // SanitizeError strips *url.Error.URL (which embeds Telegram /bot<TOKEN>!) and redacts all secrets.
@@ -500,7 +498,7 @@ func buildFeishuRequest(ctx context.Context, ch Channel, batch AlertBatch, now t
 			name = ev.EntityKey
 		}
 		summary := markdownText(ev.Summary)
-		if IsFinOpsDomainEventType(ev.EventType) {
+		if IsFinOpsDomainEventType(ev.EventType) || IsModelHealthDomainEventType(ev.EventType) {
 			summary = "\n  " + summary
 		}
 		md.WriteString(fmt.Sprintf("- **[%s][%s]** `%s` (%s) — %s\n",

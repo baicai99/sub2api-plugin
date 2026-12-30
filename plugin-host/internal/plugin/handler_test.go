@@ -837,3 +837,52 @@ func TestHandler_DualLayerHealthAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected status=degraded database=error on DB ping failure, got %+v", disabledEnv.Data)
 	}
 }
+
+func TestDiagnosticsModelHealthWatchdogWhitelist(t *testing.T) {
+	mgr, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(mgr, nil)
+	mux := http.NewServeMux()
+	h.RegisterAdminRoutes(mux, func(h http.Handler) http.Handler { return h })
+	h.RegisterPublicRoutes(mux)
+	at := time.Date(2026, 12, 30, 1, 2, 3, 0, time.FixedZone("local", 8*3600))
+	calls := 0
+	h.SetDiagnosticsProviders(DiagnosticsProviders{ModelHealthWatchdog: func() ModelHealthWatchdogDiagnostics {
+		calls++
+		return ModelHealthWatchdogDiagnostics{Enabled: true, OpsAvailable: true, LastRunAt: &at, LastStatus: "raw sql", LastErrorCode: "raw error", ActiveAnomalies: -1, ZombiePlans: -2, OLAPDeferredCount: -3}
+	}})
+	get := func(endpoint string) string {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/plugins/"+endpoint, nil))
+		if w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		return w.Body.String()
+	}
+	if strings.Contains(get("health"), "model_health_watchdog") || calls != 0 {
+		t.Fatal("public health accessed private snapshot")
+	}
+	body := get("diagnostics")
+	if strings.Contains(body, "raw ") || calls != 1 {
+		t.Fatal("unsafe or repeated snapshot")
+	}
+	var out struct {
+		Data struct {
+			Watchdog ModelHealthWatchdogDiagnostics `json:"model_health_watchdog"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	d := out.Data.Watchdog
+	if !d.Enabled || !d.OpsAvailable || d.LastStatus != "error" || d.LastErrorCode != "internal_error" || d.ActiveAnomalies != 0 || d.ZombiePlans != 0 || d.OLAPDeferredCount != 0 || d.LastRunAt == nil || !d.LastRunAt.Equal(at) || d.LastRunAt.Location() != time.UTC {
+		t.Fatalf("bad snapshot: %+v", d)
+	}
+	zero := time.Time{}
+	good := sanitizeModelHealthWatchdog(ModelHealthWatchdogDiagnostics{LastRunAt: &zero, LastStatus: "deferred_olap", LastErrorCode: "olap_busy_deferred"})
+	if good.LastRunAt != nil || good.LastStatus != "deferred_olap" || good.LastErrorCode != "olap_busy_deferred" {
+		t.Fatalf("valid snapshot changed: %+v", good)
+	}
+}
