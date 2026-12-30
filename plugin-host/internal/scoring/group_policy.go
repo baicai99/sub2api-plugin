@@ -209,7 +209,7 @@ func topologySignals(groups []GroupSLATopologyItem, inputs []GroupTopologyAccoun
 			continue
 		}
 		p := g.EffectivePolicy
-		sig := GroupCapacitySignal{
+		sig := GroupCapacitySignal{Platform: g.Platform,
 			GroupKey:                          g.GroupKey,
 			GroupID:                           g.GroupID,
 			DisplayName:                       g.DisplayName,

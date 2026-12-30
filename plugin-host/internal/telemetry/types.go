@@ -1161,6 +1161,7 @@ func (sc ScoringConfig) ScoringProfileHash() string {
 
 // AccountQualityConfig is the persisted plugin configuration (GET/PUT /config).
 type AccountQualityConfig struct {
+	FinOps                      *FinOpsConfig  `json:"finops,omitempty"`
 	ConfigVersion               int64          `json:"config_version"`
 	DefaultWindow               string         `json:"default_window"`
 	AutoRefreshSeconds          int            `json:"auto_refresh_seconds"`
@@ -1175,7 +1176,8 @@ type AccountQualityConfig struct {
 // plus the incremental default scoring configuration.
 func DefaultConfig() AccountQualityConfig {
 	sc := DefaultScoringConfig()
-	return AccountQualityConfig{
+	f := DefaultFinOpsConfig()
+	return AccountQualityConfig{FinOps: &f,
 		ConfigVersion:               1,
 		DefaultWindow:               "1h",
 		AutoRefreshSeconds:          30,
@@ -1203,6 +1205,8 @@ func (c AccountQualityConfig) EffectiveScoring() ScoringConfig {
 // Clone returns a deep copy of AccountQualityConfig.
 func (c AccountQualityConfig) Clone() AccountQualityConfig {
 	cp := c
+	f := c.EffectiveFinOps()
+	cp.FinOps = &f
 	if c.Scoring != nil {
 		sc := c.Scoring.Clone()
 		cp.Scoring = &sc

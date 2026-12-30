@@ -718,7 +718,7 @@ func overrideEvent(r *AccountInterventionResponse, pool *poolEvalResult, reason,
 		if !g.BlackoutRisk && !g.FloorBreachRisk {
 			continue
 		}
-		sig := BlackoutOverrideGroupSignal{FloorBreachRisk: g.FloorBreachRisk, FloorBreachReasons: g.FloorBreachReasons,
+		sig := BlackoutOverrideGroupSignal{Platform: g.Platform, FloorBreachRisk: g.FloorBreachRisk, FloorBreachReasons: g.FloorBreachReasons,
 			GroupKey:                   g.GroupKey,
 			GroupID:                    g.GroupID,
 			DisplayName:                g.GroupName,
@@ -732,6 +732,9 @@ func overrideEvent(r *AccountInterventionResponse, pool *poolEvalResult, reason,
 		for _, a := range pool.topoInputs {
 			if !sliceContainsString(a.GroupKeys, g.GroupKey) || a.RuntimeStatus == "disabled" {
 				continue
+			}
+			if sig.Platform == "" {
+				sig.Platform = a.Item.Platform
 			}
 			sig.UnavailableAccountIDs = append(sig.UnavailableAccountIDs, a.Item.AccountID)
 			if a.ManualDrained || a.Item.AccountID == r.AccountID {

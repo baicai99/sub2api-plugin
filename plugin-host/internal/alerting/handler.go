@@ -27,18 +27,19 @@ func NewHandler(engine *Engine, plugins telemetry.EnabledChecker) *Handler {
 	}
 }
 
+func (h *Handler) enabled(fn http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
+			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
+			return
+		}
+		fn(w, r)
+	})
+}
+
 // RegisterRoutes mounts the 7 alerting routes behind adminWrap + account-quality plugin enabled guard.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
-	guard := func(fn http.HandlerFunc) http.Handler {
-		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins == nil || !h.plugins.IsEnabled(telemetry.PluginIDAccountQuality) {
-				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
-				return
-			}
-			fn(w, r)
-		}))
-	}
-
+	guard := func(fn http.HandlerFunc) http.Handler { return adminWrap(h.enabled(fn)) }
 	mux.Handle("GET /api/plugins/account-quality/alerts/config", guard(h.handleGetConfig))
 	mux.Handle("PUT /api/plugins/account-quality/alerts/config", guard(h.handlePutConfig))
 	mux.Handle("POST /api/plugins/account-quality/alerts/channels", guard(h.handleCreateChannel))
@@ -79,6 +80,11 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := h.engine.UpdatePolicy(req)
+	var conflict *PolicyVersionConflictError
+	if errors.As(err, &conflict) {
+		httpx.WriteErrorData(w, 409, "ALERT_POLICY_VERSION_CONFLICT", conflict.Error(), conflict)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrInvalidAlertConfig) || errors.Is(err, ErrInvalidArgument) {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", err.Error())
@@ -257,7 +263,7 @@ func (h *Handler) handleGetHistory(w http.ResponseWriter, r *http.Request) {
 	evType := strings.ToLower(strings.TrimSpace(q.Get("event_type")))
 	if evType == "" {
 		evType = "all"
-	} else if evType != "all" && !IsValidEventType(evType) {
+	} else if evType != "all" && evType != "finops" && !IsValidEventType(evType) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid event_type filter")
 		return
 	}

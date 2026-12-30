@@ -2255,6 +2255,7 @@ func generateRollbackRunID(now time.Time) string {
 }
 
 type sharedDailyContext struct {
+	finGroups     map[int64][]int64
 	accounts      []telemetry.AccountRuntimeRow
 	accountIDs    []int64
 	opsEnabled    bool
@@ -2583,7 +2584,17 @@ func (s *Service) getDailyReport(
 		}
 
 		manualByID := filterManualSamplesByWindow(manualFile, dayStartUTC, dayEndUTC)
-		report := BuildDailyReport(DailyBuildInput{
+		var groups map[int64][]int64
+		if shared != nil {
+			groups = shared.finGroups
+		} else {
+			v, e := s.reportGroups(workCtx, aqCfg, accountIDs)
+			if e != nil {
+				return nil, e
+			}
+			groups = v
+		}
+		report := BuildDailyReport(DailyBuildInput{AccountGroupIDs: groups,
 			Date:                 dateStr,
 			Timezone:             tz,
 			DayStart:             dayStartUTC,
@@ -2803,8 +2814,12 @@ func (s *Service) GetPeriodReport(
 		// exact full-day & pool quantiles from dailyReports[0], avoiding a duplicate DB scan.
 		needPeriodExactQuery := isMultiDay && !periodStartUTC.IsZero() && periodEndUTC.After(periodStartUTC)
 
+		groups, groupErr := s.reportGroups(workCtx, aqCfg, accountIDs)
+		if groupErr != nil {
+			return nil, groupErr
+		}
 		if len(pendingIdx) > 0 {
-			shared := &sharedDailyContext{
+			shared := &sharedDailyContext{finGroups: groups,
 				accounts:   accounts,
 				accountIDs: accountIDs,
 			}
@@ -2897,7 +2912,7 @@ func (s *Service) GetPeriodReport(
 			}
 		}
 
-		rep := BuildPeriodReport(PeriodBuildInput{
+		rep := BuildPeriodReport(PeriodBuildInput{AccountGroupIDs: groups,
 			Preset:         rng.Preset,
 			StartDate:      rng.StartDate,
 			EndDate:        rng.EndDate,
@@ -3975,6 +3990,7 @@ func computeShortVisibleHardErrors(w WindowTelemetry) int64 {
 
 func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int64]GroupMeta) []GroupCapacitySignal {
 	type accBucket struct {
+		platform      string
 		key           string
 		groupID       *int64
 		displayName   string
@@ -4026,6 +4042,12 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int
 		}
 
 		for _, b := range targets {
+			if b.platform == "" {
+				b.platform = acc.Platform
+				if b.groupID != nil && groupsByID[*b.groupID].Platform != "" {
+					b.platform = groupsByID[*b.groupID].Platform
+				}
+			}
 			b.totalActive++
 			if isAvail {
 				b.available++
@@ -4053,7 +4075,7 @@ func buildGroupCapacitySignals(accounts []AccountAlertSignal, groupsByID map[int
 	out := make([]GroupCapacitySignal, 0, len(keys))
 	for _, k := range keys {
 		b := buckets[k]
-		out = append(out, GroupCapacitySignal{
+		out = append(out, GroupCapacitySignal{Platform: b.platform,
 			GroupKey:              b.key,
 			GroupID:               b.groupID,
 			DisplayName:           b.displayName,
@@ -4998,4 +5020,15 @@ func resolvePeerMinPriority(
 	}
 	plat := strings.ToLower(strings.TrimSpace(acc.Platform))
 	return byPlatform[plat]
+}
+
+func (s *Service) reportGroups(ctx context.Context, c telemetry.AccountQualityConfig, ids []int64) (map[int64][]int64, error) {
+	if c.FinOps != nil && len(c.FinOps.Watchdog.GroupOverrides) > 0 {
+		if q, ok := s.repo.(interface {
+			QueryAccountGroupsMap(context.Context, []int64) (map[int64][]int64, error)
+		}); ok {
+			return q.QueryAccountGroupsMap(ctx, ids)
+		}
+	}
+	return nil, nil
 }

@@ -540,6 +540,11 @@ func TestPostgresFeatureRepo_LiveReadOnlySQLVerification(t *testing.T) {
 		t.Fatalf("QueryAccountModelStatsBatch(daily) failed: %v", err)
 	}
 
+	data, err := featRepo.QueryFinOpsWatchdogSnapshot(telemetry.WithPGClass(ctx, telemetry.PGClassOLAP), now, dayStart, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Watchdog level %d, %d rows", data.Level, len(data.Rows))
 	t.Logf("Verified all 8 read-only feature SQL queries against live PostgreSQL (%d active accounts)", len(accounts))
 }
 

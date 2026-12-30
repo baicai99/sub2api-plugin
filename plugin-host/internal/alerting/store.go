@@ -58,13 +58,13 @@ func NewStore(pluginDataDir string) (*Store, error) {
 	}, nil
 }
 
-func (s *Store) AlertsDir() string        { return s.alertsDir }
-func (s *Store) ChannelsPath() string     { return filepath.Join(s.alertsDir, channelsFileName) }
-func (s *Store) PolicyPath() string       { return filepath.Join(s.alertsDir, policyFileName) }
-func (s *Store) StatePath() string        { return filepath.Join(s.alertsDir, stateFileName) }
-func (s *Store) StateBackupPath() string  { return filepath.Join(s.alertsDir, stateBackupFileName) }
-func (s *Store) HistoryPath() string      { return filepath.Join(s.alertsDir, historyFileName) }
-func (s *Store) PurgeGen() uint64         { return s.purgeGen.Load() }
+func (s *Store) AlertsDir() string       { return s.alertsDir }
+func (s *Store) ChannelsPath() string    { return filepath.Join(s.alertsDir, channelsFileName) }
+func (s *Store) PolicyPath() string      { return filepath.Join(s.alertsDir, policyFileName) }
+func (s *Store) StatePath() string       { return filepath.Join(s.alertsDir, stateFileName) }
+func (s *Store) StateBackupPath() string { return filepath.Join(s.alertsDir, stateBackupFileName) }
+func (s *Store) HistoryPath() string     { return filepath.Join(s.alertsDir, historyFileName) }
+func (s *Store) PurgeGen() uint64        { return s.purgeGen.Load() }
 
 func (s *Store) ensureDir() error {
 	if err := os.MkdirAll(s.alertsDir, dirPerm); err != nil {
@@ -162,6 +162,12 @@ func (s *Store) LoadPolicy() (PolicyConfig, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return DefaultPolicy(), fmt.Errorf("parse policy.json: %w", err)
 	}
+	if err := validateFinOpsRules(&p); err != nil {
+		return DefaultPolicy(), err
+	}
+	if p.PolicyVersion < 1 {
+		p.PolicyVersion = 1
+	}
 	p.SchemaVersion = SchemaVersion
 	if p.BatchAggregate == nil {
 		agg := true
@@ -176,6 +182,9 @@ func (s *Store) SavePolicy(p PolicyConfig) error {
 
 	if err := s.ensureDir(); err != nil {
 		return err
+	}
+	if p.PolicyVersion < 1 {
+		p.PolicyVersion = 1
 	}
 	p.SchemaVersion = SchemaVersion
 	if p.UpdatedAt.IsZero() {
@@ -604,11 +613,11 @@ func (s *Store) ComputeRecentMetrics(now time.Time) (map[string]ChannelLastDeliv
 }
 
 func entryMatchesEventType(entry HistoryEntry, target string) bool {
-	if strings.EqualFold(entry.EventType, target) {
+	if target == "finops" && IsFinOpsDomainEventType(entry.EventType) || strings.EqualFold(entry.EventType, target) {
 		return true
 	}
 	for _, et := range entry.EventTypes {
-		if strings.EqualFold(et, target) {
+		if target == "finops" && IsFinOpsDomainEventType(et) || strings.EqualFold(et, target) {
 			return true
 		}
 	}

@@ -517,7 +517,8 @@ func buildBaseHistoryEntry(ch Channel, batch AlertBatch, now time.Time) HistoryE
 			entityKeys = append(entityKeys, ev.EntityKey)
 		}
 		if len(entities) < MaxHistoryEntitiesStored {
-			entities = append(entities, HistoryEntitySnapshot{
+			id, key := historyIdentity(ev.EntityKey)
+			entities = append(entities, HistoryEntitySnapshot{AccountID: id, GroupKey: key, EventType: ev.EventType, Metrics: historyMetrics(ev),
 				EntityKey:  ev.EntityKey,
 				EntityName: ev.EntityName,
 				Platform:   ev.Platform,
@@ -538,7 +539,7 @@ func buildBaseHistoryEntry(ch Channel, batch AlertBatch, now time.Time) HistoryE
 		ts = now.UTC()
 	}
 
-	return HistoryEntry{
+	return HistoryEntry{RouteScopeSummary: ch.RouteScope.summary(),
 		DeliveryID:          batch.DeliveryID,
 		Timestamp:           ts.UTC(),
 		EventType:           primaryEvent,

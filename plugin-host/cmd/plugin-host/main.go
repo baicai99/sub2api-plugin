@@ -124,7 +124,8 @@ func main() {
 	telemetrySvc.SetConfigRiskGateEvaluator(scoringSvc)
 	telemetrySvc.SetConfigChangeAuditor(scoringSvc)
 	telemetrySvc.SetScoreEnricher(scoringSvc)
-	telemetrySvc.SetOnConfigChanged(scoringSvc.InvalidateCache)
+	watchdog := scoring.NewFinOpsWatchdog(scoringRepo, cfgStore, repo.Bulkhead(), pluginEnabledLockFreeFn, finopsAlertBridge{alertEngine})
+	telemetrySvc.SetOnConfigChanged(func() { scoringSvc.InvalidateCache(); watchdog.NotifyConfigChanged() })
 	scoringSvc.SetOnPriorityApplied(telemetrySvc.InvalidateCache)
 
 	// 3.6 Background scoring & optional opt-in auto-apply / read-only health-inspect scheduler
@@ -134,7 +135,7 @@ func main() {
 		return pluginEnabledFn() && alertEngine.IsEnabled()
 	})
 
-	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, scoringScheduler, alertEngine, alertDispatcher, logger)
+	bindPluginLifecycleHooks(pluginMgr, telemetrySvc, scoringSvc, scoringScheduler, alertEngine, alertDispatcher, logger, watchdog)
 
 	// 4. Initialize Sub2API admin auth verifier
 	verifier := auth.NewVerifier(
@@ -147,7 +148,12 @@ func main() {
 	mux := http.NewServeMux()
 
 	pluginHandler := plugin.NewHandler(pluginMgr, repo)
-	pluginHandler.SetDiagnosticsProviders(buildDiagnosticsProviders(scoringScheduler, scoringSvc, repo, alertEngine))
+	providers := buildDiagnosticsProviders(scoringScheduler, scoringSvc, repo, alertEngine)
+	providers.FinOpsWatchdog = func() plugin.FinOpsWatchdogDiagnostics {
+		s := watchdog.Snapshot()
+		return plugin.FinOpsWatchdogDiagnostics{Enabled: s.Enabled, Capability: s.Capability, LastRunAt: s.LastRunAt, LastStatus: s.LastStatus, OLAPDeferredCount: s.OLAPDeferredCount, ActiveAnomalies: len(s.ActiveAnomalies), Stale: s.Stale}
+	}
+	pluginHandler.SetDiagnosticsProviders(providers)
 	pluginHandler.RegisterPublicRoutes(mux)
 	pluginHandler.RegisterAdminRoutes(mux, verifier.RequireAdmin)
 
@@ -155,6 +161,7 @@ func main() {
 	telemetryHandler.RegisterRoutes(mux, verifier.RequireAdmin)
 
 	scoringHandler := scoring.NewHandler(scoringSvc, pluginMgr)
+	scoringHandler.Watchdog = watchdog
 	scoringHandler.RegisterRoutes(mux, verifier.RequireAdmin)
 
 	alertHandler := alerting.NewHandler(alertEngine, pluginMgr)
@@ -176,7 +183,9 @@ func main() {
 	}
 
 	alertDispatcher.Start()
-	scoringScheduler.Start(ctx)
+	background, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	scoringScheduler.Start(background)
+	watchdog.Start(background)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -206,12 +215,18 @@ func main() {
 	case err := <-errCh:
 		serverErr = err
 		stop()
+		drain, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = server.Shutdown(drain)
+		cancel()
 	}
 
 	// Strict shutdown sequence:
 	// [1] HTTP Server already drained above
 	// [2] Wait for background scoring scheduler to finish last tick & enqueue
-	waitForScheduler(scoringScheduler.Done(), 15*time.Second, logger)
+	stopBackground()
+	deadline := time.Now().Add(15 * time.Second)
+	waitForScheduler(scoringScheduler.Done(), time.Until(deadline), logger)
+	waitForScheduler(watchdog.Done(), max(time.Nanosecond, time.Until(deadline)), logger)
 	// [3] Drain bounded alert dispatcher queue (up to 10s) before closing PG pool
 	alertDispatcher.Shutdown(10 * time.Second)
 
@@ -315,6 +330,7 @@ func bindPluginLifecycleHooks(
 	alertEngine *alerting.Engine,
 	alertDispatcher *alerting.Dispatcher,
 	logger *slog.Logger,
+	watchdogs ...*scoring.FinOpsWatchdog,
 ) {
 	if pluginMgr == nil {
 		return
@@ -349,6 +365,9 @@ func bindPluginLifecycleHooks(
 		}
 		if telemetrySvc != nil {
 			telemetrySvc.ReloadConfig()
+		}
+		for _, w := range watchdogs {
+			w.Reset()
 		}
 		if scoringSvc != nil {
 			if purgeErr := scoringSvc.PurgeAll(); purgeErr != nil && logger != nil {
@@ -490,3 +509,6 @@ func cloneOverrideValue[T any](v *T) *T {
 	x := *v
 	return &x
 }
+
+// Embedding forwards only the observer methods required by scoring.
+type finopsAlertBridge struct{ *alerting.Engine }

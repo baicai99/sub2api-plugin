@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sub2api-plugin-host/internal/telemetry"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -60,6 +61,7 @@ type Engine struct {
 	nextAttemptID      uint64
 	inflightAttempts   map[uint64]*inflightAttempt
 	activeAttemptByKey map[string]uint64
+	unroutedRing       [24]failureHourBucket
 	failureRing        [24]failureHourBucket
 }
 
@@ -151,6 +153,29 @@ func (e *Engine) countFailures24hLocked(now time.Time) int64 {
 	var total int64
 	for i := range e.failureRing {
 		b := e.failureRing[i]
+		if b.hourEpoch >= minHour && b.hourEpoch <= curHour {
+			total += b.count
+		}
+	}
+	return total
+}
+
+func (e *Engine) recordUnrouted24hLocked(ts time.Time) {
+	h := ts.UTC().Unix() / 3600
+	idx := ((h % 24) + 24) % 24
+	if e.unroutedRing[idx].hourEpoch != h {
+		e.unroutedRing[idx] = failureHourBucket{hourEpoch: h, count: 1}
+	} else {
+		e.unroutedRing[idx].count++
+	}
+}
+
+func (e *Engine) countUnrouted24hLocked(now time.Time) int64 {
+	curHour := now.UTC().Unix() / 3600
+	minHour := curHour - 23
+	var total int64
+	for i := range e.unroutedRing {
+		b := e.unroutedRing[i]
 		if b.hourEpoch >= minHour && b.hourEpoch <= curHour {
 			total += b.count
 		}
@@ -494,6 +519,7 @@ func (e *Engine) PurgeAll() error {
 	e.nextAttemptID = 0
 	e.inflightAttempts = make(map[uint64]*inflightAttempt)
 	e.activeAttemptByKey = make(map[string]uint64)
+	e.unroutedRing = [24]failureHourBucket{}
 	e.failureRing = [24]failureHourBucket{}
 	return err
 }
@@ -513,10 +539,14 @@ func (e *Engine) GetConfig() ConfigResponse {
 	for i, c := range e.channels {
 		channels[i] = c.Clone()
 	}
-	firingCount := 0
+	firingCount, finCount := 0, 0
+	unrouted := e.countUnrouted24hLocked(now)
 	for _, st := range e.state.Entities {
 		if st.State == EntityStateFiring {
 			firingCount++
+			if IsFinOpsDomainEventType(st.EventType) {
+				finCount++
+			}
 		}
 	}
 	hourlyUsed := countRecentHours(e.state.HourlySentTimestamps, now)
@@ -560,7 +590,7 @@ func (e *Engine) GetConfig() ConfigResponse {
 	return ConfigResponse{
 		Policy:   policy,
 		Channels: views,
-		Runtime: RuntimeStatus{
+		Runtime: RuntimeStatus{FinOpsFiringCount: finCount, UnroutedEvents24h: unrouted,
 			AlertingActive:                  policy.Enabled && activeChannels > 0 && !silenced,
 			Silenced:                        silenced,
 			FiringCount:                     firingCount,
@@ -580,6 +610,21 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 	e.mu.Lock()
 	now := e.nowFunc().UTC()
 	next := e.policy.Clone()
+	if v := req.ExpectedPolicyVersion; v != nil {
+		if *v < 1 {
+			e.mu.Unlock()
+			return ConfigResponse{}, ErrInvalidAlertConfig
+		}
+		if *v != next.PolicyVersion {
+			e.mu.Unlock()
+			return ConfigResponse{}, &PolicyVersionConflictError{*v, next.PolicyVersion}
+		}
+	}
+	if next.PolicyVersion == math.MaxInt64 {
+		e.mu.Unlock()
+		return ConfigResponse{}, ErrInvalidAlertConfig
+	}
+	next.PolicyVersion++
 
 	if req.Enabled != nil {
 		next.Enabled = *req.Enabled
@@ -614,6 +659,13 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 	for ruleName, patch := range req.Rules {
 		var dst *RuleConfig
 		switch strings.TrimSpace(ruleName) {
+		case EventFinOpsNegativeMargin:
+			dst = &next.Rules.FinOpsNegativeMargin
+		case EventFinOpsCostBurnSpike:
+			dst = &next.Rules.FinOpsCostBurnSpike
+		case EventFinOpsCacheCollapse:
+			dst = &next.Rules.FinOpsCacheCollapse
+
 		case EventAccountAuthDead:
 			dst = &next.Rules.AccountAuthDead
 		case EventAccountBalanceExhausted:
@@ -629,6 +681,83 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 		default:
 			e.mu.Unlock()
 			return ConfigResponse{}, fmt.Errorf("%w: unknown rule %q", ErrInvalidAlertConfig, ruleName)
+		}
+		if v := patch.MinRequests; v != nil {
+			if dst != &next.Rules.FinOpsNegativeMargin {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinRequests = valuePtr(*v)
+		}
+		if v := patch.MinLossUSD; v != nil {
+			if dst != &next.Rules.FinOpsNegativeMargin {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinLossUSD = valuePtr(*v)
+		}
+		if v := patch.SpikeMultiplier; v != nil {
+			if dst != &next.Rules.FinOpsCostBurnSpike {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.SpikeMultiplier = valuePtr(*v)
+		}
+		if v := patch.MinSpikeCostUSD; v != nil {
+			if dst != &next.Rules.FinOpsCostBurnSpike {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinSpikeCostUSD = valuePtr(*v)
+		}
+		if v := patch.MinActiveHours; v != nil {
+			if dst != &next.Rules.FinOpsCostBurnSpike {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinActiveHours = valuePtr(*v)
+		}
+		if v := patch.BudgetWarnPct; v != nil {
+			if dst != &next.Rules.FinOpsCostBurnSpike {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.BudgetWarnPct = valuePtr(*v)
+		}
+		if v := patch.MinBaselineHitPct; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinBaselineHitPct = valuePtr(*v)
+		}
+		if v := patch.CollapseHitPct; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.CollapseHitPct = valuePtr(*v)
+		}
+		if v := patch.MinDropPP; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinDropPP = valuePtr(*v)
+		}
+		if v := patch.MinEligibleReqs; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinEligibleReqs = valuePtr(*v)
+		}
+		if v := patch.MinEligibleTokens; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.MinEligibleTokens = valuePtr(*v)
 		}
 		if patch.Enabled != nil {
 			dst.Enabled = *patch.Enabled
@@ -832,14 +961,14 @@ func (e *Engine) TestChannel(ctx context.Context, id string, optionalOverride *C
 				Severity:   SeverityInfo,
 				EntityKey:  "channel:" + target.ID,
 				EntityName: target.Name,
-				Summary:    "这是一条由 Sub2API 主动告警引擎发起的连通性测试消息。",
+				Summary:    "这是一条由 Sub2API 主动告警引擎发起的连通性测试消息。" + target.RouteScope.summary(),
 				ObservedAt: now,
 			},
 		},
 	}
 
 	outcome := e.dispatcher.SendSyncWithGen(ctx, target, batch, purgeGen)
-	res := TestDeliveryResult{
+	res := TestDeliveryResult{RouteScopeSummary: target.RouteScope.summary(),
 		DeliveryID:      outcome.Entry.DeliveryID,
 		ChannelID:       target.ID,
 		ChannelName:     target.Name,
@@ -931,7 +1060,11 @@ func (e *Engine) validateNewChannel(req ChannelUpsertRequest, now time.Time) (Ch
 		return Channel{}, err
 	}
 
-	ch := Channel{
+	scope, err := normalizeRouteScope(req.RouteScope)
+	if err != nil {
+		return Channel{}, err
+	}
+	ch := Channel{RouteScope: scope,
 		ID:          generateChannelID(),
 		Name:        name,
 		Type:        chType,
@@ -1037,6 +1170,13 @@ func (e *Engine) mergeChannelUpdate(old Channel, req ChannelUpsertRequest, now t
 	}
 
 	next := old.Clone()
+	if req.RouteScope != nil {
+		scope, err := normalizeRouteScope(req.RouteScope)
+		if err != nil {
+			return Channel{}, err
+		}
+		next.RouteScope = scope
+	}
 	next.UpdatedAt = now
 
 	if name := strings.TrimSpace(req.Name); name != "" {
@@ -1201,40 +1341,46 @@ func normalizeMinSeverity(raw string) (string, error) {
 // -----------------------------------------------------------------------------
 
 type evaluatedCandidate struct {
-	eventType   string
-	entityKey   string
-	entityName  string
-	platform    string
-	groupLabel  string
-	groupIDs    []int64
-	active      bool
-	resolvedOK  bool // true when recovery conditions are explicitly satisfied
-	silentClose bool // true when account disabled/deleted or group vanished
-	severity    string
-	summary     string
-	details     map[string]any
+	groupKeys                                  []string
+	confirmTicksRequired, resolveTicksRequired int
+	observation                                telemetry.FinOpsObservation
+	eventType                                  string
+	entityKey                                  string
+	entityName                                 string
+	platform                                   string
+	groupLabel                                 string
+	groupIDs                                   []int64
+	active                                     bool
+	resolvedOK                                 bool // true when recovery conditions are explicitly satisfied
+	silentClose                                bool // true when account disabled/deleted or group vanished
+	severity                                   string
+	summary                                    string
+	details                                    map[string]any
 }
 
 // EvaluateSnapshot processes one read-only HealthSnapshot from scoring.Service.
 // Strict lock hygiene: acquires Engine.mu for pure state evaluation and releases BEFORE dispatching or logging.
 func (e *Engine) EvaluateSnapshot(snap HealthSnapshot) {
-	e.evaluate(snap, nil)
+	e.EvaluateRuntimeTick(snap)
+}
+func (e *Engine) EvaluateRuntimeTick(snap HealthSnapshot) {
+	e.applyCandidatesAndDispatch(snap, nil, DomainRuntime, nil, nil)
 }
 
 // EmitGroupCapacityRiskOverride shares delivery, silence and quota handling,
 // but never marks a whole event type as evaluated for the missing-entity sweep.
 func (e *Engine) EmitGroupCapacityRiskOverride(sig BlackoutOverrideSignal) {
-	e.evaluate(HealthSnapshot{ObservedAt: sig.ObservedAt}, &sig)
+	e.applyCandidatesAndDispatch(HealthSnapshot{ObservedAt: sig.ObservedAt}, &sig, DomainRuntime, nil, nil)
 }
 
-func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal) {
+func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *BlackoutOverrideSignal, domain EvaluationDomain, finance *FinOpsAlertSnapshot, states map[string]telemetry.FinOpsState) {
 	if e == nil {
 		return
 	}
 
 	e.mu.Lock()
 	pluginEnabledFn := e.pluginEnabled
-	if (pluginEnabledFn != nil && !pluginEnabledFn()) || !e.policy.Enabled {
+	if (pluginEnabledFn != nil && !pluginEnabledFn()) || domain == DomainRuntime && !e.policy.Enabled || finance != nil && finance.PolicyVersion != 0 && finance.PolicyVersion != e.policy.PolicyVersion {
 		e.mu.Unlock()
 		return
 	}
@@ -1274,7 +1420,9 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 	// Build candidate evaluations for this tick.
 	var candidates []evaluatedCandidate
 	var evaluatedTypes map[string]bool
-	if override == nil {
+	if finance != nil {
+		candidates, evaluatedTypes = finOpsCandidates(finance, policy)
+	} else if override == nil {
 		candidates, evaluatedTypes = e.buildTickCandidates(snap, policy)
 	} else {
 		if !policy.Rules.GroupCapacityRisk.Enabled {
@@ -1290,7 +1438,7 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 				ids = []int64{*g.GroupID}
 			}
 			candidates = append(candidates, evaluatedCandidate{
-				eventType: EventGroupCapacityRisk, entityKey: g.GroupKey, entityName: SanitizeText(g.DisplayName), groupLabel: SanitizeText(g.DisplayName), groupIDs: ids,
+				eventType: EventGroupCapacityRisk, entityKey: g.GroupKey, entityName: SanitizeText(g.DisplayName), groupLabel: SanitizeText(g.DisplayName), groupIDs: ids, platform: g.Platform, groupKeys: []string{g.GroupKey},
 				active: true, severity: SeverityCritical,
 				summary: fmt.Sprintf("[应急绕过摘流] 账号 #%d(%s) 手动 Drain 后分组可用 %d/%d %s", override.AccountID, SanitizeText(override.AccountName), g.AvailableAccountsAfter, g.TotalActiveAccounts, strings.Join(g.FloorBreachReasons, ",")),
 				details: map[string]any{"available": g.AvailableAccountsAfter, "total": g.TotalActiveAccounts, "ratio": float64(g.AvailableAccountsAfter) / float64(max(1, g.TotalActiveAccounts)), "floor_breach_risk": g.FloorBreachRisk, "concurrency_before": g.AvailableConcurrencyBefore, "concurrency_after": g.AvailableConcurrencyAfter, "forced_blackout_override": true, "run_id": override.RunID, "account_id": override.AccountID, "reason": SanitizeText(override.Reason)},
@@ -1304,6 +1452,20 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 	newEdgeDuringSilence := make([]AlertEventItem, 0)
 
 	for _, cand := range candidates {
+		if DomainOfEventType(cand.eventType) != domain {
+			continue
+		}
+		cand.platform = strings.ToLower(strings.TrimSpace(cand.platform))
+		if cand.platform == "" && strings.HasPrefix(cand.entityKey, "platform:") {
+			cand.platform = strings.TrimPrefix(cand.entityKey, "platform:")
+		}
+		if cand.eventType != EventAutoApplyFailure {
+			cand.groupKeys = normalizeEventGroupKeys(cand.groupKeys, cand.groupIDs, cand.platform)
+		}
+		cand.entityName = cleanEventText(cand.entityName)
+		cand.groupLabel = cleanEventText(cand.groupLabel)
+		cand.summary = cleanEventText(cand.summary)
+
 		stateKey := cand.eventType + ":" + cand.entityKey
 		presentKeys[stateKey] = struct{}{}
 
@@ -1315,6 +1477,7 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 		next.EntityName = cand.entityName
 		next.Platform = cand.platform
 		next.GroupLabel = cand.groupLabel
+		next.GroupKeys = cand.groupKeys
 		next.GroupIDs = append([]int64(nil), cand.groupIDs...)
 		next.LastEvaluatedAt = now
 		if next.State == "" {
@@ -1338,46 +1501,49 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 			continue
 		}
 
-		// Handle dry-run / health_inspect confirmation ticks for ttft_circuit_break.
-		activeNow := cand.active
-		resolvedNow := cand.resolvedOK
+		// Both domains use the same consecutive observation and dead-band rules.
+		if domain == DomainFinOps {
+			next.LastObservedDayKey = cand.observation.DayKey
+			next.LastObservedMetricInt64 = valuePtr(cand.observation.TodayLoss)
+			if cand.active {
+				next.TriggerBasis = cand.observation.TriggerBasis
+			}
+			stateDirty = true
+			ruleCfg.Enabled = ruleCfg.Enabled && policy.Enabled
+		}
 		if cand.eventType == EventTTFTCircuitBreak && !isLiveAuto {
-			// Check if this is dry-run severe TTFT confirmation vs already circuit-broken by plugin.
 			if cb, _ := cand.details["circuit_broken_by_plugin"].(bool); !cb {
-				confirmNeeded := 3
-				if v, ok := cand.details["confirm_ticks"].(int); ok && v > 0 {
-					confirmNeeded = v
+				cand.confirmTicksRequired = 3
+				if n, ok := cand.details["confirm_ticks"].(int); ok && n > 0 {
+					cand.confirmTicksRequired = n
 				}
-				if severe, _ := cand.details["severe_ttft"].(bool); severe {
-					if prev.State == EntityStateFiring {
-						if next.ConsecutiveCleanTicks != 0 {
-							next.ConsecutiveCleanTicks = 0
-							stateDirty = true
-						}
-						activeNow = true
-						resolvedNow = false
-					} else {
-						next.PendingConfirmTicks++
-						next.ConsecutiveCleanTicks = 0
-						stateDirty = true
-						activeNow = next.PendingConfirmTicks >= confirmNeeded
-						resolvedNow = false
-					}
-				} else {
-					if next.PendingConfirmTicks != 0 {
-						next.PendingConfirmTicks = 0
-						stateDirty = true
-					}
-					if prev.State == EntityStateFiring {
-						next.ConsecutiveCleanTicks++
-						stateDirty = true
-						resolvedNow = next.ConsecutiveCleanTicks >= 2
-					}
-					activeNow = false
-				}
+				cand.resolveTicksRequired = 2
+				cand.active, _ = cand.details["severe_ttft"].(bool)
+				cand.resolvedOK = !cand.active
 			}
 		}
-
+		activeNow, resolvedNow := cand.active, cand.resolvedOK
+		if cand.active {
+			next.ConsecutiveCleanTicks = 0
+			if prev.State != EntityStateFiring {
+				next.PendingConfirmTicks++
+				activeNow = next.PendingConfirmTicks >= max(1, cand.confirmTicksRequired)
+				if activeNow && (domain == DomainFinOps || cand.eventType != EventTTFTCircuitBreak || isLiveAuto) {
+					next.PendingConfirmTicks = 0
+				}
+			}
+		} else {
+			next.PendingConfirmTicks = 0
+			if cand.resolvedOK && prev.State == EntityStateFiring {
+				next.ConsecutiveCleanTicks++
+				resolvedNow = next.ConsecutiveCleanTicks >= max(1, cand.resolveTicksRequired)
+			} else {
+				next.ConsecutiveCleanTicks = 0
+			}
+		}
+		if next.PendingConfirmTicks != prev.PendingConfirmTicks || next.ConsecutiveCleanTicks != prev.ConsecutiveCleanTicks {
+			stateDirty = true
+		}
 		if activeNow {
 			next.Severity = cand.severity
 			next.LastSummary = cand.summary
@@ -1407,14 +1573,14 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 						details["escalated_from"] = prev.Severity
 					}
 					item := AlertEventItem{
-						EventType:    cand.eventType,
-						Action:       ActionFiring,
-						Severity:     cand.severity,
-						EntityKey:    cand.entityKey,
-						EntityName:   cand.entityName,
-						Platform:     cand.platform,
-						GroupLabel:   cand.groupLabel,
-						GroupIDs:     append([]int64(nil), cand.groupIDs...),
+						EventType:  cand.eventType,
+						Action:     ActionFiring,
+						Severity:   cand.severity,
+						EntityKey:  cand.entityKey,
+						EntityName: cand.entityName,
+						Platform:   cand.platform,
+						GroupLabel: cand.groupLabel,
+						GroupKeys:  cand.groupKeys, GroupIDs: append([]int64(nil), cand.groupIDs...),
 						Summary:      cand.summary,
 						FirstFiredAt: next.FirstFiredAt,
 						ObservedAt:   now,
@@ -1448,21 +1614,21 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 						stateDirty = true
 					} else if override != nil {
 						stateDirty = true
-						poolEvents = append(poolEvents, AlertEventItem{EventType: cand.eventType, Action: ActionFiring, Severity: cand.severity, EntityKey: cand.entityKey, EntityName: cand.entityName, GroupLabel: cand.groupLabel, GroupIDs: cand.groupIDs, Summary: cand.summary, FirstFiredAt: prev.FirstFiredAt, ObservedAt: now, Details: cand.details})
+						poolEvents = append(poolEvents, AlertEventItem{EventType: cand.eventType, Action: ActionFiring, Severity: cand.severity, EntityKey: cand.entityKey, EntityName: cand.entityName, GroupLabel: cand.groupLabel, GroupKeys: cand.groupKeys, Platform: cand.platform, GroupIDs: cand.groupIDs, Summary: cand.summary, FirstFiredAt: prev.FirstFiredAt, ObservedAt: now, Details: cand.details})
 					} else if escalated {
 						// Severity escalation pierces cooldown_minutes and deliveryRetryBackoff.
 						if !hasInflight || SeverityRank(cand.severity) > SeverityRank(inflightAtt.severity) {
 							details := cloneDetails(cand.details)
 							details["escalated_from"] = prev.Severity
 							item := AlertEventItem{
-								EventType:    cand.eventType,
-								Action:       ActionFiring,
-								Severity:     cand.severity,
-								EntityKey:    cand.entityKey,
-								EntityName:   cand.entityName,
-								Platform:     cand.platform,
-								GroupLabel:   cand.groupLabel,
-								GroupIDs:     append([]int64(nil), cand.groupIDs...),
+								EventType:  cand.eventType,
+								Action:     ActionFiring,
+								Severity:   cand.severity,
+								EntityKey:  cand.entityKey,
+								EntityName: cand.entityName,
+								Platform:   cand.platform,
+								GroupLabel: cand.groupLabel,
+								GroupKeys:  cand.groupKeys, GroupIDs: append([]int64(nil), cand.groupIDs...),
 								Summary:      cand.summary,
 								Reminder:     false,
 								FirstFiredAt: prev.FirstFiredAt,
@@ -1486,14 +1652,14 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 							details["escalated_from"] = prevNotifiedSev
 						}
 						item := AlertEventItem{
-							EventType:    cand.eventType,
-							Action:       ActionFiring,
-							Severity:     cand.severity,
-							EntityKey:    cand.entityKey,
-							EntityName:   cand.entityName,
-							Platform:     cand.platform,
-							GroupLabel:   cand.groupLabel,
-							GroupIDs:     append([]int64(nil), cand.groupIDs...),
+							EventType:  cand.eventType,
+							Action:     ActionFiring,
+							Severity:   cand.severity,
+							EntityKey:  cand.entityKey,
+							EntityName: cand.entityName,
+							Platform:   cand.platform,
+							GroupLabel: cand.groupLabel,
+							GroupKeys:  cand.groupKeys, GroupIDs: append([]int64(nil), cand.groupIDs...),
 							Summary:      cand.summary,
 							Reminder:     prev.NotifiedInEpisode && !unnotifiedEscalation,
 							FirstFiredAt: prev.FirstFiredAt,
@@ -1524,14 +1690,14 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 			// Recovery notifications bypass cooldown_minutes and hourly quota, ONLY if notified_in_episode && policy.SendRecovery && rule enabled.
 			if wasNotified && policy.SendRecovery && ruleCfg.Enabled {
 				item := AlertEventItem{
-					EventType:    cand.eventType,
-					Action:       ActionResolved,
-					Severity:     SeverityInfo,
-					EntityKey:    cand.entityKey,
-					EntityName:   cand.entityName,
-					Platform:     cand.platform,
-					GroupLabel:   cand.groupLabel,
-					GroupIDs:     append([]int64(nil), cand.groupIDs...),
+					EventType:  cand.eventType,
+					Action:     ActionResolved,
+					Severity:   SeverityInfo,
+					EntityKey:  cand.entityKey,
+					EntityName: cand.entityName,
+					Platform:   cand.platform,
+					GroupLabel: cand.groupLabel,
+					GroupKeys:  cand.groupKeys, GroupIDs: append([]int64(nil), cand.groupIDs...),
 					Summary:      cand.summary,
 					FirstFiredAt: prev.FirstFiredAt,
 					ObservedAt:   now,
@@ -1543,7 +1709,7 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 					poolEvents = append(poolEvents, item)
 				}
 			}
-		} else if existed || next.PendingConfirmTicks > 0 {
+		} else if domain == DomainFinOps || existed || next.PendingConfirmTicks > 0 {
 			// Keep existing state updated if confirmation/clean counters changed.
 			e.state.Entities[stateKey] = next
 		}
@@ -1552,7 +1718,7 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 	// Silently close firing entities that disappeared from the snapshot (e.g. soft-deleted account or vanished group),
 	// ONLY for event types evaluated in this tick (never touch account entities on a credential-only auto_apply_failure snapshot!).
 	for stateKey, st := range e.state.Entities {
-		if !evaluatedTypes[st.EventType] {
+		if DomainOfEventType(st.EventType) != domain || !evaluatedTypes[st.EventType] || finance != nil && finance.Preserve[st.EntityKey] {
 			continue
 		}
 		if _, present := presentKeys[stateKey]; present {
@@ -1638,9 +1804,13 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 		})
 	}
 
+	routed := map[string]bool{}
 	if len(poolEvents) > 0 && len(channels) > 0 {
 		for _, ch := range channels {
 			chEvents := filterEventsForChannel(poolEvents, ch)
+			for _, v := range chEvents {
+				routed[v.EventType+":"+v.EntityKey] = true
+			}
 			if len(chEvents) == 0 {
 				continue
 			}
@@ -1712,6 +1882,17 @@ func (e *Engine) evaluate(snap HealthSnapshot, override *BlackoutOverrideSignal)
 		}
 	}
 
+	for _, v := range poolEvents {
+		if v.Action == ActionFiring && !routed[v.EventType+":"+v.EntityKey] {
+			e.recordUnrouted24hLocked(now)
+		}
+	}
+	if finance != nil {
+		for key := range presentKeys {
+			st := e.state.Entities[key]
+			states[key] = telemetry.FinOpsState{Pending: st.PendingConfirmTicks > 0, Firing: st.State == EntityStateFiring, Severity: st.Severity, FirstFiredAt: st.FirstFiredAt}
+		}
+	}
 	var stateToSave *StateFile
 	var saveSeq uint64
 	if stateDirty {
@@ -1782,12 +1963,12 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				authSummary = fmt.Sprintf("auth recovered (short_ok=%d, probe=%s)", acc.ShortSuccesses, nonEmpty(acc.LatestProbeStatus, "n/a"))
 			}
 			candidates = append(candidates, evaluatedCandidate{
-				eventType:   EventAccountAuthDead,
-				entityKey:   entityKey,
-				entityName:  acc.Name,
-				platform:    acc.Platform,
-				groupLabel:  groupLabel,
-				groupIDs:    acc.GroupIDs,
+				eventType:  EventAccountAuthDead,
+				entityKey:  entityKey,
+				entityName: acc.Name,
+				platform:   acc.Platform,
+				groupLabel: groupLabel,
+				groupIDs:   acc.GroupIDs, groupKeys: acc.GroupKeys,
 				active:      authActive,
 				resolvedOK:  authResolved,
 				silentClose: isDisabled,
@@ -1808,12 +1989,12 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				balSummary = "account balance recovered"
 			}
 			candidates = append(candidates, evaluatedCandidate{
-				eventType:   EventAccountBalanceExhausted,
-				entityKey:   entityKey,
-				entityName:  acc.Name,
-				platform:    acc.Platform,
-				groupLabel:  groupLabel,
-				groupIDs:    acc.GroupIDs,
+				eventType:  EventAccountBalanceExhausted,
+				entityKey:  entityKey,
+				entityName: acc.Name,
+				platform:   acc.Platform,
+				groupLabel: groupLabel,
+				groupIDs:   acc.GroupIDs, groupKeys: acc.GroupKeys,
 				active:      balActive,
 				resolvedOK:  balResolved,
 				silentClose: isDisabled,
@@ -1849,12 +2030,12 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				ttftSummary = "TTFT latency recovered below circuit-break threshold"
 			}
 			candidates = append(candidates, evaluatedCandidate{
-				eventType:   EventTTFTCircuitBreak,
-				entityKey:   entityKey,
-				entityName:  acc.Name,
-				platform:    acc.Platform,
-				groupLabel:  groupLabel,
-				groupIDs:    acc.GroupIDs,
+				eventType:  EventTTFTCircuitBreak,
+				entityKey:  entityKey,
+				entityName: acc.Name,
+				platform:   acc.Platform,
+				groupLabel: groupLabel,
+				groupIDs:   acc.GroupIDs, groupKeys: acc.GroupKeys,
 				active:      ttftActive,
 				resolvedOK:  ttftResolved,
 				silentClose: isDisabled || isDead,
@@ -1895,12 +2076,12 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				burstSummary = "burst hard errors cleared"
 			}
 			candidates = append(candidates, evaluatedCandidate{
-				eventType:   EventBurstHardError,
-				entityKey:   entityKey,
-				entityName:  acc.Name,
-				platform:    acc.Platform,
-				groupLabel:  groupLabel,
-				groupIDs:    acc.GroupIDs,
+				eventType:  EventBurstHardError,
+				entityKey:  entityKey,
+				entityName: acc.Name,
+				platform:   acc.Platform,
+				groupLabel: groupLabel,
+				groupIDs:   acc.GroupIDs, groupKeys: acc.GroupKeys,
 				active:      burstActive,
 				resolvedOK:  burstResolved,
 				silentClose: isDisabled,
@@ -1992,7 +2173,7 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				entityKey:  grp.GroupKey,
 				entityName: grp.DisplayName,
 				groupLabel: grp.DisplayName,
-				groupIDs:   gids,
+				groupIDs:   gids, platform: grp.Platform, groupKeys: []string{grp.GroupKey},
 				active:     grpActive,
 				resolvedOK: grpResolved,
 				severity:   grpSev,
@@ -2102,7 +2283,9 @@ func filterEventsForChannel(events []AlertEventItem, ch Channel) []AlertEventIte
 		if ev.Action != ActionResolved && SeverityRank(ev.Severity) < minRank {
 			continue
 		}
-		out = append(out, ev)
+		if ch.RouteScope.matches(ev) {
+			out = append(out, ev)
+		}
 	}
 	return out
 }

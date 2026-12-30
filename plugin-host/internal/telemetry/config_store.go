@@ -704,6 +704,11 @@ func normalizeScoringConfig(sc *ScoringConfig) {
 // ValidateConfig enforces all bounds from docs/metrics-product-spec.md Section 3.1
 // plus incremental scoring configuration bounds when Scoring is present.
 func ValidateConfig(cfg AccountQualityConfig) error {
+	if cfg.FinOps != nil {
+		if err := ValidateFinOpsConfig(*cfg.FinOps); err != nil {
+			return err
+		}
+	}
 	if _, err := ParseWindow(cfg.DefaultWindow); err != nil {
 		return err
 	}

@@ -274,15 +274,17 @@ type DailyFinOpsBreakdown struct {
 
 // FinOpsMetadata exposes financial reconciliation, precision, capability, and guardrail stats.
 type FinOpsMetadata struct {
-	Capability                  string `json:"capability"`
-	Currency                    string `json:"currency"`
-	PrecisionMicros             int64  `json:"precision_micros"`
-	CostFormula                 string `json:"cost_formula"`
-	ReconciliationOK            bool   `json:"reconciliation_ok"`
-	ReconciliationMaxDiffMicros int64  `json:"reconciliation_max_diff_micros"`
-	HighROIPriorityCount        int    `json:"high_roi_priority_count"`
-	FinOpsDowngradedCount       int    `json:"finops_downgraded_count"`
-	Warning                     string `json:"warning"`
+	GuardrailThresholds         telemetry.FinOpsGuardrailCfg `json:"guardrail_thresholds"`
+	LowMarginThresholdPct       float64                      `json:"low_margin_threshold_pct"`
+	Capability                  string                       `json:"capability"`
+	Currency                    string                       `json:"currency"`
+	PrecisionMicros             int64                        `json:"precision_micros"`
+	CostFormula                 string                       `json:"cost_formula"`
+	ReconciliationOK            bool                         `json:"reconciliation_ok"`
+	ReconciliationMaxDiffMicros int64                        `json:"reconciliation_max_diff_micros"`
+	HighROIPriorityCount        int                          `json:"high_roi_priority_count"`
+	FinOpsDowngradedCount       int                          `json:"finops_downgraded_count"`
+	Warning                     string                       `json:"warning"`
 }
 
 // FinOpsGroupBreakdown holds quantized fixed-point financial metrics for one scheduling group.
@@ -1354,6 +1356,7 @@ type DailyDateIndexItem struct {
 
 // DailyBuildInput supplies all raw data needed by BuildDailyReport (pure Go).
 type DailyBuildInput struct {
+	AccountGroupIDs      map[int64][]int64
 	Date                 string
 	Timezone             string
 	DayStart             time.Time
@@ -1594,16 +1597,17 @@ type PeriodReport struct {
 
 // PeriodBuildInput supplies all inputs needed by BuildPeriodReport (pure Go).
 type PeriodBuildInput struct {
-	Preset         string
-	StartDate      string
-	EndDate        string
-	Dates          []string
-	Timezone       string
-	Now            time.Time
-	Config         telemetry.AccountQualityConfig
-	Accounts       []telemetry.AccountRuntimeRow
-	DailyReports   []*DailyReport
-	ExactQuantiles []ExactUsageQuantileRow
+	AccountGroupIDs map[int64][]int64
+	Preset          string
+	StartDate       string
+	EndDate         string
+	Dates           []string
+	Timezone        string
+	Now             time.Time
+	Config          telemetry.AccountQualityConfig
+	Accounts        []telemetry.AccountRuntimeRow
+	DailyReports    []*DailyReport
+	ExactQuantiles  []ExactUsageQuantileRow
 }
 
 // -----------------------------------------------------------------------------
@@ -1892,6 +1896,7 @@ type AccountAlertSignal struct {
 
 // GroupCapacitySignal aggregates available vs active account counts per scheduling group or platform.
 type GroupCapacitySignal struct {
+	Platform                                                                       string
 	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount                  int
 	ConcurrencyCoverage, SLATier                                                   string
 	EffectiveMinAvailAccounts                                                      *int
@@ -1995,6 +2000,7 @@ type WatermarkedFeatureRepository interface {
 
 // BlackoutOverrideGroupSignal 描述 manual_drain 强绕过防全灭时单个归零分组的实时快照。
 type BlackoutOverrideGroupSignal struct {
+	Platform           string
 	FloorBreachRisk    bool     `json:"floor_breach_risk"`
 	FloorBreachReasons []string `json:"floor_breach_reasons,omitempty"`
 

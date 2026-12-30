@@ -3,6 +3,7 @@ package scoring
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -47,16 +48,16 @@ var dailyPeriods = []dailyPeriodDef{
 }
 
 type dailyErrorCounts struct {
-	Total       int64
-	Exempt      int64
-	Recovered   int64
-	Visible     int64
-	Auth        int64
-	Timeout     int64
-	Err5xx      int64
-	Err429      int64
-	Other4xx    int64
-	Other       int64
+	Total     int64
+	Exempt    int64
+	Recovered int64
+	Visible   int64
+	Auth      int64
+	Timeout   int64
+	Err5xx    int64
+	Err429    int64
+	Other4xx  int64
+	Other     int64
 }
 
 func (e dailyErrorCounts) HardCount() int64 {
@@ -254,6 +255,17 @@ func ComputeDailyPolicyHash(cfg telemetry.AccountQualityConfig) string {
 		sc.Daily.StrongTopupMinRequests,
 		sc.Daily.PeakMinRequests,
 	)
+	f := cfg.EffectiveFinOps()
+	for k, g := range f.Watchdog.GroupOverrides {
+		g.DailyBudgetUSD = nil
+		if g == (telemetry.FinOpsGroupOverride{}) {
+			delete(f.Watchdog.GroupOverrides, k)
+		} else {
+			f.Watchdog.GroupOverrides[k] = g
+		}
+	}
+	data, _ := json.Marshal([]any{f.Guardrail, f.Watchdog.GroupOverrides})
+	canonical += string(data)
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])[:12]
 }
@@ -436,13 +448,15 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 		negativeMarginCount   int
 		deepInversionCount    int
 	)
+	fc := in.Config.EffectiveFinOps()
 	for i := range accountReports {
-		rec, outcome := ApplyFinOpsGuardrail(
+		a := accountReports[i]
+		rec, outcome := ApplyFinOpsGuardrailWithThresholds(
 			accountReports[i].RechargeRecommendation,
 			finopsCap,
 			accountReports[i].Totals.ActualCost,
 			accountReports[i].Totals.AccountCost,
-			accountReports[i].Totals.GrossMarginPct,
+			accountReports[i].Totals.GrossMarginPct, ResolveFinOpsGuardrailThresholds(fc, financeGroupKeys(in.AccountGroupIDs[a.AccountID]), a.Platform),
 		)
 		accountReports[i].RechargeRecommendation = rec
 		if outcome.IsHighROIPriority {
@@ -480,7 +494,7 @@ func BuildDailyReport(in DailyBuildInput) *DailyReport {
 			finopsWarning = overflowMsg
 		}
 	}
-	finopsMeta := FinOpsMetadata{
+	finopsMeta := FinOpsMetadata{GuardrailThresholds: fc.Guardrail, LowMarginThresholdPct: fc.Guardrail.ThinMarginPct,
 		Capability:                  finopsCap,
 		Currency:                    "USD",
 		PrecisionMicros:             MicrosPerUSD,

@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.7.0';
+  var PLUGIN_VERSION = '1.8.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
   var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
@@ -217,6 +217,7 @@
 
   var MOUNT_ROUTES = [HOST_DOM.routes.accounts, HOST_DOM.routes.settings];
   var pendingAutoOpenSettingsTab = false;
+  var pendingFinSettings = false;
   var pendingScrollToAlertCard = false;
   var pendingAutoOpenAlertsTab = false;
   var navigateHashTimer = null;
@@ -225,6 +226,7 @@
   function clearPendingNavigation() {
     navigationEpoch += 1;
     pendingAutoOpenSettingsTab = false;
+    pendingFinSettings = false;
     pendingScrollToAlertCard = false;
     pendingAutoOpenAlertsTab = false;
     if (navigateHashTimer) {
@@ -283,6 +285,113 @@
       auto_apply_failure: { enabled: true, severity: 'high' }
     }
   };
+  var finBounds = {
+    min_cost_usd: ['最低成本门槛', 0.01, 10000, 0.1, '低于此额不触发降档或倒挂'],
+    deep_inversion_loss_usd: ['深度倒挂亏损额', 0.1, 100000, 0.5, '结合毛利率判定停充与 P0'],
+    deep_inversion_margin_pct: ['深度倒挂毛利率', -100, 0, 1, '低于此线判定深度倒挂'],
+    thin_margin_pct: ['低毛利封顶线', 0, 80, 0.5, '低于此线封顶「正常维持」'],
+    high_roi_margin_pct: ['高 ROI 优先线', 1, 95, 0.5, '达标且高分标为「高 ROI 优先」'],
+    interval_minutes: ['巡检周期', 5, 60, 1],
+    window_minutes: ['滚动检测窗口', 15, 360, 1],
+    pool_daily_budget_usd: ['全池日预算上限（可选）', 1, 10000000, 0.01],
+    daily_budget_usd: ['分组日预算', 1, 10000000, 0.01]
+  };
+  var finRules = {
+    finops_negative_margin: {
+      label: '毛利倒挂 / 负毛利失血',
+      desc: '识别滚动窗或当日持续亏损',
+      defaults: { min_requests: 10, min_loss_usd: 2 },
+      fields: { min_loss_usd: ['最小亏损门槛 $', 0.1, 100000] }
+    },
+    finops_cost_burn_spike: {
+      label: '成本暴涨 / 预算超限',
+      desc: '对比前 23 小时活跃均耗，预算达 100% 升为 P0',
+      defaults: { min_active_hours: 4, min_spike_cost_usd: 5, spike_multiplier: 3, budget_warn_pct: 80 },
+      fields: {
+        spike_multiplier: ['暴涨倍率 ×', 1.5, 20],
+        min_spike_cost_usd: ['1h 最小暴涨额 $', 0.5, 100000],
+        budget_warn_pct: ['日预算预警 %', 50, 99]
+      }
+    },
+    finops_cache_collapse: {
+      label: '破缓存隐性烧钱',
+      desc: '连续两轮命中率塌方后通知',
+      defaults: {
+        min_baseline_hit_pct: 40,
+        collapse_hit_pct: 15,
+        min_drop_pp: 25,
+        min_eligible_reqs: 15,
+        min_eligible_tokens: 50000
+      },
+      fields: {
+        min_baseline_hit_pct: ['基线命中 ≥ %', 10, 95],
+        collapse_hit_pct: ['塌方触发 ≤ %', 0, 80],
+        min_drop_pp: ['最小跌幅 ≥ pp', 5, 90]
+      }
+    }
+  };
+  Object.keys(finRules).forEach(function (k) {
+    ALERT_EVENT_LABELS[k] = finRules[k].label;
+    DEFAULT_ALERT_POLICY.rules[k] = Object.assign({ enabled: true, severity: 'high' }, finRules[k].defaults);
+  });
+  function cloneFinConfig(raw) {
+    var f = raw || {};
+    return {
+      guardrail: Object.assign(
+        { min_cost_usd: 1, deep_inversion_loss_usd: 5, deep_inversion_margin_pct: -10, thin_margin_pct: 5, high_roi_margin_pct: 15 },
+        f.guardrail
+      ),
+      watchdog: Object.assign({ enabled: true, interval_minutes: 5, window_minutes: 60, pool_daily_budget_usd: null }, f.watchdog, {
+        group_overrides: JSON.parse(JSON.stringify((f.watchdog && f.watchdog.group_overrides) || {}))
+      })
+    };
+  }
+  function finRangeError(v, b) {
+    return typeof v !== 'number' || !isFinite(v) || v < b[1] || v > b[2] ? b[0] + '须为 ' + b[1] + ' 至 ' + b[2] : '';
+  }
+  function finConfigError(f) {
+    if (!f) return '';
+    var g = f.guardrail,
+      w = f.watchdog,
+      m = w.group_overrides,
+      err = '';
+    function validate(r) {
+      Object.keys(g).forEach(function (k) {
+        if (finBounds[k]) err = err || finRangeError(r[k], finBounds[k]);
+      });
+      if (r.high_roi_margin_pct <= r.thin_margin_pct)
+        err = err || '高 ROI 优先线（' + r.high_roi_margin_pct + '%）必须严格大于低毛利封顶线（' + r.thin_margin_pct + '%）';
+    }
+    validate(g);
+    ['interval_minutes', 'window_minutes'].forEach(function (k) {
+      err = err || finRangeError(w[k], finBounds[k]) || (w[k] % 1 ? '分钟须为整数' : '');
+    });
+    if (w.pool_daily_budget_usd != null) err = err || finRangeError(w.pool_daily_budget_usd, finBounds.pool_daily_budget_usd);
+    if (Object.keys(m).length > 100) return '分组覆盖最多 100 组';
+    Object.keys(m).forEach(function (k) {
+      var r = Object.assign({}, g);
+      Object.keys(m[k]).forEach(function (t) {
+        if (m[k][t] != null) r[t] = m[k][t];
+      });
+      validate(r);
+      if (r.daily_budget_usd != null) err = err || finRangeError(r.daily_budget_usd, finBounds.daily_budget_usd);
+    });
+    return err;
+  }
+  function financialPolicyError(p) {
+    var err = '';
+    Object.keys(finRules).forEach(function (k) {
+      var fields = finRules[k].fields;
+      Object.keys(fields).forEach(function (t) {
+        err = err || finRangeError(p.rules[k][t], fields[t]);
+      });
+    });
+    var c = p.rules.finops_cache_collapse;
+    if (c.collapse_hit_pct >= c.min_baseline_hit_pct) return '塌方触发线必须低于基线命中率';
+    if (c.min_drop_pp > c.min_baseline_hit_pct) return '最小跌幅不能超过基线命中率';
+    return err;
+  }
+
   var WINDOWS = ['15m', '1h', '6h', '24h', '7d'];
   var WINDOW_LABELS = {
     '15m': '近 15 分钟',
@@ -1091,6 +1200,7 @@
         error_rate_good_pct: DEFAULT_CONFIG.thresholds.error_rate_good_pct,
         error_rate_warn_pct: DEFAULT_CONFIG.thresholds.error_rate_warn_pct
       },
+      finops: cloneFinConfig(),
       scoring: cloneScoringConfig(null)
     };
   }
@@ -1098,6 +1208,7 @@
   function mergeConfig(raw) {
     var cfg = cloneDefaultConfig();
     if (!raw || typeof raw !== 'object') return cfg;
+    cfg.finops = cloneFinConfig(raw.finops);
     if (raw.config_version > 0) cfg.config_version=raw.config_version;
     if (WINDOWS.indexOf(raw.default_window) !== -1) cfg.default_window = raw.default_window;
     if (typeof raw.auto_refresh_seconds === 'number' && isFinite(raw.auto_refresh_seconds)) {
@@ -1488,6 +1599,8 @@
     if (!payload || typeof payload !== 'object') {
       return '配置数据无效';
     }
+    var finErr = finConfigError(payload.finops);
+    if (finErr) return finErr;
     if (WINDOWS.indexOf(payload.default_window) === -1) {
       return '默认统计窗口无效';
     }
@@ -7123,6 +7236,7 @@
     }
 
     function loadActiveEvalReport(forceRefresh) {
+      loadWatchdog(false);
       if (sched.periodPreset === 'single') {
         loadDailyDatesAndReport(forceRefresh);
       } else {
@@ -7132,6 +7246,867 @@
 
     /* -------------------- Proactive Alerting Engine State & Helpers -------------------- */
 
+    function finGroups() {
+      return ((settings.slaOverview || {}).groups || []).filter(function (g) {
+        return g.group_key && g.total_accounts !== 0;
+      });
+    }
+    function groupName(k) {
+      var g = finGroups().filter(function (a) {
+        return a.group_key === k;
+      })[0];
+      return g ? g.display_name || g.name || k : k + ' · 已离线';
+    }
+    function groupOptions(excluded) {
+      return finGroups()
+        .filter(function (g) {
+          return excluded.indexOf(g.group_key) < 0;
+        })
+        .map(function (g) {
+          return (
+            '<option value="' +
+            escapeHtml(g.group_key) +
+            '">' +
+            escapeHtml(groupName(g.group_key) + ' (' + (g.platform || '—') + ' · ' + g.group_key + ')') +
+            '</option>'
+          );
+        })
+        .join('');
+    }
+    function finButton(key, text, value) {
+      return (
+        '<button type="button" class="s2p-aq-btn" data-fin-act="' +
+        key +
+        '" data-value="' +
+        escapeHtml(value || '') +
+        '">' +
+        text +
+        '</button>'
+      );
+    }
+    function finSwitch(attr, checked, disabled) {
+      return (
+        '<label class="s2p-aq-switch s2p-aq-switch-sm"><input type="checkbox" ' +
+        attr +
+        (checked ? ' checked' : '') +
+        (disabled ? ' disabled' : '') +
+        '><span class="s2p-aq-switch-track"><span class="s2p-aq-switch-thumb"></span></span></label>'
+      );
+    }
+    function finField(f, k, group) {
+      var b = finBounds[k],
+        minute = k.indexOf('minutes') > 0,
+        usd = k.indexOf('usd') > 0;
+      var src = group ? f.watchdog.group_overrides[group] : f.guardrail[k] != null ? f.guardrail : f.watchdog;
+      var v = src[k],
+        hint = group
+          ? k === 'daily_budget_usd'
+            ? '不限'
+            : '继承 ' + (usd ? '$' : '') + f.guardrail[k] + (usd ? '' : '%')
+          : '留空表示不限';
+      var chips = minute
+        ? (k === 'interval_minutes' ? [5, 10, 15, 30] : [30, 60, 180])
+            .map(function (n) {
+              return finButton(k, n + 'm', String(n));
+            })
+            .join('')
+        : '';
+      return (
+        '<div class="s2p-aq-fin-field"><label>' +
+        b[0] +
+        '<span class="s2p-aq-fin-unit-box ' +
+        (group ? (v == null ? 's2p-aq-sla-inherit' : 's2p-aq-sla-set') : '') +
+        '">' +
+        (usd ? '$' : '') +
+        '<input type="number" data-fin-field="' +
+        k +
+        '" data-group="' +
+        escapeHtml(group || '') +
+        '" min="' +
+        b[1] +
+        '" max="' +
+        b[2] +
+        '" step="' +
+        b[3] +
+        '" placeholder="' +
+        escapeHtml(hint) +
+        '" value="' +
+        (v == null || !isFinite(v) ? '' : Number(v)) +
+        '">' +
+        (minute ? '分钟' : usd ? '' : '%') +
+        '</span></label>' +
+        (group
+          ? ''
+          : chips
+            ? '<div class="s2p-aq-fin-flex">' + chips + '</div>'
+            : k === 'pool_daily_budget_usd'
+              ? '<button type="button" data-fin-act="clear" aria-label="清除全池日预算上限" ' +
+                (v == null ? 'hidden' : '') +
+                '>×</button><small>按统计时区自然日累计，达 ' +
+                Number(alerts.policyDraft.rules.finops_cost_burn_spike.budget_warn_pct) +
+                '% / 100% 告警</small>'
+              : '<small>' + b[4] + '</small>') +
+        '</div>'
+      );
+    }
+    function marginLegend(f) {
+      var g = f.guardrail,
+        err = finConfigError(f),
+        a = g.deep_inversion_margin_pct,
+        b = g.thin_margin_pct,
+        c = g.high_roi_margin_pct;
+      var widths = [100 + a, -a, b, c - b, 100 - c];
+      return (
+        '<div class="s2p-aq-fin-margin-bar" aria-disabled="' +
+        !!err +
+        '">' +
+        widths
+          .map(function (v) {
+            return '<i style="flex:' + Math.max(0, Number(v) || 0) + '"></i>';
+          })
+          .join('') +
+        '</div>' +
+        (err
+          ? '<div role="alert" class="s2p-aq-fin-val-err">' + escapeHtml(err) + '</div>'
+          : '<small>深度倒挂 &lt;' +
+            a +
+            '% · 负毛利 &lt;0% · 低毛利 &lt;' +
+            b +
+            '% · 健康 ' +
+            b +
+            '%–' +
+            c +
+            '% · 高 ROI ≥' +
+            c +
+            '%</small>')
+      );
+    }
+    function finHint(f) {
+      return settings.dirty && JSON.stringify(f) !== JSON.stringify(state.config.finops)
+        ? finButton('save', '● 未保存 · 前往底部保存 ↓')
+        : '随底部主配置统一保存';
+    }
+    function renderFinSettings(f) {
+      var w = f.watchdog,
+        m = w.group_overrides,
+        keys = Object.keys(m),
+        opts = groupOptions(keys),
+        snap = settings.watchdog;
+      var running = snap && snap.enabled && snap.last_status !== 'disabled';
+      var label = !snap
+        ? '巡检状态未知'
+        : !running
+          ? '巡检已暂停'
+          : snap.stale
+            ? '快照已延迟'
+            : snap.last_status === 'idle'
+              ? '巡检预热中'
+              : '巡检运行中 · 每 ' + Number(snap.interval_minutes || w.interval_minutes) + ' 分钟';
+      return (
+        '<section class="s2p-aq-sp-card" id="s2p-finops-settings-card"><div class="s2p-aq-sp-card-head"><div><div class="s2p-aq-sp-title-row"><h2 class="s2p-aq-sp-title">FinOps 财务红线与预算守卫</h2><span class="s2p-aq-alert-status-pill ' +
+        (running && !snap.stale ? 's2p-aq-alert-st-on' : 's2p-aq-alert-st-off') +
+        '">' +
+        label +
+        '</span></div><p class="s2p-aq-sp-desc">配置财务降档阈值、全池与分组日预算和只读巡检周期，保存后即时重算周期对账报表。</p></div><div class="s2p-aq-fin-save-hint">' +
+        finHint(f) +
+        '</div></div>' +
+        '<div class="s2p-aq-sp-card-body"><div class="s2p-aq-thresh-block"><div class="s2p-aq-fin-rule-grid">' +
+        Object.keys(finBounds)
+          .slice(0, 5)
+          .map(function (k) {
+            return finField(f, k);
+          })
+          .join('') +
+        '</div><div data-fin-legend>' +
+        marginLegend(f) +
+        '</div></div>' +
+        '<div class="s2p-aq-fin-wd-bar"><div class="s2p-aq-fin-flex"><b>后台防失血巡检（FinOps Watchdog）</b><small>OLAP 只读 · 干跑与保护模式下照常守护</small>' +
+        finSwitch('data-fin-enabled="1" aria-label="后台防失血巡检"', w.enabled) +
+        '</div><div class="s2p-aq-fin-wd-grid" aria-disabled="' +
+        !w.enabled +
+        '">' +
+        ['interval_minutes', 'window_minutes', 'pool_daily_budget_usd']
+          .map(function (k) {
+            return finField(f, k);
+          })
+          .join('') +
+        '</div></div>' +
+        '<div class="s2p-aq-fin-ovr-head s2p-aq-fin-flex"><b>按分组差异化覆盖</b><small>已覆盖 ' +
+        keys.length +
+        ' / 100 组</small><select aria-label="选择覆盖分组" class="s2p-aq-select s2p-aq-fin-ovr-select" ' +
+        (!opts || keys.length >= 100 ? 'disabled' : '') +
+        '>' +
+        (opts || '<option>暂无可选分组</option>') +
+        '</select><button type="button" class="s2p-aq-btn" data-fin-act="add" ' +
+        (!opts || keys.length >= 100 ? 'disabled' : '') +
+        '>+ 添加覆盖</button></div>' +
+        (keys.length
+          ? '<div class="s2p-aq-fin-ovr-table">' +
+            keys
+              .map(function (k) {
+                return (
+                  '<div class="s2p-aq-fin-ovr-row"><div><b>' +
+                  escapeHtml(groupName(k)) +
+                  '</b><small>' +
+                  escapeHtml(k) +
+                  '</small></div>' +
+                  ['thin_margin_pct', 'deep_inversion_loss_usd', 'daily_budget_usd']
+                    .map(function (t) {
+                      return finField(f, t, k);
+                    })
+                    .join('') +
+                  finButton('remove', '移除', k) +
+                  '</div>'
+                );
+              })
+              .join('') +
+            '</div>'
+          : '<div class="s2p-aq-fin-empty">当前全部分组均沿用全局财务红线与预算。如需单独设限，请选择分组添加。</div>') +
+        '</div></section>'
+      );
+    }
+    function finSettingsInput(e, t) {
+      var field = t.getAttribute('data-fin-field'),
+        param = t.getAttribute('data-fin-param');
+      if (param) {
+        alerts.policyDraft.rules[t.getAttribute('data-rule')][param] = t.value === '' ? NaN : Number(t.value);
+        alerts.policyDirty = true;
+        alerts.policyStatusType = 'warn';
+        updateAlertPolicyFooterInPlace();
+        return true;
+      }
+      var f = settings.draft.finops;
+      if (t.getAttribute('data-fin-enabled')) {
+        if (e.type === 'input') return true;
+        f.watchdog.enabled = t.checked;
+        settings.dirty = true;
+        renderSettingsPanel();
+        return true;
+      }
+      if (!field) return false;
+      var k = t.getAttribute('data-group'),
+        src = k ? f.watchdog.group_overrides[k] : field in f.guardrail ? f.guardrail : f.watchdog;
+      if (k && t.value === '') delete src[field];
+      else src[field] = t.value === '' ? (field === 'pool_daily_budget_usd' ? null : NaN) : Number(t.value);
+      settings.dirty = true;
+      var root = settings.panelEl;
+      root.querySelector('[data-fin-legend]').innerHTML = marginLegend(f);
+      root.querySelector('.s2p-aq-fin-save-hint').innerHTML = finHint(f);
+      root.querySelector('[data-fin-act="clear"]').hidden = f.watchdog.pool_daily_budget_usd == null;
+      Array.prototype.forEach.call(root.querySelectorAll('[data-fin-field]'), function (el) {
+        var key = el.getAttribute('data-fin-field'),
+          group = el.getAttribute('data-group'),
+          g = f.guardrail;
+        var x = group ? f.watchdog.group_overrides[group] : f.guardrail;
+        var thin = x.thin_margin_pct == null ? g.thin_margin_pct : x.thin_margin_pct;
+        var high = x.high_roi_margin_pct == null ? g.high_roi_margin_pct : x.high_roi_margin_pct;
+        var invalid =
+          el.value === ''
+            ? !group && key !== 'pool_daily_budget_usd'
+            : !!finRangeError(Number(el.value), finBounds[key]) || (key.indexOf('minutes') >= 0 && Number(el.value) % 1 !== 0);
+        el.setAttribute(
+          'aria-invalid',
+          String(invalid || (high <= thin && (key === 'thin_margin_pct' || key === 'high_roi_margin_pct')))
+        );
+        if (group) {
+          el.parentElement.classList.toggle('s2p-aq-sla-inherit', el.value === '');
+          el.parentElement.classList.toggle('s2p-aq-sla-set', el.value !== '');
+          if (key !== 'daily_budget_usd') el.placeholder = '继承 ' + (key === 'thin_margin_pct' ? g[key] + '%' : '$' + g[key]);
+        }
+      });
+      updateSettingsLiveFeedbackInPlace();
+      return true;
+    }
+    function finSettingsClick(btn) {
+      var k = btn.getAttribute('data-fin-act'),
+        v = btn.getAttribute('data-value'),
+        w = settings.draft.finops.watchdog;
+      if (k === 'save') return jumpFlash(settings.panelEl.querySelector('[data-s2p-sp-save]'));
+      if (k === 'anchor') return jumpFlash(settings.panelEl.querySelector('#s2p-finops-settings-card'));
+      if (k === 'retain' || k === 'reload') {
+        alerts.conflict = null;
+        if (k === 'reload') {
+          alerts.policyDirty = false;
+          loadAlertConfig(false);
+        } else renderSettingsPanel();
+        return;
+      }
+      if (k === 'add') {
+        v = settings.panelEl.querySelector('.s2p-aq-fin-ovr-select').value;
+        if (v && Object.keys(w.group_overrides).length < 100) w.group_overrides[v] = {};
+      } else if (k === 'remove') delete w.group_overrides[v];
+      else if (k === 'clear') w.pool_daily_budget_usd = null;
+      else if (k === 'interval_minutes' || k === 'window_minutes') w[k] = Number(v);
+      settings.dirty = true;
+      renderSettingsPanel();
+    }
+    function financialRules(p) {
+      var cap = settings.watchdog && settings.watchdog.capability;
+      var title =
+        cap === 'full'
+          ? '全量成本口径'
+          : cap === 'actual_only'
+            ? '仅实际计费 actual_only'
+            : cap === 'unavailable'
+              ? '缺少成本列 · 仅破缓存生效'
+              : '成本口径待确认';
+      return (
+        '<div class="s2p-aq-alert-rule-group-head">FinOps 防失血告警 · 3 项 <span class="s2p-aq-fin-cap" data-cap="' +
+        escapeHtml(cap || '') +
+        '">' +
+        title +
+        '</span></div>' +
+        Object.keys(finRules)
+          .map(function (k, i) {
+            var def = finRules[k],
+              r = p.rules[k],
+              suspended = (i === 0 && cap === 'actual_only') || (i < 2 && cap === 'unavailable');
+            var msg = suspended
+              ? cap === 'actual_only'
+                ? '数据库缺少上游成本倍率列，负毛利规则已自动挂起'
+                : '缺少成本列 · 已挂起'
+              : i === 1 && cap === 'actual_only'
+                ? 'actual_cost 口径'
+                : i === 2 && cap === 'unavailable'
+                  ? '不依赖成本列 · 正常守护'
+                  : def.desc;
+            return (
+              '<div class="s2p-aq-alert-rule-fin' +
+              (suspended ? ' s2p-aq-alert-rule-suspended' : '') +
+              '"><div class="s2p-aq-alert-rule-row"><div class="s2p-aq-alert-rule-info"><span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-p1">P1→P0</span><div class="s2p-aq-alert-rule-text"><span class="s2p-aq-alert-rule-name">' +
+              def.label +
+              '</span><span class="s2p-aq-alert-rule-desc">' +
+              msg +
+              '</span></div></div>' +
+              finSwitch('data-s2p-alert-rule="' + k + '" aria-label="' + def.label + '"', r.enabled, suspended) +
+              '</div>' +
+              (!suspended && r.enabled
+                ? '<div class="s2p-aq-alert-rule-params">' +
+                  Object.keys(def.fields)
+                    .map(function (t) {
+                      var b = def.fields[t];
+                      return (
+                        '<label>' +
+                        b[0] +
+                        ' <input type="number" data-fin-param="' +
+                        t +
+                        '" data-rule="' +
+                        k +
+                        '" value="' +
+                        (isFinite(r[t]) ? Number(r[t]) : '') +
+                        '" min="' +
+                        b[1] +
+                        '" max="' +
+                        b[2] +
+                        '" step="any"></label>'
+                      );
+                    })
+                    .join('') +
+                  (i === 0 ? finButton('anchor', '深度倒挂线沿用上方 FinOps 配置') : '') +
+                  '</div>'
+                : '') +
+              '</div>'
+            );
+          })
+          .join('') +
+        '<div class="s2p-aq-fin-divider"></div>'
+      );
+    }
+    function policyConflict() {
+      if (!alerts.conflict) return '';
+      return (
+        '<div class="s2p-aq-conflict-banner" role="alert"><div>保存已中止，告警策略已被其他会话更新（本地 v' +
+        escapeHtml(alerts.policyDraft.policy_version) +
+        ' → 线上最新 v' +
+        escapeHtml(alerts.conflict) +
+        '）。你的规则与阈值草稿已保留。</div><div class="s2p-aq-conflict-actions">' +
+        finButton('reload', '拉取最新告警策略') +
+        finButton('retain', '暂留当前草稿') +
+        '</div></div>'
+      );
+    }
+    function routeDraft(s) {
+      return {
+        platforms: ((s && s.platforms) || []).slice(),
+        group_keys: ((s && s.group_keys) || []).slice(),
+        include_global_events: !!(s && s.include_global_events)
+      };
+    }
+    function routePill(scope) {
+      var r = routeDraft(scope),
+        items = r.platforms
+          .map(function (v) {
+            return v.charAt(0).toUpperCase() + v.slice(1);
+          })
+          .concat(r.group_keys.map(groupName));
+      var extra = r.include_global_events ? ' + 全池' : '';
+      var text = items.length
+        ? items.slice(0, 2).join(' · ') + (items.length > 2 ? ' 等 ' + items.length + ' 项' : '') + extra
+        : '全范围';
+      return (
+        '<span class="s2p-aq-alert-route-pill s2p-aq-alert-route-' +
+        (items.length ? 'scoped' : 'all') +
+        '" title="' +
+        escapeHtml(items.length ? items.join(' · ') + (extra || ' · 不含全池') : text) +
+        '">' +
+        escapeHtml(text) +
+        '</span>'
+      );
+    }
+    function routeBox(d) {
+      var r = d.route_scope,
+        p = r.platforms,
+        g = r.group_keys,
+        scoped = p.length || g.length;
+      var all = ['anthropic', 'openai', 'gemini', 'antigravity'].concat(p);
+      finGroups()
+        .concat((settings.slaOverview || {}).accounts || [])
+        .forEach(function (a) {
+          var v = String(a.platform || '').toLowerCase();
+          if (/^[a-z0-9_-]{1,32}$/.test(v)) all.push(v);
+        });
+      var note = !scoped
+        ? '全范围通道默认接收全池与系统级告警。'
+        : p.length && g.length
+          ? '定向路由（且 / AND 关系）仅推送同时满足所选平台与分组的告警。'
+          : p.length
+            ? '仅推送命中上述平台的账号或分组告警。'
+            : '仅推送命中上述分组的账号或分组告警。';
+      return (
+        '<details class="s2p-aq-alert-route-box" ' +
+        (scoped || alerts.modal.routeOpen ? 'open' : '') +
+        '><summary>路由范围（可选） · ' +
+        (scoped ? '已选 ' + p.length + ' 平台 · ' + g.length + ' 分组' : '全范围') +
+        '</summary><div><b>限定平台（留空表示全部平台）</b><div class="s2p-aq-fin-flex">' +
+        all
+          .filter(function (v, i) {
+            return all.indexOf(v) === i;
+          })
+          .map(function (v) {
+            var on = p.indexOf(v) >= 0;
+            return (
+              '<button type="button" class="s2p-aq-route-chip" data-route-platform="' +
+              escapeHtml(v) +
+              '" aria-pressed="' +
+              on +
+              '" ' +
+              (!on && p.length >= 16 ? 'disabled' : '') +
+              '>' +
+              (on ? '✓ ' : '') +
+              escapeHtml(v) +
+              '</button>'
+            );
+          })
+          .join('') +
+        '</div><b>限定分组（留空表示全部分组） · 已选 ' +
+        g.length +
+        ' / 50</b><div class="s2p-aq-fin-flex">' +
+        g
+          .map(function (k) {
+            return (
+              '<button type="button" class="s2p-aq-route-tag" data-route-remove="' +
+              escapeHtml(k) +
+              '">' +
+              escapeHtml(groupName(k) + ' · ' + k) +
+              ' ×</button>'
+            );
+          })
+          .join('') +
+        '</div>' +
+        '<select class="s2p-aq-alert-input" aria-label="限定分组" data-route-add="1" ' +
+        (g.length >= 50 ? 'disabled' : '') +
+        '><option value="">' +
+        (g.length >= 50 ? '已达 50 组上限' : '选择要添加的分组…') +
+        '</option>' +
+        groupOptions(g) +
+        '</select><div class="s2p-aq-alert-route-logic">' +
+        note +
+        '</div>' +
+        (scoped
+          ? '<div class="s2p-aq-fin-flex">接收全池 / 系统级告警' +
+            finSwitch('data-route-global="1" aria-label="接收全池或系统级告警"', r.include_global_events) +
+            '</div><small>包括全池日预算超限与后台自动回填失败。</small>'
+          : '') +
+        '</div></details>'
+      );
+    }
+    function routeUpdate(m, key, val) {
+      var r = m.draft.route_scope;
+      if (key === 'global') r.include_global_events = val;
+      else if (key === 'add') {
+        if (val && r.group_keys.indexOf(val) < 0 && r.group_keys.length < 50) r.group_keys.push(val);
+      } else {
+        var list = key === 'remove' ? r.group_keys : r.platforms,
+          i = list.indexOf(val);
+        if (i >= 0) list.splice(i, 1);
+        else if (key === 'platform' && list.length < 16) list.push(val);
+      }
+      if (!r.group_keys.length && !r.platforms.length) r.include_global_events = false;
+      m.routeOpen = true;
+      m.testResult = null;
+      var body = m.el.querySelector('.s2p-aq-alert-modal-body'),
+        offset = body && body.scrollTop;
+      renderAlertChannelModal(false);
+      body = m.el.querySelector('.s2p-aq-alert-modal-body');
+      if (body) body.scrollTop = offset || 0;
+    }
+    function histRoute(entry) {
+      if (entry.route_scope_summary)
+        return '<span class="s2p-aq-alert-hist-route">' + escapeHtml(entry.route_scope_summary) + '</span>';
+      var ch = alerts.channels.filter(function (c) {
+        return c.id === entry.channel_id;
+      })[0];
+      return ch ? routePill(ch.route_scope) : '';
+    }
+    function histEvidence(entry) {
+      var ent = (entry.entities || []).filter(function (v) {
+        return v.metrics;
+      })[0];
+      if (!ent) return '';
+      return '<div class="s2p-aq-alert-fin-snap">' + wdEvidence(ent.metrics) + '</div>';
+    }
+    function histOptions(keys) {
+      return keys
+        .map(function (k) {
+          return (
+            '<option value="' +
+            k +
+            '"' +
+            (alerts.histEventType === k ? ' selected' : '') +
+            '>' +
+            escapeHtml(k === 'all' ? '全部事件' : k === 'finops' ? '全部财务防失血（3 类汇总）' : ALERT_EVENT_LABELS[k]) +
+            '</option>'
+          );
+        })
+        .join('');
+    }
+    function wdState(s) {
+      if (!s.enabled || s.last_status === 'disabled') return 'disabled';
+      if ((s.active_anomalies || []).length) return 'alert';
+      if (s.capability !== 'full') return 'degraded';
+      if (!(s.pool_summary || {}).has_sufficient_samples || s.last_status === 'idle') return 'warming';
+      return 'ok';
+    }
+    function wdNumber(n, unit) {
+      return finNum(n) == null ? '—' : String(Number(Number(n).toFixed(2))) + (unit || '');
+    }
+    function wdUSD(n) {
+      return finNum(n) == null ? '—' : (n < 0 ? '-$' : '$') + Math.abs(Number(n)).toFixed(2);
+    }
+    function wdEvidence(m) {
+      if (!m) return '';
+      if (m.gross_margin != null)
+        return (
+          '<b>' +
+          wdUSD(m.gross_margin) +
+          ' (' +
+          wdNumber(m.gross_margin_pct, '%') +
+          ')</b> · 实 ' +
+          wdUSD(m.actual_cost) +
+          ' / 本 ' +
+          wdUSD(m.account_cost)
+        );
+      if (m.recent_hit_pct != null)
+        return (
+          '<b>缓存命中 ' +
+          wdNumber(m.baseline_hit_pct, '%') +
+          ' → ' +
+          wdNumber(m.recent_hit_pct, '%') +
+          '</b> · 多耗 ' +
+          wdNumber(m.extra_uncached_tokens) +
+          ' tokens' +
+          (m.estimated_waste_usd != null ? ' · ≈' + wdUSD(m.estimated_waste_usd) + ' 估算' : '')
+        );
+      return (
+        (m.spike_ratio != null ? '<b>' + wdNumber(m.spike_ratio, '×') + ' 均耗</b> · ' : '') +
+        '1h ' +
+        wdUSD(m.burn_1h_cost) +
+        (m.baseline_hourly_avg_cost != null ? ' vs 均 ' + wdUSD(m.baseline_hourly_avg_cost) : '') +
+        (m.budget_used_pct != null
+          ? ' · 今日 ' + wdNumber(m.budget_used_pct, '%') + ' · ' + wdUSD(m.today_cost) + ' / ' + wdUSD(m.daily_budget_usd)
+          : '')
+      );
+    }
+    function wdActions(a, history) {
+      var k = a.entity_key || '',
+        match = k.match(/^(?:finops:)?account:([1-9][0-9]*)$/),
+        id = Number(a.account_id || (match && match[1]));
+      var group = a.group_key || k.replace(/^finops:group:/, '');
+      if (id > 0 && id <= 9007199254740991 && id % 1 === 0)
+        return (
+          (history ? '<button type="button" class="s2p-aq-btn" data-s2p-wd-detail="' + id + '">详情</button>' : '') +
+          '<button type="button" class="s2p-aq-wd-act-btn s2p-aq-wd-act-intervene" data-s2p-wd-intervene-acc="' +
+          id +
+          '" data-s2p-wd-rec-action="' +
+          escapeHtml(a.recommended_action || 'intervene_account') +
+          '">应急处置 →</button>'
+        );
+      if (/^(group:|platform:)/.test(group))
+        return (
+          '<button type="button" class="s2p-aq-wd-act-btn" data-s2p-wd-goto-group="' + escapeHtml(group) + '">查看分组策略 →</button>'
+        );
+      return k === 'finops:pool'
+        ? '<button type="button" class="s2p-aq-wd-act-btn" data-s2p-wd-goto-finops-settings="1">调整预算红线 →</button>'
+        : '';
+    }
+    function wdPool(s) {
+      var p = s.pool_summary || {},
+        pct = finNum(p.daily_budget_used_pct),
+        today = s.capability === 'full' ? p.today_account_cost : p.today_actual_cost;
+      if (s.capability === 'unavailable' || p.burn_1h_cost == null) return '';
+      return (
+        '<span>1h ' +
+        (s.capability === 'actual_only' ? '实收' : '') +
+        '燃速 <b>' +
+        wdUSD(p.burn_1h_cost) +
+        '</b></span>' +
+        (pct != null
+          ? '<span title="' +
+            wdUSD(today) +
+            ' / ' +
+            wdUSD(p.daily_budget_usd) +
+            '">今日预算 <b>' +
+            wdNumber(pct, '%') +
+            '</b> <span class="s2p-aq-wd-budget-track"><i style="width:' +
+            Math.max(0, Math.min(100, pct)) +
+            '%;background:var(--s2p-' +
+            (pct >= 100 ? 'unhealthy' : pct >= 70 ? 'degraded' : 'healthy') +
+            '-dot)"></i></span></span>'
+          : today != null
+            ? '<span>今日累计 ' + wdUSD(today) + '</span>'
+            : '')
+      );
+    }
+    function watchdogBar() {
+      var s = sched.watchdog;
+      if (!s)
+        return (
+          '<div class="s2p-aq-wd-bar">' +
+          (sched.wdLoading
+            ? '巡检快照加载中…'
+            : '巡检快照暂不可用 <button type="button" class="s2p-aq-btn" data-wd-refresh="1">重试</button>') +
+          '</div>'
+        );
+      var mode = wdState(s),
+        rows = s.active_anomalies || [],
+        critical = rows.filter(function (a) {
+          return a.severity === 'critical';
+        }).length;
+      var delayed = mode !== 'disabled' && s.stale;
+      var head =
+        '<section id="s2p-fin-watchdog" class="s2p-aq-wd-bar" data-s2p-wd-state="' +
+        mode +
+        '" data-s2p-wd-stale="' +
+        (delayed ? '1' : '0') +
+        '" data-critical="' +
+        (critical ? '1' : '0') +
+        '" aria-live="polite">';
+      if (mode === 'disabled')
+        return (
+          head +
+          '○ 后台防失血巡检未开启 <button type="button" class="s2p-aq-wd-act-btn" data-s2p-wd-goto-finops-settings="1">前往设置开启 →</button></section>'
+        );
+      var note =
+        s.capability === 'actual_only'
+          ? '仅实际计费 actual_cost · 生效中：成本暴涨、破缓存 · 已挂起：负毛利倒挂'
+          : s.capability === 'unavailable'
+            ? '财务成本列缺失 · 仅破缓存生效 · 已挂起：负毛利与成本暴涨'
+            : '';
+      var title =
+        mode === 'alert'
+          ? '发现 ' + rows.length + ' 项活跃失血风险 · ' + critical + ' 项 P0 · ' + (rows.length - critical) + ' 项 P1'
+          : mode === 'warming'
+            ? '◌ 防失血巡检预热中 · 样本积累需 ≥10 请求且 ≥4 活跃小时'
+            : mode === 'degraded'
+              ? '成本列降级运行'
+              : s.overflow_degraded
+                ? '金额超限，部分数据不可用'
+                : '防失血巡检正常';
+      var when = s.last_run_at ? escapeHtml(formatAlertRelativeTime(s.last_run_at)) : '尚无有效快照';
+      var stamp = delayed
+        ? '<span class="s2p-aq-wd-stale">上次快照 ' +
+          when +
+          '（' +
+          (s.olap_deferred ? '数据库繁忙已礼让' : '刷新延迟') +
+          '，下轮自动重试）</span>'
+        : '更新于 ' + when;
+      return (
+        head +
+        '<div class="s2p-aq-wd-alert-head"><b>' +
+        title +
+        '</b>' +
+        wdPool(s) +
+        '<div class="s2p-aq-fin-flex">' +
+        stamp +
+        '<button type="button" data-wd-refresh="1" class="s2p-aq-wd-refresh-btn" aria-label="刷新防失血态势" ' +
+        (sched.wdLoading ? 'disabled' : '') +
+        '>' +
+        (sched.wdLoading ? '<span class="s2p-aq-spin">↻</span> 刷新中' : '↻') +
+        '</button>' +
+        (rows.length > 3
+          ? '<button type="button" class="s2p-aq-btn" data-wd-expand="1">' +
+            (sched.wdExpanded ? '收起至 Top 3 ▴' : '展开全部 ' + rows.length + ' 项 ▾') +
+            '</button>'
+          : '') +
+        '</div></div>' +
+        (note ? '<small>' + note + '</small>' : '') +
+        (s.overflow_degraded ? '<small>金额超限，已跳过异常数据</small>' : '') +
+        (rows.length
+          ? '<div class="s2p-aq-wd-anom-list">' +
+            rows
+              .slice(0, sched.wdExpanded ? rows.length : 3)
+              .map(function (a) {
+                var m = a.metrics || {},
+                  p = a.severity === 'critical' ? 'P0' : 'P1',
+                  label =
+                    a.event_type === 'finops_cache_collapse'
+                      ? '破缓存'
+                      : a.event_type === 'finops_cost_burn_spike'
+                        ? String(m.trigger_basis).indexOf('budget') >= 0
+                          ? '预算超限'
+                          : '成本暴涨'
+                        : m.is_deep_inversion
+                          ? '深度倒挂'
+                          : '负毛利';
+                return (
+                  '<div class="s2p-aq-wd-anom-row" data-level="' +
+                  p +
+                  '"><div><span class="s2p-aq-alert-sev-badge s2p-aq-alert-sev-' +
+                  p.toLowerCase() +
+                  '">' +
+                  p +
+                  '</span> ' +
+                  label +
+                  ' <b title="' +
+                  escapeHtml(a.entity_name) +
+                  '">' +
+                  escapeHtml(a.entity_name || a.entity_key) +
+                  '</b> <small>' +
+                  escapeHtml(a.platform || a.group_key || '') +
+                  '</small></div><div>' +
+                  (wdEvidence(a.metrics) || escapeHtml(a.summary)) +
+                  '</div>' +
+                  wdActions(a, false) +
+                  '</div>'
+                );
+              })
+              .join('') +
+            '</div>'
+          : '') +
+        '</section>'
+      );
+    }
+    function loadWatchdog(refresh) {
+      if (sched.wdAbort) sched.wdAbort.abort();
+      sched.wdAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var seq = (sched.wdSeq = (sched.wdSeq || 0) + 1);
+      sched.wdLoading = true;
+      if (refresh) renderSchedPanel();
+      apiFetch('/finops/watchdog' + (refresh ? '?refresh=1' : ''), { ignore404: true, signal: sched.wdAbort && sched.wdAbort.signal })
+        .then(function (s) {
+          if (seq !== sched.wdSeq || !sched.open || !state.mounted) return;
+          sched.watchdog = s;
+          sched.wdLoading = false;
+          if (sched.tab === 'daily') renderSchedPanel();
+        })
+        .catch(function () {
+          if (seq !== sched.wdSeq || !sched.open || !state.mounted) return;
+          sched.wdLoading = false;
+          if (sched.watchdog) sched.watchdog.stale = true;
+          if (sched.tab === 'daily') renderSchedPanel();
+        });
+    }
+    function clearJumpFlash() {
+      if (sched.jumpTimer) window.clearTimeout(sched.jumpTimer);
+      if (sched.jumpTarget) sched.jumpTarget.classList.remove('s2p-aq-row-jump-flash');
+      sched.jumpTimer = sched.jumpTarget = null;
+    }
+    function jumpFlash(el) {
+      if (!el) return;
+      var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (el.scrollIntoView) el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      clearJumpFlash();
+      el.classList.add('s2p-aq-row-jump-flash');
+      sched.jumpTarget = el;
+      sched.jumpTimer = window.setTimeout(clearJumpFlash, reduced ? 1500 : 1800);
+    }
+    function finishWatchdogJump() {
+      var intent = sched.pendingIntervention;
+      if (!intent || !sched.open || sched.tab !== 'overview' || !sched.overviewData) return;
+      sched.pendingIntervention = null;
+      if (intent.group) {
+        var card = Array.prototype.filter.call(sched.el.querySelectorAll('[data-s2p-grp-select]'), function (b) {
+          return b.getAttribute('data-s2p-grp-select') === intent.group;
+        })[0];
+        if (card) jumpFlash(card);
+        else showFinToast('err', '该分组已不在当前调度池中');
+        return;
+      }
+      var id = intent.accountId,
+        acc = (sched.overviewData.accounts || []).filter(function (a) {
+          return Number(a.account_id) === id;
+        })[0];
+      if (!acc || itvBlocked(acc) || !itvAction(acc)) {
+        openDiagnosticDrawer(id);
+        showFinToast('ok', '该账号当前未在调度池中，已为您打开账号详情');
+        return;
+      }
+      var trigger = sched.el.querySelector('[data-s2p-itv-overview="' + id + '"]');
+      jumpFlash((trigger && trigger.closest('tr')) || trigger);
+      openIntervention(acc, itvActions[intent.recommendedAction] ? intent.recommendedAction : itvAction(acc), trigger);
+    }
+    function watchdogClick(e, t) {
+      var btn = t.closest('[data-s2p-wd-intervene-acc]') || t.closest('[data-s2p-wd-goto-group]'),
+        detail = t.closest('[data-s2p-wd-detail]');
+      if (detail) {
+        e.stopPropagation();
+        openDiagnosticDrawer(Number(detail.getAttribute('data-s2p-wd-detail')));
+        return true;
+      }
+      if (btn) {
+        e.stopPropagation();
+        sched.pendingIntervention = {
+          accountId: Number(btn.getAttribute('data-s2p-wd-intervene-acc')),
+          recommendedAction: btn.getAttribute('data-s2p-wd-rec-action'),
+          group: btn.getAttribute('data-s2p-wd-goto-group'),
+          source: sched.tab === 'alerts' ? 'alert_history' : 'finops_watchdog'
+        };
+        sched.overviewSearch = '';
+        sched.overviewGroupFilter = null;
+        sched.groupTopologyCollapsed = false;
+        sched.tab = 'overview';
+        sched.reqSeq++;
+        alerts.histReqSeq++;
+        if (!sched.overviewData) loadScoringOverview(false);
+        else {
+          renderSchedPanel();
+          finishWatchdogJump();
+        }
+        return true;
+      }
+      if (t.closest('[data-s2p-wd-goto-finops-settings]')) {
+        closeSchedPanel();
+        navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+        pendingFinSettings = true;
+        return true;
+      }
+      if (t.closest('[data-wd-refresh]')) {
+        loadWatchdog(true);
+        return true;
+      }
+      if (t.closest('[data-wd-expand]')) {
+        sched.wdExpanded = !sched.wdExpanded;
+        renderSchedPanel();
+        return true;
+      }
+      if (t.closest('[data-s2p-alert-h-finops]')) {
+        alerts.histEventType = alerts.histEventType === 'finops' ? 'all' : 'finops';
+        loadAlertHistory(true, false);
+        return true;
+      }
+      return false;
+    }
+
     function cloneDefaultAlertPolicy() {
       return JSON.parse(JSON.stringify(DEFAULT_ALERT_POLICY));
     }
@@ -7139,6 +8114,7 @@
     function normalizeAlertPolicy(raw) {
       var base = cloneDefaultAlertPolicy();
       if (!raw || typeof raw !== 'object') return base;
+      base.policy_version = raw.policy_version || 1;
       base.enabled = !!raw.enabled;
       if (isFinite(Number(raw.cooldown_minutes))) base.cooldown_minutes = Number(raw.cooldown_minutes);
       if (isFinite(Number(raw.max_alerts_per_hour))) base.max_alerts_per_hour = Number(raw.max_alerts_per_hour);
@@ -7471,7 +8447,7 @@
       if (!isFinite(maxH) || maxH < 5 || maxH > 300 || Math.floor(maxH) !== maxH) {
         return '每小时推送上限须为 5~300 之间的整数';
       }
-      return null;
+      return financialPolicyError(p);
     }
 
     function saveAlertPolicy() {
@@ -7495,14 +8471,8 @@
         max_alerts_per_hour: Number(p.max_alerts_per_hour),
         send_recovery: !!p.send_recovery,
         batch_aggregate: p.batch_aggregate !== false,
-        rules: {
-          account_auth_dead: { enabled: !!(p.rules && p.rules.account_auth_dead && p.rules.account_auth_dead.enabled) },
-          account_balance_exhausted: { enabled: !!(p.rules && p.rules.account_balance_exhausted && p.rules.account_balance_exhausted.enabled) },
-          ttft_circuit_break: { enabled: !!(p.rules && p.rules.ttft_circuit_break && p.rules.ttft_circuit_break.enabled) },
-          group_capacity_risk: { enabled: !!(p.rules && p.rules.group_capacity_risk && p.rules.group_capacity_risk.enabled) },
-          burst_hard_error: { enabled: !!(p.rules && p.rules.burst_hard_error && p.rules.burst_hard_error.enabled) },
-          auto_apply_failure: { enabled: !!(p.rules && p.rules.auto_apply_failure && p.rules.auto_apply_failure.enabled) }
-        }
+        expected_policy_version: p.policy_version,
+        rules: JSON.parse(JSON.stringify(p.rules))
       };
 
       return apiFetch('/alerts/config', {
@@ -7512,6 +8482,7 @@
       }).then(function (res) {
         alerts.policySaving = false;
         alerts.policyDirty = false;
+        alerts.conflict = null;
         applyAlertConfigResponse(res);
         alerts.policyStatusText = '✓ 告警策略已保存并生效';
         alerts.policyStatusType = 'ok';
@@ -7520,6 +8491,7 @@
         return true;
       }).catch(function (err) {
         alerts.policySaving = false;
+        if (err.reason === 'ALERT_POLICY_VERSION_CONFLICT') alerts.conflict = (err.data || {}).current_policy_version || '未知';
         alerts.policyStatusText = formatAlertActionError(err, '保存告警策略失败：', '网络异常');
         alerts.policyStatusType = 'err';
         if (settings.mounted && settings.panelEl) renderSettingsPanel();
@@ -7536,7 +8508,7 @@
       var silencedUntil = isUnmute ? null : new Date(Date.now() + minutes * 60 * 1000).toISOString();
       apiFetch('/alerts/config', {
         method: 'PUT',
-        body: { silenced_until: silencedUntil },
+        body: { silenced_until: silencedUntil, expected_policy_version: alerts.policy.policy_version },
         ignore404: true
       }).then(function (res) {
         alerts.muteBusy = '';
@@ -7622,6 +8594,7 @@
           ok: true,
           ssrf: false,
           http_status: (res && res.http_status) || 200,
+          route_scope_summary: res && res.route_scope_summary,
           latency_ms: (res && res.latency_ms) || 0,
           error_message: ''
         };
@@ -7740,6 +8713,8 @@
         };
       }
 
+      m.draft.route_scope = routeDraft(found && found.route_scope);
+      m.routeOpen = false;
       m.open = true;
       document.removeEventListener('keydown', onAlertModalKeyDown);
       document.addEventListener('keydown', onAlertModalKeyDown);
@@ -7810,6 +8785,7 @@
 
     function buildAlertChannelPayloadFromDraft(d, isEdit) {
       var payload = {
+        route_scope: routeDraft(d.route_scope),
         name: String(d.name || '').trim(),
         type: d.type,
         enabled: !!d.enabled,
@@ -7908,6 +8884,7 @@
           ok: true,
           ssrf: false,
           http_status: (res && res.http_status) || 200,
+          route_scope_summary: res && res.route_scope_summary,
           latency_ms: (res && res.latency_ms) || 0,
           error_message: ''
         };
@@ -7977,7 +8954,7 @@
               '<span>· HTTP ' + escapeHtml(res.http_status || 200) + '</span>' +
               '<span>· ' + escapeHtml(res.latency_ms || 0) + 'ms</span>' +
             '</div>' +
-            '<div class="s2p-aq-alert-test-desc">目标通道已正常接收测试卡片，可直接保存启用。</div>' +
+            '<div class="s2p-aq-alert-test-desc">目标通道已正常接收测试卡片，可直接保存启用。' + (res.route_scope_summary ? '当前路由范围：' + escapeHtml(res.route_scope_summary) : '') + '</div>' +
           '</div>' + closeBtn + '</div>';
       }
       var excerpt = String(res.error_message || '未知错误');
@@ -8163,6 +9140,7 @@
                 '<button type="button" class="s2p-aq-alert-seg-btn' + (d.min_severity === 'critical' ? ' s2p-aq-active' : '') + '" data-s2p-alert-m-sev="critical">仅 P0 紧急故障</button>' +
               '</div>' +
             '</div>' +
+            routeBox(d) +
             '<div class="s2p-aq-sp-row" style="padding:4px 0;border-bottom:none;">' +
               '<div class="s2p-aq-sp-row-info">' +
                 '<span class="s2p-aq-alert-field-label">' + (isEdit ? '启用该通道' : '创建后立即启用') + '</span>' +
@@ -8206,6 +9184,10 @@
       var target = e.target;
       if (!target || typeof target.getAttribute !== 'function') return;
 
+      if (target.getAttribute('data-route-add') || target.getAttribute('data-route-global')) {
+        if (e.type === 'change') routeUpdate(m, target.getAttribute('data-route-add') ? 'add' : 'global', target.getAttribute('data-route-add') ? target.value : target.checked);
+        return;
+      }
       var clearSec = target.getAttribute('data-s2p-alert-clear-secret');
       if (clearSec) {
         if (e.type === 'input') return;
@@ -8241,6 +9223,12 @@
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
 
+      var routeBtn = target.closest('[data-route-platform]') || target.closest('[data-route-remove]');
+      if (routeBtn) {
+        var platform = routeBtn.getAttribute('data-route-platform');
+        routeUpdate(m, platform ? 'platform' : 'remove', platform || routeBtn.getAttribute('data-route-remove'));
+        return;
+      }
       if (target === m.el || target.closest('[data-s2p-alert-m-close]')) {
         if (!m.saving && !m.testing) closeAlertChannelModal(false);
         return;
@@ -8427,6 +9415,7 @@
                   '<span class="s2p-aq-alert-ch-badge ' + cm.cls + '">' + renderAlertChannelIconSvg(ch.type) + '<span>' + escapeHtml(cm.label) + '</span></span>' +
                   '<span class="s2p-aq-alert-ch-name" title="' + escapeHtml(ch.name) + '">' + escapeHtml(ch.name) + '</span>' +
                   '<span class="s2p-aq-alert-lvl-pill ' + (isP0 ? 's2p-aq-alert-lvl-p0' : 's2p-aq-alert-lvl-all') + '">' + (isP0 ? '仅 P0' : '全部 P0/P1') + '</span>' +
+                  routePill(ch.route_scope) +
                   (!ch.enabled ? '<span class="s2p-aq-alert-instant-badge">已停用</span>' : '') +
                 '</div>' +
                 '<div class="s2p-aq-alert-ch-meta">' +
@@ -8451,7 +9440,7 @@
       }
 
       // Zone D: 7 Event Rules + Storm Control + Policy Save Footer
-      var rulesRowsHtml = ALERT_RULE_DEFS.map(function (def) {
+      var rulesRowsHtml = '<div class="s2p-aq-alert-rule-group-head">可用性与调度告警 · 6 项</div>' + ALERT_RULE_DEFS.map(function (def) {
         var checked = def.isPolicyFlag
           ? !!pol.send_recovery
           : !!(pol.rules && pol.rules[def.key] && pol.rules[def.key].enabled);
@@ -8467,7 +9456,7 @@
             ruleBadgeCls = 's2p-aq-alert-sev-p1';
           }
         }
-        return '<div class="s2p-aq-alert-rule-row">' +
+        return (def.isPolicyFlag ? financialRules(pol) : '') + '<div class="s2p-aq-alert-rule-row">' +
           '<div class="s2p-aq-alert-rule-info">' +
             '<span class="s2p-aq-alert-sev-badge ' + ruleBadgeCls + '">' + escapeHtml(ruleBadgeText) + '</span>' +
             '<div class="s2p-aq-alert-rule-text">' +
@@ -8573,6 +9562,7 @@
               '<span class="s2p-aq-alert-storm-hint">单次巡检同事件多账号异常合并为 1 条摘要卡（面板展示 Top 5 明细）。</span>' +
             '</div>' +
           '</div>' +
+          policyConflict() +
           '<div class="s2p-aq-alert-rules-foot">' +
             '<span class="' + polStCls + '" data-s2p-alert-policy-status="1">' + escapeHtml(polStTxt) + '</span>' +
             '<button type="button" class="s2p-aq-btn s2p-aq-btn-primary" data-s2p-alert-policy-save="1"' + ((alerts.policySaving || !alerts.policyDirty || !!policyErr) ? ' disabled' : '') + '>' + (alerts.policySaving ? '保存中...' : '保存告警策略') + '</button>' +
@@ -8691,17 +9681,14 @@
         }).join('') +
       '</div>';
 
-      var evOptions = ['all', 'account_auth_dead', 'account_balance_exhausted', 'ttft_circuit_break', 'group_capacity_risk', 'burst_hard_error', 'auto_apply_failure', 'test_alert'];
       var evSelectHtml = '<select class="s2p-aq-select s2p-aq-alert-event-select" data-s2p-alert-h-event="1" aria-label="按事件类型筛选">' +
-        evOptions.map(function (k) {
-          var lbl = k === 'all' ? '全部事件' : (ALERT_EVENT_LABELS[k] || k);
-          return '<option value="' + k + '"' + (alerts.histEventType === k ? ' selected' : '') + '>' + escapeHtml(lbl) + '</option>';
-        }).join('') +
-      '</select>';
+        histOptions(['all', 'finops']) + '<optgroup label="FinOps 防失血告警">' + histOptions(Object.keys(finRules)) +
+        '</optgroup><optgroup label="可用性与调度告警">' + histOptions(ALERT_RULE_DEFS.slice(0, 6).map(function (v) { return v.key; }).concat(['test_alert'])) + '</optgroup></select>';
 
       var toolbarHtml = '<div class="s2p-aq-alert-toolbar">' +
         segHtml +
         '<div class="s2p-aq-alert-toolbar-right">' +
+          '<button type="button" class="s2p-aq-alert-fin-filter-pill" data-s2p-alert-h-finops="1" aria-pressed="' + (alerts.histEventType === 'finops') + '" data-child="' + !!finRules[alerts.histEventType] + '">全部财务防失血</button>' +
           evSelectHtml +
           '<button type="button" class="s2p-aq-btn" data-s2p-alert-h-refresh="1"' + (alerts.histLoading ? ' disabled' : '') + '>' +
             '<span class="' + (alerts.histLoading ? 's2p-aq-spin' : '') + '">↻</span> 刷新' +
@@ -8789,7 +9776,9 @@
               : '';
             var retryCount = Math.max(0, (Number(entry.attempts) || 0) - 1);
             var metaParts = [];
+            var routeMeta = histRoute(entry);
             if (entry.channel_name) metaParts.push('<span>' + escapeHtml(entry.channel_name) + '</span>');
+            if (routeMeta) metaParts.push(routeMeta);
             if (entry.channel_target_masked) metaParts.push('<span class="s2p-aq-alert-meta-target" title="' + escapeHtml(entry.channel_target_masked) + '">' + escapeHtml(entry.channel_target_masked) + '</span>');
             if (!isSuppressed && entry.http_status) metaParts.push('<span>HTTP ' + escapeHtml(entry.http_status) + '</span>');
             if (!isSuppressed && entry.latency_ms) metaParts.push('<span>' + escapeHtml(entry.latency_ms) + 'ms</span>');
@@ -8831,7 +9820,7 @@
                           (ent.entity_key ? '<span class="s2p-aq-alert-entity-key">' + escapeHtml(ent.entity_key) + '</span>' : '') +
                           (ent.group_label ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.group_label) + '</span>' : (ent.platform ? '<span class="s2p-aq-alert-entity-grp">' + escapeHtml(ent.platform) + '</span>' : '')) +
                         '</div>' +
-                        '<span class="s2p-aq-alert-entity-snap">' + escapeHtml(ent.summary || '—') + '</span>' +
+                        '<span class="s2p-aq-alert-entity-snap">' + escapeHtml(ent.summary || '—') + '</span>' + wdActions(ent, true) +
                       '</div>';
                     }).join('') + '</div>'
                   : '<div class="s2p-aq-alert-entity-more">无受影响实体明细</div>') +
@@ -8854,7 +9843,7 @@
                 '</div>' +
                 '<div class="s2p-aq-alert-meta-row">' + chBadgeHtml + metaParts.join('<span class="s2p-aq-alert-meta-sep" aria-hidden="true">·</span>') + '</div>' +
               '</button>' +
-              reasonStripHtml +
+              histEvidence(entry) + reasonStripHtml +
               entityExpandHtml +
             '</article>';
           }).join('');
@@ -9559,6 +10548,10 @@
     }
 
     function closeSchedPanel() {
+      if (sched.wdAbort) sched.wdAbort.abort();
+      sched.wdAbort = null;
+      clearJumpFlash();
+      sched.pendingIntervention = null; sched.wdExpanded = false; sched.watchdog = null; sched.wdSeq = (sched.wdSeq || 0) + 1;
       closeRollbackModal(true);
       sched.reqSeq += 1;
       sched.auditReqSeq += 1;
@@ -9746,6 +10739,7 @@
         renderToolbar();
         if (sched.open) {
           renderSchedPanel();
+          finishWatchdogJump();
           if (sched.pendingScrollToTopology && sched.tab === 'overview') {
             scrollAndFlashGroupTopologyBand();
           }
@@ -11065,8 +12059,11 @@
     }
 
     function getFinLowMarginThreshold(rep) {
-      var v = rep && rep.finops && finNum(rep.finops.low_margin_threshold_pct);
-      return (v !== null && v > 0 && v < 100) ? v : FIN_LOW_MARGIN_DEFAULT_PCT;
+      var f = (rep && rep.finops) || {};
+      var v = (f.guardrail_thresholds || {}).thin_margin_pct;
+      if (v == null) v = f.low_margin_threshold_pct;
+      if (v == null) v = (((state.config || {}).finops || {}).guardrail || {}).thin_margin_pct;
+      return v == null ? FIN_LOW_MARGIN_DEFAULT_PCT : Number(v);
     }
 
     function getFinActualCost(obj) {
@@ -11648,7 +12645,7 @@
         } else if (negAccCnt > 0 || lowAccCnt > 0) {
           pctSub = '倒挂 ' + negAccCnt + ' · 低毛利 ' + lowAccCnt + ' 个账号';
         } else {
-          pctSub = '高于 ' + Math.round(lowTh) + '% 健康线';
+          pctSub = '高于 ' + lowTh + '% 健康线';
         }
       }
 
@@ -12575,7 +13572,7 @@
                 '<div class="s2p-aq-fin-attr-wrap">' +
                   '<div class="s2p-aq-fin-attr-row" title="' + escapeHtml(finReason) + '">' +
                     '<span class="s2p-aq-fin-attr-tag' + tagCls + '">财务</span>' +
-                    '<span class="s2p-aq-fin-attr-msg">' + escapeHtml(finReason) + '</span>' +
+                    '<span class="s2p-aq-fin-attr-msg" title="' + escapeHtml(finReason) + '">' + escapeHtml(finReason) + '</span>' +
                   '</div>' +
                   (techSummary ? '<div class="s2p-aq-fin-attr-tech-one" title="' + escapeHtml(techSummary) + '">' + escapeHtml(techSummary) + '</div>' : '') +
                 '</div>';
@@ -12842,15 +13839,15 @@
       var topControlsHtml = scopeBannerHtml + presetBarHtml + dateControlHtml;
 
       if (isLoading && !rep) {
-        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">' + (isPeriod
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + watchdogBar() + '<div class="s2p-aq-empty-box">' + (isPeriod
           ? '正在聚合周期内逐日指标、跨天稳定度与长期充值建议...'
           : '正在聚合当日 24 小时分桶、4 时段稳定性与充值决策...') + '</div></div>';
       }
       if (errMsg && !rep) {
-        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">' + escapeHtml(errMsg) + '</div></div>';
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + watchdogBar() + '<div class="s2p-aq-empty-box">' + escapeHtml(errMsg) + '</div></div>';
       }
       if (!rep) {
-        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + '<div class="s2p-aq-empty-box">暂无周期评估数据</div></div>';
+        return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' + topControlsHtml + watchdogBar() + '<div class="s2p-aq-empty-box">暂无周期评估数据</div></div>';
       }
 
       var errInlineHtml = errMsg ? '<div class="s2p-aq-form-err">' + escapeHtml(errMsg) + '</div>' : '';
@@ -12885,7 +13882,7 @@
       return '<div id="s2p-aq-panel-daily" class="s2p-aq-fin-panel">' +
         topControlsHtml +
         errInlineHtml +
-        finOverviewHtml +
+        finOverviewHtml + watchdogBar() +
         finViewbarHtml +
         renderSchedSearchBarHtml('daily', sched.dailySearch, matchedCount, totalCount, searchCopy.placeholder, searchCopy.unit) +
         '<div class="s2p-aq-sched-results" data-s2p-sched-results="daily">' +
@@ -13782,6 +14779,7 @@
     function onSchedPanelClick(e) {
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
+      if (watchdogClick(e, target)) return;
       if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
         closeSchedPanel();
         return;
@@ -13994,6 +14992,7 @@
           clearFinOpsTransientState({ removeTip: true });
           alerts.histLoading = false;
           alerts.histLoadingMore = false;
+          sched.pendingIntervention = null;
           sched.tab = nextTab;
           sched.confirmApplyLive = false;
           renderSchedPanel();
@@ -14008,7 +15007,7 @@
           } else if (nextTab === 'daily') {
             if (sched.periodPreset === 'single' ? !sched.dailyData : !sched.periodData) {
               loadActiveEvalReport(false);
-            }
+            } else loadWatchdog(false);
           } else if (nextTab === 'overview') {
             if (!sched.overviewData) loadScoringOverview(false);
           } else if (nextTab === 'audit') {
@@ -14951,9 +15950,11 @@
           return { ok: false, error: kind };
         });
 
-      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq, alertReq, diagReq]).then(function (results) {
+      var wdReq = apiFetch('/finops/watchdog', { ignore404: true, signal: sig }).catch(function () { return null; });
+      Promise.all([cfgReq, healthReq, opsReq, ovReq, keyReq, alertReq, diagReq, wdReq]).then(function (results) {
         if (!settings.mounted) return;
         settings.loading = false;
+        settings.watchdog = results[7];
         var cfgData = results[0];
         var healthData = results[1];
         var opsData = results[2];
@@ -15351,7 +16352,7 @@
     }
     function wiConflict(ctx) {
       if(!ctx.conflict)return '';
-      return '<div class="s2p-aq-conflict-banner" role="alert"><div><b>保存已中止，配置版本已更新（本地 v'+escapeHtml(ctx.draft.config_version)+' → 线上最新 v'+escapeHtml(ctx.conflict)+'）</b><br>配置已被其他操作（如一键 Pin 或其他标签页）更新。为防止覆盖线上保护，已拦截本次提交。</div>'+
+      return '<div class="s2p-aq-conflict-banner" role="alert"><div><b>保存已中止，配置版本已更新（本地 v'+escapeHtml(ctx.draft.config_version)+' → 线上最新 v'+escapeHtml(ctx.conflict)+'）</b><br>配置已被其他操作（如一键 Pin 或其他标签页）更新。为防止覆盖线上保护，已拦截本次提交。'+(ctx===settings?'你的 FinOps 红线与分组覆盖草稿已保留。':'')+'</div>'+
         '<div class="s2p-aq-conflict-actions">'+(ctx===settings?wiButton('fresh','拉取最新配置','','s2p-aq-conflict-btn-primary')+wiButton('retain','暂留当前草稿'):wiButton('rebase','拉取最新版本并保留本组编辑','','s2p-aq-conflict-btn-primary')+wiButton('discard','放弃修改并刷新本组'))+'</div></div>';
     }
     function wiClick(b) {
@@ -17084,6 +18085,7 @@
 
         // ---- Card 4: 智能动态评分与非线性优先级映射 ----
         renderSettingsCard4Html(cfg.scoring) +
+        renderFinSettings(cfg.finops) +
 
         // ---- Card 5: 高危故障与熔断主动告警 ----
         renderSettingsCard5AlertsHtml(cfg.scoring) +
@@ -17097,6 +18099,10 @@
           '</div>' +
         '</div>';
 
+      if (pendingFinSettings && !settings.loading) {
+        pendingFinSettings = false;
+        jumpFlash(settings.panelEl.querySelector('#s2p-finops-settings-card'));
+      }
       if (pendingScrollToAlertCard) {
         pendingScrollToAlertCard = false;
         window.setTimeout(scrollAndHighlightAlertCard, 60);
@@ -17173,6 +18179,7 @@
       }
       var target = e.target;
       if (!target || typeof target.getAttribute !== 'function') return;
+      if (finSettingsInput(e, target)) return;
       if (target.getAttribute('data-s2p-sp-admin-key-input') === '1') {
         settings.adminKeyInput = target.value || '';
         var akSaveBtn = settings.panelEl && settings.panelEl.querySelector('[data-s2p-sp-admin-key-save="1"]');
@@ -17216,6 +18223,7 @@
           if (!alerts.policyDraft.rules) alerts.policyDraft.rules = cloneDefaultAlertPolicy().rules;
           if (!alerts.policyDraft.rules[alertRuleKey]) alerts.policyDraft.rules[alertRuleKey] = { enabled: true, severity: 'high' };
           alerts.policyDraft.rules[alertRuleKey].enabled = !!target.checked;
+          if (finRules[alertRuleKey]) renderSettingsPanel();
         }
         alerts.policyDirty = true;
         alerts.policyStatusType = 'warn';
@@ -17479,6 +18487,8 @@
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
 
+      var finBtn = target.closest('[data-fin-act]');
+      if (finBtn) { finSettingsClick(finBtn); return; }
       var wi=target.closest('[data-s2p-wi]');
       if(wi){wiClick(wi);return;}
       var winBtn = target.closest('[data-s2p-sp-win]');
@@ -17970,6 +18980,7 @@
     }
 
     function unmountSettings() {
+      if (settings.mounted) clearJumpFlash();
       if (!settings.mounted && !settings.panelEl && !settings.tabBtnEl) return;
       settings.mounted = false;
 

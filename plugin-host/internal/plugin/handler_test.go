@@ -604,6 +604,9 @@ func TestHandler_DualLayerHealthAndDiagnostics(t *testing.T) {
 	}
 
 	h.SetDiagnosticsProviders(DiagnosticsProviders{
+		FinOpsWatchdog: func() FinOpsWatchdogDiagnostics {
+			return FinOpsWatchdogDiagnostics{Enabled: true, Capability: "bad-raw", LastStatus: "bad-raw", ActiveAnomalies: 42}
+		},
 		Scheduler: func() SchedulerDiagnostics {
 			mu.Lock()
 			defer mu.Unlock()
@@ -694,7 +697,7 @@ func TestHandler_DualLayerHealthAndDiagnostics(t *testing.T) {
 	for _, forbidden := range []string{
 		"persistence_save_failed",
 		"state_save_failed",
-		"/data/scoring",
+		"finops_watchdog", "active_anomalies", "/data/scoring",
 		"permission denied",
 		"internal_error",
 		"firing_count",
@@ -731,6 +734,9 @@ func TestHandler_DualLayerHealthAndDiagnostics(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin diagnostics expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "finops_watchdog") || strings.Contains(rec.Body.String(), "bad-raw") {
+		t.Fatal("missing or unsanitized watchdog diagnostics")
 	}
 	if strings.Contains(rec.Body.String(), "/data/scoring") {
 		t.Fatalf("diagnostics must sanitize raw path error codes: %s", rec.Body.String())

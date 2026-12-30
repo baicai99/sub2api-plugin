@@ -193,6 +193,19 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
       this.children = [];
       this._innerHTML = String(html || '');
       this._textContent = this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      // R8 controls use the same event delegation as the real settings panel.
+      if (/data-fin-|data-route-/.test(this._innerHTML)) {
+        for (const [, tag, attrs] of this._innerHTML.matchAll(/<(button|input|div)\b([^>]*(?:data-fin-|data-route-|data-s2p-alert-|data-s2p-sp-save|s2p-aq-fin-save-hint)[^>]*)>/g)) {
+          const el = new MiniNode(tag);
+          for (const [, name, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) el.setAttribute(name,value);
+          if (attrs.includes('data-fin-legend')) el.setAttribute('data-fin-legend','');
+          el.className = el.getAttribute('class') || '';
+          el.disabled = /\sdisabled\b/.test(attrs);
+          el.value = el.getAttribute('value') || '';
+          el.parentElement = this;
+          this.children.push(el);
+        }
+      }
       // Materialize actual R6 controls for delegated events and in-place slot updates.
       if (/data-s2p-(itv-|audit-account|audit-trigger|audit-search|audit-clear-account)/.test(this._innerHTML)) {
         for (const [, tag, attrs] of this._innerHTML.matchAll(/<(button|input|textarea|span|div)\b([^>]* data-s2p-(?:itv-|grp-pin-id|audit-|sched-tab)[^>]*)>/g)) {
@@ -6707,7 +6720,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.7\.0/, 'drawer header shows v1.7.0');
+    assert.match(drawer.innerHTML, /v1\.8\.0/, 'drawer header shows v1.8.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -6890,7 +6903,7 @@ test('Scenario 38 (R4): Arch guardrail enum badges, .s2p-aq-fin-row-loss highlig
     assert.match(html, /data-s2p-fin-guard="high_roi_priority"[^>]*>[\s\S]*?高 ROI 优先/, 'high_roi_priority badge rendered');
     const lossRowCount = (html.match(/<tr class="s2p-aq-fin-row-loss">/g) || []).length;
     assert.equal(lossRowCount, 2, 'exactly 2 negative/deep-inversion rows get .s2p-aq-fin-row-loss');
-    assert.match(html, /<span class="s2p-aq-fin-attr-tag[^"]*">财务<\/span><span class="s2p-aq-fin-attr-msg">毛利深度倒挂/, 'financial reason prioritized with [财务] tag');
+    assert.match(html, /<span class="s2p-aq-fin-attr-tag[^"]*">财务<\/span><span class="s2p-aq-fin-attr-msg" title="毛利深度倒挂[^"]*">毛利深度倒挂/, 'financial reason prioritized with [财务] tag');
   } finally {
     h.teardown();
   }
@@ -7241,15 +7254,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.7.0 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.8.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.7.0', 'plugin.json version is 1.7.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.7\.0';/, 'loader.js PLUGIN_VERSION is 1.7.0');
+  assert.equal(manifest.version, '1.8.0', 'plugin.json version is 1.8.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.8\.0';/, 'loader.js PLUGIN_VERSION is 1.8.0');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
@@ -9108,4 +9121,111 @@ test('R7 gate states and responsive layout contracts',()=>{
     /sla-chip:not.*--s2p-text-muted.*font-weight:500/,
     /grp-conc-head .*justify-content:space-between;align-items:baseline/
   ])assert.match(r7Styles,rule);
+});
+
+test('R8 settings preserve rule parameters, route drafts and both version conflicts', async t => {
+  const requests = [];
+  const h = createHarness({
+    pathname: '/admin/settings', hash: '#plugin-account-quality',
+    fetchImpl: async (url, opts) => {
+      const body = opts.body && JSON.parse(opts.body);
+      if (opts.method === 'PUT' || url.endsWith('/test')) requests.push(body);
+      if (url.endsWith('/finops/watchdog')) return itvOk({enabled:true, capability:'actual_only',interval_minutes:10});
+      if (url.endsWith('/alerts/config')) return opts.method === 'PUT'
+        ? itvError(409,'ALERT_POLICY_VERSION_CONFLICT',{current_policy_version:11})
+        : itvOk({policy:{enabled:true,policy_version:10,rules:{
+          finops_negative_margin:{min_requests:31},finops_cost_burn_spike:{min_active_hours:8},
+          finops_cache_collapse:{min_eligible_reqs:35,min_eligible_tokens:72000}
+        }},channels:[{id:'vip',type:'webhook',name:'VIP',has_webhook_url:true,route_scope:{platforms:['anthropic'],group_keys:['group:12']}}]});
+      if (url.endsWith('/test')) return itvOk({route_scope_summary:'已测试全范围'});
+      if (url.endsWith('/config')) return opts.method === 'PUT'
+        ? itvError(409,'CONFIG_VERSION_CONFLICT',{current_config_version:4}) : itvOk({config_version:3});
+      if (url.endsWith('/what-if')) return itvOk({baseline_config_version:3,group_sla_diffs:[],account_diffs:[],
+        account_diff_summary:{net_changed_count:0},risk_gate:{requires_confirmation:false}});
+      return itvOk({groups:[{group_key:'group:12',display_name:'VIP 组',total_accounts:3}]});
+    }
+  });
+  t.after(()=>h.teardown());
+  h.mountSettingsHostDOM(); h.boot(); await wait(200);
+  const panel=h.document.querySelector('#settings-panel-account-quality');
+  function fire(root,selector,value){
+    const target=root.querySelector(selector);
+    assert.ok(target,selector);
+    if(value!==undefined)target.value=String(value);
+    root.dispatchEvent({type:value===undefined?'click':'input',target});
+  }
+  assert.match(panel.innerHTML,/巡检运行中 · 每 10 分钟/);
+  assert.match(panel.innerHTML,/可用性与调度告警 · 6 项.*FinOps 防失血告警 · 3 项/);
+  assert.match(panel.innerHTML,/已自动挂起/);
+  assert.match(panel.innerHTML,/Anthropic · VIP 组/);
+  fire(panel,'[data-s2p-alert-ch-edit="vip"]');
+  const modal=h.document.querySelector('.s2p-aq-alert-modal-backdrop');
+  assert.match(modal.innerHTML,/AND 关系/);
+  fire(modal,'[data-route-platform="anthropic"]');fire(modal,'[data-route-remove="group:12"]');
+  fire(modal,'[data-s2p-alert-m-test]');await wait(30);
+  assert.deepEqual(requests.at(-1).route_scope,{platforms:[],group_keys:[],include_global_events:false});
+  assert.match(modal.innerHTML,/已测试全范围/);
+  fire(modal,'[data-s2p-alert-m-close]');
+  fire(panel,'[data-fin-param="collapse_hit_pct"]',40);
+  assert.equal(panel.querySelector('[data-s2p-alert-policy-save]').disabled,true);
+  fire(panel,'[data-fin-param="collapse_hit_pct"]',11);
+  fire(panel,'[data-fin-param="min_drop_pp"]',41);
+  assert.equal(panel.querySelector('[data-s2p-alert-policy-save]').disabled,true);
+  fire(panel,'[data-fin-param="min_drop_pp"]',26);
+  fire(panel,'[data-s2p-alert-policy-save]');await wait(30);
+  const p=requests.at(-1);
+  assert.equal(p.expected_policy_version,10);
+  assert.equal(p.rules.finops_negative_margin.min_requests,31);
+  assert.equal(p.rules.finops_cost_burn_spike.min_active_hours,8);
+  assert.equal(p.rules.finops_cache_collapse.min_eligible_reqs,35);
+  assert.equal(p.rules.finops_cache_collapse.min_eligible_tokens,72000);
+  assert.match(panel.innerHTML,/本地 v10 → 线上最新 v11/);
+  assert.match(panel.innerHTML,/data-fin-param="collapse_hit_pct"[^>]*value="11"/);
+  fire(panel,'[data-fin-field="thin_margin_pct"]',8.5);
+  fire(panel,'[data-s2p-sp-save]');await wait(50);
+  assert.equal(requests.at(-1).expected_config_version,3);
+  assert.equal(requests.at(-1).finops.guardrail.thin_margin_pct,8.5);
+  assert.match(panel.innerHTML,/FinOps 红线与分组覆盖草稿已保留/);
+});
+
+test('R8 watchdog precedence, honest degradation, evidence and history R6 preview',async t=>{
+  const ent={entity_key:'finops:account:42',account_id:42,event_type:'finops_cache_collapse',severity:'critical',
+    metrics:{baseline_hit_pct:65,recent_hit_pct:8,extra_uncached_tokens:57000,estimated_waste_usd:null}};
+  const s={enabled:true,capability:'unavailable',stale:true,active_anomalies:[ent],pool_summary:{}};
+  const paths=[],previews=[];
+  const h=createHarness({fetchImpl:async(url,opts)=>{
+    paths.push(url);
+    if(url.includes('/finops/watchdog'))return itvOk(s);
+    if(url.includes('/alerts/history'))return itvOk({entries:[{event_type:ent.event_type,delivery_id:'event42',
+      route_scope_summary:'历史定向摘要',entities:[ent],status:'sent'}]});
+    if(url.includes('/overview'))return itvOk({accounts:[{account_id:42,status:'active',name:'VIP',schedulable:true,current_priority:10}],summary:{}});
+    if(url.endsWith('/intervene')){previews.push(JSON.parse(opts.body));return itvOk({before:{priority:10},after:{priority:150},group_impacts:[]});}
+    if(url.includes('/daily')||url.includes('/period')){
+      const rep=buildR4FinOpsPeriodFixture();rep.accounts=rep.accounts.slice(0,1);rep.pool_summary.negative_margin_accounts=0;rep.finops.guardrail_thresholds={thin_margin_pct:7.5};return itvOk(rep);
+    }
+    return itvOk({items:{},auto_refresh_seconds:0});
+  }});
+  t.after(()=>h.teardown());h.setAccountRows([{id:42,name:'VIP'}]);h.boot();await wait(130);
+  const click=(root,attr,value)=>{
+    const target=h.document.createElement('button');target.setAttribute(attr,value);
+    root.dispatchEvent({type:'click',target,stopPropagation(){}});
+  };
+  click(h.document.querySelector('[data-s2p-role="toolbar"]'),'data-s2p-action','sched-panel');await wait(100);
+  const drawer=h.document.querySelector('.s2p-aq-drawer-backdrop');
+  assert.match(drawer.innerHTML,/data-s2p-wd-state="alert" data-s2p-wd-stale="1"/);
+  assert.match(drawer.innerHTML,/仅破缓存生效/);assert.match(drawer.innerHTML,/高于 7.5% 健康线/);
+  assert.doesNotMatch(drawer.innerHTML,/≈\$0.00 估算/);
+  for(const [mode,change] of [['degraded',{active_anomalies:[]}],['warming',{capability:'full'}],
+    ['ok',{pool_summary:{has_sufficient_samples:true}}],['disabled',{enabled:false,active_anomalies:[ent]}]]){
+    Object.assign(s,change);click(drawer,'data-wd-refresh','1');await wait(20);
+    assert.ok(drawer.innerHTML.includes('data-s2p-wd-state="'+mode+'"'),mode);
+  }
+  click(drawer,'data-s2p-sched-tab','alerts');await wait(30);
+  click(drawer,'data-s2p-alert-h-finops','1');await wait(30);
+  assert.ok(paths.some(u=>u.includes('event_type=finops')));
+  assert.match(drawer.innerHTML,/历史定向摘要/);
+  click(drawer,'data-s2p-alert-h-toggle','event42');assert.match(drawer.innerHTML,/data-s2p-wd-detail="42"/);
+  click(drawer,'data-s2p-wd-intervene-acc','42');await wait(50);
+  assert.equal(previews.length,1);assert.equal(previews[0].account_id,42);assert.equal(previews[0].dry_run,true);
+  assert.ok(h.document.querySelector('[data-s2p-itv-backdrop]'));
 });

@@ -289,7 +289,7 @@ func MaskChannel(ch Channel, lastDelivery *ChannelLastDelivery) ChannelView {
 			authMode = AuthModeNone
 		}
 	}
-	return ChannelView{
+	return ChannelView{RouteScope: ch.RouteScope.clone(),
 		ID:               ch.ID,
 		Name:             ch.Name,
 		Type:             ch.Type,
@@ -499,8 +499,12 @@ func buildFeishuRequest(ctx context.Context, ch Channel, batch AlertBatch, now t
 		if name == "" {
 			name = ev.EntityKey
 		}
+		summary := markdownText(ev.Summary)
+		if IsFinOpsDomainEventType(ev.EventType) {
+			summary = "\n  " + summary
+		}
 		md.WriteString(fmt.Sprintf("- **[%s][%s]** `%s` (%s) — %s\n",
-			strings.ToUpper(ev.Severity), tag, name, EventDisplayName(ev.EventType), ev.Summary))
+			strings.ToUpper(ev.Severity), tag, markdownText(name), EventDisplayName(ev.EventType), summary))
 	}
 	if batch.OverflowCount > 0 {
 		md.WriteString(fmt.Sprintf("\n……及其他 **%d** 项异常，请前往 Sub2API 账号质量面板查看完整明细。", batch.OverflowCount))
@@ -592,7 +596,7 @@ func buildDingTalkRequest(ctx context.Context, ch Channel, batch AlertBatch, now
 			name = ev.EntityKey
 		}
 		md.WriteString(fmt.Sprintf("- **%s** (`%s`) — %s: %s\n",
-			EventDisplayName(ev.EventType), name, strings.ToUpper(ev.Severity), ev.Summary))
+			EventDisplayName(ev.EventType), markdownText(name), strings.ToUpper(ev.Severity), markdownText(ev.Summary)))
 	}
 	if batch.OverflowCount > 0 {
 		md.WriteString(fmt.Sprintf("\n……及其他 %d 项异常，请前往 Sub2API 账号质量面板查看完整明细。\n", batch.OverflowCount))

@@ -3,6 +3,10 @@ package scoring
 import (
 	"fmt"
 	"math"
+	"math/big"
+	"strconv"
+	"strings"
+	"sub2api-plugin-host/internal/telemetry"
 )
 
 // FinOps guardrail thresholds and reason/status enumerations (Blueprint §4.1–§4.2).
@@ -77,6 +81,77 @@ func ApplyFinOpsGuardrail(
 	actualCost, accountCost *MicroUSD,
 	grossMarginPct *float64,
 ) (RechargeRecommendation, FinOpsGuardrailOutcome) {
+	return ApplyFinOpsGuardrailWithThresholds(rec, capability, actualCost, accountCost, grossMarginPct, ResolveFinOpsGuardrailThresholds(telemetry.DefaultFinOpsConfig(), nil, ""))
+}
+
+type FinOpsGuardrailThresholds struct {
+	telemetry.FinOpsGuardrailCfg
+	MinCost, DeepLoss MicroUSD
+	GroupOverride     bool
+}
+
+func financeGroupKeys(ids []int64) []string {
+	var keys []string
+	for _, id := range ids {
+		if id > 0 {
+			keys = append(keys, fmt.Sprintf("group:%d", id))
+		}
+	}
+	return keys
+}
+func thresholdMoney(n float64) MicroUSD {
+	r, _ := ParseDecimalToRat(strconv.FormatFloat(n, 'f', -1, 64))
+	v, _ := RatToMicroUSD(r)
+	return v
+}
+func ResolveFinOpsGuardrailThresholds(fc telemetry.FinOpsConfig, keys []string, platform string) FinOpsGuardrailThresholds {
+	m := fc.Watchdog.GroupOverrides
+	if platform == "" {
+		for _, key := range keys {
+			if strings.HasPrefix(key, "platform:") {
+				platform = strings.TrimPrefix(key, "platform:")
+				break
+			}
+		}
+	}
+	r := m["platform:"+strings.ToLower(platform)].Apply(fc.Guardrail)
+	// Only explicitly supplied group values participate in the strict merge.
+	var merged telemetry.FinOpsGroupOverride
+	for _, k := range keys {
+		if !strings.HasPrefix(k, "group:") {
+			continue
+		}
+		g := m[k]
+		if g.MinCostUSD != nil && (merged.MinCostUSD == nil || *g.MinCostUSD < *merged.MinCostUSD) {
+			merged.MinCostUSD = g.MinCostUSD
+		}
+		if g.DeepInversionLossUSD != nil && (merged.DeepInversionLossUSD == nil || *g.DeepInversionLossUSD < *merged.DeepInversionLossUSD) {
+			merged.DeepInversionLossUSD = g.DeepInversionLossUSD
+		}
+		if g.DeepInversionMarginPct != nil && (merged.DeepInversionMarginPct == nil || *g.DeepInversionMarginPct > *merged.DeepInversionMarginPct) {
+			merged.DeepInversionMarginPct = g.DeepInversionMarginPct
+		}
+		if g.ThinMarginPct != nil && (merged.ThinMarginPct == nil || *g.ThinMarginPct > *merged.ThinMarginPct) {
+			merged.ThinMarginPct = g.ThinMarginPct
+		}
+		if g.HighROIMarginPct != nil && (merged.HighROIMarginPct == nil || *g.HighROIMarginPct > *merged.HighROIMarginPct) {
+			merged.HighROIMarginPct = g.HighROIMarginPct
+		}
+
+	}
+	r = merged.Apply(r)
+	if r.HighROIMarginPct <= r.ThinMarginPct {
+		r.HighROIMarginPct = max(fc.Guardrail.HighROIMarginPct, r.ThinMarginPct+1)
+	}
+	return FinOpsGuardrailThresholds{r, thresholdMoney(r.MinCostUSD), thresholdMoney(r.DeepInversionLossUSD), r != fc.Guardrail}
+}
+func ApplyFinOpsGuardrailWithThresholds(rec RechargeRecommendation, capability string, actualCost, accountCost *MicroUSD, grossMarginPct *float64, t FinOpsGuardrailThresholds) (RechargeRecommendation, FinOpsGuardrailOutcome) {
+	thin := strconv.FormatFloat(t.ThinMarginPct, 'f', -1, 64) + "%"
+	high := strconv.FormatFloat(t.HighROIMarginPct, 'f', -1, 64) + "%"
+	if t.GroupOverride {
+		thin += "，分组红线"
+		high += "，分组红线"
+	}
 	baseTier := rec.Tier
 	out := rec
 	out.BaseQualityTier = baseTier
@@ -92,7 +167,7 @@ func ApplyFinOpsGuardrail(
 
 	// Track pool-level negative margin flag whenever full financial data is available.
 	if capability == FinOpsCapabilityFull && actualCost != nil && accountCost != nil {
-		if (*actualCost - *accountCost) < 0 {
+		if *actualCost < *accountCost {
 			stats.IsNegativeMargin = true
 		}
 	}
@@ -117,7 +192,11 @@ func ApplyFinOpsGuardrail(
 
 	actual := *actualCost
 	cost := *accountCost
-	margin := actual - cost
+	delta := new(big.Int).Sub(big.NewInt(int64(actual)), big.NewInt(int64(cost)))
+	margin := MicroUSD(delta.Int64())
+	if !delta.IsInt64() {
+		margin = MicroUSD(delta.Sign()) * math.MaxInt64
+	}
 	loss := -margin
 	if margin < 0 && loss < 0 {
 		// Guard against -math.MinInt64 signed overflow when formatting loss magnitude.
@@ -126,7 +205,7 @@ func ApplyFinOpsGuardrail(
 
 	// Pre-check 4: Monetary materiality threshold ($1.00 on |actual_cost| or |account_cost|).
 	// Using unsigned magnitude handles negative actual_cost (chargebacks/adjustments) and math.MinInt64 safely.
-	if absMicroUSD(actual) < uint64(FinOpsGuardrailMinCostMicros) && absMicroUSD(cost) < uint64(FinOpsGuardrailMinCostMicros) {
+	if absMicroUSD(actual) < uint64(t.MinCost) && absMicroUSD(cost) < uint64(t.MinCost) {
 		out.FinOpsGuardrail = FinOpsGuardrailBelowCostThreshold
 		return out, stats
 	}
@@ -137,7 +216,7 @@ func ApplyFinOpsGuardrail(
 	}
 
 	// F1: Deep margin inversion -> mandatory stop_topup (including <= $0 revenue losing >= $5).
-	if margin <= -FinOpsDeepInversionLossMicros && ((actual > 0 && pct != nil && *pct < FinOpsDeepInversionPct) || actual <= 0) {
+	if margin <= -t.DeepLoss && ((actual > 0 && pct != nil && *pct < t.DeepInversionMarginPct) || actual <= 0) {
 		out.Tier = RechargeTierStopTopup
 		out.Label = rechargeTierChineseLabel(RechargeTierStopTopup)
 		out.FinOpsGuardrail = FinOpsGuardrailDeepInversionStop
@@ -176,7 +255,7 @@ func ApplyFinOpsGuardrail(
 	}
 
 	// F3: Thin margin (margin >= 0 and pct < 5% or nil) -> cap strong_topup to maintain; others pass.
-	if pct == nil || *pct < FinOpsThinMarginPct {
+	if pct == nil || *pct < t.ThinMarginPct {
 		if baseTier == RechargeTierStrongTopup {
 			out.Tier = RechargeTierMaintain
 			out.Label = rechargeTierChineseLabel(RechargeTierMaintain)
@@ -184,9 +263,9 @@ func ApplyFinOpsGuardrail(
 			out.TierChangedByFinOps = true
 			var reason string
 			if pct != nil {
-				reason = fmt.Sprintf("毛利率偏低（%.2f%% < 5%%），封顶正常维持，暂不建议强加仓", *pct)
+				reason = fmt.Sprintf("毛利率偏低（%.2f%% < %s），封顶正常维持，暂不建议强加仓", *pct, thin)
 			} else {
-				reason = "毛利率偏低（< 5%），封顶正常维持，暂不建议强加仓"
+				reason = "毛利率偏低（< " + thin + "），封顶正常维持，暂不建议强加仓"
 			}
 			out.Reasons = prependReason(out.Reasons, reason)
 			stats.Downgraded = true
@@ -197,11 +276,11 @@ func ApplyFinOpsGuardrail(
 	}
 
 	// F4: High quality + high ROI priority tag.
-	if baseTier == RechargeTierStrongTopup && margin > 0 && pct != nil && *pct >= FinOpsHighROIMarginPct {
+	if baseTier == RechargeTierStrongTopup && margin > 0 && pct != nil && *pct >= t.HighROIMarginPct {
 		out.Tier = RechargeTierStrongTopup
 		out.FinOpsGuardrail = FinOpsGuardrailHighROIPriority
 		out.ROIPriorityTag = ROIPriorityTagHighROI
-		reason := fmt.Sprintf("高质量高毛利（毛利率 %.2f%% ≥ 15%%，净毛利 +$%s），优先加仓", *pct, FormatUSD2(margin))
+		reason := fmt.Sprintf("高质量高毛利（毛利率 %.2f%% ≥ %s，净毛利 +$%s），优先加仓", *pct, high, FormatUSD2(margin))
 		out.Reasons = prependReason(out.Reasons, reason)
 		stats.IsHighROIPriority = true
 		return out, stats

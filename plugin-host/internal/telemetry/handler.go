@@ -31,18 +31,19 @@ func NewHandler(service *Service, plugins EnabledChecker) *Handler {
 	}
 }
 
+func (h *Handler) enabled(fn http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.plugins == nil || !h.plugins.IsEnabled(PluginIDAccountQuality) {
+			httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
+			return
+		}
+		fn(w, r)
+	})
+}
+
 // RegisterRoutes mounts account-quality routes wrapped by both admin auth and enabled guard.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler) http.Handler) {
-	guard := func(fn http.HandlerFunc) http.Handler {
-		return adminWrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if h.plugins == nil || !h.plugins.IsEnabled(PluginIDAccountQuality) {
-				httpx.WriteError(w, http.StatusNotFound, "PLUGIN_DISABLED", "plugin account-quality is not enabled")
-				return
-			}
-			fn(w, r)
-		}))
-	}
-
+	guard := func(fn http.HandlerFunc) http.Handler { return adminWrap(h.enabled(fn)) }
 	mux.Handle("POST /api/plugins/account-quality/metrics/batch", guard(h.handleBatchMetrics))
 	mux.Handle("GET /api/plugins/account-quality/accounts/{id}/detail", guard(h.handleAccountDetail))
 	mux.Handle("GET /api/plugins/account-quality/config", guard(h.handleGetConfig))

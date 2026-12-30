@@ -64,7 +64,7 @@ type EventType = string
 // AlertAction is a type alias for alert action strings ("firing" | "resolved" | "mixed" | "test").
 type AlertAction = string
 
-// Event types (6 runtime + 1 explicit test).
+// Event types (6 runtime + 3 financial + 1 explicit test).
 const (
 	EventAccountAuthDead         = "account_auth_dead"
 	EventAccountBalanceExhausted = "account_balance_exhausted"
@@ -125,7 +125,7 @@ func (e *TestRateLimitError) Unwrap() error {
 	return ErrTestRateLimited
 }
 
-// AllRuntimeEventTypes lists the 6 runtime-evaluated alert event types in canonical order.
+// AllRuntimeEventTypes lists the 9 automatically evaluated alert event types in canonical order.
 var AllRuntimeEventTypes = []string{
 	EventAccountAuthDead,
 	EventAccountBalanceExhausted,
@@ -133,9 +133,10 @@ var AllRuntimeEventTypes = []string{
 	EventGroupCapacityRisk,
 	EventBurstHardError,
 	EventAutoApplyFailure,
+	EventFinOpsNegativeMargin, EventFinOpsCostBurnSpike, EventFinOpsCacheCollapse,
 }
 
-// AllEventTypes lists all 7 event types including test_alert.
+// AllEventTypes lists all 10 event types including test_alert.
 var AllEventTypes = []string{
 	EventAccountAuthDead,
 	EventAccountBalanceExhausted,
@@ -143,10 +144,12 @@ var AllEventTypes = []string{
 	EventGroupCapacityRisk,
 	EventBurstHardError,
 	EventAutoApplyFailure,
+	EventFinOpsNegativeMargin, EventFinOpsCostBurnSpike, EventFinOpsCacheCollapse,
 	EventTestAlert,
 }
 
-func IsValidRuntimeEventType(v string) bool {
+func IsValidRuntimeEventType(v string) bool { return DomainOfEventType(v) != 0 }
+func IsRuntimeDomainEventType(v string) bool {
 	switch v {
 	case EventAccountAuthDead, EventAccountBalanceExhausted, EventTTFTCircuitBreak,
 		EventGroupCapacityRisk, EventBurstHardError, EventAutoApplyFailure:
@@ -227,6 +230,12 @@ func EventDisplayName(eventType string) string {
 		return "突发硬错误"
 	case EventAutoApplyFailure:
 		return "自动调权失败"
+	case EventFinOpsNegativeMargin:
+		return "毛利倒挂失血"
+	case EventFinOpsCostBurnSpike:
+		return "成本暴涨/预算超限"
+	case EventFinOpsCacheCollapse:
+		return "缓存命中率塌方"
 	case EventTestAlert:
 		return "连通性测试"
 	default:
@@ -239,6 +248,18 @@ func EventDisplayName(eventType string) string {
 // -----------------------------------------------------------------------------
 
 type RuleConfig struct {
+	MinRequests       *int     `json:"min_requests,omitempty"`
+	MinLossUSD        *float64 `json:"min_loss_usd,omitempty"`
+	SpikeMultiplier   *float64 `json:"spike_multiplier,omitempty"`
+	MinSpikeCostUSD   *float64 `json:"min_spike_cost_usd,omitempty"`
+	MinActiveHours    *int     `json:"min_active_hours,omitempty"`
+	BudgetWarnPct     *float64 `json:"budget_warn_pct,omitempty"`
+	MinBaselineHitPct *float64 `json:"min_baseline_hit_pct,omitempty"`
+	CollapseHitPct    *float64 `json:"collapse_hit_pct,omitempty"`
+	MinDropPP         *float64 `json:"min_drop_pp,omitempty"`
+	MinEligibleReqs   *int     `json:"min_eligible_reqs,omitempty"`
+	MinEligibleTokens *int     `json:"min_eligible_tokens,omitempty"`
+
 	MinAvailableConcurrencyRatio *float64 `json:"min_available_concurrency_ratio,omitempty"`
 	Enabled                      bool     `json:"enabled"`
 	Severity                     string   `json:"severity"`
@@ -249,6 +270,10 @@ type RuleConfig struct {
 }
 
 type RulesConfig struct {
+	FinOpsNegativeMargin RuleConfig `json:"finops_negative_margin"`
+	FinOpsCostBurnSpike  RuleConfig `json:"finops_cost_burn_spike"`
+	FinOpsCacheCollapse  RuleConfig `json:"finops_cache_collapse"`
+
 	AccountAuthDead         RuleConfig `json:"account_auth_dead"`
 	AccountBalanceExhausted RuleConfig `json:"account_balance_exhausted"`
 	TTFTCircuitBreak        RuleConfig `json:"ttft_circuit_break"`
@@ -258,6 +283,7 @@ type RulesConfig struct {
 }
 
 type PolicyConfig struct {
+	PolicyVersion    int64       `json:"policy_version"`
 	SchemaVersion    int         `json:"schema_version"`
 	Enabled          bool        `json:"enabled"`
 	CooldownMinutes  int         `json:"cooldown_minutes"`
@@ -271,7 +297,7 @@ type PolicyConfig struct {
 
 func DefaultPolicy() PolicyConfig {
 	agg := true
-	return PolicyConfig{
+	return PolicyConfig{PolicyVersion: 1,
 		SchemaVersion:    SchemaVersion,
 		Enabled:          false,
 		CooldownMinutes:  30,
@@ -279,7 +305,10 @@ func DefaultPolicy() PolicyConfig {
 		SendRecovery:     true,
 		BatchAggregate:   &agg,
 		SilencedUntil:    nil,
-		Rules: RulesConfig{
+		Rules: RulesConfig{FinOpsNegativeMargin: RuleConfig{Enabled: true, Severity: SeverityHigh, MinRequests: valuePtr(10), MinLossUSD: valuePtr(2.0)},
+			FinOpsCostBurnSpike: RuleConfig{Enabled: true, Severity: SeverityHigh, SpikeMultiplier: valuePtr(3.0), MinSpikeCostUSD: valuePtr(5.0), MinActiveHours: valuePtr(4), BudgetWarnPct: valuePtr(80.0)},
+			FinOpsCacheCollapse: RuleConfig{Enabled: true, Severity: SeverityHigh, MinBaselineHitPct: valuePtr(40.0), CollapseHitPct: valuePtr(15.0), MinDropPP: valuePtr(25.0), MinEligibleReqs: valuePtr(15), MinEligibleTokens: valuePtr(50000)},
+
 			AccountAuthDead: RuleConfig{
 				Enabled:  true,
 				Severity: SeverityCritical,
@@ -314,6 +343,39 @@ func DefaultPolicy() PolicyConfig {
 
 func (p PolicyConfig) Clone() PolicyConfig {
 	cp := p
+	if v := p.Rules.FinOpsNegativeMargin.MinRequests; v != nil {
+		cp.Rules.FinOpsNegativeMargin.MinRequests = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsNegativeMargin.MinLossUSD; v != nil {
+		cp.Rules.FinOpsNegativeMargin.MinLossUSD = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.SpikeMultiplier; v != nil {
+		cp.Rules.FinOpsCostBurnSpike.SpikeMultiplier = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.MinSpikeCostUSD; v != nil {
+		cp.Rules.FinOpsCostBurnSpike.MinSpikeCostUSD = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.MinActiveHours; v != nil {
+		cp.Rules.FinOpsCostBurnSpike.MinActiveHours = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.BudgetWarnPct; v != nil {
+		cp.Rules.FinOpsCostBurnSpike.BudgetWarnPct = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinBaselineHitPct; v != nil {
+		cp.Rules.FinOpsCacheCollapse.MinBaselineHitPct = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.CollapseHitPct; v != nil {
+		cp.Rules.FinOpsCacheCollapse.CollapseHitPct = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinDropPP; v != nil {
+		cp.Rules.FinOpsCacheCollapse.MinDropPP = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinEligibleReqs; v != nil {
+		cp.Rules.FinOpsCacheCollapse.MinEligibleReqs = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinEligibleTokens; v != nil {
+		cp.Rules.FinOpsCacheCollapse.MinEligibleTokens = valuePtr(*v)
+	}
 	if x := p.Rules.GroupCapacityRisk.MinAvailableConcurrencyRatio; x != nil {
 		v := *x
 		cp.Rules.GroupCapacityRisk.MinAvailableConcurrencyRatio = &v
@@ -338,6 +400,12 @@ func (p PolicyConfig) EffectiveBatchAggregate() bool {
 
 func (p *PolicyConfig) RuleByType(eventType string) (RuleConfig, bool) {
 	switch eventType {
+	case EventFinOpsNegativeMargin:
+		return p.Rules.FinOpsNegativeMargin, true
+	case EventFinOpsCostBurnSpike:
+		return p.Rules.FinOpsCostBurnSpike, true
+	case EventFinOpsCacheCollapse:
+		return p.Rules.FinOpsCacheCollapse, true
 	case EventAccountAuthDead:
 		return p.Rules.AccountAuthDead, true
 	case EventAccountBalanceExhausted:
@@ -353,6 +421,47 @@ func (p *PolicyConfig) RuleByType(eventType string) (RuleConfig, bool) {
 	default:
 		return RuleConfig{}, false
 	}
+}
+
+func validateFinOpsRules(p *PolicyConfig) error {
+	if v := p.Rules.FinOpsNegativeMargin.MinRequests; v == nil || !(*v >= 1 && *v <= 10000) {
+		return fmt.Errorf("%w: invalid min_requests", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsNegativeMargin.MinLossUSD; v == nil || !(*v >= 0.1 && *v <= 100000) {
+		return fmt.Errorf("%w: invalid min_loss_usd", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.SpikeMultiplier; v == nil || !(*v >= 1.5 && *v <= 20) {
+		return fmt.Errorf("%w: invalid spike_multiplier", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.MinSpikeCostUSD; v == nil || !(*v >= 0.5 && *v <= 100000) {
+		return fmt.Errorf("%w: invalid min_spike_cost_usd", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.MinActiveHours; v == nil || !(*v >= 1 && *v <= 23) {
+		return fmt.Errorf("%w: invalid min_active_hours", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCostBurnSpike.BudgetWarnPct; v == nil || !(*v >= 50 && *v <= 99) {
+		return fmt.Errorf("%w: invalid budget_warn_pct", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinBaselineHitPct; v == nil || !(*v >= 10 && *v <= 95) {
+		return fmt.Errorf("%w: invalid min_baseline_hit_pct", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.CollapseHitPct; v == nil || !(*v >= 0 && *v <= 80) {
+		return fmt.Errorf("%w: invalid collapse_hit_pct", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinDropPP; v == nil || !(*v >= 5 && *v <= 90) {
+		return fmt.Errorf("%w: invalid min_drop_pp", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinEligibleReqs; v == nil || !(*v >= 5 && *v <= 10000) {
+		return fmt.Errorf("%w: invalid min_eligible_reqs", ErrInvalidAlertConfig)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.MinEligibleTokens; v == nil || !(*v >= 1000 && *v <= 100000000) {
+		return fmt.Errorf("%w: invalid min_eligible_tokens", ErrInvalidAlertConfig)
+	}
+	cache := p.Rules.FinOpsCacheCollapse
+	if *cache.CollapseHitPct >= *cache.MinBaselineHitPct || *cache.MinDropPP > *cache.MinBaselineHitPct {
+		return fmt.Errorf("%w: invalid cache collapse thresholds", ErrInvalidAlertConfig)
+	}
+	return nil
 }
 
 // ValidatePolicy validates and normalizes a PolicyConfig against strict production bounds.
@@ -382,7 +491,10 @@ func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 		}
 	}
 
-	rules := []*RuleConfig{
+	if err := validateFinOpsRules(p); err != nil {
+		return err
+	}
+	rules := []*RuleConfig{&p.Rules.FinOpsNegativeMargin, &p.Rules.FinOpsCostBurnSpike, &p.Rules.FinOpsCacheCollapse,
 		&p.Rules.AccountAuthDead,
 		&p.Rules.AccountBalanceExhausted,
 		&p.Rules.TTFTCircuitBreak,
@@ -421,18 +533,31 @@ func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 
 // PolicyUpdateRequest is the partial/full overlay payload for PUT /alerts/config.
 type PolicyUpdateRequest struct {
-	Enabled          *bool                     `json:"enabled,omitempty"`
-	CooldownMinutes  *int                      `json:"cooldown_minutes,omitempty"`
-	MaxAlertsPerHour *int                      `json:"max_alerts_per_hour,omitempty"`
-	SendRecovery     *bool                     `json:"send_recovery,omitempty"`
-	BatchAggregate   *bool                     `json:"batch_aggregate,omitempty"`
-	SilencedUntilRaw json.RawMessage           `json:"silenced_until,omitempty"`
-	SilencedUntilSet bool                      `json:"-"`
-	SilencedUntil    *string                   `json:"-"`
-	Rules            map[string]RulePatchInput `json:"rules,omitempty"`
+	ExpectedPolicyVersion *int64                    `json:"expected_policy_version,omitempty"`
+	Enabled               *bool                     `json:"enabled,omitempty"`
+	CooldownMinutes       *int                      `json:"cooldown_minutes,omitempty"`
+	MaxAlertsPerHour      *int                      `json:"max_alerts_per_hour,omitempty"`
+	SendRecovery          *bool                     `json:"send_recovery,omitempty"`
+	BatchAggregate        *bool                     `json:"batch_aggregate,omitempty"`
+	SilencedUntilRaw      json.RawMessage           `json:"silenced_until,omitempty"`
+	SilencedUntilSet      bool                      `json:"-"`
+	SilencedUntil         *string                   `json:"-"`
+	Rules                 map[string]RulePatchInput `json:"rules,omitempty"`
 }
 
 type RulePatchInput struct {
+	MinRequests       *int     `json:"min_requests,omitempty"`
+	MinLossUSD        *float64 `json:"min_loss_usd,omitempty"`
+	SpikeMultiplier   *float64 `json:"spike_multiplier,omitempty"`
+	MinSpikeCostUSD   *float64 `json:"min_spike_cost_usd,omitempty"`
+	MinActiveHours    *int     `json:"min_active_hours,omitempty"`
+	BudgetWarnPct     *float64 `json:"budget_warn_pct,omitempty"`
+	MinBaselineHitPct *float64 `json:"min_baseline_hit_pct,omitempty"`
+	CollapseHitPct    *float64 `json:"collapse_hit_pct,omitempty"`
+	MinDropPP         *float64 `json:"min_drop_pp,omitempty"`
+	MinEligibleReqs   *int     `json:"min_eligible_reqs,omitempty"`
+	MinEligibleTokens *int     `json:"min_eligible_tokens,omitempty"`
+
 	MinAvailableConcurrencyRatio *float64 `json:"min_available_concurrency_ratio,omitempty"`
 	Enabled                      *bool    `json:"enabled,omitempty"`
 	Severity                     *string  `json:"severity,omitempty"`
@@ -447,25 +572,27 @@ type RulePatchInput struct {
 // -----------------------------------------------------------------------------
 
 type Channel struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Type        string    `json:"type"`
-	Enabled     bool      `json:"enabled"`
-	WebhookURL  string    `json:"webhook_url,omitempty"`
-	Secret      string    `json:"secret,omitempty"`
-	BotToken    string    `json:"bot_token,omitempty"`
-	ChatID      string    `json:"chat_id,omitempty"`
-	ThreadID    int64     `json:"thread_id,omitempty"`
-	APIBaseURL  string    `json:"api_base_url,omitempty"`
-	AuthMode    string    `json:"auth_mode,omitempty"`
-	Events      []string  `json:"events"`
-	MinSeverity string    `json:"min_severity"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	RouteScope  *RouteScope `json:"route_scope,omitempty"`
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Type        string      `json:"type"`
+	Enabled     bool        `json:"enabled"`
+	WebhookURL  string      `json:"webhook_url,omitempty"`
+	Secret      string      `json:"secret,omitempty"`
+	BotToken    string      `json:"bot_token,omitempty"`
+	ChatID      string      `json:"chat_id,omitempty"`
+	ThreadID    int64       `json:"thread_id,omitempty"`
+	APIBaseURL  string      `json:"api_base_url,omitempty"`
+	AuthMode    string      `json:"auth_mode,omitempty"`
+	Events      []string    `json:"events"`
+	MinSeverity string      `json:"min_severity"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
 }
 
 func (c Channel) Clone() Channel {
 	cp := c
+	cp.RouteScope = c.RouteScope.clone()
 	if c.Events != nil {
 		cp.Events = append([]string(nil), c.Events...)
 	}
@@ -490,6 +617,7 @@ type ChannelLastDelivery struct {
 
 // ChannelView is the strictly masked API output DTO. It NEVER contains plaintext secrets.
 type ChannelView struct {
+	RouteScope       *RouteScope          `json:"route_scope,omitempty"`
 	ID               string               `json:"id"`
 	Name             string               `json:"name"`
 	Type             string               `json:"type"`
@@ -513,34 +641,37 @@ type ChannelView struct {
 
 // ChannelUpsertRequest is the payload for POST /alerts/channels and PUT /alerts/channels/{id}.
 type ChannelUpsertRequest struct {
-	Name        string   `json:"name"`
-	Type        string   `json:"type"`
-	Enabled     *bool    `json:"enabled,omitempty"`
-	WebhookURL  string   `json:"webhook_url"`
-	Secret      string   `json:"secret"`
-	ClearSecret bool     `json:"clear_secret,omitempty"`
-	BotToken    string   `json:"bot_token"`
-	ChatID      string   `json:"chat_id"`
-	ThreadID    *int64   `json:"thread_id,omitempty"`
-	APIBaseURL  *string  `json:"api_base_url,omitempty"`
-	AuthMode    string   `json:"auth_mode"`
-	Events      []string `json:"events"`
-	MinSeverity string   `json:"min_severity"`
+	RouteScope  *RouteScope `json:"route_scope,omitempty"`
+	Name        string      `json:"name"`
+	Type        string      `json:"type"`
+	Enabled     *bool       `json:"enabled,omitempty"`
+	WebhookURL  string      `json:"webhook_url"`
+	Secret      string      `json:"secret"`
+	ClearSecret bool        `json:"clear_secret,omitempty"`
+	BotToken    string      `json:"bot_token"`
+	ChatID      string      `json:"chat_id"`
+	ThreadID    *int64      `json:"thread_id,omitempty"`
+	APIBaseURL  *string     `json:"api_base_url,omitempty"`
+	AuthMode    string      `json:"auth_mode"`
+	Events      []string    `json:"events"`
+	MinSeverity string      `json:"min_severity"`
 }
 
 // RuntimeStatus reports live alert engine metrics in GET/PUT /alerts/config.
 type RuntimeStatus struct {
-	AlertingActive                  bool `json:"alerting_active"`
-	Silenced                        bool `json:"silenced"`
-	FiringCount                     int  `json:"firing_count"`
-	ActiveChannels                  int  `json:"active_channels"`
-	Failed24h                       int  `json:"failed_24h"`
-	QueueDepth                      int  `json:"queue_depth"`
-	QueueCapacity                   int  `json:"queue_capacity"`
-	HourlySentCount                 int  `json:"hourly_sent_count"`
-	HourlyLimit                     int  `json:"hourly_limit"`
-	AllowInsecureHTTP               bool `json:"allow_insecure_http"`
-	PrivateHostsAllowlistConfigured bool `json:"private_hosts_allowlist_configured"`
+	FinOpsFiringCount               int   `json:"finops_firing_count"`
+	UnroutedEvents24h               int64 `json:"unrouted_events_24h"`
+	AlertingActive                  bool  `json:"alerting_active"`
+	Silenced                        bool  `json:"silenced"`
+	FiringCount                     int   `json:"firing_count"`
+	ActiveChannels                  int   `json:"active_channels"`
+	Failed24h                       int   `json:"failed_24h"`
+	QueueDepth                      int   `json:"queue_depth"`
+	QueueCapacity                   int   `json:"queue_capacity"`
+	HourlySentCount                 int   `json:"hourly_sent_count"`
+	HourlyLimit                     int   `json:"hourly_limit"`
+	AllowInsecureHTTP               bool  `json:"allow_insecure_http"`
+	PrivateHostsAllowlistConfigured bool  `json:"private_hosts_allowlist_configured"`
 }
 
 // AlertingRuntimeDiagnostics provides an O(1), zero-disk-scan health summary
@@ -582,26 +713,30 @@ type ConfigResponse struct {
 // -----------------------------------------------------------------------------
 
 type EntityAlertState struct {
-	EventType             string     `json:"event_type"`
-	EntityKey             string     `json:"entity_key"`
-	EntityName            string     `json:"entity_name"`
-	Platform              string     `json:"platform,omitempty"`
-	GroupLabel            string     `json:"group_label,omitempty"`
-	GroupIDs              []int64    `json:"group_ids,omitempty"`
-	State                 string     `json:"state"` // "ok" | "firing"
-	Severity              string     `json:"severity"`
-	FirstFiredAt          *time.Time `json:"first_fired_at,omitempty"`
-	LastEvaluatedAt       time.Time  `json:"last_evaluated_at"`
-	LastNotifiedAt        *time.Time `json:"last_notified_at,omitempty"`
-	LastResolvedAt        *time.Time `json:"last_resolved_at,omitempty"`
-	NotifiedInEpisode     bool       `json:"notified_in_episode"`
-	PendingConfirmTicks   int        `json:"pending_confirm_ticks"`
-	ConsecutiveCleanTicks int        `json:"consecutive_clean_ticks"`
-	FireCount             int        `json:"fire_count"`
-	SuppressedCount       int        `json:"suppressed_count"`
-	LastSummary           string     `json:"last_summary,omitempty"`
-	MaxNotifiedSeverity   string     `json:"max_notified_severity,omitempty"`
-	LastAttemptFailedAt   *time.Time `json:"last_attempt_failed_at,omitempty"`
+	LastObservedMetricInt64 *int64     `json:"last_observed_metric_int64,omitempty"`
+	LastObservedDayKey      string     `json:"last_observed_day_key,omitempty"`
+	TriggerBasis            string     `json:"trigger_basis,omitempty"`
+	GroupKeys               []string   `json:"group_keys,omitempty"`
+	EventType               string     `json:"event_type"`
+	EntityKey               string     `json:"entity_key"`
+	EntityName              string     `json:"entity_name"`
+	Platform                string     `json:"platform,omitempty"`
+	GroupLabel              string     `json:"group_label,omitempty"`
+	GroupIDs                []int64    `json:"group_ids,omitempty"`
+	State                   string     `json:"state"` // "ok" | "firing"
+	Severity                string     `json:"severity"`
+	FirstFiredAt            *time.Time `json:"first_fired_at,omitempty"`
+	LastEvaluatedAt         time.Time  `json:"last_evaluated_at"`
+	LastNotifiedAt          *time.Time `json:"last_notified_at,omitempty"`
+	LastResolvedAt          *time.Time `json:"last_resolved_at,omitempty"`
+	NotifiedInEpisode       bool       `json:"notified_in_episode"`
+	PendingConfirmTicks     int        `json:"pending_confirm_ticks"`
+	ConsecutiveCleanTicks   int        `json:"consecutive_clean_ticks"`
+	FireCount               int        `json:"fire_count"`
+	SuppressedCount         int        `json:"suppressed_count"`
+	LastSummary             string     `json:"last_summary,omitempty"`
+	MaxNotifiedSeverity     string     `json:"max_notified_severity,omitempty"`
+	LastAttemptFailedAt     *time.Time `json:"last_attempt_failed_at,omitempty"`
 }
 
 type StateFile struct {
@@ -628,6 +763,10 @@ func (s StateFile) Clone() StateFile {
 	}
 	for k, v := range s.Entities {
 		vc := v
+		vc.GroupKeys = append([]string(nil), v.GroupKeys...)
+		if v.LastObservedMetricInt64 != nil {
+			vc.LastObservedMetricInt64 = valuePtr(*v.LastObservedMetricInt64)
+		}
 		if v.GroupIDs != nil {
 			vc.GroupIDs = append([]int64(nil), v.GroupIDs...)
 		}
@@ -657,6 +796,7 @@ func (s StateFile) Clone() StateFile {
 // -----------------------------------------------------------------------------
 
 type AlertEventItem struct {
+	GroupKeys    []string       `json:"group_keys,omitempty"`
 	EventType    string         `json:"event_type"`
 	Action       string         `json:"action"` // "firing" | "resolved" | "test"
 	Severity     string         `json:"severity"`
@@ -686,16 +826,21 @@ type AlertBatch struct {
 
 // HistoryEntitySnapshot stores concise, secret-free Top 5 affected entity details for drawer display.
 type HistoryEntitySnapshot struct {
-	EntityKey  string `json:"entity_key"`
-	EntityName string `json:"entity_name"`
-	Platform   string `json:"platform,omitempty"`
-	GroupLabel string `json:"group_label,omitempty"`
-	Severity   string `json:"severity,omitempty"`
-	Summary    string `json:"summary,omitempty"`
+	AccountID  int64          `json:"account_id,omitempty"`
+	GroupKey   string         `json:"group_key,omitempty"`
+	EventType  string         `json:"event_type,omitempty"`
+	Metrics    map[string]any `json:"metrics,omitempty"`
+	EntityKey  string         `json:"entity_key"`
+	EntityName string         `json:"entity_name"`
+	Platform   string         `json:"platform,omitempty"`
+	GroupLabel string         `json:"group_label,omitempty"`
+	Severity   string         `json:"severity,omitempty"`
+	Summary    string         `json:"summary,omitempty"`
 }
 
 // HistoryEntry is one line in PLUGIN_DATA_DIR/alerts/history.jsonl (STRICTLY ZERO PLAINTEXT SECRETS).
 type HistoryEntry struct {
+	RouteScopeSummary   string                  `json:"route_scope_summary,omitempty"`
 	DeliveryID          string                  `json:"delivery_id"`
 	Timestamp           time.Time               `json:"timestamp"`
 	EventType           string                  `json:"event_type"`
@@ -740,18 +885,19 @@ type HistoryResponse struct {
 }
 
 type TestDeliveryResult struct {
-	DeliveryID      string    `json:"delivery_id"`
-	ChannelID       string    `json:"channel_id"`
-	ChannelName     string    `json:"channel_name"`
-	ChannelType     string    `json:"channel_type"`
-	EventType       string    `json:"event_type"`
-	Status          string    `json:"status"`
-	HTTPStatus      int       `json:"http_status"`
-	LatencyMs       int64     `json:"latency_ms"`
-	ErrorCode       string    `json:"error_code,omitempty"`
-	ErrorMessage    string    `json:"error_message,omitempty"`
-	ResponseExcerpt string    `json:"response_excerpt"`
-	SentAt          time.Time `json:"sent_at"`
+	RouteScopeSummary string    `json:"route_scope_summary,omitempty"`
+	DeliveryID        string    `json:"delivery_id"`
+	ChannelID         string    `json:"channel_id"`
+	ChannelName       string    `json:"channel_name"`
+	ChannelType       string    `json:"channel_type"`
+	EventType         string    `json:"event_type"`
+	Status            string    `json:"status"`
+	HTTPStatus        int       `json:"http_status"`
+	LatencyMs         int64     `json:"latency_ms"`
+	ErrorCode         string    `json:"error_code,omitempty"`
+	ErrorMessage      string    `json:"error_message,omitempty"`
+	ResponseExcerpt   string    `json:"response_excerpt"`
+	SentAt            time.Time `json:"sent_at"`
 }
 
 // -----------------------------------------------------------------------------
@@ -797,6 +943,7 @@ type AccountSignal struct {
 }
 
 type GroupSignal struct {
+	Platform                                                                       string
 	TotalConcurrency, AvailableConcurrency, ConcurrencyKnownCount                  int
 	ConcurrencyCoverage, SLATier                                                   string
 	EffectiveMinAvailAccounts                                                      *int
@@ -837,6 +984,7 @@ type HealthSnapshot struct {
 }
 
 type BlackoutOverrideGroupSignal struct {
+	Platform           string
 	FloorBreachRisk    bool     `json:"floor_breach_risk"`
 	FloorBreachReasons []string `json:"floor_breach_reasons,omitempty"`
 

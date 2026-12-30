@@ -19,6 +19,7 @@ const maxPinRequestBodyBytes = 16 << 10 // 16 KiB
 // Handler exposes all dynamic scoring, curve preview, priority sync, daily evaluation,
 // audit, and manual latency sample HTTP endpoints under /api/plugins/account-quality/*.
 type Handler struct {
+	Watchdog          *FinOpsWatchdog
 	whatIfSlots       chan struct{}
 	service           *Service
 	plugins           telemetry.EnabledChecker
@@ -78,6 +79,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("GET /api/plugins/account-quality/daily", guard(h.handleDailyReport))
 	mux.Handle("GET /api/plugins/account-quality/daily/dates", guard(h.handleDailyDates))
 	mux.Handle("GET /api/plugins/account-quality/period", guard(h.handlePeriodReport))
+	mux.Handle("GET /api/plugins/account-quality/finops/watchdog", guard(h.handleWatchdog))
 	mux.Handle("GET /api/plugins/account-quality/finops/export", guard(h.handleFinOpsExport))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/audit", guard(h.handleSchedulingAudit))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/admin-key", guard(h.handleGetAdminKey))
@@ -587,4 +589,24 @@ func (h *Handler) handleIntervene(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, resp)
+}
+
+func (h *Handler) handleWatchdog(w http.ResponseWriter, r *http.Request) {
+	refresh := false
+	if v, ok := r.URL.Query()["refresh"]; ok {
+		if len(v) != 1 || v[0] != "1" && v[0] != "0" && v[0] != "true" && v[0] != "false" {
+			httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid refresh")
+			return
+		}
+		refresh = v[0] == "1" || v[0] == "true"
+	}
+	if h.Watchdog == nil {
+		httpx.WriteJSON(w, FinOpsWatchdogSnapshot{LastStatus: "disabled"})
+		return
+	}
+	if refresh {
+		httpx.WriteJSON(w, h.Watchdog.Refresh(r.Context()))
+		return
+	}
+	httpx.WriteJSON(w, h.Watchdog.Snapshot())
 }

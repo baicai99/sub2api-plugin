@@ -191,7 +191,11 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	ev := h.evaluateRuntimeDiagnostics(r.Context())
-	httpx.WriteJSON(w, map[string]any{
+	var wd FinOpsWatchdogDiagnostics
+	if f := h.getDiagnosticsProviders().FinOpsWatchdog; f != nil {
+		wd = sanitizeWatchdog(f())
+	}
+	httpx.WriteJSON(w, map[string]any{"finops_watchdog": wd,
 		"status":          ev.diagStatus,
 		"version":         config.HostVersion,
 		"uptime_sec":      ev.uptimeSec,

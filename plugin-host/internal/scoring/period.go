@@ -312,13 +312,15 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		negativeMarginCount   int
 		deepInversionCount    int
 	)
+	fc := in.Config.EffectiveFinOps()
 	for i := range accountReports {
-		rec, outcome := ApplyFinOpsGuardrail(
+		a := accountReports[i]
+		rec, outcome := ApplyFinOpsGuardrailWithThresholds(
 			accountReports[i].RechargeRecommendation,
 			finopsCap,
 			accountReports[i].Totals.ActualCost,
 			accountReports[i].Totals.AccountCost,
-			accountReports[i].Totals.GrossMarginPct,
+			accountReports[i].Totals.GrossMarginPct, ResolveFinOpsGuardrailThresholds(fc, financeGroupKeys(in.AccountGroupIDs[a.AccountID]), a.Platform),
 		)
 		accountReports[i].RechargeRecommendation = rec
 		if outcome.IsHighROIPriority {
@@ -443,7 +445,7 @@ func BuildPeriodReport(in PeriodBuildInput) *PeriodReport {
 		byModel,
 		anyDayHasBreakdown,
 	)
-	finopsMeta := FinOpsMetadata{
+	finopsMeta := FinOpsMetadata{GuardrailThresholds: fc.Guardrail, LowMarginThresholdPct: fc.Guardrail.ThinMarginPct,
 		Capability:                  finopsCap,
 		Currency:                    "USD",
 		PrecisionMicros:             MicrosPerUSD,
@@ -791,11 +793,11 @@ func buildPeriodPoolDayBucket(date string, dr *DailyReport, finopsCap string) Pe
 	}
 
 	var (
-		exemptSum   int64
-		ttftP95Sum  float64
-		ttftP95W    int64
-		cacheRead   int64
-		cacheInput  int64
+		exemptSum  int64
+		ttftP95Sum float64
+		ttftP95W   int64
+		cacheRead  int64
+		cacheInput int64
 	)
 
 	for _, a := range dr.Accounts {

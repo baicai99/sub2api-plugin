@@ -103,10 +103,11 @@ type AlertingDiagnostics struct {
 
 // DiagnosticsProviders injects pure-value runtime diagnostics providers into Handler without reverse imports.
 type DiagnosticsProviders struct {
-	Scheduler   func() SchedulerDiagnostics
-	Persistence func() PersistenceDiagnostics
-	Database    func() DatabaseDiagnostics
-	Alerting    func() AlertingDiagnostics
+	FinOpsWatchdog func() FinOpsWatchdogDiagnostics
+	Scheduler      func() SchedulerDiagnostics
+	Persistence    func() PersistenceDiagnostics
+	Database       func() DatabaseDiagnostics
+	Alerting       func() AlertingDiagnostics
 }
 
 type subsystemStatuses struct {
@@ -318,4 +319,28 @@ func computeAlertingSubsystemStatus(d AlertingDiagnostics, hasProvider bool, sch
 		return HealthStatusDegraded
 	}
 	return HealthStatusOK
+}
+
+type FinOpsWatchdogDiagnostics struct {
+	Enabled           bool       `json:"enabled"`
+	Capability        string     `json:"capability"`
+	LastRunAt         *time.Time `json:"last_run_at"`
+	LastStatus        string     `json:"last_status"`
+	OLAPDeferredCount int64      `json:"olap_deferred_count"`
+	ActiveAnomalies   int        `json:"active_anomalies"`
+	Stale             bool       `json:"stale"`
+}
+
+func sanitizeWatchdog(d FinOpsWatchdogDiagnostics) FinOpsWatchdogDiagnostics {
+	switch d.Capability {
+	case "full", "actual_only", "unavailable":
+	default:
+		d.Capability = "unavailable"
+	}
+	switch d.LastStatus {
+	case "idle", "ok", "deferred_olap", "timeout", "error", "degraded", "disabled":
+	default:
+		d.LastStatus = "error"
+	}
+	return d
 }
