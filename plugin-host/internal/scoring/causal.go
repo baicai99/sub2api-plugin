@@ -182,6 +182,7 @@ type AutoHeartbeatState struct {
 const ModelTearingBridgeMaxAge = 15 * time.Minute
 
 type resolvedModelHealthBridge struct {
+	DataFresh          bool
 	Active             bool
 	Status             string // active|warming_bypassed|stale_bypassed|degraded_bypassed|disabled|unwired
 	SnapshotAgeSec     *int64
@@ -242,7 +243,7 @@ func resolveBridge(snap *ModelHealthBridgeSnapshot, c telemetry.AntiNoiseV2Confi
 		r.SnapshotAgeSec = &v
 	}
 	switch {
-	case !c.EffectiveModelTearingT1GateEnabled() || snap.LastStatus == "disabled":
+	case snap.LastStatus == "disabled":
 		r.Status = "disabled"
 	case snap.LastStatus == "idle" || snap.GeneratedAt.IsZero():
 		r.Status = "warming_bypassed"
@@ -251,9 +252,14 @@ func resolveBridge(snap *ModelHealthBridgeSnapshot, c telemetry.AntiNoiseV2Confi
 	case age < 0 || age > ModelTearingBridgeMaxAge:
 		r.Status = "stale_bypassed"
 	default:
+		r.DataFresh = true
 		r.Active = true
 		r.Status = "active"
 		r.Accounts = snap.Accounts
+	}
+	if !c.EffectiveModelTearingT1GateEnabled() {
+		r.Active = false
+		r.Status = "disabled"
 	}
 	return r
 }
@@ -356,11 +362,13 @@ func BuildCausalSnapshot(item AccountScoringOverviewItem, prev AccountScoringSta
 	if b.HasActiveEvidence {
 		observed = b.ObservedScore
 	}
-	c.ImbalanceDelta = round2(observed - c.WeightedSum)
+	c.ImbalanceDelta = min(0, round2(observed-c.WeightedSum))
 	c.BayesShrinkageDelta = round2(b.BayesScore - observed)
 	raw := round2(b.BayesScore - c.RuntimePenalty - c.TPSPenalty - c.TTFTPenalty)
 	c.FloorClampDelta = max(0, -raw)
-	c.HardCapDelta = round2(item.RawScore - clampFloat(raw, 0, 100))
+	if b.HardCap != nil {
+		c.HardCapDelta = min(0, round2(item.RawScore-clampFloat(raw, 0, 100)))
+	}
 	c.EMASmoothingDelta = round2(item.EMAScore - item.RawScore)
 	c.ReconciledScore = round2(c.WeightedSum + c.ImbalanceDelta + c.BayesShrinkageDelta - c.RuntimePenalty - c.TPSPenalty - c.TTFTPenalty + c.FloorClampDelta + c.HardCapDelta + c.EMASmoothingDelta)
 	c.sanitize()
@@ -375,10 +383,10 @@ func (c *CausalSnapshot) setWindowMetrics(w WindowTelemetry) {
 	}
 }
 
-func matchesGuard(ch PriorityApplyChange, tags []string) bool {
+func matchesGuard(ch PriorityApplyChange, tags map[string]struct{}) bool {
 	if ch.Causal != nil {
-		for _, tag := range tags {
-			if sliceContainsString(ch.Causal.GuardTags, tag) {
+		for _, tag := range ch.Causal.GuardTags {
+			if _, ok := tags[tag]; ok {
 				return true
 			}
 		}
@@ -471,7 +479,7 @@ func (p PriorityChangePlan) rampOrder() int {
 		return 0
 	}
 	if p.Causal != nil {
-		if p.PriorityDelta > 0 && sliceContainsString(p.Causal.GuardTags, GuardTagModelTearingBlockedT1) {
+		if p.PriorityDelta > 0 && (sliceContainsString(p.Causal.GuardTags, GuardTagModelTearingBlockedT1) || sliceContainsString(p.Causal.GuardTags, GuardTagModelTearingCappedT3)) {
 			return 1
 		}
 		if sliceContainsString(p.Causal.GuardTags, GuardTagProvenGoodExploreAligned) {
@@ -481,7 +489,7 @@ func (p PriorityChangePlan) rampOrder() int {
 	return 3
 }
 
-func (s *Service) recordAutoHeartbeat(now time.Time, runID string, noop bool) (AutoHeartbeatState, bool) {
+func (s *Service) recordAutoHeartbeat(now time.Time, runID string, noop bool, summary PriorityAuditSummary) (AutoHeartbeatState, bool) {
 	s.heartbeatMu.Lock()
 	defer s.heartbeatMu.Unlock()
 	h := &s.heartbeat
@@ -489,7 +497,7 @@ func (s *Service) recordAutoHeartbeat(now time.Time, runID string, noop bool) (A
 	if noop {
 		h.LastNoopAt = &now
 		h.NoopTicksSinceLastChange++
-	} else {
+	} else if summary.Applied > 0 || summary.PartialFailed > 0 {
 		h.LastAppliedAt = &now
 		h.LastAppliedRunID = runID
 		h.NoopTicksSinceLastChange = 0

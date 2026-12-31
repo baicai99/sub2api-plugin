@@ -68,17 +68,24 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Pointer fields distinguish an omitted setting from a numeric zero.
 	// Explicit null must not silently succeed as a no-op update.
-	var storm struct {
-		Multiplier json.RawMessage `json:"reminder_backoff_multiplier"`
-		Maximum    json.RawMessage `json:"max_reminders_per_incident"`
-		Rules      map[string]struct {
-			Confirm json.RawMessage `json:"confirm_ticks"`
-			Expire  json.RawMessage `json:"stale_expire_hours"`
-		} `json:"rules"`
+	type stormRule struct {
+		Confirm json.RawMessage `json:"confirm_ticks"`
+		Expire  json.RawMessage `json:"stale_expire_hours"`
 	}
-	if err := json.Unmarshal(body, &storm); err != nil || string(storm.Multiplier) == "null" || string(storm.Maximum) == "null" || string(storm.Rules[EventGroupCapacityRisk].Confirm) == "null" || string(storm.Rules[EventFinOpsCacheCollapse].Expire) == "null" {
+	storm := struct {
+		Multiplier json.RawMessage       `json:"reminder_backoff_multiplier"`
+		Maximum    json.RawMessage       `json:"max_reminders_per_incident"`
+		Rules      map[string]*stormRule `json:"rules"`
+	}{Rules: make(map[string]*stormRule)}
+	if err := json.Unmarshal(body, &storm); err != nil || storm.Rules == nil || string(storm.Multiplier) == "null" || string(storm.Maximum) == "null" {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "alert storm thresholds cannot be null")
 		return
+	}
+	for name, rule := range storm.Rules {
+		if name != strings.TrimSpace(name) || rule == nil || bytes.Equal(bytes.TrimSpace(rule.Confirm), []byte("null")) || bytes.Equal(bytes.TrimSpace(rule.Expire), []byte("null")) {
+			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "invalid rule name or null threshold")
+			return
+		}
 	}
 	if err := validateModelRuleJSON(body); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "model health rules and thresholds cannot be null")

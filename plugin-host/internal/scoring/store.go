@@ -1171,7 +1171,12 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 		hb.AuditFileBytes = fi.Size()
 	}
 	var earliest, latest time.Time
-	tags := strings.Split(opts.GuardTag, ",")
+	tags := make(map[string]struct{})
+	if opts.GuardTag != "" {
+		for _, t := range strings.Split(opts.GuardTag, ",") {
+			tags[t] = struct{}{}
+		}
+	}
 	rollbacksByTarget := make(map[string]*auditRollbackTracker)
 	out := make([]PriorityAuditRecord, 0, minInt(limit, len(lines)))
 	totalAvailable := 0

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -394,6 +396,15 @@ func cloneAccountScoringState(src AccountScoringState) AccountScoringState {
 	cp.ExploreStartedAt = copyTimePtr(src.ExploreStartedAt)
 	cp.ExploreCooldownUntil = copyTimePtr(src.ExploreCooldownUntil)
 	cp.LastExploredAt = copyTimePtr(src.LastExploredAt)
+	cp.LastProvenGoodAt = copyTimePtr(src.LastProvenGoodAt)
+	cp.ProbeStarts = slices.Clone(src.ProbeStarts)
+	cp.ActiveEdgeGuardTags = slices.Clone(src.ActiveEdgeGuardTags)
+	if src.LastCausalBaseline != nil {
+		b := *src.LastCausalBaseline
+		b.Point = cloneCausalPoint(b.Point)
+		b.DimWeighted = maps.Clone(b.DimWeighted)
+		cp.LastCausalBaseline = &b
+	}
 	return cp
 }
 
@@ -403,6 +414,13 @@ func cloneScoringStateFile(src ScoringStateFile) ScoringStateFile {
 		UpdatedAt:          src.UpdatedAt,
 		ScoringProfileHash: src.ScoringProfileHash,
 		Accounts:           make(map[string]AccountScoringState, len(src.Accounts)),
+	}
+	if src.AutoHeartbeat != nil {
+		h := *src.AutoHeartbeat
+		h.LastTickAt = copyTimePtr(h.LastTickAt)
+		h.LastNoopAt = copyTimePtr(h.LastNoopAt)
+		h.LastAppliedAt = copyTimePtr(h.LastAppliedAt)
+		cp.AutoHeartbeat = &h
 	}
 	for k, v := range src.Accounts {
 		cp.Accounts[k] = cloneAccountScoringState(v)

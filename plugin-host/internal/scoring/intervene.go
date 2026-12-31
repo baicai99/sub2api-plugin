@@ -394,12 +394,15 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		if state.Accounts == nil {
 			state.Accounts = map[string]AccountScoringState{}
 		}
+		next.LastCausalBaseline = ch.Causal.baseline()
 		state.Accounts[key] = next
 		state.UpdatedAt = now
 		s.recordMutationLocked([]int64{q.AccountID}, q.Action, now)
 		if err := s.store.SaveStateIfGen(gen, state); err != nil {
-			s.persistHealth.RecordStateSaveFailure(err, now, &state, gen)
-			r.PersistenceWarnings = append(r.PersistenceWarnings, "state_save_failed:"+classifyPersistenceErrorCode(err))
+			if !errors.Is(err, ErrStorePurged) {
+				s.persistHealth.RecordStateSaveFailure(err, now, &state, gen)
+				r.PersistenceWarnings = append(r.PersistenceWarnings, "state_save_failed:"+classifyPersistenceErrorCode(err))
+			}
 		} else if r.Status == "applied" {
 			if q.Action == "clear_auth_lock" || q.Action == "manual_undrain" && q.ResetWatermarks {
 				rec.WatermarksSet = append(rec.WatermarksSet, "auth")
@@ -414,7 +417,7 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		rec.InterventionFingerprint = q.fingerprint()
 		rec.InterventionResult = cloneInterventionResult(r)
 	}
-	if err := s.store.AppendAuditIfGen(gen, rec); err != nil {
+	if err := s.store.AppendAuditIfGen(gen, rec); err != nil && !errors.Is(err, ErrStorePurged) {
 		s.persistHealth.RecordAuditAppendFailure(err, now)
 		r.PersistenceWarnings = append(r.PersistenceWarnings, "audit_append_failed:"+classifyPersistenceErrorCode(err))
 	}
@@ -426,7 +429,7 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		s.replayCache = append(s.replayCache, rec)
 	}
 	if r.Status == "applied" || r.Status == "partial_failed" {
-		if len(r.PersistenceWarnings) == 0 && s.persistHealth.RecordFullPersistSuccess(now) {
+		if gen == s.store.PurgeGen() && len(r.PersistenceWarnings) == 0 && s.persistHealth.RecordFullPersistSuccess(now) {
 			s.resetAutoProbeThrottle()
 		}
 		s.InvalidateCache()

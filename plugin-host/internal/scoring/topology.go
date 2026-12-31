@@ -3,6 +3,7 @@ package scoring
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -837,8 +838,50 @@ func cloneScoreBreakdown(b ScoreBreakdown) ScoreBreakdown {
 	return cp
 }
 
+func cloneCausalPoint(p CausalPoint) CausalPoint {
+	p.GroupLeaderScore = copyFloat64Ptr(p.GroupLeaderScore)
+	p.CacheHitRatePct = copyFloat64Ptr(p.CacheHitRatePct)
+	p.TTFTP95Ms = copyIntPtr(p.TTFTP95Ms)
+	p.ErrorRatePct = copyFloat64Ptr(p.ErrorRatePct)
+	return p
+}
+
+func cloneTearingEvidence(items []ModelTearingEvidenceItem) []ModelTearingEvidenceItem {
+	out := slices.Clone(items)
+	for i := range out {
+		m := &out[i]
+		m.TTFTP95Ms = copyIntPtr(m.TTFTP95Ms)
+		m.ErrorRatePct = copyFloat64Ptr(m.ErrorRatePct)
+		m.Flags = slices.Clone(m.Flags)
+	}
+	return out
+}
+
 func cloneAccountOverviewItem(a AccountScoringOverviewItem) AccountScoringOverviewItem {
 	cp := a
+	cp.GuardTags = slices.Clone(a.GuardTags)
+	cp.ModelTearingEvidence = cloneTearingEvidence(a.ModelTearingEvidence)
+	if a.ProvenGoodMemory != nil {
+		m := *a.ProvenGoodMemory
+		m.LastProvenGoodAt = copyStringPtr(m.LastProvenGoodAt)
+		cp.ProvenGoodMemory = &m
+	}
+	if a.Causal != nil {
+		c := *a.Causal
+		if c.Before != nil {
+			p := cloneCausalPoint(*c.Before)
+			c.Before = &p
+		}
+		c.After = cloneCausalPoint(c.After)
+		c.GuardTags = slices.Clone(c.GuardTags)
+		c.Reasons = slices.Clone(c.Reasons)
+		c.ModelTearingEvidence = cloneTearingEvidence(c.ModelTearingEvidence)
+		c.Contributions = slices.Clone(c.Contributions)
+		for i := range c.Contributions {
+			c.Contributions[i].DeltaVsPrev = copyFloat64Ptr(c.Contributions[i].DeltaVsPrev)
+		}
+		cp.Causal = &c
+	}
 	cp.AuthLockUntil = copyStringPtr(a.AuthLockUntil)
 	cp.LastAuthErrorAt = copyStringPtr(a.LastAuthErrorAt)
 	cp.AuthResetAt = copyStringPtr(a.AuthResetAt)

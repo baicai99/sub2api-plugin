@@ -995,8 +995,8 @@ test('deferred tier shows the effective slot and bounded hint, live moves retain
     assert.match(html(2), /502/);
     assert.doesNotMatch(html(2), /评分（当前窗口/);
     assert.doesNotMatch(html(3), /评分（当前窗口/);
-    assert.match(html(2), /P10→P50 ↓/);
-    assert.match(html(3), /P10→P1 ↑/);
+    assert.match(html(2), /P10 → P50 ↓/);
+    assert.match(html(3), /P10 → P1 ↑/);
     assert.doesNotMatch(html(4), /onerror|<img|确认/);
   } finally { h.teardown(); }
 });
@@ -4451,7 +4451,7 @@ test('Scenario 21: describeReason isolates window health_reasons (high_ttft_avg,
   }
 });
 
-test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirectional rollback links, default-off filters, and trigger switch', async () => {
+test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirectional rollback links, server changes filter, and trigger switch', async () => {
   const auditRequests = [];
   const sampleEntries = [
     {
@@ -4551,7 +4551,7 @@ test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirection
         auditRequests.push(u);
         const trigMatch = u.match(/trigger=([^&]+)/);
         const trig = trigMatch ? decodeURIComponent(trigMatch[1]) : 'all';
-        const filtered = trig === 'all' ? sampleEntries : sampleEntries.filter((e) => e.trigger === trig);
+        const filtered = sampleEntries.filter(e => (trig === 'all' || e.trigger === trig) && (!u.includes('changes_only=true') || !e.dry_run));
         return jsonResponse({
           code: 0,
           data: {
@@ -4598,10 +4598,16 @@ test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirection
 
     assert.ok(auditRequests.length >= 1 && auditRequests[0].includes('trigger=all'), 'switching to audit tab should fetch /scheduling/audit');
 
-    // Default-off filters: BOTH chips aria-pressed="false" so dry_run entry is visible on first screen!
-    assert.match(schedDrawer.innerHTML, /data-s2p-audit-toggle-real="1" aria-pressed="false"/, '仅真实写入 must default to false');
-    assert.match(schedDrawer.innerHTML, /data-s2p-audit-toggle-issues="1" aria-pressed="false"/, '仅失败/熔断 must default to false');
-    assert.match(schedDrawer.innerHTML, /#dry00001/, 'dry_run entry must be visible when default filters are off');
+    // The server-side changes filter replaces the old duplicate client-only control.
+    assert.doesNotMatch(schedDrawer.innerHTML, /data-s2p-audit-toggle-real/);
+    assert.match(schedDrawer.innerHTML, /data-s2p-r10-audit-changes-only="1" aria-pressed="true"/);
+    assert.match(schedDrawer.innerHTML, /data-s2p-audit-toggle-issues="1" aria-pressed="false"/);
+    assert.doesNotMatch(schedDrawer.innerHTML, /#dry00001/);
+    const toggleChanges = () => schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-r10-audit-changes-only': '1' }) });
+    toggleChanges();
+    await wait(50);
+    assert.match(auditRequests.at(-1), /changes_only=false/);
+    assert.match(schedDrawer.innerHTML, /#dry00001/);
     assert.match(schedDrawer.innerHTML, /仅预演/);
 
     // Bidirectional links rendered: rollback_of_run_id & rolled_back_by_run_id
@@ -4613,14 +4619,16 @@ test('Scenario 22: Audit tab timeline renders newest batch expanded, bidirection
     assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-batch="rollback-20261220T121000Z-e4f91a2c" disabled title="回滚批次不支持递归回滚"/);
     assert.match(schedDrawer.innerHTML, /data-s2p-rb-preview-row="rollback-20261220T121000Z-e4f91a2c"[^>]*disabled title="回滚批次不支持递归回滚"/);
 
-    // Newest 1 batch expanded by default -> shows P600→P1 ↑ (promote green) + 已恢复 badge
-    assert.match(schedDrawer.innerHTML, /s2p-aq-prio-promote[^>]*>P600→P1 ↑/);
+    // Newest 1 batch expanded by default -> shows P600 → P1 ↑ (promote green) + 已恢复 badge
+    assert.match(schedDrawer.innerHTML, /s2p-aq-prio-promote[^>]*>P600 → P1 ↑/);
     assert.match(schedDrawer.innerHTML, /已恢复/);
 
-    // Toggle "仅真实写入" -> hides dry_run entry (#dry00001)
-    schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-toggle-real': '1' }) });
-    await wait(40);
-    assert.equal(schedDrawer.innerHTML.includes('#dry00001'), false, '仅真实写入 should filter out dry_run entries');
+    toggleChanges();
+    await wait(50);
+    assert.match(auditRequests.at(-1), /changes_only=true/);
+    assert.doesNotMatch(schedDrawer.innerHTML, /#dry00001/);
+    toggleChanges();
+    await wait(50);
 
     // Toggle "仅失败/熔断" -> keeps ONLY auto batch with failed/circuit-break (#a1b2c3d4)
     schedDrawer.dispatchEvent({ type: 'click', target: makeEl('button', { 'data-s2p-audit-toggle-issues': '1' }) });
@@ -8787,7 +8795,7 @@ test('Scenario 57 (R6): runtime micro badge preserves the third row and multilin
   const h = await interventionHarness(t, { is_rate_limited_now: true, pinned: true, assigned_tier: 'T6',
     dynamic_score: 78, projected_priority: 50, probe_recommended: true });
   const status = h.tbody.children[0].querySelector('td[data-s2p-col="status"]').innerHTML;
-  assert.match(status, /限流中.*s2p-aq-cell-sub.*itv-col5-tag.*Pin.*s2p-aq-dyn-line.*T6.*动态 78.*P950→P50 ↑.*待复检/);
+  assert.match(status, /限流中.*s2p-aq-cell-sub.*itv-col5-tag.*Pin.*s2p-aq-dyn-line.*T6.*动态 78.*P950 → P50 ↑.*待复检/);
   assert.doesNotMatch(status.split('s2p-aq-dyn-line')[1], /itv-col5-tag/);
   await h.preview('manual_drain');
   h.edit('itv-reason-input', 'error\nsk-proj-1234567890abcdef auth\rBearer user:secret cfg\tapi_key=example note\u0085eyJheader.payload.sig  排\u0081查\u200b\u0081Bearer user:secret');
@@ -9081,7 +9089,7 @@ function r7View() {
   const end=LOADER_SOURCE.indexOf('function scheduleCurvePreview()',start);
   const escape=LOADER_SOURCE.slice(LOADER_SOURCE.indexOf('function escapeHtml(val)'),LOADER_SOURCE.indexOf('\n  }',LOADER_SOURCE.indexOf('function escapeHtml(val)'))+4);
   const section = (a,b) => LOADER_SOURCE.slice(LOADER_SOURCE.indexOf(a), LOADER_SOURCE.indexOf(b,LOADER_SOURCE.indexOf(a)));
-  vm.runInNewContext([escape, section('function itvChars(text)', 'function itvPinIcon('),
+  vm.runInNewContext([escape, section('function formatPriorityProjHtml(', 'function getScoreColor('), section('function itvChars(text)', 'function itvPinIcon('),
     section('var itvSecrets =', 'function itvReasonLength('), section('// R10. One guard dictionary','function drawerAuditRow('),
     section('var antiNoiseGroups =','var DEFAULT_SCORING_CONFIG ='), LOADER_SOURCE.slice(start,end)].join('\n'),view);
   return view;
@@ -9856,14 +9864,40 @@ test('R10 anti-noise draft, v1.9 read-only replay and versioned save use distinc
 test('R10 reminder presets update the preview and versioned policy without auto-enabling alerts',async t=>{
   const {panel,fire,writes}=await r8SettingsFixture(t,false,{},false);
   assert.match(panel.innerHTML,/30m → 60m → 120m → 240m → 480m/);
+  const activePresets = () => panel.querySelectorAll('[data-s2p-r10-reminder]').filter(chip => chip.classList.contains('s2p-aq-active')).map(chip => chip.getAttribute('value'));
+  assert.deepEqual(activePresets(), ['2', '5']);
   fire('[data-s2p-alert-policy="reminder_backoff_multiplier"]',3);
   fire('[data-s2p-alert-policy="max_reminders_per_incident"]',3);
   assert.match(panel.querySelector('[data-s2p-r10-preview]').innerHTML,/30m → 90m → 270m/);
+  assert.deepEqual(activePresets(), ['3', '3']);
   fire('[data-s2p-r10-reminder="reminder_backoff_multiplier"]');
+  assert.deepEqual(activePresets(), ['1', '3']);
   fire('[data-s2p-alert-policy-save]');
   await wait(40);
   assert.equal(writes[0].expected_policy_version,10);
   assert.equal(writes[0].enabled,false);
   assert.equal(writes[0].reminder_backoff_multiplier,1);
   assert.equal(writes[0].max_reminders_per_incident,3);
+});
+
+test('R10 drawer rendering, charts, skeletons and hover labels require no inline styles', () => {
+  const start = LOADER_SOURCE.indexOf('function renderDrawer()');
+  const end = LOADER_SOURCE.indexOf('function onDrawerClick', start);
+  assert.ok(start > 0 && end > start);
+  const drawer = LOADER_SOURCE.slice(start, end);
+  assert.doesNotMatch(drawer, /\bstyle\s*=|\.style\.|\son[a-z]+\s*=\s*["']/i);
+  assert.match(drawer, /<rect class="s2p-aq-mece-seg"/);
+  assert.match(drawer, /causalBar\(v,/);
+});
+
+test('R10 audit diff signs and colors are independent for errors, TTFT and cache', () => {
+  const view = r7View(), c = r10Snapshot();
+  Object.assign(c.before, {ttft_p95_ms:6600,error_rate_pct:0.2,cache_hit_rate_pct:80});
+  Object.assign(c.after, {ttft_p95_ms:13400,error_rate_pct:1.2,cache_hit_rate_pct:71});
+  const panel = view.causalPanel({causal:c}, '');
+  assert.match(panel, /s2p-aq-r10-down">\+103\.0%.*s2p-aq-r10-down">\+1\.0 pp.*s2p-aq-r10-down">-9\.0 pp/);
+  assert.match(panel, /∑ 75\.00 = <strong>75\.00<\/strong>.*\(.*-21\.00.*\)/);
+  [c.before,c.after]=[c.after,c.before];
+  assert.match(view.causalPanel({causal:c}, ''), /s2p-aq-r10-up">-50\.7%.*s2p-aq-r10-up">-1\.0 pp.*s2p-aq-r10-up">\+9\.0 pp/);
+  assert.doesNotMatch(view.causalPanel({}, '单号回滚'), /单号回滚/);
 });

@@ -164,3 +164,16 @@ func TestR10AlertingPolicyBounds(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestR10RejectAmbiguousRulesWithoutVersionChange(t *testing.T) {
+	e := mhEngine(t)
+	h := NewHandler(e, nil)
+	before := e.policy.PolicyVersion
+	for _, rules := range []string{`null`, `{" group_capacity_risk ":{"confirm_ticks":2}}`, `{" group_capacity_risk ":{"confirm_ticks":null}}`, `{"group_capacity_risk":null}`, `{"account_auth_dead":{"confirm_ticks":null}}`, `{"account_auth_dead":{"stale_expire_hours":null}}`, `{"finops_cache_collapse":{"STALE_EXPIRE_HOURS": null }}`} {
+		w := httptest.NewRecorder()
+		h.handlePutConfig(w, httptest.NewRequest("PUT", "/", strings.NewReader(`{"rules":`+rules+"}")))
+		if w.Code != 400 || e.policy.PolicyVersion != before {
+			t.Fatal(rules, w.Code, e.policy.PolicyVersion)
+		}
+	}
+}

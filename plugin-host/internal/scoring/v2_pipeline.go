@@ -902,7 +902,7 @@ func isZeroTrafficZombieProbeDamped(c telemetry.AntiNoiseV2Config, b resolvedMod
 	if !c.EffectiveZeroTrafficProbeDampingEnabled() || short.TotalRequests() != 0 || long.TotalRequests() != 0 {
 		return false
 	}
-	if b.Active {
+	if b.DataFresh || b.Active {
 		sig := b.Accounts[id]
 		return sig.Traffic7dSuccessKnown && sig.Traffic7dSuccessTotal == 0 && (sig.HasZombiePlan || sig.ProbeTotal24h >= 4 && (sig.ProbeFailRate24hPct >= 50 || sig.ProbeFail24h*2 >= sig.ProbeTotal24h))
 	}

@@ -157,3 +157,15 @@ func TestR10BridgeDualWindowSQL(t *testing.T) {
 		t.Fatal(err, d)
 	}
 }
+
+func TestR10BridgeOnlyConsumesThreeGroups(t *testing.T) {
+	for level := int32(0); level < 4; level++ {
+		sql := usageWindowSQL(level, true)
+		if !strings.Contains(sql, "(VALUES (true,false), (false,false), (false,true)) AS windows(bridge_day, pool_total)") || strings.Contains(sql, "GROUPING SETS") || strings.Count(sql, "FROM usage_logs") != 1 {
+			t.Fatal(level, sql)
+		}
+		if !strings.Contains(usageWindowSQL(level, false), "GROUPING SETS ((account_id, model_norm), (model_norm))") {
+			t.Fatal("foreground aggregation changed")
+		}
+	}
+}

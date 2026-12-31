@@ -361,9 +361,9 @@ func (h *Handler) handlePeriodReport(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := 50
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+	if raw := q.Get("limit"); q.Has("limit") {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil {
+		if err != nil || strings.HasPrefix(raw, "+") || len(q["limit"]) != 1 {
 			httpx.WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "limit must be an integer")
 			return
 		}
@@ -397,7 +397,7 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 	var accountID *int64
 	if q.Has("account_id") {
 		id, err := strconv.ParseInt(q.Get("account_id"), 10, 64)
-		if err != nil || id <= 0 || len(q["account_id"]) != 1 {
+		if err != nil || id <= 0 || strings.HasPrefix(q.Get("account_id"), "+") || len(q["account_id"]) != 1 {
 			httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid account_id")
 			return
 		}
@@ -414,12 +414,24 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 	}
 	tags := q.Get("guard_tag")
 	if q.Has("guard_tag") {
-		for _, tag := range strings.Split(tags, ",") {
-			if _, ok := AllValidGuardTags[tag]; !ok || len(q["guard_tag"]) != 1 {
+		if len(q["guard_tag"]) != 1 || strings.Count(tags, ",") >= len(AllValidGuardTags) {
+			httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid guard_tag")
+			return
+		}
+		parts := strings.Split(tags, ",")
+		unique := parts[:0]
+		seen := make(map[string]struct{}, len(parts))
+		for _, tag := range parts {
+			if _, ok := AllValidGuardTags[tag]; !ok {
 				httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid guard_tag")
 				return
 			}
+			if _, ok := seen[tag]; !ok {
+				seen[tag] = struct{}{}
+				unique = append(unique, tag)
+			}
 		}
+		tags = strings.Join(unique, ",")
 	}
 	res, err := h.service.ListAuditFiltered(AuditListOptions{ChangesOnly: changesOnly, GuardTag: tags, AccountID: accountID,
 		Limit:   limit,
@@ -643,7 +655,7 @@ func (h *Handler) handleAccountCausalTimeline(w http.ResponseWriter, r *http.Req
 	limit := 20
 	if q.Has("limit") {
 		limit, err = strconv.Atoi(q.Get("limit"))
-		if err != nil || limit < 1 || limit > 100 || len(q["limit"]) != 1 {
+		if err != nil || limit < 1 || limit > 100 || strings.HasPrefix(q.Get("limit"), "+") || len(q["limit"]) != 1 {
 			invalid()
 			return
 		}

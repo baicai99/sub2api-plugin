@@ -1785,3 +1785,19 @@ func TestClassifiedEventsCTE_OverflowSafeJSONBCasts(t *testing.T) {
 			strings.Count(branch1Where, "ELSE NULL"), branch1Where)
 	}
 }
+
+func TestR10RejectScoringNullCaseInsensitive(t *testing.T) {
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := store.Get().ConfigVersion
+	h := NewHandler(NewService(&mockRepo{}, store), nil)
+	for _, key := range []string{"Scoring", "SCORING", "sCoRiNg", "scoring"} {
+		w := httptest.NewRecorder()
+		h.handlePutConfig(w, httptest.NewRequest("PUT", "/", strings.NewReader(`{"`+key+`":null}`)))
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "INVALID_JSON") || store.Get().ConfigVersion != before {
+			t.Fatal(key, w.Code, w.Body.String())
+		}
+	}
+}

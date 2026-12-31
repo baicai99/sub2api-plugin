@@ -322,7 +322,7 @@ func (s *Service) UpdateConfigJSONWithOptions(ctx context.Context, raw []byte, o
 			continue
 		}
 		var scoring map[string]json.RawMessage
-		if json.Unmarshal(body, &scoring) != nil {
+		if json.Unmarshal(body, &scoring) != nil || scoring == nil {
 			return AccountQualityConfig{}, ErrInvalidJSON
 		}
 		for key := range scoring {

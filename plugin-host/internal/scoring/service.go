@@ -1211,7 +1211,7 @@ func (s *Service) applySchedulingLocked(
 	noop := trigger == "auto" && !dryRun && len(kept) == 0 && len(persistenceWarnings) == 0 && execErr == nil
 	saveState := true
 	if trigger == "auto" && !dryRun {
-		hb, due := s.recordAutoHeartbeat(now, runID, noop)
+		hb, due := s.recordAutoHeartbeat(now, runID, noop, summary)
 		evalRes.stateFile.AutoHeartbeat = &hb
 		saveState = !noop || due || criticalStateChange(evalRes.initialState, evalRes.stateFile)
 	}
@@ -1701,6 +1701,7 @@ func (s *Service) RollbackScheduling(
 					st.LastProjectedPriority = newPrio
 					st.LastSeenActiveAt = &ts
 				}
+				st.LastCausalBaseline = ch.Causal.baseline()
 				baseState.Accounts[key] = st
 			}
 			s.recordMutationLocked(mutatedIDs, "rollback", now)
@@ -2033,7 +2034,7 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 		}
 		ch.Causal = manualSnapshot(ch, GuardTagManualPin, reason, updatedCfg.EffectiveScoring(), pinItems)
 		rec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: updatedCfg.EffectiveScoring().EffectiveAlgorithmVersion(), RunID: resp.RunID, Trigger: "pin", ExecutedAt: now.Format(time.RFC3339Nano), PinnedState: &wantPinned, ActorAuthType: actorType, Reason: reason, Changes: []PriorityApplyChange{ch}}
-		if err := s.store.AppendAuditIfGen(gen, rec); err != nil {
+		if err := s.store.AppendAuditIfGen(gen, rec); err != nil && !errors.Is(err, ErrStorePurged) {
 			s.persistHealth.RecordAuditAppendFailure(err, now)
 			resp.PersistenceWarnings = []string{"audit_append_failed:" + classifyPersistenceErrorCode(err)}
 		}
@@ -4546,7 +4547,7 @@ func buildPriorityPlans(
 		if causal == nil {
 			causal = BuildCausalSnapshot(item, AccountScoringState{})
 		}
-		plan := PriorityChangePlan{Causal: causal, emergency: item.HealthState == HealthStateDead || item.HealthState == HealthStateQuarantined || item.burstFastDemote,
+		plan := PriorityChangePlan{Causal: causal, emergency: item.CanaryState == "explore_aborted" || item.CanaryState == "aborted_backoff" || item.HealthState == HealthStateDead || item.HealthState == HealthStateQuarantined || item.burstFastDemote,
 			AccountID:         item.AccountID,
 			AccountName:       item.Name,
 			OldPriority:       item.CurrentPriority,

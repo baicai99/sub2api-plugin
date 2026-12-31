@@ -672,11 +672,16 @@ func usageWindowSQL(level int32, daily bool) string {
 		base = ", actual_cost"
 		costs = `, COALESCE(SUM(actual_cost::NUMERIC), 0)::TEXT AS actual_cost_dec`
 	}
-	var rangeColumn, rangeJoin, rangeGroup string
+	var rangeColumn, rangeJoin string
+	groupKey := "(GROUPING(account_id) = 1) AS is_model_total, COALESCE(account_id, 0)::BIGINT AS account_id"
+	grouping := "GROUPING SETS ((account_id, model_norm), (model_norm))"
 	if daily {
 		rangeColumn = ", bridge_day"
-		rangeJoin = " CROSS JOIN (VALUES (true), (false)) AS windows(bridge_day) WHERE bridge_day OR created_at >= $4"
-		rangeGroup = "bridge_day, "
+		// R9 uses account and pool percentiles. Only account cells are consumed
+		// by the daily bridge, so expand to exactly these three groups.
+		rangeJoin = " CROSS JOIN (VALUES (true,false), (false,false), (false,true)) AS windows(bridge_day, pool_total) WHERE bridge_day OR created_at >= $4"
+		groupKey = "pool_total AS is_model_total, CASE WHEN pool_total THEN 0 ELSE account_id END::BIGINT AS account_id"
+		grouping = "bridge_day, pool_total, CASE WHEN pool_total THEN 0 ELSE account_id END, model_norm"
 	}
 	return `WITH base AS (
  SELECT
@@ -696,8 +701,7 @@ func usageWindowSQL(level int32, daily bool) string {
     AND created_at >= $2 AND created_at < $3
 )
 SELECT
-  (GROUPING(account_id) = 1) AS is_model_total,
-  COALESCE(account_id, 0)::BIGINT AS account_id,
+  ` + groupKey + `,
   model_norm AS model,
   COUNT(*)::BIGINT AS success_count,
   COUNT(*) FILTER (WHERE first_token_ms IS NOT NULL AND first_token_ms > 0)::BIGINT AS ttft_sample_count,
@@ -722,7 +726,7 @@ SELECT
   COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE ` + largeColdSQL + `), 0)::BIGINT AS large_cold_start_read_tokens
   ` + costs + rangeColumn + `
 FROM base` + rangeJoin + `
-GROUP BY ` + rangeGroup + `GROUPING SETS ((account_id, model_norm), (model_norm))
+GROUP BY ` + grouping + `
 ORDER BY is_model_total ASC, account_id ASC, success_count DESC, model_norm ASC;
 `
 }

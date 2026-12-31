@@ -602,7 +602,7 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlanWithGuard(ctx context.Context, p
 							step2Reason = "request_timeout"
 						} else {
 							if statusCode >= 200 && statusCode < 300 {
-								step2Reason = err.Error()
+								step2Reason = sanitizeCausalText(err.Error(), 240)
 							} else {
 								step2Reason = "schedulable_request_error"
 							}

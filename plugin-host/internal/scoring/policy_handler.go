@@ -220,7 +220,7 @@ func (s *Service) RecordConfigChangeAudit(b, c telemetry.AccountQualityConfig, o
 	diff(b.Scoring.GroupPolicies, c.Scoring.GroupPolicies, "", &keys)
 	now := s.nowFunc().UTC()
 	rec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: c.EffectiveScoring().EffectiveAlgorithmVersion(), RunID: generateRunID(now), ExecutedAt: now.Format(time.RFC3339Nano), Trigger: "config_change", Reason: sanitizeInterventionReason(o.ChangeReason), ActorAuthType: o.ActorAuthType, ConfigVersionBefore: &b.ConfigVersion, ConfigVersionAfter: &c.ConfigVersion, HighRiskAck: o.HighRiskAck, ChangedSections: sections, ChangedGroupKeys: keys, Changes: []PriorityApplyChange{}}
-	if e := s.store.AppendAuditIfGen(gen, rec); e != nil {
+	if e := s.store.AppendAuditIfGen(gen, rec); e != nil && !errors.Is(e, ErrStorePurged) {
 		s.persistHealth.RecordAuditAppendFailure(e, now)
 	}
 }

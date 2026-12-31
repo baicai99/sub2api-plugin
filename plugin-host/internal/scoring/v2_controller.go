@@ -1104,6 +1104,10 @@ func (c *v2ControlCtx) tryStartCanary(next AccountScoringState, reasons []string
 func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []string) (V2ControlOutput, AccountScoringState, bool) {
 	in := c.in
 	good := hasValidProvenGoodMemory(c.prev, c.anti, c.nowUTC)
+	peerP := in.Assignment.GroupBestHealthyPri
+	if good {
+		peerP = in.Assignment.GroupHighestActivePri
+	}
 	if in.ModelTearingBlocked || in.ZeroTrafficProbeDamped || !in.AllowColdStartExplore || !c.v2.EffectiveColdStartExploreEnabled() ||
 		!c.runtimeClean ||
 		in.Eval.Health.State != HealthStateIdle ||
@@ -1111,21 +1115,23 @@ func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []strin
 		in.Eval.Eval.Breakdown.ProbeAvailable ||
 		in.ShortWindowRequests != 0 ||
 		in.ShortWindowHardErrors != 0 ||
-		in.BurstHardErrors != 0 ||
-		(!good && (in.Assignment.GroupBestHealthyPri <= 0 || c.currP <= in.Assignment.GroupBestHealthyPri)) || c.currP <= c.tiers.Primary {
+		in.BurstHardErrors != 0 {
+		return V2ControlOutput{}, next, false
+	}
+	if peerP <= 0 || c.currP <= peerP || c.currP <= c.tiers.Primary {
+		// An idle former leader with no faster peer has no evidence for a
+		// demotion either. Route it through the existing missing-data hold.
+		if good {
+			c.in.Eval.Eval.SkipPriorityAdjust = true
+		}
 		return V2ControlOutput{}, next, false
 	}
 
 	cooldownDone := c.prev.ExploreCooldownUntil == nil || !c.nowUTC.Before(c.prev.ExploreCooldownUntil.UTC())
 	groupHasSlot := inherited(in.GroupHasCanarySlot, in.GroupCanariesActive < c.v2.MaxCanariesPerGroup)
 	hasBudget := in.ProbeBudgetRemaining > 0
-	exploreP := clampInt(in.Assignment.GroupBestHealthyPri, 1, 1000)
+	exploreP := clampInt(peerP, c.tiers.Primary, 1000)
 	if good {
-		active := in.Assignment.GroupHighestActivePri
-		if active == 0 {
-			active = c.tiers.Secondary
-		}
-		exploreP = clampInt(min(c.tiers.Secondary, active), c.tiers.Primary, c.currP-1)
 		reasons = append(reasons, GuardTagProvenGoodExploreAligned)
 	}
 
