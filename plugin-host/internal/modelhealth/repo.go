@@ -28,7 +28,13 @@ type key struct {
 	model string
 }
 
+type bridgeDataset struct {
+	usage, faults []AccountModelCell
+	traffic       map[int64]int64
+}
+
 type dataset struct {
+	bridge      *bridgeDataset
 	accounts    map[int64]AccountModelCell
 	usage       []AccountModelCell // account 0 = grouping set for the whole model
 	faults      []AccountModelCell
@@ -126,14 +132,30 @@ func (r *repository) load(ctx context.Context, q query, start, end time.Time, ex
 		group.SetLimit(2)
 	}
 	args := []any{ids, start, end}
+	var dailyUsage, dailyFaults *[]AccountModelCell
+	if background {
+		// Retain the configured R9 observation window while aggregating a full
+		// day for the bridge in the same two queries.
+		d.bridge = &bridgeDataset{traffic: make(map[int64]int64)}
+		dailyUsage, dailyFaults = &d.bridge.usage, &d.bridge.faults
+		args[1] = end.Add(-24 * time.Hour)
+	}
 	group.Go(func() error {
-		rows, cap, err := r.usage(gctx, args)
+		usageArgs := args
+		if background {
+			usageArgs = append(args, start)
+		}
+		rows, cap, err := r.usage(gctx, usageArgs, dailyUsage)
 		d.usage, d.capability = rows, cap
 		return err
 	})
 	if d.ops {
 		group.Go(func() error {
-			rows, err := r.faults(gctx, append(args, true, exempt), q.recovered)
+			faultArgs := append(args, true, exempt)
+			if background {
+				faultArgs = append(faultArgs, start)
+			}
+			rows, err := r.faultsWithDaily(gctx, faultArgs, q.recovered, dailyFaults)
 			if schemaError(err) {
 				r.opsUnavailable.Store(true)
 				d.ops = false
@@ -152,7 +174,7 @@ func (r *repository) load(ctx context.Context, q query, start, end time.Time, ex
 		return dataset{}, err
 	}
 	if len(d.plans) > 0 {
-		if err := r.traffic(ctx, start, end, d.plans, d.usage, q.probeAudit); err != nil {
+		if err := r.trafficWithDaily(ctx, start, end, d.plans, d.usage, q.probeAudit, d.bridge); err != nil {
 			return dataset{}, err
 		}
 	}
@@ -278,11 +300,15 @@ func money(raw string) (*scoring.MicroUSD, error) {
 	return &micros, nil
 }
 
-func (r *repository) usage(ctx context.Context, args []any) ([]AccountModelCell, string, error) {
+func (r *repository) usage(ctx context.Context, args []any, daily *[]AccountModelCell) ([]AccountModelCell, string, error) {
 	for {
 		level := r.costLevel.Load()
 		var result []AccountModelCell
-		err := r.read(ctx, usageSQL(level), args, func(rows pgx.Rows) error {
+		if daily != nil {
+			*daily = nil
+		}
+		err := r.read(ctx, usageWindowSQL(level, daily != nil), args, func(rows pgx.Rows) error {
+			var day bool
 			var c AccountModelCell
 			var samples, out, ms, e2eN, e2eOut, e2eMs, read, coldInput, coldRead int64
 			var p50 *float64
@@ -299,6 +325,9 @@ func (r *repository) usage(ctx context.Context, args []any) ([]AccountModelCell,
 			}
 			if level < 2 {
 				fields = append(fields, &cost)
+			}
+			if daily != nil {
+				fields = append(fields, &day)
 			}
 			if err := rows.Scan(fields...); err != nil {
 				return err
@@ -318,7 +347,11 @@ func (r *repository) usage(ctx context.Context, args []any) ([]AccountModelCell,
 			}
 			c.TPSEffective, _, _, c.TPSSampleCount, c.TPSSource = telemetry.ResolveEffectiveTPS(samples, out, ms, p50, e2eN, e2eOut, e2eMs)
 			c.CacheHitRatePct = cacheRate(&c, read, coldInput, coldRead)
-			result = append(result, c)
+			if day {
+				*daily = append(*daily, c)
+			} else {
+				result = append(result, c)
+			}
 			return nil
 		})
 		if level >= 3 || !costSchemaError(err) {
@@ -329,16 +362,29 @@ func (r *repository) usage(ctx context.Context, args []any) ([]AccountModelCell,
 }
 
 func (r *repository) faults(ctx context.Context, args []any, recovered bool) ([]AccountModelCell, error) {
+	return r.faultsWithDaily(ctx, args, recovered, nil)
+}
+
+func (r *repository) faultsWithDaily(ctx context.Context, args []any, recovered bool, daily *[]AccountModelCell) ([]AccountModelCell, error) {
 	var result []AccountModelCell
-	err := r.read(ctx, errorSQL, args, func(rows pgx.Rows) error {
+	sql := errorSQL
+	if daily != nil {
+		sql = errorDailySQL
+	}
+	err := r.read(ctx, sql, args, func(rows pgx.Rows) error {
+		var day bool
 		var c AccountModelCell
 		var visibleStatus *int
 		var visibleType string
-		if err := rows.Scan(
+		fields := []any{
 			&c.AccountID, &c.Model, &c.VisibleErrorCount, &c.RecoveredErrorCount, &c.ExemptErrorCount,
 			&c.TopErrorStatus, &c.TopErrorType, &visibleStatus, &visibleType, nil,
 			nil, nil, nil, &c.LatestErrorSummary,
-		); err != nil {
+		}
+		if daily != nil {
+			fields = append(fields, &day)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return err
 		}
 		if !recovered {
@@ -346,7 +392,11 @@ func (r *repository) faults(ctx context.Context, args []any, recovered bool) ([]
 		}
 		c.TopErrorType = clean(c.TopErrorType, 128)
 		c.LatestErrorSummary = clean(c.LatestErrorSummary, 200)
-		result = append(result, c)
+		if day {
+			*daily = append(*daily, c)
+		} else {
+			result = append(result, c)
+		}
 		return nil
 	})
 	return result, err
@@ -398,6 +448,10 @@ func (r *repository) plans(ctx context.Context, args []any) ([]ProbePlanAuditIte
 // The audit table exposes exact seven-day traffic for every plan. The
 // matrix only needs to cross-check accounts with failures.
 func (r *repository) traffic(ctx context.Context, start, end time.Time, plans []ProbePlanAuditItem, usage []AccountModelCell, allPlans bool) error {
+	return r.trafficWithDaily(ctx, start, end, plans, usage, allPlans, nil)
+}
+
+func (r *repository) trafficWithDaily(ctx context.Context, start, end time.Time, plans []ProbePlanAuditItem, usage []AccountModelCell, allPlans bool, daily *bridgeDataset) error {
 	traffic := map[key]int64{}
 	for _, c := range usage {
 		traffic[key{c.AccountID, c.Model}] = c.SuccessCount
@@ -426,6 +480,20 @@ func (r *repository) traffic(ctx context.Context, start, end time.Time, plans []
 			}
 		}
 	}
+	if daily != nil {
+		// Keep zero distinct from unknown. The existing traffic SQL includes
+		// every model for selected accounts, even models without a probe.
+		for _, p := range plans {
+			if allPlans || p.Fail24h > 0 {
+				daily.traffic[p.AccountID] = 0
+			}
+		}
+		for k, n := range traffic {
+			if _, known := daily.traffic[k.id]; known {
+				daily.traffic[k.id] += n
+			}
+		}
+	}
 	for i, p := range plans {
 		plans[i].Traffic7dSuccess = traffic[key{p.AccountID, p.ModelID}]
 	}
@@ -451,13 +519,27 @@ ORDER BY COALESCE(priority, 50) ASC, id ASC
 LIMIT 2000;
 `
 const trafficSQL = `SELECT account_id, COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model, COUNT(*)::BIGINT AS traffic_7d_success FROM usage_logs WHERE account_id = ANY($1) AND created_at >= $2 AND created_at < $3 GROUP BY 1, 2;`
-const errorSQL = telemetry.ClassifiedEventsCTE + `
-,
+const errorSQL = telemetry.ClassifiedEventsCTE + "," + normalizedErrorsSQL + errorWindowSQL
+const errorDailySQL = telemetry.ClassifiedEventsCTE + `,
+window_errors AS (
+WITH ` + normalizedErrorsSQL + ` WHERE created_at >= $6` + errorWindowSQL + `
+)
+SELECT w.*, false AS bridge_day FROM window_errors w
+UNION ALL
+SELECT account_id, COALESCE(NULLIF(BTRIM(model), ''), 'unknown'),
+       COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND NOT is_recovered),
+       COUNT(*) FILTER (WHERE NOT (is_exempt AND $5::BOOL) AND is_recovered),
+       COUNT(*) FILTER (WHERE is_exempt AND $5::BOOL),
+       NULL, '', NULL, '', NULL, NULL, '', false, '', true
+FROM classified GROUP BY 1,2`
+
+const normalizedErrorsSQL = `
 norm_classified AS (
   SELECT account_id, COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model,
          err_status, err_type, err_category, err_msg, is_recovered,
          (is_exempt AND $5::BOOL) AS eff_exempt, created_at
-  FROM classified
+  FROM classified`
+const errorWindowSQL = `
 ),
 agg AS (
   SELECT account_id, model,
@@ -502,7 +584,7 @@ FROM agg a
 LEFT JOIN top_err_all ta ON ta.account_id = a.account_id AND ta.model = a.model
 LEFT JOIN top_err_vis tv ON tv.account_id = a.account_id AND tv.model = a.model
 LEFT JOIN latest_err l ON l.account_id = a.account_id AND l.model = a.model
-ORDER BY a.account_id ASC, (a.visible_error_count + a.recovered_error_count) DESC, a.model ASC;
+ORDER BY a.account_id ASC, (a.visible_error_count + a.recovered_error_count) DESC, a.model ASC
 `
 
 func planSQL(level int32) string {
@@ -577,7 +659,7 @@ const (
 	cacheEligiblePredSQL         = `((` + cacheTotalInputTokensExprSQL + `) >= 1024 OR COALESCE(cache_read_tokens, 0) > 0 OR COALESCE(cache_creation_tokens, 0) > 0)`
 )
 
-func usageSQL(level int32) string {
+func usageWindowSQL(level int32, daily bool) string {
 	var base, costs string
 	switch level {
 	case 0:
@@ -590,8 +672,15 @@ func usageSQL(level int32) string {
 		base = ", actual_cost"
 		costs = `, COALESCE(SUM(actual_cost::NUMERIC), 0)::TEXT AS actual_cost_dec`
 	}
+	var rangeColumn, rangeJoin, rangeGroup string
+	if daily {
+		rangeColumn = ", bridge_day"
+		rangeJoin = " CROSS JOIN (VALUES (true), (false)) AS windows(bridge_day) WHERE bridge_day OR created_at >= $4"
+		rangeGroup = "bridge_day, "
+	}
 	return `WITH base AS (
-  SELECT
+ SELECT
+ created_at,
     account_id,
     COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model_norm,
     first_token_ms,
@@ -631,9 +720,9 @@ SELECT
   COUNT(*) FILTER (WHERE ` + largeColdSQL + `)::BIGINT AS large_cold_start_requests,
   COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + largeColdSQL + `), 0)::BIGINT AS large_cold_start_input_tokens,
   COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE ` + largeColdSQL + `), 0)::BIGINT AS large_cold_start_read_tokens
-  ` + costs + `
-FROM base
-GROUP BY GROUPING SETS ((account_id, model_norm), (model_norm))
+  ` + costs + rangeColumn + `
+FROM base` + rangeJoin + `
+GROUP BY ` + rangeGroup + `GROUPING SETS ((account_id, model_norm), (model_norm))
 ORDER BY is_model_total ASC, account_id ASC, success_count DESC, model_norm ASC;
 `
 }

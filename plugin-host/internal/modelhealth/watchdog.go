@@ -3,6 +3,9 @@ package modelhealth
 import (
 	"context"
 	"errors"
+	"math"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +28,7 @@ type ModelHealthWatchdog struct {
 	runMu      sync.Mutex
 	startOnce  sync.Once
 	snap       atomic.Pointer[ModelHealthWatchdogSnapshot]
+	bridgeSnap atomic.Pointer[BridgeSnapshotData]
 	olapDefer  atomic.Int64
 	triggerCh  chan struct{}
 	done       chan struct{}
@@ -46,6 +50,7 @@ func (w *ModelHealthWatchdog) Reset() {
 	if !enabled {
 		status = "disabled"
 	}
+	w.bridgeSnap.Store(&BridgeSnapshotData{LastStatus: status})
 	w.snap.Store(&ModelHealthWatchdogSnapshot{Enabled: enabled, LastStatus: status})
 }
 
@@ -101,14 +106,25 @@ func (w *ModelHealthWatchdog) run(ctx context.Context) {
 	}
 	gen := w.generation.Load()
 	prev := w.snap.Load()
+	priorBridge := w.bridgeSnap.Load()
 	next := *prev
 	now := time.Now().UTC()
+	publish := func(status *ModelHealthWatchdogSnapshot, bridge *BridgeSnapshotData) bool {
+		if w.generation.Load() != gen || ctx.Err() != nil || !w.snap.CompareAndSwap(prev, status) {
+			return false
+		}
+		if bridge == nil {
+			bridge = &BridgeSnapshotData{GeneratedAt: now}
+		}
+		bridge.LastStatus = status.LastStatus
+		return w.bridgeSnap.CompareAndSwap(priorBridge, bridge)
+	}
 	s := w.service
 	cfg := s.config()
 	mh := cfg.EffectiveModelHealth()
 	next.Enabled = mh.WatchdogEnabled && w.enabled()
 	if !next.Enabled {
-		w.snap.CompareAndSwap(prev, &ModelHealthWatchdogSnapshot{LastStatus: "disabled"})
+		publish(&ModelHealthWatchdogSnapshot{LastStatus: "disabled"}, nil)
 		return
 	}
 	next.LastRunAt = &now
@@ -117,13 +133,13 @@ func (w *ModelHealthWatchdog) run(ctx context.Context) {
 	if diag.OLAPMax > 1 && diag.OLAPInflight >= int64(diag.OLAPMax-1) {
 		next.LastStatus, next.LastErrorCode = "deferred_olap", "olap_busy_deferred"
 		next.OLAPDeferredCount = w.olapDefer.Add(1)
-		w.snap.CompareAndSwap(prev, &next)
+		publish(&next, nil)
 		return
 	}
 	policy := s.policy()
 	work, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	matrix, probes, err := s.compute(work, query{recovered: true, probeAudit: true}, now.Add(-time.Duration(mh.WindowMinutes)*time.Minute), now, cfg, policy, true)
+	matrix, probes, bridge, err := s.compute(work, query{recovered: true, probeAudit: true}, now.Add(-time.Duration(mh.WindowMinutes)*time.Minute), now, cfg, policy, true)
 	if ctx.Err() != nil || !w.enabled() || w.generation.Load() != gen || s.config().ConfigVersion != cfg.ConfigVersion {
 		return
 	}
@@ -156,12 +172,12 @@ func (w *ModelHealthWatchdog) run(ctx context.Context) {
 			}
 		}
 		signals := evaluation(now, policy.Version, mh.MinSamples, matrix, probes)
-		if w.generation.Load() == gen && ctx.Err() == nil && w.snap.CompareAndSwap(prev, &next) && s.observer != nil {
+		if publish(&next, bridge) && s.observer != nil {
 			s.observer.EvaluateModelHealth(signals)
 		}
 		return
 	}
-	w.snap.CompareAndSwap(prev, &next)
+	publish(&next, nil)
 }
 
 func evaluation(now time.Time, version int64, minSamples int, m *ModelMatrixResponse, p *ModelProbesResponse) telemetry.ModelHealthEvaluation {
@@ -179,4 +195,104 @@ func evaluation(now time.Time, version int64, minSamples int, m *ModelMatrixResp
 			BalanceInsufficient: a.DiagnosisCode == telemetry.ExemptReasonBalanceInsufficient})
 	}
 	return e
+}
+
+// BridgeSnapshotData and all nested maps and slices are immutable after
+// publication. Readers never acquire runMu or consult the database.
+type BridgeSnapshotData struct {
+	GeneratedAt time.Time
+	LastStatus  string
+	Accounts    map[int64]BridgeAccountSignal
+}
+type BridgeAccountSignal struct {
+	AccountID, Total24hRequests, Total24hActualCostMicro int64
+	HasRevenueBasis                                      bool
+	CriticalModels                                       []BridgeModelTearingCell
+	Traffic7dSuccessKnown                                bool
+	Traffic7dSuccessTotal                                int64
+	HasZombiePlan                                        bool
+	ZombieModels                                         []string
+	ProbeTotal24h, ProbeFail24h                          int64
+	ProbeFailRate24hPct                                  float64
+}
+type BridgeModelTearingCell struct {
+	Model, CellStatus                string
+	Requests24h                      int64
+	RequestSharePct, RevenueSharePct float64
+	TTFTP95Ms                        *int
+	ErrorRatePct                     *float64
+	Flags                            []string
+}
+
+func (w *ModelHealthWatchdog) BridgeSnapshot() BridgeSnapshotData {
+	if p := w.bridgeSnap.Load(); p != nil {
+		return *p
+	}
+	return BridgeSnapshotData{LastStatus: "idle"}
+}
+
+func projectBridge(now time.Time, cells []AccountModelCell, plans []ProbePlanAuditItem, traffic map[int64]int64) *BridgeSnapshotData {
+	accounts := make(map[int64]BridgeAccountSignal)
+	for _, c := range cells {
+		a := accounts[c.AccountID]
+		a.AccountID = c.AccountID
+		a.Total24hRequests += c.TotalRequests
+		if c.ActualCost != nil && *c.ActualCost > 0 {
+			if int64(*c.ActualCost) > math.MaxInt64-a.Total24hActualCostMicro {
+				return &BridgeSnapshotData{GeneratedAt: now, LastStatus: "error"}
+			}
+			a.Total24hActualCostMicro += int64(*c.ActualCost)
+			a.HasRevenueBasis = true
+		}
+		accounts[c.AccountID] = a
+	}
+	for _, c := range cells {
+		if c.CellStatus != "critical" {
+			continue
+		}
+		a := accounts[c.AccountID]
+		m := BridgeModelTearingCell{Model: c.Model, CellStatus: c.CellStatus, Requests24h: c.TotalRequests, TTFTP95Ms: copyPtr(c.TTFTP95Ms), ErrorRatePct: copyPtr(c.ErrorRatePct), Flags: slices.Clone(c.Flags)}
+		if a.Total24hRequests > 0 {
+			m.RequestSharePct = 100 * float64(c.TotalRequests) / float64(a.Total24hRequests)
+		}
+		if a.HasRevenueBasis && c.ActualCost != nil && *c.ActualCost > 0 {
+			m.RevenueSharePct = 100 * float64(*c.ActualCost) / float64(a.Total24hActualCostMicro)
+		}
+		a.CriticalModels = append(a.CriticalModels, m)
+		accounts[c.AccountID] = a
+	}
+	for _, p := range plans {
+		if !p.Enabled {
+			continue
+		}
+		a := accounts[p.AccountID]
+		a.AccountID = p.AccountID
+		a.ProbeTotal24h += p.Total24h
+		a.ProbeFail24h += p.Fail24h
+		if p.Status == "zombie" {
+			a.HasZombiePlan = true
+			a.ZombieModels = append(a.ZombieModels, p.ModelID)
+		}
+		accounts[p.AccountID] = a
+	}
+	for id, a := range accounts {
+		a.Traffic7dSuccessTotal, a.Traffic7dSuccessKnown = traffic[id]
+		if a.ProbeTotal24h > 0 {
+			a.ProbeFailRate24hPct = 100 * float64(a.ProbeFail24h) / float64(a.ProbeTotal24h)
+		}
+		slices.Sort(a.ZombieModels)
+		a.ZombieModels = slices.Compact(a.ZombieModels)
+		sort.Slice(a.CriticalModels, func(i, j int) bool {
+			l, r := a.CriticalModels[i], a.CriticalModels[j]
+			if l.RevenueSharePct != r.RevenueSharePct {
+				return l.RevenueSharePct > r.RevenueSharePct
+			}
+			if l.RequestSharePct != r.RequestSharePct {
+				return l.RequestSharePct > r.RequestSharePct
+			}
+			return l.Model < r.Model
+		})
+		accounts[id] = a
+	}
+	return &BridgeSnapshotData{GeneratedAt: now, Accounts: accounts, LastStatus: "ok"}
 }

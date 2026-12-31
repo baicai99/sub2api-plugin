@@ -133,8 +133,55 @@ func ValidatePriorityCurve(c PriorityCurveCfg) error {
 	return nil
 }
 
-// ValidateScoringConfig enforces strict mathematical and operational safety bounds for ScoringConfig.
+// ValidateAntiNoiseV2Config validates a fully overlaid draft before normalization.
+func ValidateAntiNoiseV2Config(c AntiNoiseV2Config) error {
+	if !(c.ModelTearingMinReqs >= 1 && c.ModelTearingMinReqs <= 1000) {
+		return fmt.Errorf("anti_noise_v2.model_tearing_min_reqs must be in [1,1000]")
+	}
+	if !(c.ModelTearingMinRevenueSharePct >= 1 && c.ModelTearingMinRevenueSharePct <= 100) {
+		return fmt.Errorf("anti_noise_v2.model_tearing_min_revenue_share_pct must be in [1,100]")
+	}
+	if !(c.ModelTearingMinRequestSharePct >= 1 && c.ModelTearingMinRequestSharePct <= 100) {
+		return fmt.Errorf("anti_noise_v2.model_tearing_min_request_share_pct must be in [1,100]")
+	}
+	if !(c.ModelTearingSevereRevenueSharePct >= 10 && c.ModelTearingSevereRevenueSharePct <= 100) {
+		return fmt.Errorf("anti_noise_v2.model_tearing_severe_revenue_share_pct must be in [10,100]")
+	}
+	if !(c.ProvenGoodMemoryHours >= 6 && c.ProvenGoodMemoryHours <= 336) {
+		return fmt.Errorf("anti_noise_v2.proven_good_memory_hours must be in [6,336]")
+	}
+	if !(c.ProvenGoodMinScore >= 60 && c.ProvenGoodMinScore <= 99) {
+		return fmt.Errorf("anti_noise_v2.proven_good_min_score must be in [60,99]")
+	}
+	if !(c.ExploreIdleCooldownMinutes >= 10 && c.ExploreIdleCooldownMinutes <= 360) {
+		return fmt.Errorf("anti_noise_v2.explore_idle_cooldown_minutes must be in [10,360]")
+	}
+	if !(c.OnlineProvenMinSamples >= 2 && c.OnlineProvenMinSamples <= 50) {
+		return fmt.Errorf("anti_noise_v2.online_proven_min_samples must be in [2,50]")
+	}
+	if !(c.RelativeTTFTMinSamples >= 2 && c.RelativeTTFTMinSamples <= 30) {
+		return fmt.Errorf("anti_noise_v2.relative_ttft_min_samples must be in [2,30]")
+	}
+	if !(c.EMAResetGapMinutes >= 30 && c.EMAResetGapMinutes <= 720) {
+		return fmt.Errorf("anti_noise_v2.ema_reset_gap_minutes must be in [30,720]")
+	}
+	if !(c.ZeroTrafficProbeMinHoldMinutes >= 10 && c.ZeroTrafficProbeMinHoldMinutes <= 240) {
+		return fmt.Errorf("anti_noise_v2.zero_traffic_probe_min_hold_minutes must be in [10,240]")
+	}
+	if !(c.ZeroTrafficProbeConfirmTicks >= 2 && c.ZeroTrafficProbeConfirmTicks <= 10) {
+		return fmt.Errorf("anti_noise_v2.zero_traffic_probe_confirm_ticks must be in [2,10]")
+	}
+	if c.ModelTearingSevereRevenueSharePct < c.ModelTearingMinRevenueSharePct {
+		return fmt.Errorf("anti_noise_v2 severe revenue share below minimum")
+	}
+	return nil
+}
+
+// ValidateScoringConfig enforces mathematical and operational safety bounds.
 func ValidateScoringConfig(sc ScoringConfig) error {
+	if e := ValidateAntiNoiseV2Config(sc.EffectiveAntiNoiseV2()); e != nil {
+		return e
+	}
 	if err := ValidateGroupPolicies(sc.GroupPolicies); err != nil {
 		return err
 	}
@@ -673,6 +720,8 @@ func normalizeScoringConfig(sc *ScoringConfig) {
 	// Seamless auto-migration for legacy configs lacking the v2 section.
 	v2Eff := sc.EffectiveV2()
 	sc.V2 = &v2Eff
+	anti := sc.EffectiveAntiNoiseV2()
+	sc.AntiNoiseV2 = &anti
 	NormalizeGroupPolicies(sc)
 	policy := strings.ToLower(strings.TrimSpace(sc.Scheduling.MissingActiveDataPolicy))
 	if policy == "" {

@@ -22,6 +22,7 @@ func WriteJSON(w http.ResponseWriter, data any) {
 func WriteJSONStatus(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(Envelope{
 		Code:    0,
@@ -39,6 +40,7 @@ func WriteError(w http.ResponseWriter, status int, reason, message string) {
 func WriteErrorData(w http.ResponseWriter, status int, reason, message string, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(Envelope{
 		Code:    status,

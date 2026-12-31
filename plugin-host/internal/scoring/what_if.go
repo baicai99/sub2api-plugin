@@ -17,6 +17,7 @@ import (
 const MaxWhatIfAccountDiffs = 500
 
 type WhatIfRequest struct {
+	AntiNoiseV2 *telemetry.AntiNoiseV2Config `json:"anti_noise_v2,omitempty"`
 	CurvePreviewRequest
 	GroupPolicies       *map[string]telemetry.GroupSLAPolicyOverride `json:"group_policies,omitempty"`
 	SchedulingMode      string                                       `json:"scheduling_mode,omitempty"`
@@ -80,6 +81,9 @@ type GroupSLADiff struct {
 }
 
 type AccountDiff struct {
+	BaselineGuardTags     []string `json:"baseline_guard_tags"`
+	CandidateGuardTags    []string `json:"candidate_guard_tags"`
+	GuardTagsChanged      bool     `json:"guard_tags_changed"`
 	AccountID             int64    `json:"account_id"`
 	Name                  string   `json:"name"`
 	Platform              string   `json:"platform"`
@@ -113,6 +117,10 @@ type AccountDiff struct {
 }
 
 type AccountDiffSummary struct {
+	T1TearingBlockedBefore       int     `json:"t1_tearing_blocked_before"`
+	T1TearingBlockedAfter        int     `json:"t1_tearing_blocked_after"`
+	ZombieDampedBefore           int     `json:"zombie_damped_before"`
+	ZombieDampedAfter            int     `json:"zombie_damped_after"`
 	TotalAccounts                int     `json:"total_accounts"`
 	ActiveNonDisabledCount       int     `json:"active_non_disabled_count"`
 	NetChangedCount              int     `json:"net_changed_count"`
@@ -151,6 +159,11 @@ func (s *Service) RunWhatIf(ctx context.Context, q WhatIfRequest) (*WhatIfRespon
 func (s *Service) runWhatIf(ctx context.Context, q WhatIfRequest, base telemetry.AccountQualityConfig) (*WhatIfResponse, error) {
 	cand := base.Clone()
 	sc := cand.Scoring
+	if q.AntiNoiseV2 != nil {
+		sc.AntiNoiseV2 = q.AntiNoiseV2
+		anti := sc.EffectiveAntiNoiseV2()
+		sc.AntiNoiseV2 = &anti
+	}
 	if q.Step < 0 || q.Step > 10 || q.GroupKeyFilter != "" && !telemetry.ReCanonicalGroupKey.MatchString(q.GroupKeyFilter) {
 		return nil, telemetry.ErrInvalidArgument
 	}
@@ -389,6 +402,21 @@ func ComputeWhatIfDiff(b, c *poolEvalResult, now time.Time) *WhatIfResponse {
 		bp, bc := steady(x)
 		cp, cc := steady(y)
 		d := AccountDiff{AccountID: y.AccountID, Name: y.Name, Platform: y.Platform, GroupKeys: y.GroupKeys, GroupNames: y.GroupNames, Concurrency: inherited(y.Concurrency, 0), ConcurrencyKnown: y.ConcurrencyKnown, Pinned: y.Pinned, ManualDrained: y.ManualDrained, CurrentPriority: y.CurrentPriority, BaselineScore: x.DynamicScore, BaselineHealth: x.HealthState, BaselineTier: x.AssignedTier, BaselinePriority: bp, BaselineAction: x.PriorityAction, BaselineCBPlanned: bc, CandidateScore: y.DynamicScore, CandidateHealth: y.HealthState, CandidateTier: y.AssignedTier, CandidatePriority: cp, CandidateAction: y.PriorityAction, CandidateCBPlanned: cc, NetScoreDelta: round2(y.DynamicScore - x.DynamicScore), NetPriorityDelta: cp - bp, TierChanged: x.AssignedTier != y.AssignedTier, CBStatusChanged: bc != cc, MatchedPolicyGroupKey: y.MatchedPolicyGroupKey, CandidateReasons: y.Reasons, ChangedFields: []string{}}
+		d.BaselineGuardTags = append([]string{}, x.GuardTags...)
+		d.CandidateGuardTags = append([]string{}, y.GuardTags...)
+		d.GuardTagsChanged = !slices.Equal(x.GuardTags, y.GuardTags)
+		if slices.Contains(x.GuardTags, GuardTagModelTearingBlockedT1) {
+			s.T1TearingBlockedBefore++
+		}
+		if slices.Contains(y.GuardTags, GuardTagModelTearingBlockedT1) {
+			s.T1TearingBlockedAfter++
+		}
+		if slices.Contains(x.GuardTags, GuardTagZeroTrafficProbeDamped) {
+			s.ZombieDampedBefore++
+		}
+		if slices.Contains(y.GuardTags, GuardTagZeroTrafficProbeDamped) {
+			s.ZombieDampedAfter++
+		}
 		for _, code := range y.Reasons {
 			if code == "group_account_floor_protected" || code == "group_concurrency_floor_protected" || code == "group_concurrency_ratio_protected" {
 				d.CBBlockedByFloor = true
@@ -421,6 +449,7 @@ func ComputeWhatIfDiff(b, c *poolEvalResult, now time.Time) *WhatIfResponse {
 					d.ChangedFields = append(d.ChangedFields, name)
 				}
 			}
+			change(d.GuardTagsChanged, "guard_tags")
 			change(d.NetScoreDelta != 0, "score")
 			change(d.BaselineHealth != d.CandidateHealth, "health")
 			change(d.TierChanged, "tier")

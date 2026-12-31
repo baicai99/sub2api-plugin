@@ -336,6 +336,9 @@ func (d detector) evaluate(rows []watchdogRow, observer FinOpsAlertObserver) boo
 			RecommendedAction: action,
 			FirstDetectedAt:   st.FirstFiredAt,
 		}
+		if st.ObservingStale {
+			a.State = "observing"
+		}
 		a.amount = anomalyAmount(v)
 		active = append(active, a)
 	}

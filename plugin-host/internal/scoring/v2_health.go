@@ -11,67 +11,67 @@ import (
 // V2HealthInput holds all telemetry & runtime inputs needed to classify an account's
 // orthogonal operational health state (Stage 2).
 type V2HealthInput struct {
-	Account                    telemetry.AccountRuntimeRow
-	OpsMonitoringEnabled       bool
-	ReliabilityEnabled         bool
-	TTFTEnabled                bool
-	LatencyEnabled             bool
-	AuthImmediateUnhealthy     bool
-	Short                      WindowTelemetry
-	Medium                     WindowTelemetry
-	Long                       WindowTelemetry
-	BurstSuccesses             int64
-	BurstTTFTSampleCount       int64
-	BurstTTFTAvgMs             *int
-	BurstHardErrors            int64
-	BurstVisibleHardErrors     int64
+	Account                        telemetry.AccountRuntimeRow
+	OpsMonitoringEnabled           bool
+	ReliabilityEnabled             bool
+	TTFTEnabled                    bool
+	LatencyEnabled                 bool
+	AuthImmediateUnhealthy         bool
+	Short                          WindowTelemetry
+	Medium                         WindowTelemetry
+	Long                           WindowTelemetry
+	BurstSuccesses                 int64
+	BurstTTFTSampleCount           int64
+	BurstTTFTAvgMs                 *int
+	BurstHardErrors                int64
+	BurstVisibleHardErrors         int64
 	TTFTCircuitBreakEnabled        bool
 	TTFTCircuitBreakAvgMs          int
 	TTFTCircuitBreakMinSamples     int
 	TTFTCircuitBreakMinSlowCount   int
 	TTFTCircuitBreakMinSpanSeconds int
-	Latency                LatencySignal
-	EffectiveOnlineSamples float64
-	EffectiveRawErrors     float64
-	EffectiveSeverityRate  float64
-	ProbeAvail             bool
-	ProbeSuccess           bool
-	ProbeFailedRecent      bool
-	ProbeAuthFailedRecent  bool
-	LatencyFreshness       float64
-	TPSEnabled             bool
-	TPSAvail               bool
-	TPSValue                   *float64
-	TPSPenalty                 float64
-	TTFTPenalty                float64
-	HasActiveEvidence          bool
-	PureProbeMode          bool
-	PreCapScore            float64
-	FailCapAuth            float64
-	FailCapNonAuth         float64
-	FailRecentHours        float64
-	OnlineRecoverySucc     int
-	MinProvenSamples       float64
+	Latency                        LatencySignal
+	EffectiveOnlineSamples         float64
+	EffectiveRawErrors             float64
+	EffectiveSeverityRate          float64
+	ProbeAvail                     bool
+	ProbeSuccess                   bool
+	ProbeFailedRecent              bool
+	ProbeAuthFailedRecent          bool
+	LatencyFreshness               float64
+	TPSEnabled                     bool
+	TPSAvail                       bool
+	TPSValue                       *float64
+	TPSPenalty                     float64
+	TTFTPenalty                    float64
+	HasActiveEvidence              bool
+	PureProbeMode                  bool
+	PreCapScore                    float64
+	FailCapAuth                    float64
+	FailCapNonAuth                 float64
+	FailRecentHours                float64
+	OnlineRecoverySucc             int
+	MinProvenSamples               float64
 }
 
 // V2HealthAssessment is the output of the Stage 2 orthogonal health state machine.
 // Physical safety guardrails (DEAD / QUARANTINED / runtime penalties) ALWAYS apply
 // regardless of which scoring dimensions are enabled (AGENTS.md §2.3).
 type V2HealthAssessment struct {
-	State              string
-	IsFatal            bool
-	ConfirmedAuthDead  bool
-	IsBalanceExhausted bool
+	State                  string
+	IsFatal                bool
+	ConfirmedAuthDead      bool
+	IsBalanceExhausted     bool
 	ProbeAllFailed         bool
 	BurstFastDemote        bool // true when 5m/15m hard-error burst or severe TTFT Avg demands 1-tick fast demotion
 	SevereTTFTCircuitBreak bool // true when 5m/15m TTFT Avg breaches hard circuit-breaker threshold
 	OperationalDegraded    bool // true when physical/SLA fault (rate-limit, overload, burst/elevated errors, TPS<18, TTFTPenalty>=15) caps tier <= T4
 	HasHardCap             bool
-	HardCap            float64
-	RuntimePenalty     float64
-	IsProven           bool
-	OnlineProven       bool
-	Reasons            []string
+	HardCap                float64
+	RuntimePenalty         float64
+	IsProven               bool
+	OnlineProven           bool
+	Reasons                []string
 }
 
 // AssessV2Health classifies an account into one of five orthogonal health states:
@@ -322,7 +322,7 @@ func AssessV2Health(in V2HealthInput, now time.Time) V2HealthAssessment {
 			slowRatio := float64(in.Short.TTFTSlowCount) / float64(shortN)
 			majoritySlowOK := p50Slow || slowRatio >= 0.50
 			burstFloor := int(math.Round(float64(threshMs) * 0.80))
-			fresh5mOK := in.BurstTTFTSampleCount >= 1 && in.BurstTTFTAvgMs != nil && *in.BurstTTFTAvgMs >= burstFloor
+			fresh5mOK := in.BurstTTFTAvgMs != nil && *in.BurstTTFTAvgMs >= burstFloor && (in.BurstTTFTSampleCount >= 2 || in.BurstTTFTSampleCount == 1 && *in.BurstTTFTAvgMs >= 2*threshMs)
 
 			if slowCountOK && spanOK && majoritySlowOK && fresh5mOK {
 				out.SevereTTFTCircuitBreak = true

@@ -39,11 +39,16 @@ func (h *Handler) handleWhatIf(w http.ResponseWriter, r *http.Request) {
 	// Overlay sparse nested drafts on a copy of the same baseline used for comparison.
 	base := h.service.cfgStore.Get()
 	sc := base.EffectiveScoring().Clone()
-	q := WhatIfRequest{CurvePreviewRequest: CurvePreviewRequest{
+	anti := sc.EffectiveAntiNoiseV2()
+	q := WhatIfRequest{AntiNoiseV2: &anti, CurvePreviewRequest: CurvePreviewRequest{
 		V2: sc.V2, Curve: sc.Curve, Weights: &sc.Weights,
 		CacheRate: &sc.CacheRate, TPS: &sc.TPS, TTFTPenalty: &sc.TTFTPenalty,
 	}}
 	if !readPolicyJSON(w, r, 256<<10, &q) {
+		return
+	}
+	if q.AntiNoiseV2 == nil || telemetry.ValidateAntiNoiseV2Config(*q.AntiNoiseV2) != nil {
+		httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid anti_noise_v2")
 		return
 	}
 	v, err := h.service.runWhatIf(r.Context(), q, base)
@@ -171,9 +176,19 @@ func (h *Handler) handleGroupPolicy(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, resp)
 }
 
+func (s *Service) ConfigAuditGeneration() uint64 {
+	if s.store == nil {
+		return 0
+	}
+	return s.store.PurgeGen()
+}
 func (s *Service) RecordConfigChangeAudit(b, c telemetry.AccountQualityConfig, o telemetry.UpdateConfigOptions) {
 	if s.store == nil {
 		return
+	}
+	gen := s.store.PurgeGen()
+	if o.AuditGeneration != nil {
+		gen = *o.AuditGeneration
 	}
 	sections := []string{}
 	keys := []string{}
@@ -199,10 +214,13 @@ func (s *Service) RecordConfigChangeAudit(b, c telemetry.AccountQualityConfig, o
 	}
 	diff(b, c, "", &sections)
 	diff(b.Scoring, c.Scoring, "scoring.", &sections)
+	if sliceContainsString(sections, "scoring.anti_noise_v2") {
+		sections = append(sections, "anti_noise_v2")
+	}
 	diff(b.Scoring.GroupPolicies, c.Scoring.GroupPolicies, "", &keys)
 	now := s.nowFunc().UTC()
-	rec := PriorityAuditRecord{RunID: generateRunID(now), ExecutedAt: now.Format(time.RFC3339Nano), Trigger: "config_change", Reason: sanitizeInterventionReason(o.ChangeReason), ActorAuthType: o.ActorAuthType, ConfigVersionBefore: &b.ConfigVersion, ConfigVersionAfter: &c.ConfigVersion, HighRiskAck: o.HighRiskAck, ChangedSections: sections, ChangedGroupKeys: keys, Changes: []PriorityApplyChange{}}
-	if e := s.store.AppendAudit(rec); e != nil {
+	rec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: c.EffectiveScoring().EffectiveAlgorithmVersion(), RunID: generateRunID(now), ExecutedAt: now.Format(time.RFC3339Nano), Trigger: "config_change", Reason: sanitizeInterventionReason(o.ChangeReason), ActorAuthType: o.ActorAuthType, ConfigVersionBefore: &b.ConfigVersion, ConfigVersionAfter: &c.ConfigVersion, HighRiskAck: o.HighRiskAck, ChangedSections: sections, ChangedGroupKeys: keys, Changes: []PriorityApplyChange{}}
+	if e := s.store.AppendAuditIfGen(gen, rec); e != nil {
 		s.persistHealth.RecordAuditAppendFailure(e, now)
 	}
 }

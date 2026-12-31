@@ -175,13 +175,48 @@ func (d detector) burn(r watchdogRow) telemetry.FinOpsSignal {
 	return s
 }
 
+// Use the same continuous discount as Engine v2. Keep exact rational
+// arithmetic for threshold comparisons and micro-dollar estimates.
+func finopsDampedCacheHitPct(eligReqs, eligInput, readTok, coldReqs, coldInput, coldRead int64) *big.Rat {
+	if eligInput <= 0 || coldReqs <= 0 || coldReqs >= eligReqs || coldInput <= 0 || coldInput >= eligInput || coldRead < 0 || coldRead > readTok || coldRead > coldInput || readTok-coldRead > eligInput-coldInput {
+		return hitPct(max(0, readTok), eligInput)
+	}
+	f := big.NewRat(coldReqs, eligReqs)
+	d := big.NewRat(19, 20)
+	switch {
+	case f.Cmp(big.NewRat(13, 20)) > 0:
+		d.Mul(new(big.Rat).Sub(big.NewRat(1, 1), f), big.NewRat(10, 7))
+	case f.Cmp(big.NewRat(1, 5)) > 0:
+		d.Sub(big.NewRat(23, 20), f)
+	}
+	effective := func(all, cold int64) *big.Rat {
+		return new(big.Rat).Sub(big.NewRat(all, 1), new(big.Rat).Mul(d, big.NewRat(cold, 1)))
+	}
+	hits, input := effective(readTok, coldRead), effective(eligInput, coldInput)
+	if hits.Cmp(input) >= 0 {
+		return big.NewRat(100, 1)
+	}
+	return hits.Mul(hits.Quo(hits, input), big.NewRat(100, 1))
+}
+
 func (d detector) cache(r watchdogRow) telemetry.FinOpsSignal {
 	s := d.signal(r, cacheEvent)
 	p := d.policy
-	baseline, recent := hitPct(r.BaseReads, r.BaseTokens), hitPct(r.Reads, r.Tokens)
+	baseline := finopsDampedCacheHitPct(r.BaseEligible, r.BaseTokens, r.BaseReads, r.BaseColdReqs, r.BaseColdInput, r.BaseColdRead)
+	recent := finopsDampedCacheHitPct(r.Eligible, r.Tokens, r.Reads, r.ColdReqs, r.ColdInput, r.ColdRead)
+	s.StaleExpireHours = p.StaleExpireHours
+	if s.StaleExpireHours <= 0 {
+		s.StaleExpireHours = 6
+	}
+	if r.Eligible < 5 {
+		s.Stale = true
+		s.Details = map[string]any{"recent_eligible_reqs": r.Eligible, "recent_eligible_input_tokens": r.Tokens}
+		s.Summary = "缓存有效样本不足，持续观望"
+		return s
+	}
 	drop := new(big.Rat).Sub(baseline, recent)
 	s.Active = r.BaseEligible >= 20 && r.BaseTokens > 0 && baseline.Cmp(decimalRat(p.MinBaselineHitPct)) >= 0 && r.Eligible >= int64(p.MinEligibleReqs) && r.Tokens >= int64(p.MinEligibleTokens) && recent.Cmp(decimalRat(p.CollapseHitPct)) <= 0 && drop.Cmp(decimalRat(p.MinDropPP)) >= 0
-	s.Resolved = r.Eligible == 0 || recent.Cmp(new(big.Rat).Add(decimalRat(p.CollapseHitPct), big.NewRat(10, 1))) >= 0
+	s.Resolved = recent.Cmp(new(big.Rat).Add(decimalRat(p.CollapseHitPct), big.NewRat(10, 1))) >= 0
 	s.Critical = recent.Cmp(big.NewRat(5, 1)) < 0 && r.Tokens >= 500000
 	expected := new(big.Rat).Mul(baseline, big.NewRat(r.Tokens, 100))
 	extra := max(0, new(big.Int).Quo(expected.Num(), expected.Denom()).Int64()-r.Reads)

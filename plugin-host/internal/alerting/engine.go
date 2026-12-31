@@ -29,6 +29,7 @@ type inflightAttempt struct {
 	dispatchedAt time.Time
 	remaining    int
 	anySent      bool
+	reminder     bool
 	action       AlertAction
 	severity     string
 }
@@ -293,6 +294,26 @@ func (e *Engine) CancelPurgedJobs(jobs []DispatchJob) {
 	}
 }
 
+func (p PolicyConfig) reminderDelay(count int) time.Duration {
+	minutes := float64(p.CooldownMinutes) * math.Pow(*p.ReminderBackoffMultiplier, float64(count))
+	return time.Duration(min(1440, minutes) * float64(time.Minute))
+}
+
+func (p PolicyConfig) reminderDue(st EntityAlertState, now time.Time) bool {
+	if st.ReminderCount >= *p.MaxRemindersPerIncident {
+		return false
+	}
+	if st.NextReminderAt != nil {
+		return !now.Before(*st.NextReminderAt)
+	}
+	// Legacy firing state predates persisted reminder deadlines.
+	return st.LastNotifiedAt == nil || !now.Before(st.LastNotifiedAt.Add(p.reminderDelay(st.ReminderCount)))
+}
+
+func (st *EntityAlertState) resetReminders() {
+	st.ReminderCount, st.NextReminderAt, st.StaleSince = 0, nil, nil
+}
+
 func (e *Engine) onJobCompleted(job DispatchJob, entry HistoryEntry) {
 	e.mu.Lock()
 	if e.store.PurgeGen() != job.PurgeGen {
@@ -346,12 +367,21 @@ func (e *Engine) onJobCompleted(job DispatchJob, entry HistoryEntry) {
 		if att.remaining > 0 {
 			att.remaining--
 		}
-		if sent {
+		// Multiple channels share one attempt. Only the first success counts.
+		if sent && !att.anySent {
 			att.anySent = true
-			if att.action == ActionFiring {
+			if att.action == ActionFiring && e.activeAttemptByKey[att.stateKey] == att.attemptID {
 				if st, exists := e.state.Entities[att.stateKey]; exists && st.State == EntityStateFiring {
-					dispatchedAt := att.dispatchedAt
-					st.LastNotifiedAt = &dispatchedAt
+					st.LastNotifiedAt = &now
+					if att.reminder {
+						st.ReminderCount++
+					} else {
+						st.ReminderCount = 0
+					}
+					st.NextReminderAt = nil
+					if st.ReminderCount < *e.policy.MaxRemindersPerIncident {
+						st.NextReminderAt = valuePtr(now.Add(e.policy.reminderDelay(st.ReminderCount)))
+					}
 					st.NotifiedInEpisode = true
 					st.LastAttemptFailedAt = nil
 					if SeverityRank(att.severity) > SeverityRank(st.MaxNotifiedSeverity) {
@@ -441,6 +471,7 @@ func (e *Engine) ConvergeAutoApplyFailure(reason string) {
 	st.State = EntityStateOK
 	st.PendingConfirmTicks = 0
 	st.ConsecutiveCleanTicks = 0
+	st.resetReminders()
 	st.NotifiedInEpisode = false
 	st.MaxNotifiedSeverity = ""
 	st.LastAttemptFailedAt = nil
@@ -633,6 +664,12 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 	if req.Enabled != nil {
 		next.Enabled = *req.Enabled
 	}
+	if v := req.ReminderBackoffMultiplier; v != nil {
+		next.ReminderBackoffMultiplier = valuePtr(*v)
+	}
+	if v := req.MaxRemindersPerIncident; v != nil {
+		next.MaxRemindersPerIncident = valuePtr(*v)
+	}
 	if req.CooldownMinutes != nil {
 		next.CooldownMinutes = *req.CooldownMinutes
 	}
@@ -693,6 +730,20 @@ func (e *Engine) UpdatePolicy(req PolicyUpdateRequest) (ConfigResponse, error) {
 		if err := patchModelHealthRule(&next.Rules, dst, patch); err != nil {
 			e.mu.Unlock()
 			return ConfigResponse{}, err
+		}
+		if v := patch.ConfirmTicks; v != nil {
+			if dst != &next.Rules.GroupCapacityRisk {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.ConfirmTicks = valuePtr(*v)
+		}
+		if v := patch.StaleExpireHours; v != nil {
+			if dst != &next.Rules.FinOpsCacheCollapse {
+				e.mu.Unlock()
+				return ConfigResponse{}, ErrInvalidAlertConfig
+			}
+			dst.StaleExpireHours = valuePtr(*v)
 		}
 		if v := patch.MinRequests; v != nil {
 			if dst != &next.Rules.FinOpsNegativeMargin && dst != &next.Rules.AccountModelDegraded {
@@ -1359,6 +1410,8 @@ func normalizeMinSeverity(raw string) (string, error) {
 type evaluatedCandidate struct {
 	groupKeys                                  []string
 	confirmTicksRequired, resolveTicksRequired int
+	stale                                      bool
+	staleExpireHours                           int
 	observation                                telemetry.FinOpsObservation
 	eventType                                  string
 	entityKey                                  string
@@ -1514,6 +1567,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 				next.State = EntityStateOK
 				next.PendingConfirmTicks = 0
 				next.ConsecutiveCleanTicks = 0
+				next.resetReminders()
 				next.NotifiedInEpisode = false
 				next.MaxNotifiedSeverity = ""
 				next.LastAttemptFailedAt = nil
@@ -1546,6 +1600,30 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 				cand.resolvedOK = !cand.active
 			}
 		}
+		if cand.stale && cand.eventType == EventFinOpsCacheCollapse && prev.State == EntityStateFiring {
+			next.ConsecutiveCleanTicks = 0
+			if next.StaleSince == nil {
+				next.StaleSince = &now
+			}
+			expiry := cand.staleExpireHours
+			if expiry <= 0 {
+				expiry = *policy.Rules.FinOpsCacheCollapse.StaleExpireHours
+			}
+			if now.Sub(*next.StaleSince) >= time.Duration(expiry)*time.Hour {
+				next.State = EntityStateOK
+				next.resetReminders()
+				next.LastResolvedAt = &now
+				next.NotifiedInEpisode = false
+				next.MaxNotifiedSeverity = ""
+				next.LastAttemptFailedAt = nil
+				next.LastSummary = "cache samples insufficient; silently archived"
+				e.clearActiveInflightLocked(stateKey)
+			}
+			e.state.Entities[stateKey] = next
+			stateDirty = true
+			continue
+		}
+		next.StaleSince = nil
 		activeNow, resolvedNow := cand.active, cand.resolvedOK
 		if cand.active {
 			next.ConsecutiveCleanTicks = 0
@@ -1586,6 +1664,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 				next.State = EntityStateFiring
 				next.FirstFiredAt = &t
 				next.FireCount++
+				next.resetReminders()
 				next.NotifiedInEpisode = false
 				next.MaxNotifiedSeverity = ""
 				next.LastAttemptFailedAt = nil
@@ -1669,7 +1748,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 						// Active in-flight delivery for this entity; avoid duplicate dispatch on next tick.
 					} else if inRetryBackoff {
 						// Short backoff after all-channel delivery failure; avoid retry storm.
-					} else if inCooldown && !unnotifiedEscalation {
+					} else if !unnotifiedEscalation && (inCooldown || (prev.NotifiedInEpisode && !policy.reminderDue(prev, now))) {
 						next.SuppressedCount++
 						stateDirty = true
 					} else {
@@ -1708,6 +1787,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 			next.ConsecutiveCleanTicks = 0
 			next.LastSummary = cand.summary
 			wasNotified := prev.NotifiedInEpisode
+			next.resetReminders()
 			next.NotifiedInEpisode = false
 			next.MaxNotifiedSeverity = ""
 			next.LastAttemptFailedAt = nil
@@ -1762,6 +1842,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 			st.State = EntityStateOK
 			st.PendingConfirmTicks = 0
 			st.ConsecutiveCleanTicks = 0
+			st.resetReminders()
 			st.NotifiedInEpisode = false
 			st.MaxNotifiedSeverity = ""
 			st.LastAttemptFailedAt = nil
@@ -1808,6 +1889,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 						dispatchedAt: now,
 						action:       ActionFiring,
 						severity:     ev.Severity,
+						reminder:     ev.Reminder,
 					}
 					tickAttempts[stateKey] = att
 					e.inflightAttempts[att.attemptID] = att
@@ -1924,7 +2006,7 @@ func (e *Engine) applyCandidatesAndDispatch(snap HealthSnapshot, override *Black
 	if finance != nil {
 		for key := range presentKeys {
 			st := e.state.Entities[key]
-			states[key] = telemetry.FinOpsState{Pending: st.PendingConfirmTicks > 0, Firing: st.State == EntityStateFiring, Severity: st.Severity, FirstFiredAt: st.FirstFiredAt}
+			states[key] = telemetry.FinOpsState{ObservingStale: st.StaleSince != nil, Pending: st.PendingConfirmTicks > 0, Firing: st.State == EntityStateFiring, Severity: st.Severity, FirstFiredAt: st.FirstFiredAt}
 		}
 	}
 	var stateToSave *StateFile
@@ -2135,6 +2217,10 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 	if snap.Groups != nil {
 		evaluatedTypes[EventGroupCapacityRisk] = true
 		gRule := policy.Rules.GroupCapacityRisk
+		confirm := 2
+		if gRule.ConfirmTicks != nil {
+			confirm = max(1, *gRule.ConfirmTicks)
+		}
 
 		for _, grp := range snap.Groups {
 			if grp.TotalActiveAccounts <= 0 {
@@ -2208,10 +2294,11 @@ func (e *Engine) buildTickCandidates(snap HealthSnapshot, policy PolicyConfig) (
 				entityName: grp.DisplayName,
 				groupLabel: grp.DisplayName,
 				groupIDs:   gids, platform: grp.Platform, groupKeys: []string{grp.GroupKey},
-				active:     grpActive,
-				resolvedOK: grpResolved,
-				severity:   grpSev,
-				summary:    grpSummary + concSummary,
+				active:               grpActive,
+				confirmTicksRequired: confirm,
+				resolvedOK:           grpResolved,
+				severity:             grpSev,
+				summary:              grpSummary + concSummary,
 				details: map[string]any{
 					"available": grp.AvailableAccounts,
 					"total":     grp.TotalActiveAccounts,

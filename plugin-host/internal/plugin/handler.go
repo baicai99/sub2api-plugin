@@ -196,22 +196,26 @@ func (h *Handler) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if f := providers.FinOpsWatchdog; f != nil {
 		wd = sanitizeWatchdog(f())
 	}
+	bridge := ModelTearingBridgeDiagnostics{Status: "unwired"}
+	if f := providers.ModelTearingBridge; f != nil {
+		bridge = f()
+	}
 	mh := ModelHealthWatchdogDiagnostics{LastStatus: "disabled"}
 	if f := providers.ModelHealthWatchdog; f != nil {
 		mh = sanitizeModelHealthWatchdog(f())
 	}
 	httpx.WriteJSON(w, map[string]any{
-		"model_health_watchdog": mh,
-		"finops_watchdog":       wd,
-		"status":                ev.diagStatus,
-		"version":               config.HostVersion,
-		"uptime_sec":            ev.uptimeSec,
-		"enabled_plugins":       ev.enabledPlugins,
-		"subsystems":            ev.subsystems,
-		"scheduler":             ev.scheduler,
-		"persistence":           ev.persistence,
-		"database":              ev.database,
-		"alerting":              ev.alerting,
+		"model_health_watchdog": mh, "model_tearing_bridge": bridge,
+		"finops_watchdog": wd,
+		"status":          ev.diagStatus,
+		"version":         config.HostVersion,
+		"uptime_sec":      ev.uptimeSec,
+		"enabled_plugins": ev.enabledPlugins,
+		"subsystems":      ev.subsystems,
+		"scheduler":       ev.scheduler,
+		"persistence":     ev.persistence,
+		"database":        ev.database,
+		"alerting":        ev.alerting,
 	})
 }
 

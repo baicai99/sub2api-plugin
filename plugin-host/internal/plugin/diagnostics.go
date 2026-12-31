@@ -103,6 +103,7 @@ type AlertingDiagnostics struct {
 
 // DiagnosticsProviders injects pure-value runtime diagnostics providers into Handler without reverse imports.
 type DiagnosticsProviders struct {
+	ModelTearingBridge  func() ModelTearingBridgeDiagnostics
 	ModelHealthWatchdog func() ModelHealthWatchdogDiagnostics
 	FinOpsWatchdog      func() FinOpsWatchdogDiagnostics
 	Scheduler           func() SchedulerDiagnostics
@@ -376,4 +377,16 @@ func sanitizeModelHealthWatchdog(d ModelHealthWatchdogDiagnostics) ModelHealthWa
 	d.ActiveAnomalies = max(0, d.ActiveAnomalies)
 	d.ZombiePlans = max(0, d.ZombiePlans)
 	return d
+}
+
+type ModelTearingBridgeDiagnostics struct {
+	Enabled              bool   `json:"enabled"`
+	Status               string `json:"status"`
+	SnapshotAgeSec       *int64 `json:"snapshot_age_sec"`
+	LastWatchdogStatus   string `json:"last_watchdog_status"`
+	BlockedT1Count       int    `json:"blocked_t1_count"`
+	CappedT3Count        int    `json:"capped_t3_count"`
+	FallbackLeaderGroups int    `json:"fallback_leader_groups"`
+	ZombieDampedCount    int    `json:"zombie_damped_count"`
+	LastEvaluatedAt      string `json:"last_evaluated_at,omitempty"`
 }

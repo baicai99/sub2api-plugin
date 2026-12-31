@@ -544,7 +544,7 @@ func (c *Sub2APIAdminClient) ExecutePriorityPlanWithGuard(ctx context.Context, p
 						changes[i].Reason = "request_timeout"
 					} else {
 						if statusCode >= 200 && statusCode < 300 {
-							changes[i].Reason = err.Error()
+							changes[i].Reason = sanitizeCausalText(err.Error(), 240)
 						} else {
 							changes[i].Reason = "request_error"
 						}
@@ -793,7 +793,7 @@ func isFatalUpstreamAuthStatus(code int) bool {
 }
 
 func newBaseApplyChange(item PriorityChangePlan) PriorityApplyChange {
-	ch := PriorityApplyChange{
+	ch := PriorityApplyChange{Causal: item.Causal,
 		AccountID:     item.AccountID,
 		AccountName:   item.AccountName,
 		OldPriority:   item.OldPriority,

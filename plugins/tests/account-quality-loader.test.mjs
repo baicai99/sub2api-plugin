@@ -207,11 +207,12 @@ function createHarness({ fetchImpl, pathname = '/admin/accounts', hash = '' }) {
         }
       }
       // Materialize actual R6 controls for delegated events and in-place slot updates.
-      if (/data-s2p-(itv-|audit-account|audit-trigger|audit-search|audit-clear-account)/.test(this._innerHTML)) {
-        for (const [, tag, attrs] of this._innerHTML.matchAll(/<(button|input|textarea|span|div)\b([^>]* data-s2p-(?:itv-|grp-pin-id|audit-|sched-tab)[^>]*)>/g)) {
+      if (/data-s2p-(itv-|r10-|wi-slot|audit-account|audit-trigger|audit-search|audit-clear-account)/.test(this._innerHTML)) {
+        for (const [, tag, attrs] of this._innerHTML.matchAll(/<(button|input|textarea|span|div)\b([^>]* data-s2p-(?:itv-|r10-|sp-field="scoring\.anti_noise_v2\.|wi-slot|rb-preview-row|grp-pin-id|audit-|sched-tab)[^>]*)>/g)) {
           const el = new MiniNode(tag);
           for (const [, name, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) el.setAttribute(name, value);
           el.disabled = /\sdisabled\b/.test(attrs);
+          if (attrs.includes('data-s2p-wi-slot')) el.setAttribute('data-s2p-wi-slot','');
           el.checked = /\schecked\b/.test(attrs);
           el.value = el.getAttribute('value') || '';
           el.focus = () => { document.activeElement = el; };
@@ -6757,7 +6758,7 @@ test('Scenario 36 (R4): FinOps 4-KPI overview states (full, loss inversion, actu
 
     const drawer = h.document.querySelector('.s2p-aq-drawer-backdrop');
     // 1. Full positive state
-    assert.match(drawer.innerHTML, /v1\.9\.0/, 'drawer header shows v1.9.0');
+    assert.match(drawer.innerHTML, /v1\.10\.0/, 'drawer header shows v1.10.0');
     assert.match(drawer.innerHTML, /实际 − 成本/, 'calibre badge rendered');
     assert.match(drawer.innerHTML, /\$12,480\.50/, 'actual_cost formatted with commas');
     assert.match(drawer.innerHTML, /\$9,120\.32/, 'account_cost formatted');
@@ -7291,15 +7292,15 @@ test('Scenario 40 (R4): Portal #s2p-fin-trend-tip hover/focus/Escape/unmount cle
   }
 });
 
-test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.9.0 parity, & strict ES5 check', () => {
+test('Scenario 41 (R4/R5): Static CSS dark-mode alpha ceilings (bg <= 0.18 / R5 <= 0.16, border <= 0.38 / R5 <= 0.36), namespace isolation, plugin.json v1.10.0 parity, & strict ES5 check', () => {
   const CSS_PATH = path.resolve(__dirname, '../account-quality/assets/loader.css');
   const MANIFEST_PATH = path.resolve(__dirname, '../account-quality/plugin.json');
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
 
   // 1. Version parity
-  assert.equal(manifest.version, '1.9.0', 'plugin.json version is 1.9.0');
-  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.9\.0';/, 'loader.js PLUGIN_VERSION is 1.9.0');
+  assert.equal(manifest.version, '1.10.0', 'plugin.json version is 1.10.0');
+  assert.match(LOADER_SOURCE, /var PLUGIN_VERSION = '1\.10\.0';/, 'loader.js PLUGIN_VERSION is 1.10.0');
 
   // 2. html.dark --s2p-fin-* and --s2p-diag-* token alpha checks
   const darkBlockM = css.match(/html\.dark\s*\{([\s\S]*?)\n\}/);
@@ -8429,6 +8430,7 @@ async function interventionHarness(t, account = {}, intercept = () => null, entr
     if (url.includes('/config')) return itvOk({ default_window: '1h', auto_refresh_seconds: 0 });
     if (url.includes('/detail')) return itvOk({ account_meta: a, summary: a });
     if (url.includes('/overview')) return itvOk({ accounts: [a], summary: {} });
+    if (url.includes('/causal-timeline')) return itvError(404, 'NOT_FOUND');
     if (url.includes('/audit')) return itvOk({ entries });
     if (url.endsWith('/pin')) return itvOk({ pinned: body.pinned, pinned_account_ids: body.pinned ? [42] : [] });
     return itvOk({});
@@ -9074,11 +9076,14 @@ test('R7 settings conflicts without data keep the unsaved draft', async t => {
 
 // Render the actual R7 helpers in isolation, including empty Tier and truncated views.
 function r7View() {
-  const view = {settings:{}};
+  const view = {settings:{},sched:{}};
   const start=LOADER_SOURCE.indexOf('// R7. Keep atomic edits');
   const end=LOADER_SOURCE.indexOf('function scheduleCurvePreview()',start);
   const escape=LOADER_SOURCE.slice(LOADER_SOURCE.indexOf('function escapeHtml(val)'),LOADER_SOURCE.indexOf('\n  }',LOADER_SOURCE.indexOf('function escapeHtml(val)'))+4);
-  vm.runInNewContext(escape+'\n'+LOADER_SOURCE.slice(start,end),view);
+  const section = (a,b) => LOADER_SOURCE.slice(LOADER_SOURCE.indexOf(a), LOADER_SOURCE.indexOf(b,LOADER_SOURCE.indexOf(a)));
+  vm.runInNewContext([escape, section('function itvChars(text)', 'function itvPinIcon('),
+    section('var itvSecrets =', 'function itvReasonLength('), section('// R10. One guard dictionary','function drawerAuditRow('),
+    section('var antiNoiseGroups =','var DEFAULT_SCORING_CONFIG ='), LOADER_SOURCE.slice(start,end)].join('\n'),view);
   return view;
 }
 const r7Styles=fs.readFileSync(path.join(path.dirname(LOADER_PATH),'loader.css'),'utf8');
@@ -9267,14 +9272,14 @@ test('R8 watchdog precedence, honest degradation, evidence and history R6 previe
   assert.ok(h.document.querySelector('[data-s2p-itv-backdrop]'));
 });
 
-async function r8SettingsFixture(t, conflict = false, diagnostics = {}) {
+async function r8SettingsFixture(t, conflict = false, diagnostics = {}, enabled = true) {
   const writes = [];
   const h = createHarness({
     pathname: '/admin/settings', hash: '#plugin-account-quality',
     fetchImpl: async (url, opts) => {
       if (url.endsWith('/api/plugins/diagnostics')) return itvOk(diagnostics);
       if (url.endsWith('/alerts/config')) {
-        const policy = { enabled: true, policy_version: 10, rules: {} };
+        const policy = { enabled, policy_version: 10, rules: {} };
         if (opts.method === 'PUT') {
           const body = JSON.parse(opts.body);
           writes.push(body);
@@ -9602,7 +9607,7 @@ test('R9 empty matrix has neutral KPI cards without false success messages', asy
 });
 
 test('R9 Card 5 Zone D validates exact bounds and persists with policy version', async t => {
-  const {panel,fire,writes}=await r8SettingsFixture(t);
+  const {panel,fire,writes}=await r8SettingsFixture(t,false,{},false);
   assert.match(panel.innerHTML,/模型健康与探针治理告警 · 2 项/);
   assert.match(panel.innerHTML,/data-fin-param="ttft_p95_ms"[^>]*value="20000" min="3000" max="120000"/);
   fire('[data-fin-param="ttft_p95_ms"]',2999);
@@ -9693,3 +9698,172 @@ function r9Probes() {
       diagnosis_reason:i?'间歇性失败':'404 模型不支持',latest_error_summary:i?'Service temporarily unavailable':'404 model_not_found. The selected channel does not support this model or endpoint. Please check the configured model identifier and plan.'}))
   };
 }
+
+function r10Snapshot() {
+  return {
+    schema_version: 2,
+    before: { tier: 'T1', priority: 1, score: 96, group_rank: 1, group_size: 8 },
+    after: { tier: 'T2', priority: 10, score: 75, raw_score: 73, ema_score: 75, group_rank: 3, group_size: 8 },
+    weighted_sum: 90, prior_score: 72, confidence: .8, imbalance_delta: -1, bayes_shrinkage_delta: -2,
+    runtime_penalty: 3, tps_penalty: 4, ttft_penalty: 5, floor_clamp_delta: .01, hard_cap_delta: -2.01,
+    ema_smoothing_delta: 2, reconciled_score: 75, guard_tags: ['model_tearing_blocked_t1'],
+    contributions: ['可靠性','首字速度','探测延迟','稳定性','缓存命中'].map((label,i) => ({
+      label, enabled: true, available: true, raw_score: 90, effective_weight: .2, weighted_points: 18, delta_vs_prev: i-3
+    })),
+    model_tearing_evidence: [{model: itvAttack, ttft_p95_ms: 34244, error_rate_pct: 8.3, revenue_share_pct: 38.4, request_share_pct: 29.1}],
+    reasons: ['t1_shortboard_model_tearing', itvAttack + ' Bearer secretvalue sk-test-secret123 https://u:p@h?token=secretvalue']
+  };
+}
+
+test('R10 waterfall shows all bridge terms, verifies ±0.1, limits SVG width and masks reasons', () => {
+  const view = r7View(), c = r10Snapshot();
+  const html = view.causalWaterfall(c);
+  assert.equal((html.match(/<svg /g) || []).length, 5);
+  assert.match(html, /偏科修正.*-1\.00.*先验收缩.*-2\.00.*运行态罚分.*-3\.00.*低 TPS 罚分.*-4\.00.*高 TTFT 罚分.*-5\.00.*底线归零.*\+0\.01.*硬封顶.*-2\.01.*EMA 平滑差.*\+2\.00.*最终动态分/);
+  assert.match(html, /✓ 验算对齐/);
+  c.reconciled_score = 75.1;
+  assert.match(view.causalWaterfall(c), /✓ 验算对齐/);
+  c.reconciled_score = 75.11;
+  assert.doesNotMatch(view.causalWaterfall(c), /✓ 验算对齐/);
+  c.contributions[0].enabled = false;
+  c.contributions[1].available = false;
+  assert.match(view.causalWaterfall(c), /未启用.*无数据/);
+  assert.match(view.causalBar(500,'up'), /width="100\.0"/);
+  assert.match(view.causalBar(-1,'down'), /width="0\.0"/);
+  const panel = view.causalPanel({ account_id: 42, causal: c }, '');
+  assert.match(panel, /Top-3.*&lt;img.*34\.2s.*38\.4%.*29\.1%/);
+  assert.doesNotMatch(panel, /<img|secretvalue|sk-test-secret123|u:p@| style=|NaN/);
+});
+
+test('R10 timeline and audit share a batch, OR filters, blocked guards and escaped legacy details', async t => {
+  const c = r10Snapshot(), run = 'auto-test-12345678';
+  const ch = {account_id:42,account_name:'test-account',status:'blocked_transition',old_priority:1,new_priority:10,causal:c};
+  const event = {...ch, run_id:run, trigger:'auto', score_delta:-21, rollbackable:false};
+  const h = await interventionHarness(t, {score_breakdown:{}}, url => {
+    if (url.includes('/causal-timeline')) return itvOk({current:c, events:[event], bridge_degraded:true, bridge_status:'stale_bypassed'});
+    if (url.includes('/scheduling/audit')) return itvOk({
+      heartbeat:{noop_ticks_since_last_change:24, retention_span_hours:49, audit_file_bytes:1048576, audit_max_bytes:20971520},
+      entries:[{run_id:run,trigger:'auto',changes:[ch,{...ch,account_id:43,status:'applied',causal:null,dynamic_score:71,reason:itvAttack}]}]
+    });
+  });
+  assert.ok(h.calls.some(c => c.url.endsWith('/accounts/42/causal-timeline?limit=10&window=7d')));
+  assert.ok(!h.calls.some(c => c.url.includes('/scheduling/audit')));
+  assert.match(h.drawer().innerHTML,/Fail-Open.*5 维加权因果瀑布/);
+  assert.match(h.slot('audit').innerHTML,/最近 10 条因果变迁时间线.*定位批次/);
+  assert.doesNotMatch(h.slot('audit').innerHTML,/单号回滚/);
+  h.click('r10-jump-run',run);
+  await wait(30);
+  const audit = () => h.calls.filter(c => c.url.includes('/scheduling/audit')).at(-1).url;
+  assert.match(audit(),/account_id=42&changes_only=true/);
+  assert.match(h.drawer().innerHTML,/已折叠 24 次.*2d 1h.*5\.0%.*s2p-aq-audit-card-flash.*已拦截.*动态分 71\.0.*生效.*HTTP 200/);
+  assert.equal(h.drawer().innerHTML.match(/data-s2p-r10-guard-filter=/g).length,7);
+  assert.match(h.drawer().innerHTML,/data-s2p-rb-account-id="42"[^>]*disabled/);
+  for (const tags of ['model_tearing_blocked_t1,model_tearing_capped_t3','proven_good_explore_aligned,proven_good_explore_extended',
+    'cache_cold_start_damped,cache_model_exempted','zero_traffic_probe_damped','ttft_circuit_break','manual_intervention,manual_rollback,manual_pin']) {
+    const pill = h.drawer().querySelectorAll('[data-s2p-r10-guard-filter]').find(el => el.getAttribute('data-s2p-r10-guard-filter') === tags);
+    assert.ok(pill,tags);
+    h.drawer().dispatchEvent({type:'click',target:pill});
+    await wait(12);
+    assert.ok(audit().includes('guard_tag='+encodeURIComponent(tags)));
+  }
+  h.click('r10-audit-changes-only');
+  await wait(12);
+  assert.match(audit(),/changes_only=false/);
+  h.click('r10-toggle-causal',run+':42');
+  h.click('r10-toggle-causal',run+':43');
+  assert.match(h.drawer().innerHTML,/5 维加权因果瀑布.*v1\.9 历史记录/);
+  assert.doesNotMatch(h.drawer().innerHTML,/<img|NaN|200 成功/);
+});
+
+test('R10 overview uses one response for bridge warnings and guard evidence, popover closes cleanly', async t => {
+  const c = r10Snapshot();
+  const h = await interventionHarness(t, {}, url => {
+    if (url.includes('/overview')) return itvOk({ bridge_status:'stale_bypassed', bridge_degraded:true, accounts:[{
+      account_id:42,name:'support',guard_tags:[...c.guard_tags,'proven_good_explore_extended','cache_model_exempted','zero_traffic_probe_damped'],
+      model_tearing_evidence:c.model_tearing_evidence
+    }],summary:{} });
+  });
+  h.click('itv-open-audit');
+  await wait(20);
+  h.click('sched-tab','overview');
+  await wait(20);
+  assert.match(h.drawer().innerHTML,/快照已超龄.*Fail-Open/);
+  assert.equal(h.drawer().innerHTML.match(/data-s2p-r10-guard-pop=/g).length,4);
+  const count = h.calls.length;
+  h.click('r10-guard-pop','42:tear');
+  const pop = h.query('.s2p-aq-r10-guard-pop');
+  assert.match(pop.innerHTML,/Top-3.*&lt;img.*34\.2s/);
+  assert.doesNotMatch(pop.innerHTML,/<img/);
+  assert.equal(h.calls.length,count);
+  h.click('r10-guard-pop','42:tear');
+  assert.equal(h.query('.s2p-aq-r10-guard-pop'),null);
+});
+
+test('R10 anti-noise draft, v1.9 read-only replay and versioned save use distinct candidates', async t => {
+  const calls=[];
+  const h=createHarness({pathname:'/admin/settings',hash:'#plugin-account-quality',fetchImpl:async(url,opts)=>{
+    const body=opts.body?JSON.parse(opts.body):{};
+    calls.push({url,body,method:opts.method});
+    if(url.endsWith('/what-if')) return itvOk({baseline_config_version:8,group_sla_diffs:[],risk_gate:{requires_confirmation:false},
+      account_diff_summary:{net_changed_count:1},account_diffs:[{name:'sample',account_id:42,baseline_priority:1,candidate_priority:10,
+        net_priority_delta:9,guard_tags_changed:true,baseline_guard_tags:['cache_model_exempted'],candidate_guard_tags:['model_tearing_blocked_t1']}]});
+    if(url.endsWith('/config')) return itvOk({config_version:8,scoring:{algorithm_version:'v2',anti_noise_v2:{cache_smooth_damping_enabled:false}}});
+    return itvOk({groups:[],accounts:[]});
+  }});
+  t.after(()=>h.teardown());
+  h.mountSettingsHostDOM();h.boot();await wait(200);
+  const panel=h.document.querySelector('#settings-panel-account-quality');
+  const field=k=>panel.querySelector('[data-s2p-sp-field="scoring.anti_noise_v2.'+k+'"]');
+  const edit=(key,value)=>{
+    const target=field(key);assert.ok(target,key);
+    if(typeof value==='boolean')target.checked=value;else target.value=String(value);
+    panel.dispatchEvent({type:'change',target});
+  };
+  assert.equal(field('cache_smooth_damping_enabled').checked,false);
+  assert.equal(field('explore_idle_extension_enabled').checked,true);
+  edit('model_tearing_min_revenue_share_pct',22);
+  edit('model_tearing_min_request_share_pct',23);
+  edit('explore_idle_extension_enabled',false);
+  edit('online_proven_min_samples',9);
+  edit('relative_ttft_min_samples',6);
+  edit('ema_reset_gap_minutes',180);
+  await wait(460);
+  const previews=()=>calls.filter(c=>c.url.endsWith('/what-if'));
+  const draft=previews().at(-1).body.anti_noise_v2;
+  assert.equal(Object.keys(draft).length,18);
+  assert.equal(draft.model_tearing_min_revenue_share_pct,22);
+  assert.equal(draft.model_tearing_min_request_share_pct,23);
+  assert.equal(draft.explore_idle_extension_enabled,false);
+  assert.equal(draft.relative_ttft_min_samples,6);
+  assert.equal(draft.online_proven_min_samples,9);
+  assert.equal(draft.ema_reset_gap_minutes,180);
+  panel.dispatchEvent({type:'click',target:panel.querySelector('[data-s2p-r10-wi-compare-v19]')});
+  await wait(50);
+  const legacy=previews().at(-1).body.anti_noise_v2;
+  assert.ok(Object.keys(legacy).filter(k=>k.endsWith('_enabled')).every(k=>legacy[k]===false));
+  assert.equal(legacy.ema_reset_gap_minutes,30);
+  assert.match(panel.querySelector('[data-s2p-wi-slot]').innerHTML,/当前 → 模拟 v1\.9.*降级降权.*新增 .*撕裂拦 T1.*解除 .*非缓存模型豁免/);
+  assert.ok(!calls.some(c=>c.method==='PUT'));
+  panel.dispatchEvent({type:'click',target:panel.querySelector('[data-s2p-sp-save]')});
+  await wait(70);
+  const save=calls.find(c=>c.method==='PUT');
+  assert.equal(save.body.expected_config_version,8);
+  assert.equal(save.body.enforce_what_if_gate,true);
+  assert.deepEqual(save.body.scoring.anti_noise_v2,draft);
+  assert.deepEqual(calls[calls.indexOf(save)-1].body.anti_noise_v2,draft);
+});
+
+test('R10 reminder presets update the preview and versioned policy without auto-enabling alerts',async t=>{
+  const {panel,fire,writes}=await r8SettingsFixture(t,false,{},false);
+  assert.match(panel.innerHTML,/30m → 60m → 120m → 240m → 480m/);
+  fire('[data-s2p-alert-policy="reminder_backoff_multiplier"]',3);
+  fire('[data-s2p-alert-policy="max_reminders_per_incident"]',3);
+  assert.match(panel.querySelector('[data-s2p-r10-preview]').innerHTML,/30m → 90m → 270m/);
+  fire('[data-s2p-r10-reminder="reminder_backoff_multiplier"]');
+  fire('[data-s2p-alert-policy-save]');
+  await wait(40);
+  assert.equal(writes[0].expected_policy_version,10);
+  assert.equal(writes[0].enabled,false);
+  assert.equal(writes[0].reminder_backoff_multiplier,1);
+  assert.equal(writes[0].max_reminders_per_incident,3);
+});

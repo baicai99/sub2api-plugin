@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"math/bits"
 	"strings"
-	"sub2api-plugin-host/internal/telemetry"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"sub2api-plugin-host/internal/telemetry"
 )
 
 type watchdogRow struct {
+	ColdReqs, ColdInput, ColdRead, BaseColdReqs, BaseColdInput, BaseColdRead                                       int64
 	Scope, Key, Name, Platform, GroupKey                                                                           string
 	GroupKeys                                                                                                      []string
 	AccountID, GroupID                                                                                             int64
@@ -50,6 +54,10 @@ func finopsWatchdogSQLForLevel(level int32) string {
     account_id,
     COALESCE(group_id, 0)::BIGINT AS group_key,
     created_at,
+    COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model,
+    CASE WHEN ` + largeColdSQL + ` THEN 1 ELSE 0 END AS is_large_cold,
+    CASE WHEN ` + largeColdSQL + ` THEN (` + cacheTotalInputTokensExprSQL + `)::BIGINT ELSE 0 END AS large_cold_input,
+    CASE WHEN ` + largeColdSQL + ` THEN GREATEST(COALESCE(cache_read_tokens,0),0)::BIGINT ELSE 0 END AS large_cold_read,
     GREATEST(COALESCE(input_tokens, 0), 0)::BIGINT AS input_tokens,
     GREATEST(COALESCE(output_tokens, 0), 0)::BIGINT AS output_tokens,
     GREATEST(COALESCE(cache_read_tokens, 0), 0)::BIGINT AS cache_read_tokens,
@@ -61,6 +69,18 @@ func finopsWatchdogSQLForLevel(level int32) string {
   FROM usage_logs
   WHERE account_id = ANY($1)
     AND created_at >= $2 AND created_at < $3
+), acct_model_cache AS (
+  SELECT account_id, model, SUM(cache_read_tokens) AS elig_read, SUM(cache_eligible_input) AS elig_input
+  FROM base WHERE created_at >= $6
+  GROUP BY account_id, model
+  HAVING SUM(is_cache_eligible) >= 5 AND SUM(cache_eligible_input) >= 8192
+), model_peer_median AS (
+  SELECT model, COUNT(*) AS peer_accounts,
+         PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY 100.0 * elig_read / NULLIF(elig_input, 0)) AS median_hit_pct
+  FROM acct_model_cache GROUP BY model HAVING COUNT(*) >= 2
+), base_annotated AS (
+  SELECT b.*, (mp.peer_accounts IS NULL OR mp.median_hit_pct >= 25.0) AS model_supports_cache
+  FROM base b LEFT JOIN model_peer_median mp ON mp.model = b.model
 )
 SELECT
   CASE
@@ -73,17 +93,23 @@ SELECT
   COUNT(*) FILTER (WHERE created_at >= $4)::BIGINT AS recent_requests,
   COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_input_tokens,
   COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_output_tokens,
-  COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_cache_read_tokens,
+  COALESCE(SUM(cache_read_tokens) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_cache_read_tokens,
   COALESCE(SUM(cache_creation_tokens) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_cache_creation_tokens,
-  COALESCE(SUM(is_cache_eligible) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_cache_eligible_reqs,
-  COALESCE(SUM(cache_eligible_input) FILTER (WHERE created_at >= $4), 0)::BIGINT AS recent_cache_eligible_input_tokens,
-  COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_read_tokens,
-  COALESCE(SUM(is_cache_eligible) FILTER (WHERE created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_eligible_reqs,
-  COALESCE(SUM(cache_eligible_input) FILTER (WHERE created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_eligible_input_tokens,
+  COALESCE(SUM(is_cache_eligible) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_cache_eligible_reqs,
+  COALESCE(SUM(cache_eligible_input) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_cache_eligible_input_tokens,
+  COALESCE(SUM(cache_read_tokens) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_read_tokens,
+  COALESCE(SUM(is_cache_eligible) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_eligible_reqs,
+  COALESCE(SUM(cache_eligible_input) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_cache_eligible_input_tokens,
+  COALESCE(SUM(is_large_cold) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_is_large_cold,
+  COALESCE(SUM(large_cold_input) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_large_cold_input,
+  COALESCE(SUM(large_cold_read) FILTER (WHERE model_supports_cache AND created_at >= $4), 0)::BIGINT AS recent_large_cold_read,
+  COALESCE(SUM(is_large_cold) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_is_large_cold,
+  COALESCE(SUM(large_cold_input) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_large_cold_input,
+  COALESCE(SUM(large_cold_read) FILTER (WHERE model_supports_cache AND created_at >= $6 AND created_at < $4), 0)::BIGINT AS baseline_large_cold_read,
   COALESCE(BIT_OR((1::INT << baseline_hour_bucket)) FILTER (WHERE created_at >= $6 AND created_at < $5), 0)::INT AS baseline_hour_mask,
   COUNT(*) FILTER (WHERE created_at >= $7)::BIGINT AS today_requests
   ` + outer + `
-FROM base
+FROM base_annotated
 GROUP BY GROUPING SETS ((account_id), (group_key), ())
 `
 }
@@ -98,7 +124,7 @@ func queryWatchdogLevel(ctx context.Context, q pgQueryer, level int32, args ...a
 	for rows.Next() {
 		var v watchdogRow
 		var mask int32
-		dst := []any{&v.Scope, &v.AccountID, &v.GroupID, &v.Requests, &v.Input, &v.Output, &v.Reads, &v.Creation, &v.Eligible, &v.Tokens, &v.BaseReads, &v.BaseEligible, &v.BaseTokens, &mask, &v.TodayRequests}
+		dst := []any{&v.Scope, &v.AccountID, &v.GroupID, &v.Requests, &v.Input, &v.Output, &v.Reads, &v.Creation, &v.Eligible, &v.Tokens, &v.BaseReads, &v.BaseEligible, &v.BaseTokens, &v.ColdReqs, &v.ColdInput, &v.ColdRead, &v.BaseColdReqs, &v.BaseColdInput, &v.BaseColdRead, &mask, &v.TodayRequests}
 		var raw [8]string
 		var money []*MicroUSD
 		for _, pair := range []*watchdogCost{&v.Recent, &v.Today, &v.Hour, &v.Baseline} {
@@ -132,10 +158,52 @@ func queryWatchdogLevel(ctx context.Context, q pgQueryer, level int32, args ...a
 	return out, rows.Err()
 }
 
+type watchdogTx struct{ pgx.Tx }
+
+type watchdogTxSource interface {
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
+func (q pgxPoolQueryer) BeginTx(ctx context.Context, options pgx.TxOptions) (pgx.Tx, error) {
+	return q.pool.BeginTx(ctx, options)
+}
+
+func (t watchdogTx) Query(ctx context.Context, sql string, args ...any) (pgRows, error) {
+	return t.Tx.Query(ctx, sql, args...)
+}
+
+// A failed schema probe aborts its PostgreSQL transaction. Each retry needs
+// a fresh read-only transaction and must release its OLAP slot first.
+func watchdogReadLevel(ctx context.Context, q pgQueryer, level int32, args ...any) ([]watchdogRow, error) {
+	var tx pgx.Tx
+	var err error
+	switch src := q.(type) {
+	case pgBulkheadQueryer:
+		tx, err = src.bh.BeginReadOnlyTx(ctx)
+	case watchdogTxSource:
+		tx, err = src.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	default:
+		// In-memory queryers have no PG connection.
+		return queryWatchdogLevel(ctx, q, level, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if _, err = tx.Exec(ctx, "SET LOCAL statement_timeout = '8000ms'"); err != nil {
+		return nil, err
+	}
+	return queryWatchdogLevel(ctx, watchdogTx{tx}, level, args...)
+}
+
 func (r *PostgresFeatureRepo) watchdogQuery(ctx context.Context, q pgQueryer, args ...any) (watchdogData, error) {
 	for {
 		level := r.finopsCostSchemaLevel.Load()
-		rows, err := queryWatchdogLevel(ctx, q, level, args...)
+		rows, err := watchdogReadLevel(ctx, q, level, args...)
 		if pgErrorCode(err) != "42703" || level >= finopsSchemaUnavailable {
 			return watchdogData{level, rows}, err
 		}
@@ -143,6 +211,8 @@ func (r *PostgresFeatureRepo) watchdogQuery(ctx context.Context, q pgQueryer, ar
 	}
 }
 func (r *PostgresFeatureRepo) QueryFinOpsWatchdogSnapshot(ctx context.Context, now, today time.Time, minutes int) (watchdogData, error) {
+	ctx, cancel := context.WithTimeout(telemetry.WithPGClass(ctx, telemetry.PGClassOLAP), 10*time.Second)
+	defer cancel()
 	base := now.Add(-24 * time.Hour)
 	start := base
 	if today.Before(start) {

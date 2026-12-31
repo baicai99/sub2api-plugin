@@ -2406,6 +2406,10 @@ func TestV2_GroupPoolQuantileTiering_MultiGroupAndShortboardGate(t *testing.T) {
 		score, relS, ttftS, latS, stabS, cacheS float64,
 		probeAvail, cacheAvail, onlineAvail bool,
 	) V2TierCandidate {
+		var samples float64
+		if onlineAvail {
+			samples = 5
+		}
 		return V2TierCandidate{
 			Account: telemetry.AccountRuntimeRow{
 				ID: id, Name: fmt.Sprintf("acc-%d", id), Platform: "openai", Status: "active", Schedulable: true, Priority: prio,
@@ -2418,6 +2422,7 @@ func TestV2_GroupPoolQuantileTiering_MultiGroupAndShortboardGate(t *testing.T) {
 					DynamicScore:      score,
 					HasActiveEvidence: state != HealthStateIdle,
 					Breakdown: ScoreBreakdown{
+						EffectiveSamples:     samples,
 						ReliabilityEnabled:   true,
 						ReliabilityAvailable: onlineAvail,
 						ReliabilityScore:     relS,
@@ -2437,6 +2442,7 @@ func TestV2_GroupPoolQuantileTiering_MultiGroupAndShortboardGate(t *testing.T) {
 					},
 				},
 				Health: V2HealthAssessment{
+					OnlineProven:        onlineAvail,
 					State:               state,
 					IsProven:            state == HealthStateHealthy || state == HealthStateDegraded,
 					OperationalDegraded: opDeg,

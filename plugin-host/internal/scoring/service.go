@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
+	"sub2api-plugin-host/internal/plugin"
 	"sub2api-plugin-host/internal/telemetry"
 )
 
@@ -106,11 +107,17 @@ type LatencySamplesSummary struct {
 // Service orchestrates dynamic scoring, curve preview, priority sync, daily reports,
 // manual latency sample ingestion, and fail-open telemetry batch enrichment.
 type Service struct {
-	repo       FeatureRepository
-	store      *Store
-	cfgStore   *telemetry.ConfigStore
-	syncClient PrioritySyncClient
-	logger     *slog.Logger
+	startedAt            time.Time
+	bridgeProvider       ModelHealthBridgeProvider
+	bridgeDiagnostics    atomic.Pointer[plugin.ModelTearingBridgeDiagnostics]
+	heartbeatMu          sync.RWMutex
+	heartbeat            AutoHeartbeatState
+	lastHeartbeatFlushAt time.Time
+	repo                 FeatureRepository
+	store                *Store
+	cfgStore             *telemetry.ConfigStore
+	syncClient           PrioritySyncClient
+	logger               *slog.Logger
 
 	overviewCache  *telemetry.TTLCache[*ScoringOverviewResponse]
 	previewCache   *telemetry.TTLCache[[]AccountScoringOverviewItem]
@@ -153,7 +160,7 @@ func NewService(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	svc := &Service{
+	svc := &Service{startedAt: time.Now().UTC(),
 		repo:          repo,
 		store:         store,
 		cfgStore:      cfgStore,
@@ -167,6 +174,10 @@ func NewService(
 		autoProbeInterval: autoApplyRecoveryProbeInterval,
 	}
 	if store != nil {
+		if state := store.LoadStateDetailed(); state.State.AutoHeartbeat != nil {
+			svc.heartbeat = *state.State.AutoHeartbeat
+			svc.lastHeartbeatFlushAt = state.State.UpdatedAt
+		}
 		if mgr, ok := syncClient.(RuntimeAdminKeyManager); ok {
 			if savedKey, err := store.LoadAdminAPIKey(); err != nil {
 				logger.Warn("failed to load persisted admin api key", "error", err)
@@ -323,6 +334,11 @@ func (s *Service) PurgeAll() error {
 	defer s.applyMu.Unlock()
 
 	s.InvalidateCache()
+	s.heartbeatMu.Lock()
+	s.heartbeat = AutoHeartbeatState{}
+	s.lastHeartbeatFlushAt = time.Time{}
+	s.heartbeatMu.Unlock()
+	s.bridgeDiagnostics.Store(nil)
 	s.replayCache = nil
 	s.recentMutations = nil
 	s.stateMutationSeq.Add(1)
@@ -1094,7 +1110,19 @@ func (s *Service) applySchedulingLocked(
 		}
 	}
 
-	plans := buildPriorityPlans(evalRes.items, evalRes.scCfg, targetFilter)
+	ramp := trigger == "auto" && !dryRun && now.Sub(s.startedAt) >= 0 && now.Sub(s.startedAt) < CutoverRampMinutes*time.Minute
+	plans := buildPriorityPlans(evalRes.items, evalRes.scCfg, targetFilter, ramp)
+	// A deferred write must not restart an already confirmed dwell sequence.
+	for _, plan := range plans {
+		if plan.SkipReason != GuardTagCutoverRampDeferred {
+			continue
+		}
+		k := strconv.FormatInt(plan.AccountID, 10)
+		prev, st := evalRes.initialState.Accounts[k], evalRes.stateFile.Accounts[k]
+		st.PendingTargetTier, st.PendingTargetPrio = prev.PendingTargetTier, prev.PendingTargetPrio
+		st.PendingDwellTicks, st.PendingCacheOnly = prev.PendingDwellTicks, prev.PendingCacheOnly
+		evalRes.stateFile.Accounts[k] = st
+	}
 
 	guard := func(id int64) string {
 		cfg := s.cfgStore.Get().EffectiveScoring()
@@ -1178,7 +1206,15 @@ func (s *Service) applySchedulingLocked(
 	}
 
 	summary := summarizeApplyChanges(plans, changes)
-
+	runID := generateRunID(now)
+	kept := filterAuditChanges(changes, plans, &evalRes.stateFile, trigger == "auto" && !dryRun)
+	noop := trigger == "auto" && !dryRun && len(kept) == 0 && len(persistenceWarnings) == 0 && execErr == nil
+	saveState := true
+	if trigger == "auto" && !dryRun {
+		hb, due := s.recordAutoHeartbeat(now, runID, noop)
+		evalRes.stateFile.AutoHeartbeat = &hb
+		saveState = !noop || due || criticalStateChange(evalRes.initialState, evalRes.stateFile)
+	}
 	stateSaveFailed := false
 	auditAppendFailed := false
 	storePurgedMidFlight := false
@@ -1201,6 +1237,8 @@ func (s *Service) applySchedulingLocked(
 				st.LastAppliedPriority = &newPrio
 				st.LastAppliedScore = &appliedScore
 				st.LastAppliedAt = &appliedAt
+				st.LastCausalBaseline = ch.Causal.baseline()
+				st.ActiveEdgeGuardTags = evalRes.stateFile.Accounts[key].ActiveEdgeGuardTags
 				st.LastPriorityChangeAt = &appliedAt
 				st.LastProjectedPriority = newPrio
 				if evalRes.scCfg.EffectiveAlgorithmVersion() != telemetry.AlgorithmVersionV2 {
@@ -1235,8 +1273,14 @@ func (s *Service) applySchedulingLocked(
 		if evalRes.stateFile.UpdatedAt.Before(now) {
 			evalRes.stateFile.UpdatedAt = now
 		}
-		if s.store != nil {
-			if saveErr := s.store.SaveStateIfGen(storeGen, evalRes.stateFile); saveErr != nil {
+		if s.store != nil && saveState {
+			if saveErr := s.store.SaveStateIfGen(storeGen, evalRes.stateFile); saveErr == nil {
+				if trigger == "auto" {
+					s.heartbeatMu.Lock()
+					s.lastHeartbeatFlushAt = now
+					s.heartbeatMu.Unlock()
+				}
+			} else {
 				if errors.Is(saveErr, ErrStorePurged) {
 					storePurgedMidFlight = true
 				} else {
@@ -1258,7 +1302,7 @@ func (s *Service) applySchedulingLocked(
 			actorType = "unknown"
 		}
 	}
-	reason := strings.TrimSpace(req.Reason)
+	reason := sanitizeInterventionReason(req.Reason)
 	if reason == "" {
 		if dryRun {
 			reason = "dry-run priority projection"
@@ -1268,7 +1312,7 @@ func (s *Service) applySchedulingLocked(
 	}
 
 	rec := PriorityAuditRecord{
-		RunID:               generateRunID(now),
+		SchemaVersion: 2, AlgorithmVersion: evalRes.scCfg.EffectiveAlgorithmVersion(), RunID: runID,
 		ExecutedAt:          now.Format(time.RFC3339),
 		Trigger:             trigger,
 		DryRun:              dryRun,
@@ -1283,8 +1327,15 @@ func (s *Service) applySchedulingLocked(
 		Changes:             changes,
 	}
 
-	if s.store != nil && !storePurgedMidFlight {
-		if auditErr := s.store.AppendAuditIfGen(storeGen, rec); auditErr != nil {
+	// Keep skipped outcomes in the immediate response for callers and observers. Persist only actionable entries.
+	if s.store != nil && !storePurgedMidFlight && (!noop || len(persistenceWarnings) > 0) {
+		audit := rec
+		audit.Changes = kept
+		appendAudit := s.store.AppendAuditIfGen
+		if dryRun {
+			appendAudit = s.store.AppendDryRunAuditIfGen
+		}
+		if auditErr := appendAudit(storeGen, audit); auditErr != nil {
 			if errors.Is(auditErr, ErrStorePurged) {
 				storePurgedMidFlight = true
 			} else if !dryRun {
@@ -1445,7 +1496,7 @@ func (s *Service) RollbackScheduling(
 	if actorType == "" {
 		actorType = "unknown"
 	}
-	reason := strings.TrimSpace(req.Reason)
+	reason := sanitizeInterventionReason(req.Reason)
 	if reason == "" {
 		if dryRun {
 			reason = fmt.Sprintf("dry-run rollback preview of %s", targetRunID)
@@ -1598,8 +1649,16 @@ func (s *Service) RollbackScheduling(
 		changes = []PriorityApplyChange{}
 	}
 
+	var rollbackItems []AccountScoringOverviewItem
+	if cached, ok := s.overviewCache.Get(overviewCacheKeyFull); ok && cached != nil {
+		rollbackItems = cached.Accounts
+	}
+	for i := range changes {
+		ch := &changes[i]
+		ch.Reason = sanitizeCausalText(ch.Reason, 240)
+		ch.Causal = manualSnapshot(*ch, GuardTagManualRollback, reason, scCfg, rollbackItems)
+	}
 	summary := summarizeApplyChanges(plans, changes)
-
 	var (
 		rollbackRunID  string
 		pausedAutoMode bool
@@ -1758,7 +1817,7 @@ func (s *Service) RollbackScheduling(
 		}
 
 		// 3. Persist rollback audit record with trigger="rollback" and rollback_of_run_id.
-		auditRec := PriorityAuditRecord{
+		auditRec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: scCfg.EffectiveAlgorithmVersion(),
 			RunID:               rollbackRunID,
 			ExecutedAt:          now.Format(time.RFC3339),
 			Trigger:             "rollback",
@@ -1958,7 +2017,9 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 				reason = "unpin_account"
 			}
 		}
+		var pinItems []AccountScoringOverviewItem
 		if cached != nil {
+			pinItems = cached.Accounts
 			for _, a := range cached.Accounts {
 				if a.AccountID == req.AccountID {
 					ch.AccountName = a.Name
@@ -1970,7 +2031,8 @@ func (s *Service) SetAccountPinned(_ context.Context, req SchedulingPinRequest, 
 				}
 			}
 		}
-		rec := PriorityAuditRecord{RunID: resp.RunID, Trigger: "pin", ExecutedAt: now.Format(time.RFC3339Nano), PinnedState: &wantPinned, ActorAuthType: actorType, Reason: reason, Changes: []PriorityApplyChange{ch}}
+		ch.Causal = manualSnapshot(ch, GuardTagManualPin, reason, updatedCfg.EffectiveScoring(), pinItems)
+		rec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: updatedCfg.EffectiveScoring().EffectiveAlgorithmVersion(), RunID: resp.RunID, Trigger: "pin", ExecutedAt: now.Format(time.RFC3339Nano), PinnedState: &wantPinned, ActorAuthType: actorType, Reason: reason, Changes: []PriorityApplyChange{ch}}
 		if err := s.store.AppendAuditIfGen(gen, rec); err != nil {
 			s.persistHealth.RecordAuditAppendFailure(err, now)
 			resp.PersistenceWarnings = []string{"audit_append_failed:" + classifyPersistenceErrorCode(err)}
@@ -2996,7 +3058,15 @@ func (s *Service) ListAuditFiltered(opts AuditListOptions) (AuditListResult, err
 			Entries: []PriorityAuditRecord{},
 		}, nil
 	}
-	return s.store.ListAuditFiltered(opts)
+	res, e := s.store.ListAuditFiltered(opts)
+	if hb := res.Heartbeat; hb != nil {
+		s.heartbeatMu.RLock()
+		h := s.heartbeat
+		s.heartbeatMu.RUnlock()
+		hb.LastTickAt, hb.LastNoopAt, hb.LastAppliedAt = formatTimeOpt(h.LastTickAt), formatTimeOpt(h.LastNoopAt), formatTimeOpt(h.LastAppliedAt)
+		hb.LastAppliedRunID, hb.NoopTicksSinceLastChange = h.LastAppliedRunID, h.NoopTicksSinceLastChange
+	}
+	return res, e
 }
 
 // AddLatencySamples validates and persists operator/probe latency samples locally, then invalidates cache.
@@ -3207,6 +3277,8 @@ func (s *Service) RunHealthInspectTick(ctx context.Context) error {
 // -----------------------------------------------------------------------------
 
 type poolEvalResult struct {
+	initialState          ScoringStateFile
+	bridge                resolvedModelHealthBridge
 	topoInputs            []GroupTopologyAccountInput
 	topologyUnknown       bool
 	items                 []AccountScoringOverviewItem
@@ -3259,6 +3331,10 @@ func (s *Service) evaluatePoolWithConfigOpts(
 		return nil, err
 	}
 	res, err := evaluatePoolFromSnapshot(snap, snap.UsageMap, aqCfg, poolEvalOpts{ForceIgnoreCooldown: forceIgnoreCooldown, BypassDwell: bypassDwell, TargetFilter: targetFilter})
+	if err == nil {
+		res.initialState = snap.StateFile
+		s.publishBridgeDiagnostics(res, now)
+	}
 	if err == nil && persistState && !snap.StateLoadDegraded && s.store != nil {
 		if e := s.store.SaveStateIfGen(snap.StateGen, res.stateFile); e != nil && !errors.Is(e, ErrStorePurged) {
 			s.logger.Warn("failed to persist scoring state", "error", e)
@@ -3268,6 +3344,7 @@ func (s *Service) evaluatePoolWithConfigOpts(
 }
 
 type poolDataSnapshot struct {
+	Bridge                             *ModelHealthBridgeSnapshot
 	Now, TestWindowStart, TestLookback time.Time
 	Accounts                           []telemetry.AccountRuntimeRow
 	OpsEnabled                         bool
@@ -3559,7 +3636,7 @@ func (s *Service) fetchPoolSnapshot(ctx context.Context, aqCfg telemetry.Account
 		return nil, err
 	}
 
-	return &poolDataSnapshot{Now: now, TestWindowStart: testWindowStart, TestLookback: testLookback, Accounts: accounts, OpsEnabled: opsEnabled, UsageMap: usageMap, CandUsageMap: candUsageMap, ErrorMap: errorMap, SchedTestMap: schedTestMap, GroupMap: groupMap, GroupsByID: groupsByID, TopoDegraded: topoDegraded, TopoWarning: topoWarning, ModelStatsRows: modelStatsRows, ManualFile: manualFile, StateFile: stateFile, StateLoadDegraded: stateLoadDegraded, StateLoadErr: stateLoadErr, StateGen: stateGen}, nil
+	return &poolDataSnapshot{Bridge: s.snapshotBridge(), Now: now, TestWindowStart: testWindowStart, TestLookback: testLookback, Accounts: accounts, OpsEnabled: opsEnabled, UsageMap: usageMap, CandUsageMap: candUsageMap, ErrorMap: errorMap, SchedTestMap: schedTestMap, GroupMap: groupMap, GroupsByID: groupsByID, TopoDegraded: topoDegraded, TopoWarning: topoWarning, ModelStatsRows: modelStatsRows, ManualFile: manualFile, StateFile: stateFile, StateLoadDegraded: stateLoadDegraded, StateLoadErr: stateLoadErr, StateGen: stateGen}, nil
 }
 func evaluatePoolFromSnapshot(snap *poolDataSnapshot, usageMap map[int64]MultiWindowUsageRow, aqCfg telemetry.AccountQualityConfig, opts poolEvalOpts) (*poolEvalResult, error) {
 	forceIgnoreCooldown, bypassDwell, targetFilter := opts.ForceIgnoreCooldown, opts.BypassDwell, opts.TargetFilter
@@ -3596,7 +3673,7 @@ func evaluatePoolFromSnapshot(snap *poolDataSnapshot, usageMap map[int64]MultiWi
 			manualFile, stateFile, opsEnabled, aqCfg, scCfg, curProfileHash,
 			profileChanged, testWindowStart, testLookback, now,
 			forceIgnoreCooldown, bypassDwell, targetFilter, opts.WhatIfSteadyState,
-			stateLoadDegraded, stateLoadErr,
+			stateLoadDegraded, stateLoadErr, resolveBridge(snap.Bridge, scCfg.EffectiveAntiNoiseV2(), now),
 		)
 	}
 
@@ -3881,6 +3958,10 @@ func evaluatePoolFromSnapshot(snap *poolDataSnapshot, usageMap map[int64]MultiWi
 			v1Health = HealthStateQuarantined
 		}
 		v1Item.HealthState = v1Health
+		v1Item.ScoreBreakdown.PrevEMAScore = prevState.EMAScore
+		v1Item.ScoreBreakdown.PriorScore = scCfg.Reliability.PriorScore
+		v1Item.Causal = BuildCausalSnapshot(v1Item, prevState)
+		v1Item.Causal.setWindowMetrics(longWin)
 		setControls(&v1Item, afterEvalState, v1AuthDead, scCfg, now)
 		items = append(items, v1Item)
 		v2Cfg := scCfg.EffectiveV2()
@@ -3945,7 +4026,7 @@ func evaluatePoolFromSnapshot(snap *poolDataSnapshot, usageMap map[int64]MultiWi
 	}
 	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
 
-	return &poolEvalResult{
+	return &poolEvalResult{bridge: resolvedModelHealthBridge{Status: "disabled"},
 		items:                 items,
 		groups:                topoGroups,
 		topoInputs:            topoInputs,
@@ -4264,7 +4345,7 @@ func (s *Service) buildOverviewResponse(res *poolEvalResult, now time.Time) *Sco
 	if groups == nil {
 		groups = []GroupSLATopologyItem{}
 	}
-	return &ScoringOverviewResponse{ConfigVersion: res.aqCfg.ConfigVersion,
+	return &ScoringOverviewResponse{BridgeStatus: res.bridge.Status, BridgeDegraded: res.bridge.degraded(), ConfigVersion: res.aqCfg.ConfigVersion,
 		GeneratedAt:              now.Format(time.RFC3339),
 		AlgorithmVersion:         res.scCfg.EffectiveAlgorithmVersion(),
 		Mode:                     res.scCfg.Scheduling.Mode,
@@ -4302,7 +4383,7 @@ func filterOverviewResponse(full *ScoringOverviewResponse, filter OverviewFilter
 	if full.CurvePreview != nil {
 		curvePreview = append([]CurvePoint(nil), full.CurvePreview...)
 	}
-	return &ScoringOverviewResponse{ConfigVersion: full.ConfigVersion,
+	return &ScoringOverviewResponse{BridgeStatus: full.BridgeStatus, BridgeDegraded: full.BridgeDegraded, ConfigVersion: full.ConfigVersion,
 		GeneratedAt:              full.GeneratedAt,
 		AlgorithmVersion:         full.AlgorithmVersion,
 		Mode:                     full.Mode,
@@ -4444,8 +4525,9 @@ func computeOverviewSummary(accounts []AccountScoringOverviewItem, scCfg telemet
 func buildPriorityPlans(
 	items []AccountScoringOverviewItem,
 	scCfg telemetry.ScoringConfig,
-	targetFilter map[int64]bool,
+	targetFilter map[int64]bool, cutover ...bool,
 ) []PriorityChangePlan {
+	ramp := len(cutover) > 0 && cutover[0]
 	plans := make([]PriorityChangePlan, 0, len(items))
 	eligibleIndices := make([]int, 0, len(items))
 
@@ -4460,7 +4542,11 @@ func buildPriorityPlans(
 		schedChanged := targetSched != nil
 		isPluginCBManaged := item.CircuitBrokenByPlugin || (targetSched != nil && *targetSched)
 
-		plan := PriorityChangePlan{
+		causal := item.Causal
+		if causal == nil {
+			causal = BuildCausalSnapshot(item, AccountScoringState{})
+		}
+		plan := PriorityChangePlan{Causal: causal, emergency: item.HealthState == HealthStateDead || item.HealthState == HealthStateQuarantined || item.burstFastDemote,
 			AccountID:         item.AccountID,
 			AccountName:       item.Name,
 			OldPriority:       item.CurrentPriority,
@@ -4512,10 +4598,13 @@ func buildPriorityPlans(
 
 	// Enforce max_changes_per_run prioritizing circuit-break / schedulable actions and largest |priority_delta| first.
 	maxChanges := scCfg.Scheduling.MaxChangesPerRun
-	if maxChanges > 0 && len(eligibleIndices) > maxChanges {
+	if ramp || maxChanges > 0 && len(eligibleIndices) > maxChanges {
 		sort.Slice(eligibleIndices, func(i, j int) bool {
 			pi := plans[eligibleIndices[i]]
 			pj := plans[eligibleIndices[j]]
+			if ramp && pi.rampOrder() != pj.rampOrder() {
+				return pi.rampOrder() < pj.rampOrder()
+			}
 			ci := pi.Action == PriorityActionCircuitBreak || pi.TargetSchedulable != nil
 			cj := pj.Action == PriorityActionCircuitBreak || pj.TargetSchedulable != nil
 			if ci != cj {
@@ -4528,12 +4617,26 @@ func buildPriorityPlans(
 			}
 			return pi.AccountID < pj.AccountID
 		})
-		for _, idx := range eligibleIndices[maxChanges:] {
+		normal := 0
+		for pos, idx := range eligibleIndices {
+			reason := "max_changes_per_run_exceeded"
+			if ramp && plans[idx].rampOrder() != 0 {
+				normal++
+			}
+			if ramp && normal > MaxNonEmergencyChangesPerTick {
+				reason = GuardTagCutoverRampDeferred
+				c := *plans[idx].Causal
+				c.GuardTags = append(append([]string{}, c.GuardTags...), reason)
+				c.After.Priority = plans[idx].OldPriority
+				plans[idx].Causal = &c
+			} else if maxChanges <= 0 || pos < maxChanges {
+				continue
+			}
 			plans[idx].NewPriority = plans[idx].OldPriority
 			plans[idx].PriorityDelta = 0
 			plans[idx].TargetSchedulable = nil
 			plans[idx].Action = PriorityActionKeep
-			plans[idx].SkipReason = "max_changes_per_run_exceeded"
+			plans[idx].SkipReason = reason
 		}
 	}
 
@@ -4819,7 +4922,13 @@ func computeRemainingProbeBudget(stateFile ScoringStateFile, budgetPerHour int, 
 	used := 0
 	cutoff := now.Add(-1 * time.Hour)
 	for _, st := range stateFile.Accounts {
-		if st.ProbeTriggeredAt != nil && !st.ProbeTriggeredAt.Before(cutoff) {
+		if len(st.ProbeStarts) > 0 {
+			for _, at := range st.ProbeStarts {
+				if !at.Before(cutoff) {
+					used++
+				}
+			}
+		} else if st.ProbeTriggeredAt != nil && !st.ProbeTriggeredAt.Before(cutoff) {
 			used++
 		}
 	}

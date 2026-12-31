@@ -11,6 +11,7 @@ import (
 
 // ModelPeerRef holds pool-wide peer reference medians for a single model.
 type ModelPeerRef struct {
+	PoolTTFTSamples    int64
 	Model              string
 	AccountCount       int
 	RefTTFTP50Ms       float64
@@ -29,7 +30,8 @@ type ModelPeerBaselines struct {
 // ComputeModelPeerBaselines computes pool-wide per-model TTFT & Cache peer medians in O(N log N).
 // Models served by fewer than 2 distinct accounts with sufficient samples are excluded from peer
 // reference so single-account models cleanly fall back to absolute thresholds.
-func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
+func ComputeModelPeerBaselines(rows []AccountModelStatsRow, options ...telemetry.AntiNoiseV2Config) ModelPeerBaselines {
+	smooth := len(options) == 0 || options[0].EffectiveCacheSmoothDampingEnabled()
 	res := ModelPeerBaselines{
 		ByModel:   make(map[string]ModelPeerRef),
 		ByAccount: make(map[int64][]AccountModelStatsRow),
@@ -39,6 +41,7 @@ func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
 	}
 
 	type modelAccum struct {
+		samples    int64
 		p50s       []float64
 		p95s       []float64
 		cacheRates []float64
@@ -59,6 +62,7 @@ func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
 			byModel[m] = acc
 		}
 		if r.TTFTSampleCount >= 3 {
+			acc.samples += r.TTFTSampleCount
 			if r.TTFTP95Ms != nil && *r.TTFTP95Ms > 0 {
 				acc.p95s = append(acc.p95s, float64(*r.TTFTP95Ms))
 			}
@@ -67,18 +71,18 @@ func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
 			}
 		}
 		if r.CacheEligibleRequests >= 5 && r.CacheEligibleInputTokens >= 8192 {
-			pct := clampFloat(float64(r.CacheReadTokens)*100.0/float64(r.CacheEligibleInputTokens), 0, 100)
+			pct, _, _ := r.damped(smooth)
 			acc.cacheRates = append(acc.cacheRates, pct)
 		}
 	}
 
 	for m, acc := range byModel {
-		ref := ModelPeerRef{
+		ref := ModelPeerRef{PoolTTFTSamples: acc.samples,
 			Model:             m,
 			AccountCount:      len(acc.p95s),
 			CacheAccountCount: len(acc.cacheRates),
 		}
-		if len(acc.p95s) >= 2 {
+		if len(acc.p95s) >= 2 && acc.samples >= 5 {
 			ref.RefTTFTP95Ms = v2MedianFloat64(acc.p95s)
 		}
 		if len(acc.p50s) >= 2 {
@@ -88,7 +92,7 @@ func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
 			ref.RefCacheHitRatePct = v2MedianFloat64(acc.cacheRates)
 			ref.RefCacheP75Pct = v2PercentileFloat64(acc.cacheRates, 0.75)
 		}
-		if ref.RefTTFTP95Ms > 0 || ref.RefCacheHitRatePct > 0 {
+		if ref.RefTTFTP95Ms > 0 || ref.CacheAccountCount >= 2 {
 			res.ByModel[m] = ref
 		}
 	}
@@ -97,13 +101,17 @@ func ComputeModelPeerBaselines(rows []AccountModelStatsRow) ModelPeerBaselines {
 
 // ComputeAccountModelTTFTRatio computes the request-weighted ratio of an account's per-model
 // TTFT P95 against pool peer medians. Returns (ratio, true) when >= 1 model has peer coverage.
-func ComputeAccountModelTTFTRatio(accountRows []AccountModelStatsRow, baselines ModelPeerBaselines) (float64, bool) {
+func ComputeAccountModelTTFTRatio(accountRows []AccountModelStatsRow, baselines ModelPeerBaselines, mins ...int) (float64, bool) {
+	minSamples := 3
+	if len(mins) > 0 {
+		minSamples = mins[0]
+	}
 	if len(accountRows) == 0 || len(baselines.ByModel) == 0 {
 		return 0, false
 	}
 	var weightedSum, weightTotal float64
 	for _, r := range accountRows {
-		if r.TTFTSampleCount < 2 || r.TTFTP95Ms == nil || *r.TTFTP95Ms <= 0 {
+		if r.TTFTSampleCount < int64(minSamples) || r.TTFTP95Ms == nil || *r.TTFTP95Ms <= 0 {
 			continue
 		}
 		ref, ok := baselines.ByModel[r.Model]
@@ -133,7 +141,7 @@ func ComputeAccountModelPeerCacheBaseline(accountRows []AccountModelStatsRow, ba
 // cache hit rates across the models served by an account. Median detects truly non-caching models
 // (<25%), while P75 benchmarks caching models against top-quartile peers so mediocre medians never
 // flatten 90%+ cache leaders.
-func ComputeAccountModelPeerCacheBaselines(accountRows []AccountModelStatsRow, baselines ModelPeerBaselines) (medianRef float64, p75Ref float64, ok bool) {
+func ComputeAccountModelPeerCacheBaselines(accountRows []AccountModelStatsRow, baselines ModelPeerBaselines, options ...telemetry.AntiNoiseV2Config) (medianRef float64, p75Ref float64, ok bool) {
 	if len(accountRows) == 0 || len(baselines.ByModel) == 0 {
 		return 0, 0, false
 	}
@@ -147,6 +155,12 @@ func ComputeAccountModelPeerCacheBaselines(accountRows []AccountModelStatsRow, b
 			continue
 		}
 		w := float64(r.CacheEligibleRequests)
+		if len(options) == 0 || options[0].EffectiveCacheTokenWeightedBaselineEnabled() {
+			_, _, w = r.damped(len(options) == 0 || options[0].EffectiveCacheSmoothDampingEnabled())
+			if w <= 0 {
+				w = float64(r.CacheEligibleInputTokens)
+			}
+		}
 		medSum += ref.RefCacheHitRatePct * w
 		p75 := ref.RefCacheP75Pct
 		if p75 <= 0 {
@@ -216,6 +230,7 @@ func ComputeV2ProbeLatencyValue(sig LatencySignal, now time.Time, halfLifeH, max
 
 // V2EvalOutput pairs AccountEvalOutput with Stage 2 orthogonal health assessment.
 type V2EvalOutput struct {
+	cacheFallbackUnsafe bool
 	// RecentCacheLoss prevents warm history from undoing a recent cache veto via T1 fallback.
 	RecentCacheLoss bool
 	Eval            AccountEvalOutput
@@ -488,7 +503,8 @@ func EvaluateAccountV2(
 	if alphaUp <= 0 || alphaUp > 1 {
 		alphaUp = 0.25
 	}
-	resetGapMin := cfg.EMA.ResetGapMinutes
+	anti := cfg.EffectiveAntiNoiseV2()
+	resetGapMin := anti.EMAResetGapMinutes
 	if resetGapMin <= 0 {
 		resetGapMin = 30
 	}
@@ -587,7 +603,7 @@ func EvaluateAccountV2(
 
 	var modelTTFTRatioPtr *float64
 	if ttftAvail {
-		if ratio, ok := ComputeAccountModelTTFTRatio(in.AccountModelStats, in.ModelPeerBaselines); ok {
+		if ratio, ok := ComputeAccountModelTTFTRatio(in.AccountModelStats, in.ModelPeerBaselines, anti.RelativeTTFTMinSamples); ok {
 			r2 := round2(ratio)
 			modelTTFTRatioPtr = &r2
 			relTTFTScore := v2ModelRatioTTFTScore(ratio)
@@ -756,7 +772,12 @@ func EvaluateAccountV2(
 	for i := 0; i < 3; i++ {
 		if windows[i].CacheEligibleRequests > 0 && windows[i].CacheEligibleInputTokens > 0 {
 			cacheCounts[i] = windows[i].CacheEligibleRequests
-			cacheRateVals[i] = v2CacheRate(windows[i])
+			w := windows[i]
+			rate, discount, _ := v2DampedCacheRate(w.CacheEligibleRequests, w.CacheEligibleInputTokens, w.CacheReadTokens, w.LargeCold.Requests, w.LargeCold.Input, w.LargeCold.Read, anti.EffectiveCacheSmoothDampingEnabled())
+			cacheRateVals[i] = rate
+			if discount > 0 && rate-100*float64(w.CacheReadTokens)/float64(w.CacheEligibleInputTokens) >= 1 && !sliceContainsString(reasons, GuardTagCacheColdStartDamped) {
+				reasons = append(reasons, GuardTagCacheColdStartDamped)
+			}
 		}
 	}
 	hatWCache, hasAnyCacheWindow := v2AdaptiveWindowWeights(cacheCounts, 50.0)
@@ -794,10 +815,11 @@ func EvaluateAccountV2(
 	)
 	cacheModelSupportsCaching := true
 	effCacheGood, effCacheWarn := cacheGood, cacheWarn
-	if peerCacheMed, peerCacheP75, ok := ComputeAccountModelPeerCacheBaselines(in.AccountModelStats, in.ModelPeerBaselines); ok {
+	if peerCacheMed, peerCacheP75, ok := ComputeAccountModelPeerCacheBaselines(in.AccountModelStats, in.ModelPeerBaselines, anti); ok {
 		if peerCacheMed < 25.0 {
 			// Models whose peers exhibit <25% caching (e.g. non-caching / flash / deepseek) are exempted.
 			cacheModelSupportsCaching = false
+			reasons = append(reasons, GuardTagCacheModelExempted)
 		} else {
 			// Benchmark against top-quartile peers (P75, floor 75%) rather than mediocre median so
 			// 90%+ cache leaders preserve a clear score separation over 65% peers.
@@ -920,6 +942,7 @@ func EvaluateAccountV2(
 	effProbeScore := probeScore
 
 	var wRelEff, wTTFTEff, wDurEff, wProbeEff, wStabEff, wCacheEff float64
+	var arithScore, imbalance float64
 	observedScore := priorScore
 	if hasActiveEvidence {
 		wRelEff = wRelRaw / wSum
@@ -928,7 +951,7 @@ func EvaluateAccountV2(
 		wProbeEff = wProbeRaw / wSum
 		wStabEff = wStabRaw / wSum
 		wCacheEff = wCacheRaw / wSum
-		arithScore := wRelEff*relScore + wTTFTEff*ttftScore + wDurEff*durScore + wProbeEff*effProbeScore + wStabEff*stabScore + wCacheEff*cacheScore
+		arithScore = wRelEff*relScore + wTTFTEff*ttftScore + wDurEff*durScore + wProbeEff*effProbeScore + wStabEff*stabScore + wCacheEff*cacheScore
 		// Non-compensatory arithmetic-geometric blend (75% AM + 25% weighted GM across active dims):
 		// strictly monotonic in every dimension with zero cliffs, while Jensen's inequality (GM <= AM)
 		// rewards balanced four-pillar all-rounders and dampens single-dimension lopsided channels.
@@ -1093,6 +1116,9 @@ func EvaluateAccountV2(
 		} else {
 			alphaUsed = alphaUp
 		}
+		if gap := nowUTC.Sub(*prev.LastEvaluatedAt).Minutes(); gap > 30 && !health.IsFatal {
+			alphaUsed = clampFloat(1-(1-alphaUsed)*math.Exp(-gap/90), alphaUsed, 1)
+		}
 		emaScore = clampFloat(alphaUsed*rawScore+(1.0-alphaUsed)*prev.EMAScore, 0, 100)
 		scoreDropFromPrev = prev.EMAScore - emaScore
 	} else if prev.HasEMA {
@@ -1155,7 +1181,10 @@ func EvaluateAccountV2(
 		nextState.LastSeenActiveAt = &activeAt
 	}
 
-	breakdown := ScoreBreakdown{
+	if hasActiveEvidence {
+		imbalance = observedScore - arithScore
+	}
+	breakdown := ScoreBreakdown{ArithScore: round2(arithScore), ImbalanceDelta: round2(imbalance), PriorScore: round2(priorScore), PrevEMAScore: round2(prev.EMAScore),
 		ReliabilityScore:     round2(relScore),
 		ReliabilityAvailable: relAvail,
 		ReliabilityEnabled:   dims.Reliability,
@@ -1234,9 +1263,10 @@ func EvaluateAccountV2(
 	}
 
 	return V2EvalOutput{
-		RecentCacheLoss: cacheCounts[0] >= int64(max(cacheMinReqs, 8)) && cacheRateVals[0] < 40,
-		Eval:            evalOut,
-		Health:          health,
+		RecentCacheLoss:     recentCacheLoss(windows[0]),
+		cacheFallbackUnsafe: windows[0].LargeCold.Requests == 0 && cacheCounts[0] >= int64(max(cacheMinReqs, 8)) && cacheRateVals[0] < 40,
+		Eval:                evalOut,
+		Health:              health,
 	}, nextState
 }
 
@@ -1460,18 +1490,34 @@ func v2CacheThresholds(good, warn, p75 float64) (float64, float64) {
 }
 
 func v2CacheRate(w WindowTelemetry) float64 {
-	total, read := float64(w.CacheEligibleInputTokens), float64(w.CacheReadTokens)
-	if total <= 0 {
-		return 0
+	rate, _, _ := v2DampedCacheRate(w.CacheEligibleRequests, w.CacheEligibleInputTokens, w.CacheReadTokens, w.LargeCold.Requests, w.LargeCold.Input, w.LargeCold.Read, true)
+	return rate
+}
+
+func v2DampedCacheRate(n, input, read, coldN, coldInput, coldRead int64, smooth bool) (rate, discount, effInput float64) {
+	if input <= 0 {
+		return 0, 0, 0
 	}
-	c := w.LargeCold
-	// Retain at least 5% of isolated cold traffic. Taper relief continuously
-	// between 20% and 40% of requests, never discount a cold-only window.
-	if c.Requests > 0 && c.Requests < w.CacheEligibleRequests && c.Input > 0 && c.Input < w.CacheEligibleInputTokens && c.Read >= 0 && c.Read <= w.CacheReadTokens && c.Read <= c.Input && w.CacheReadTokens-c.Read <= w.CacheEligibleInputTokens-c.Input {
-		fraction := float64(c.Requests) / float64(w.CacheEligibleRequests)
-		discount := .95 * clampFloat((.4-fraction)/.2, 0, 1)
-		total -= discount * float64(c.Input)
-		read -= discount * float64(c.Read)
+	if coldN > 0 && coldN < n && coldInput > 0 && coldInput < input && coldRead >= 0 && coldRead <= read && coldRead <= coldInput && read-coldRead <= input-coldInput {
+		f := float64(coldN) / float64(n)
+		switch {
+		case !smooth:
+			discount = .95 * clampFloat((.4-f)/.2, 0, 1)
+		case f <= .2:
+			discount = .95
+		case f <= .65:
+			discount = 1.15 - f
+		default:
+			discount = .5 * (1 - f) / .35
+		}
 	}
-	return clampFloat(100*read/total, 0, 100)
+	effInput = float64(input) - discount*float64(coldInput)
+	return clampFloat(100*(float64(read)-discount*float64(coldRead))/effInput, 0, 100), discount, effInput
+}
+func (r AccountModelStatsRow) damped(smooth bool) (float64, float64, float64) {
+	return v2DampedCacheRate(r.CacheEligibleRequests, r.CacheEligibleInputTokens, r.CacheReadTokens, r.LargeColdStartRequests, r.LargeColdStartInputTokens, r.LargeColdStartReadTokens, smooth)
+}
+func recentCacheLoss(w WindowTelemetry) bool {
+	n, input, read := w.CacheEligibleRequests-w.LargeCold.Requests, w.CacheEligibleInputTokens-w.LargeCold.Input, w.CacheReadTokens-w.LargeCold.Read
+	return n >= 6 && input > 0 && read >= 0 && 100*float64(read)/float64(input) < 35
 }

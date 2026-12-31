@@ -11,6 +11,7 @@ import (
 
 // V2ControlInput supplies inputs to ApplyV2Control for one account.
 type V2ControlInput struct {
+	ZeroTrafficProbeDamped, ModelTearingBlocked                             bool
 	EffectiveTTFTCBEnabled, EffectiveTTFTCBDisableSched, GroupHasCanarySlot *bool
 	EffectiveTTFTCBAvgMs                                                    int
 	GroupCBBlockingReasons                                                  []string
@@ -56,6 +57,7 @@ type V2ControlOutput struct {
 }
 
 type v2ControlCtx struct {
+	anti             telemetry.AntiNoiseV2Config
 	in               V2ControlInput
 	prev             AccountScoringState
 	v2               telemetry.ScoringV2Cfg
@@ -127,7 +129,15 @@ func ApplyV2Control(
 	}
 
 	// 2. Immediate 0-tick isolation for DEAD accounts (bypasses cooldown & dwell!).
-	if in.Eval.Health.State == HealthStateDead && c.targetP > c.currP {
+	if !in.ZeroTrafficProbeDamped && in.Eval.Health.State == HealthStateDead && c.targetP > c.currP {
+		if prev.ExploreStartedAt != nil {
+			clearProvenGood(&next)
+			next.ExploreExtended = false
+			next.ExploreFailCount++
+			until := now.Add(cappedExpBackoff(positiveDurationMinutes(c.v2.ExploreCooldownMinutes, 120), next.ExploreFailCount-1, 6*time.Hour))
+			next.ExploreCooldownUntil = &until
+			next.LastExploredAt = &now
+		}
 		return c.applyDeadIsolation(next, reasons)
 	}
 
@@ -229,7 +239,7 @@ func newV2ControlCtx(
 	backoffBase := positiveDurationMinutes(v2.CanaryBackoffBaseMinutes, 30)
 	cbHoldBase := positiveDurationMinutes(v2.TTFTCircuitBreakMinutes, 60)
 
-	return v2ControlCtx{
+	return v2ControlCtx{anti: cfg.EffectiveAntiNoiseV2(),
 		in:               in,
 		prev:             prev,
 		v2:               v2,
@@ -797,16 +807,24 @@ func (c *v2ControlCtx) applyActiveCanary(next AccountScoringState, reasons []str
 
 func (c *v2ControlCtx) applyActiveExplore(next AccountScoringState, reasons []string) (V2ControlOutput, AccountScoringState) {
 	in := c.in
-	exploreEnabled := in.AllowColdStartExplore && c.v2.EffectiveColdStartExploreEnabled()
+	exploreEnabled := !in.ZeroTrafficProbeDamped && !in.ModelTearingBlocked && in.AllowColdStartExplore && c.v2.EffectiveColdStartExploreEnabled()
 	exploreDur := positiveDurationMinutes(c.v2.ExploreDurationMinutes, 10)
 	exploreCooldown := positiveDurationMinutes(c.v2.ExploreCooldownMinutes, 120)
 	exploreMinSamp := int64(positiveIntOrDefault(c.v2.ExploreMinSamples, 2))
 
 	chk := c.evalProbeWindow(*c.prev.ExploreStartedAt, c.prev.ExploreBaselineSucc, c.prev.ExploreBaselineHardErrs)
 	next.PendingTTFTCircuitBreakTicks = 0
+	good := hasValidProvenGoodMemory(c.prev, c.anti, c.nowUTC)
+	next.ExploreExtended = false
+	if good && c.anti.EffectiveExploreIdleExtensionEnabled() && chk.elapsed >= exploreDur && chk.elapsed < min(20*time.Minute, exploreDur+10*time.Minute) {
+		exploreDur = min(20*time.Minute, exploreDur+10*time.Minute)
+		next.ExploreExtended = true
+	}
 
 	switch {
 	case !exploreEnabled || !c.runtimeClean || chk.newHardErrs >= 1 || in.ShortWindowHardErrors >= 1 || in.BurstHardErrors >= 1 || chk.ttftFailed:
+		clearProvenGood(&next)
+		next.ExploreExtended = false
 		fails := c.prev.ExploreFailCount + 1
 		backoff := cappedExpBackoff(exploreCooldown, fails-1, 6*time.Hour)
 		ts := c.nowUTC
@@ -850,6 +868,7 @@ func (c *v2ControlCtx) applyActiveExplore(next AccountScoringState, reasons []st
 		}, next
 
 	case (chk.newSucc >= exploreMinSamp || in.Eval.Health.IsProven) && in.ShortWindowHardErrors == 0 && !chk.ttftFailed:
+		next.ExploreExtended = false
 		// Exploration succeeded: graduate immediately into freshly evaluated real tier!
 		ts := c.nowUTC
 		appliedScore := in.Eval.Eval.DynamicScore
@@ -890,6 +909,9 @@ func (c *v2ControlCtx) applyActiveExplore(next AccountScoringState, reasons []st
 	case chk.elapsed >= exploreDur:
 		// Bounded window expired without enough traffic -> release slot cleanly to T3 Standby.
 		ts := c.nowUTC
+		if good {
+			exploreCooldown = positiveDurationMinutes(c.anti.ExploreIdleCooldownMinutes, 45)
+		}
 		cdUntil := c.nowUTC.Add(exploreCooldown)
 		next.ExploreStartedAt = nil
 		next.ExploreCooldownUntil = &cdUntil
@@ -921,6 +943,9 @@ func (c *v2ControlCtx) applyActiveExplore(next AccountScoringState, reasons []st
 	default:
 		next.LastProjectedPriority = c.currP
 		remMin := maxInt(1, int(math.Ceil((exploreDur - chk.elapsed).Minutes())))
+		if next.ExploreExtended {
+			reasons = append(reasons, GuardTagProvenGoodExploreExtend)
+		}
 		reasons = append(reasons, "v2_cold_start_explore_active")
 		return V2ControlOutput{
 			Hysteresis: HysteresisOutput{
@@ -1026,6 +1051,9 @@ func (c *v2ControlCtx) evalTTFTCircuitBreak(
 }
 
 func (c *v2ControlCtx) tryStartCanary(next AccountScoringState, reasons []string) (V2ControlOutput, AccountScoringState, bool) {
+	if c.in.ZeroTrafficProbeDamped {
+		return V2ControlOutput{}, next, false
+	}
 	in := c.in
 	if !c.canaryEnabled || !c.runtimeClean ||
 		in.ShortWindowRequests != 0 || in.ShortWindowHardErrors != 0 || in.BurstHardErrors != 0 ||
@@ -1075,7 +1103,8 @@ func (c *v2ControlCtx) tryStartCanary(next AccountScoringState, reasons []string
 
 func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []string) (V2ControlOutput, AccountScoringState, bool) {
 	in := c.in
-	if !in.AllowColdStartExplore || !c.v2.EffectiveColdStartExploreEnabled() ||
+	good := hasValidProvenGoodMemory(c.prev, c.anti, c.nowUTC)
+	if in.ModelTearingBlocked || in.ZeroTrafficProbeDamped || !in.AllowColdStartExplore || !c.v2.EffectiveColdStartExploreEnabled() ||
 		!c.runtimeClean ||
 		in.Eval.Health.State != HealthStateIdle ||
 		in.Eval.Health.IsProven ||
@@ -1083,8 +1112,7 @@ func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []strin
 		in.ShortWindowRequests != 0 ||
 		in.ShortWindowHardErrors != 0 ||
 		in.BurstHardErrors != 0 ||
-		in.Assignment.GroupBestHealthyPri <= 0 ||
-		c.currP <= in.Assignment.GroupBestHealthyPri {
+		(!good && (in.Assignment.GroupBestHealthyPri <= 0 || c.currP <= in.Assignment.GroupBestHealthyPri)) || c.currP <= c.tiers.Primary {
 		return V2ControlOutput{}, next, false
 	}
 
@@ -1092,6 +1120,14 @@ func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []strin
 	groupHasSlot := inherited(in.GroupHasCanarySlot, in.GroupCanariesActive < c.v2.MaxCanariesPerGroup)
 	hasBudget := in.ProbeBudgetRemaining > 0
 	exploreP := clampInt(in.Assignment.GroupBestHealthyPri, 1, 1000)
+	if good {
+		active := in.Assignment.GroupHighestActivePri
+		if active == 0 {
+			active = c.tiers.Secondary
+		}
+		exploreP = clampInt(min(c.tiers.Secondary, active), c.tiers.Primary, c.currP-1)
+		reasons = append(reasons, GuardTagProvenGoodExploreAligned)
+	}
 
 	if !cooldownDone || !groupHasSlot || !hasBudget || exploreP >= c.currP {
 		return V2ControlOutput{}, next, false
@@ -1099,6 +1135,7 @@ func (c *v2ControlCtx) tryStartExplore(next AccountScoringState, reasons []strin
 
 	ts := c.nowUTC
 	appliedScore := in.Eval.Eval.DynamicScore
+	next.ExploreExtended = false
 	next.ExploreStartedAt = &ts
 	next.LastExploredAt = &ts
 	next.ProbeTriggeredAt = &ts
@@ -1209,7 +1246,10 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 
 	isDemote := c.targetP > c.currP
 	isQuarantineDemote := isDemote && c.targetTier == TierQuarantine
-	isFastOutageDemote := isQuarantineDemote || (isDemote && in.Eval.Health.BurstFastDemote)
+	isFastOutageDemote := !in.ZeroTrafficProbeDamped && (isQuarantineDemote || (isDemote && in.Eval.Health.BurstFastDemote))
+	if in.ZeroTrafficProbeDamped {
+		c.v2.MinHoldSeconds = max(c.v2.MinHoldSeconds, c.anti.ZeroTrafficProbeMinHoldMinutes*60)
+	}
 
 	// 6. Minimum Hold Cooldown (fast quarantine & burst outage demotions bypass long hold; normal moves respect MinHoldSeconds).
 	if !in.ForceIgnoreCooldown && !isFastOutageDemote && c.v2.MinHoldSeconds > 0 && c.prev.LastPriorityChangeAt != nil {
@@ -1251,6 +1291,9 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 	if isFastOutageDemote {
 		reqTicks = 1
 	}
+	if in.ZeroTrafficProbeDamped {
+		reqTicks = max(reqTicks, c.anti.ZeroTrafficProbeConfirmTicks)
+	}
 	if reqTicks < 1 {
 		reqTicks = 1
 	}
@@ -1287,6 +1330,9 @@ func (c *v2ControlCtx) applyDwellAndTransition(
 		}, next
 	}
 
+	if !in.BypassDwell && reqTicks > 1 {
+		reasons = append(reasons, GuardTagDwellConfirmed)
+	}
 	// 8. Direct Clean Discrete Tier Transition!
 	direction := "promote"
 	action := PriorityActionPromote

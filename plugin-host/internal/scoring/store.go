@@ -21,9 +21,13 @@ import (
 
 const (
 	storeSchemaVersion     = 1
-	maxAuditLines          = 5000
-	keepAuditLines         = 2500
-	maxAuditBytes          = 5 * 1024 * 1024 // 5 MiB
+	maxAuditLines          = 10000
+	keepAuditLines         = 5000
+	maxAuditBytes          = 20 * 1024 * 1024
+	maxDryRunBytes         = 512 * 1024
+	maxDryRunLines         = 50
+	keepDryRunLines        = 25
+	maxAuditLineBytes      = 4 * 1024 * 1024
 	maxSamplesPerAccount   = 100
 	maxSampleRetentionDays = 7
 	statePruneInactiveDays = 30
@@ -63,11 +67,8 @@ type Store struct {
 
 	purgeGen atomic.Uint64
 
-	// Configurable limits (overridable in unit tests)
-	maxAuditLines  int
-	keepAuditLines int
-	maxAuditBytes  int64
-
+	auditWindow
+	dryRunWindow auditWindow
 	// Package-private fault-injection hooks for deterministic CI testing (incl. UID 0 containers).
 	testCheckWritableHook func() error
 	testLoadStateHook     func() (StateLoadResult, bool)
@@ -77,6 +78,12 @@ type Store struct {
 	// Lightweight (mtime, size) summary cache for ListDailyDates, guarded by dailyMu.
 	dailyDateCache  map[string]dailyDateCacheEntry
 	dailyCacheReads int
+}
+type auditWindow struct {
+	// Configurable limits (overridable in unit tests)
+	maxAuditLines  int
+	keepAuditLines int
+	maxAuditBytes  int64
 
 	// In-memory line-count tracker for AppendAudit compaction, guarded by auditMu.
 	auditLineCount      int
@@ -107,12 +114,13 @@ func NewStore(pluginDataDir string) (*Store, error) {
 	}
 	cleanupStrayWriteProbes(scoringDir)
 	return &Store{
-		dataDir:        absRoot,
-		scoringDir:     scoringDir,
-		dailyDir:       dailyDir,
-		maxAuditLines:  maxAuditLines,
-		keepAuditLines: keepAuditLines,
-		maxAuditBytes:  maxAuditBytes,
+		dataDir:      absRoot,
+		scoringDir:   scoringDir,
+		dailyDir:     dailyDir,
+		dryRunWindow: newDryRunWindow(),
+		auditWindow: auditWindow{maxAuditLines: maxAuditLines,
+			keepAuditLines: keepAuditLines,
+			maxAuditBytes:  maxAuditBytes},
 		dailyDateCache: make(map[string]dailyDateCacheEntry),
 	}, nil
 }
@@ -800,6 +808,19 @@ func (s *Store) AppendAudit(rec PriorityAuditRecord) error {
 
 // AppendAuditIfGen appends one JSONL audit record only when purgeGen == gen.
 func (s *Store) AppendAuditIfGen(gen uint64, rec PriorityAuditRecord) error {
+	return s.appendRecordIfGen(gen, rec, false)
+}
+func newDryRunWindow() auditWindow {
+	return auditWindow{maxAuditLines: maxDryRunLines, keepAuditLines: keepDryRunLines, maxAuditBytes: maxDryRunBytes}
+}
+func (s *Store) DryRunPath() string { return filepath.Join(s.scoringDir, "priority-dryrun.jsonl") }
+func (s *Store) AppendDryRunAuditIfGen(gen uint64, rec PriorityAuditRecord) error {
+	rec.DryRun = true
+	return s.appendRecordIfGen(gen, rec, true)
+}
+func (s *Store) appendRecordIfGen(gen uint64, rec PriorityAuditRecord, preview bool) error {
+	sanitizeAuditRecord(&rec)
+
 	// Strip read-derived bidirectional rollback summary fields before persisting
 	// so priority-audit.jsonl remains minimal and append-only.
 	rec.RolledBackByRunID = ""
@@ -826,16 +847,18 @@ func (s *Store) AppendAuditIfGen(gen uint64, rec PriorityAuditRecord) error {
 		}
 	}
 
-	return s.appendAuditLocked(line)
+	if preview {
+		return s.dryRunWindow.appendAuditLocked(s.scoringDir, s.DryRunPath(), line)
+	}
+	return s.auditWindow.appendAuditLocked(s.scoringDir, s.AuditPath(), line)
 }
 
-func (s *Store) appendAuditLocked(line []byte) error {
-	if err := os.MkdirAll(s.scoringDir, 0o755); err != nil {
+func (s *auditWindow) appendAuditLocked(dir, path string, line []byte) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		s.auditLineCountKnown = false
 		return fmt.Errorf("create scoring dir: %w", err)
 	}
 
-	path := s.AuditPath()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		s.auditLineCountKnown = false
@@ -868,7 +891,7 @@ func (s *Store) appendAuditLocked(line []byte) error {
 		return fmt.Errorf("close audit log: %w", err)
 	}
 	if wasNew {
-		syncDirBestEffort(s.scoringDir)
+		syncDirBestEffort(dir)
 	}
 
 	if err := s.compactAuditIfNeededLocked(path, int64(len(line))); err != nil {
@@ -878,7 +901,7 @@ func (s *Store) appendAuditLocked(line []byte) error {
 	return nil
 }
 
-func (s *Store) compactAuditIfNeededLocked(path string, appendedBytes int64) error {
+func (s *auditWindow) compactAuditIfNeededLocked(path string, appendedBytes int64) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil
@@ -1080,7 +1103,29 @@ func (s *Store) ListAudit(limit int) ([]PriorityAuditRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	return res.Entries, nil
+	// Legacy Go callers also expect previews. The HTTP and rollback paths only read the live log.
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	lines, e := readNonEmptyLines(s.DryRunPath())
+	if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return nil, e
+	}
+	if len(lines) == 0 {
+		return res.Entries, nil
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		var rec PriorityAuditRecord
+		if json.Unmarshal(lines[i], &rec) == nil {
+			sanitizeAuditRecord(&rec)
+			res.Entries = append(res.Entries, rec)
+		}
+	}
+	sort.SliceStable(res.Entries, func(i, j int) bool {
+		a, _ := time.Parse(time.RFC3339Nano, res.Entries[i].ExecutedAt)
+		b, _ := time.Parse(time.RFC3339Nano, res.Entries[j].ExecutedAt)
+		return a.After(b)
+	})
+	return res.Entries[:min(res.Limit, len(res.Entries))], nil
 }
 
 // ListAuditFiltered returns paginated audit entries in reverse chronological order (newest first),
@@ -1106,20 +1151,27 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
 
+	hb := &AuditHeartbeatInfo{AuditMaxBytes: s.maxAuditBytes, AuditMaxLines: s.maxAuditLines}
 	lines, err := readNonEmptyLines(s.AuditPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return AuditListResult{
-				Limit:   limit,
-				Offset:  offset,
-				Trigger: trigger,
+			return AuditListResult{ChangesOnly: opts.ChangesOnly, GuardTag: opts.GuardTag, Heartbeat: hb,
+				Limit:     limit,
+				Offset:    offset,
+				Trigger:   trigger,
 				AccountID: opts.AccountID,
-				Entries: []PriorityAuditRecord{},
+				Entries:   []PriorityAuditRecord{},
 			}, nil
 		}
 		return AuditListResult{}, fmt.Errorf("read audit log: %w", err)
 	}
 
+	hb.AuditLineCount = len(lines)
+	if fi, e := os.Stat(s.AuditPath()); e == nil {
+		hb.AuditFileBytes = fi.Size()
+	}
+	var earliest, latest time.Time
+	tags := strings.Split(opts.GuardTag, ",")
 	rollbacksByTarget := make(map[string]*auditRollbackTracker)
 	out := make([]PriorityAuditRecord, 0, minInt(limit, len(lines)))
 	totalAvailable := 0
@@ -1127,16 +1179,28 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 	for i := len(lines) - 1; i >= 0; i-- {
 		var rec PriorityAuditRecord
 		if err := json.Unmarshal(lines[i], &rec); err != nil {
+			slog.Warn("skipping corrupt audit record", "line", i+1)
 			continue
 		}
 		// Always observe live rollback records before trigger filtering so target entries
 		// in filtered views (e.g. trigger=manual/auto) retain accurate rollback status links.
 		recordRollbackTracker(rollbacksByTarget, rec)
+		if t, e := time.Parse(time.RFC3339Nano, rec.ExecutedAt); e == nil {
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
+			}
+			if t.After(latest) {
+				latest = t
+			}
+		}
+		if opts.ChangesOnly && (rec.DryRun || rec.Trigger == "auto" && rec.Summary.Applied+rec.Summary.Failed+rec.Summary.PartialFailed == 0 && len(rec.PersistenceWarnings) == 0 && !hasLiveChanges(rec)) {
+			continue
+		}
 
-		if opts.AccountID != nil {
+		if opts.AccountID != nil || opts.GuardTag != "" {
 			match := false
 			for _, ch := range rec.Changes {
-				if ch.AccountID == *opts.AccountID {
+				if (opts.AccountID == nil || ch.AccountID == *opts.AccountID) && (opts.GuardTag == "" || matchesGuard(ch, tags)) {
 					match = true
 					break
 				}
@@ -1150,12 +1214,14 @@ func (s *Store) ListAuditFiltered(opts AuditListOptions) (AuditListResult, error
 		}
 		if totalAvailable >= offset && len(out) < limit {
 			applyRollbackLinkMetadata(&rec, rollbacksByTarget[rec.RunID])
+			sanitizeAuditRecord(&rec)
 			out = append(out, rec)
 		}
 		totalAvailable++
 	}
 
-	return AuditListResult{
+	hb.RetentionSpanHours = round2(latest.Sub(earliest).Hours())
+	return AuditListResult{Heartbeat: hb, ChangesOnly: opts.ChangesOnly, GuardTag: opts.GuardTag,
 		Limit:          limit,
 		Offset:         offset,
 		Trigger:        trigger,
@@ -1212,9 +1278,11 @@ func (s *Store) GetRollbackState(targetRunID string) (*AuditRollbackState, error
 		}
 		var rec PriorityAuditRecord
 		if err := json.Unmarshal(lines[i], &rec); err != nil {
+			slog.Warn("skipping corrupt audit record", "line", i+1)
 			continue
 		}
 		if rec.RunID == targetRunID {
+			sanitizeAuditRecord(&rec)
 			tr := byTarget[targetRunID]
 			applyRollbackLinkMetadata(&rec, tr)
 			state := &AuditRollbackState{
@@ -1378,6 +1446,7 @@ func (s *Store) PurgeAll() error {
 	_ = os.RemoveAll(s.scoringDir)
 	_ = os.Remove(s.LatencySamplesPath())
 	clear(s.dailyDateCache)
+	s.dryRunWindow = newDryRunWindow()
 	s.auditLineCount = 0
 	s.auditLineCountKnown = false
 	s.auditLastSize = 0
@@ -1458,8 +1527,8 @@ func readNonEmptyLines(path string) ([][]byte, error) {
 
 	var lines [][]byte
 	scanner := bufio.NewScanner(f)
-	// Allow audit lines up to 2 MiB (large pool apply diffs)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	// Allow audit lines up to 4 MiB (large pool apply diffs)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxAuditLineBytes)
 	for scanner.Scan() {
 		trimmed := bytes.TrimSpace(scanner.Bytes())
 		if len(trimmed) == 0 {
@@ -1473,4 +1542,55 @@ func readNonEmptyLines(path string) ([][]byte, error) {
 		return nil, err
 	}
 	return lines, nil
+}
+
+// readTimeline observes rollbacks even outside the requested window. Each file is scanned once.
+func (s *Store) readTimeline(out *AccountCausalTimelineResponse, since time.Time) (bool, error) {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	lines, err := readNonEmptyLines(s.AuditPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	byTarget := map[string]*auditRollbackTracker{}
+	found := false
+	for i := len(lines) - 1; i >= 0; i-- {
+		var rec PriorityAuditRecord
+		if json.Unmarshal(lines[i], &rec) != nil || rec.DryRun {
+			continue
+		}
+		recordRollbackTracker(byTarget, rec)
+		for _, ch := range rec.Changes {
+			if ch.AccountID != out.AccountID || ch.Status == "skipped" || ch.Status == "dry_run" {
+				continue
+			}
+			found = true
+			if out.AccountName == "" {
+				out.AccountName = ch.AccountName
+			}
+			t, e := time.Parse(time.RFC3339Nano, rec.ExecutedAt)
+			if e != nil || t.Before(since) {
+				continue
+			}
+			var rolled string
+			if tr := byTarget[rec.RunID]; tr != nil {
+				rolled = tr.accountMap[ch.AccountID]
+			}
+			out.Events = append(out.Events, timelineEvent(rec, ch, rolled))
+		}
+	}
+	sort.SliceStable(out.Events, func(i, j int) bool {
+		a, _ := time.Parse(time.RFC3339Nano, out.Events[i].ExecutedAt)
+		b, _ := time.Parse(time.RFC3339Nano, out.Events[j].ExecutedAt)
+		return a.After(b)
+	})
+	out.TotalEventsInWindow = len(out.Events)
+	if len(out.Events) > out.Limit {
+		out.HasMore = true
+		out.Events = out.Events[:out.Limit]
+	}
+	return found, nil
 }

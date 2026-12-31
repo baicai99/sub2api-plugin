@@ -83,19 +83,36 @@ func cacheKey(scope string, q query, cfg telemetry.AccountQualityConfig, p telem
 	return fmt.Sprintf("%s|w=%s|rec=%t|g=%s|p=%s|cv=%d|ph=%x", scope, q.window, q.recovered, q.group, q.platform, cfg.ConfigVersion, hash[:6])
 }
 
-func (s *Service) compute(ctx context.Context, q query, start, end time.Time, cfg telemetry.AccountQualityConfig, policy telemetry.FinOpsPolicySnapshot, background bool) (*ModelMatrixResponse, *ModelProbesResponse, error) {
+func (s *Service) compute(ctx context.Context, q query, start, end time.Time, cfg telemetry.AccountQualityConfig, policy telemetry.FinOpsPolicySnapshot, background bool) (*ModelMatrixResponse, *ModelProbesResponse, *BridgeSnapshotData, error) {
 	d, err := s.source.load(ctx, q, start, end, cfg.EffectiveScoring().Reliability.EffectiveExemptNonUpstream(), background)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	matrix, probes, err := buildMatrix(d, q, cfg, policy.MinLossUSD)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	matrix.Window, matrix.WindowStart, matrix.WindowEnd = q.window, start.UTC().Format(time.RFC3339), end.UTC().Format(time.RFC3339)
 	matrix.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
 	probes.Window, probes.WindowStart, probes.WindowEnd, probes.GeneratedAt = q.window, matrix.WindowStart, matrix.WindowEnd, matrix.GeneratedAt
-	return &matrix, &probes, nil
+	var bridge *BridgeSnapshotData
+	if background {
+		daily := matrix
+		var traffic map[int64]int64
+		if d.bridge != nil {
+			d.usage, d.faults, d.plans = d.bridge.usage, d.bridge.faults, nil
+			traffic = d.bridge.traffic
+			daily, _, err = buildMatrix(d, q, cfg, policy.MinLossUSD)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		bridge = projectBridge(end, daily.Cells, probes.Plans, traffic)
+		if bridge.LastStatus == "error" {
+			return nil, nil, nil, scoring.ErrMicroUSDOverflow
+		}
+	}
+	return &matrix, &probes, bridge, nil
 }
 
 var windows = map[string]time.Duration{"1h": time.Hour, "6h": 6 * time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}
@@ -150,7 +167,7 @@ func fetch[T any](ctx context.Context, s *Service, cache *telemetry.TTLCache[*T]
 		stop := context.AfterFunc(s.lifetime, cancel)
 		defer stop()
 		now := time.Now().UTC()
-		matrix, probes, err := s.compute(work, q, now.Add(-windows[q.window]), now, cfg, policy, false)
+		matrix, probes, _, err := s.compute(work, q, now.Add(-windows[q.window]), now, cfg, policy, false)
 		if err != nil {
 			return nil, err
 		}

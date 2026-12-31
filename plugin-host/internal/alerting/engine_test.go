@@ -239,6 +239,7 @@ func TestEngine_StateMachineAggregationAndStormControl(t *testing.T) {
 		AutoApplyApplied:    0,
 		AutoApplyFailed:     3,
 	}
+	legacyGroupConfirmation(t, eng)
 	// Tick 1: balance + group + burst + auto_apply fire (TTFT pending_confirm=1/3).
 	eng.EvaluateSnapshot(mixSnap)
 	waitForCount(t, cap, 3, 3*time.Second)
@@ -666,6 +667,7 @@ func TestEngine_GroupDisplayNameUpgradePreservesDedupeEpisode(t *testing.T) {
 	}
 
 	gid := int64(21)
+	legacyGroupConfirmation(t, eng)
 	// Tick 1: Legacy DisplayName "Group #21" fires alert
 	eng.EvaluateSnapshot(HealthSnapshot{
 		ObservedAt: now,
@@ -1033,6 +1035,7 @@ func TestAlerting_SeverityEscalationPiercesCooldown(t *testing.T) {
 	gid := int64(21)
 	stateKey := EventGroupCapacityRisk + ":group:21"
 
+	legacyGroupConfirmation(t, eng)
 	// T=0: Group #21 degrades to SPOF (1/4 available -> high).
 	eng.EvaluateSnapshot(HealthSnapshot{
 		ObservedAt: now,
@@ -1873,6 +1876,7 @@ func TestEmitGroupCapacityRiskOverride_TargetedAndResolves(t *testing.T) {
 		cap.add(raw)
 		w.WriteHeader(http.StatusOK)
 	}, &now)
+	legacyGroupConfirmation(t, e)
 	other := GroupSignal{GroupKey: "group:2", TotalActiveAccounts: 1}
 	e.EvaluateSnapshot(HealthSnapshot{ObservedAt: now, Groups: []GroupSignal{other}})
 	if !disp.WaitIdle(3 * time.Second) {

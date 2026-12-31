@@ -13,6 +13,7 @@ func TestR7ConcurrencyHysteresis(t *testing.T) {
 		t.Run(trigger, func(t *testing.T) {
 			now := time.Now().UTC()
 			e, d, _, _ := setupTestEngine(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }, &now)
+			legacyGroupConfirmation(t, e)
 			g := GroupSignal{GroupKey: "group:7", TotalActiveAccounts: 3, AvailableAccounts: 2, ConcurrencyCoverage: "full", TotalConcurrency: 110, TopUnavailableConcurrencyAccounts: []string{"route(并发100)"}}
 			test := func(n int, want bool) {
 				t.Helper()
@@ -80,6 +81,7 @@ func TestR7LegacyPolicy(t *testing.T) {
 func TestR7FloorSeverityAndRecovery(t *testing.T) {
 	now := time.Now().UTC()
 	e, d, _, _ := setupTestEngine(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }, &now)
+	legacyGroupConfirmation(t, e)
 	g := GroupSignal{GroupKey: "group:77", TotalActiveAccounts: 3, AvailableAccounts: 2, ConcurrencyCoverage: "full", TotalConcurrency: 100, HardConcurrencyFloor: 10, HasCustomConcurrencyAbsFloor: true, HardConcurrencyRatioPct: 25, EffectiveMinAvailConcurrencyRatio: new(float64)}
 	tick := func(n int, active bool) {
 		t.Helper()

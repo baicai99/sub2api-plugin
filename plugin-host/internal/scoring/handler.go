@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"sub2api-plugin-host/internal/httpx"
 	"sub2api-plugin-host/internal/telemetry"
@@ -81,6 +82,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, adminWrap func(http.Handler
 	mux.Handle("GET /api/plugins/account-quality/period", guard(h.handlePeriodReport))
 	mux.Handle("GET /api/plugins/account-quality/finops/watchdog", guard(h.handleWatchdog))
 	mux.Handle("GET /api/plugins/account-quality/finops/export", guard(h.handleFinOpsExport))
+	mux.Handle("GET /api/plugins/account-quality/accounts/{id}/causal-timeline", guard(h.handleAccountCausalTimeline))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/audit", guard(h.handleSchedulingAudit))
 	mux.Handle("GET /api/plugins/account-quality/scheduling/admin-key", guard(h.handleGetAdminKey))
 	mux.Handle("PUT /api/plugins/account-quality/scheduling/admin-key", guard(h.handlePutAdminKey))
@@ -401,7 +403,25 @@ func (h *Handler) handleSchedulingAudit(w http.ResponseWriter, r *http.Request) 
 		}
 		accountID = &id
 	}
-	res, err := h.service.ListAuditFiltered(AuditListOptions{AccountID: accountID,
+	changesOnly := true
+	if q.Has("changes_only") {
+		v, e := strconv.ParseBool(q.Get("changes_only"))
+		if e != nil || len(q["changes_only"]) != 1 {
+			httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid changes_only")
+			return
+		}
+		changesOnly = v
+	}
+	tags := q.Get("guard_tag")
+	if q.Has("guard_tag") {
+		for _, tag := range strings.Split(tags, ",") {
+			if _, ok := AllValidGuardTags[tag]; !ok || len(q["guard_tag"]) != 1 {
+				httpx.WriteError(w, 400, "INVALID_ARGUMENT", "invalid guard_tag")
+				return
+			}
+		}
+	}
+	res, err := h.service.ListAuditFiltered(AuditListOptions{ChangesOnly: changesOnly, GuardTag: tags, AccountID: accountID,
 		Limit:   limit,
 		Offset:  offset,
 		Trigger: trigger,
@@ -609,4 +629,70 @@ func (h *Handler) handleWatchdog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, h.Watchdog.Snapshot())
+}
+
+func (h *Handler) handleAccountCausalTimeline(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	invalid := func() { httpx.WriteError(w, 400, "INVALID_ARGUMENT", "账号、时间窗口或条数无效") }
+	raw := r.PathValue("id")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 || strings.HasPrefix(raw, "+") {
+		invalid()
+		return
+	}
+	limit := 20
+	if q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 100 || len(q["limit"]) != 1 {
+			invalid()
+			return
+		}
+	}
+	window := "7d"
+	if q.Has("window") {
+		window = q.Get("window")
+	}
+	days := map[string]int{"24h": 1, "7d": 7, "30d": 30}[window]
+	if days == 0 || len(q["window"]) > 1 {
+		invalid()
+		return
+	}
+	s := h.service
+	now := s.NowUTC()
+	out := AccountCausalTimelineResponse{AccountID: id, Window: window, Limit: limit, GeneratedAt: now.Format(time.RFC3339), Events: []CausalTimelineEvent{}}
+	found := false
+	if s.store != nil {
+		found, err = s.store.readTimeline(&out, now.Add(-time.Duration(days)*24*time.Hour))
+		if err != nil {
+			httpx.WriteError(w, 500, "AUDIT_READ_FAILED", "无法读取审计日志")
+			return
+		}
+	}
+	overview, e := s.GetOverview(r.Context(), OverviewFilter{IncludeDisabled: true})
+	if e == nil {
+		out.BridgeStatus, out.BridgeDegraded = overview.BridgeStatus, overview.BridgeDegraded
+		for _, a := range overview.Accounts {
+			if a.AccountID == id {
+				found = true
+				out.AccountName, out.Platform = a.Name, a.Platform
+				out.Current = a.Causal
+				if out.Current == nil {
+					out.Current = BuildCausalSnapshot(a, AccountScoringState{})
+				}
+				out.ProvenGoodMemory = a.ProvenGoodMemory
+				break
+			}
+		}
+	} else if !found {
+		httpx.WriteError(w, 503, "SCORING_QUERY_FAILED", "实时评分暂不可用")
+		return
+	} else {
+		out.BridgeStatus = s.ModelTearingBridgeDiagnostics().Status
+		out.BridgeDegraded = out.BridgeStatus != "active" && out.BridgeStatus != "disabled"
+	}
+	if !found {
+		httpx.WriteError(w, 404, "ACCOUNT_NOT_FOUND", "未找到账号")
+		return
+	}
+	httpx.WriteJSON(w, out)
 }

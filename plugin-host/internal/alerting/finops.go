@@ -52,6 +52,7 @@ func (e *Engine) FinOpsPolicy() telemetry.FinOpsPolicySnapshot {
 	a, b, c := r.FinOpsNegativeMargin, r.FinOpsCostBurnSpike, r.FinOpsCacheCollapse
 	p := telemetry.FinOpsPolicySnapshot{Version: e.policy.PolicyVersion,
 		MinRequests:       *a.MinRequests,
+		StaleExpireHours:  *c.StaleExpireHours,
 		MinLossUSD:        *a.MinLossUSD,
 		SpikeMultiplier:   *b.SpikeMultiplier,
 		MinActiveHours:    *b.MinActiveHours,
@@ -117,11 +118,12 @@ func finOpsCandidates(s *FinOpsAlertSnapshot, p PolicyConfig) ([]evaluatedCandid
 			details["window"] = fmt.Sprintf("%dm", n)
 		}
 		out = append(out, evaluatedCandidate{eventType: v.EventType,
-			entityKey:            v.EntityKey,
-			entityName:           v.EntityName,
-			platform:             v.Platform,
-			groupKeys:            v.GroupKeys,
-			active:               v.Active,
+			entityKey:  v.EntityKey,
+			entityName: v.EntityName,
+			platform:   v.Platform,
+			groupKeys:  v.GroupKeys,
+			active:     v.Active,
+			stale:      v.Stale, staleExpireHours: v.StaleExpireHours,
 			resolvedOK:           v.Resolved,
 			severity:             sev,
 			summary:              v.Summary,

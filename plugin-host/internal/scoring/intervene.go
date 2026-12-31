@@ -373,7 +373,8 @@ func (s *Service) InterveneAccount(ctx context.Context, q AccountInterventionReq
 		next = prev
 		setInterventionAnchor(&next, q, r.After.Priority, now)
 	}
-	rec := PriorityAuditRecord{
+	ch.Causal = manualSnapshot(ch, GuardTagManualIntervention, q.Reason, pool.scCfg, pool.items)
+	rec := PriorityAuditRecord{SchemaVersion: 2, AlgorithmVersion: s.cfgStore.Get().EffectiveScoring().EffectiveAlgorithmVersion(),
 		Trigger:                "intervention",
 		RunID:                  r.RunID,
 		ExecutedAt:             now.Format(time.RFC3339Nano),
@@ -584,6 +585,7 @@ func previewIntervention(q AccountInterventionRequest, pool *poolEvalResult, st 
 			}
 		}
 		if q.Action == "manual_drain" {
+			clearProvenGood(&next)
 			next.ManualDrainedAt = &now
 			next.ManualDrainReason = q.Reason
 			if !a.ManualDrained {

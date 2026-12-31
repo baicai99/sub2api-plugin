@@ -10,6 +10,7 @@ import (
 
 // V2TierCandidate holds one account's Stage 2 & Stage 3 results for pool-wide group tiering.
 type V2TierCandidate struct {
+	Tearing       tearingAssessment
 	Account       telemetry.AccountRuntimeRow
 	GroupIDs      []int64
 	Eval          V2EvalOutput
@@ -20,16 +21,17 @@ type V2TierCandidate struct {
 
 // V2TierAssignment holds the resolved discrete tier slot and group-pool diagnostics for one account.
 type V2TierAssignment struct {
-	AccountID           int64
-	Tier                string
-	TargetPriority      int
-	GroupLeaderScore    *float64
-	GroupBestHealthyPri int      // lowest live priority among healthy peers in the same group(s), 0 if none
-	GroupRank           int      // 1-based rank within the winning routing group's active proven pool (0 if outside pool)
-	GroupPoolSize       int      // total active proven non-DEAD/non-QUARANTINED peers in that group
-	GroupPercentile     float64  // top-down rank percentile in (0..100] (100 = top of pool), 0 if outside pool
-	TierReasons         []string // explainable tiering reasons (e.g. t1_shortboard_cache_rate, v2_pool_tail_t5)
-	ColdStartEqualize   bool     // true when IDLE+unprobed account sits in a fully cold unprobed group and should equalize to T3 Standby
+	GroupHighestActivePri int
+	AccountID             int64
+	Tier                  string
+	TargetPriority        int
+	GroupLeaderScore      *float64
+	GroupBestHealthyPri   int      // lowest live priority among healthy peers in the same group(s), 0 if none
+	GroupRank             int      // 1-based rank within the winning routing group's active proven pool (0 if outside pool)
+	GroupPoolSize         int      // total active proven non-DEAD/non-QUARANTINED peers in that group
+	GroupPercentile       float64  // top-down rank percentile in (0..100] (100 = top of pool), 0 if outside pool
+	TierReasons           []string // explainable tiering reasons (e.g. t1_shortboard_cache_rate, v2_pool_tail_t5)
+	ColdStartEqualize     bool     // true when IDLE+unprobed account sits in a fully cold unprobed group and should equalize to T3 Standby
 }
 
 // v2GroupDimMedians stores empirical per-dimension medians across a routing group's active pool.
@@ -48,17 +50,18 @@ type v2GroupDimMedians struct {
 }
 
 type v2GroupPoolInfo struct {
-	Members         []V2TierCandidate // sorted DynamicScore DESC, AccountID ASC
-	RankByID        map[int64]int     // 1-based rank
-	DimMedians      v2GroupDimMedians
-	HasOnlineProven bool
-	GroupP50        float64
-	LeaderScore     float64
-	FallbackID      int64
-	T1Cut           float64
-	HasT1           bool
-	T2Cut           float64
-	Shortboard      map[int64][]string // explicit shortboard/speed/unverified reasons blocking T1
+	TearingFallbackID int64
+	Members           []V2TierCandidate // sorted DynamicScore DESC, AccountID ASC
+	RankByID          map[int64]int     // 1-based rank
+	DimMedians        v2GroupDimMedians
+	HasOnlineProven   bool
+	GroupP50          float64
+	LeaderScore       float64
+	FallbackID        int64
+	T1Cut             float64
+	HasT1             bool
+	T2Cut             float64
+	Shortboard        map[int64][]string // explicit shortboard/speed/unverified reasons blocking T1
 }
 
 // AssignV2GroupTiers allocates each account to one of the 6 discrete operational priority slots
@@ -102,6 +105,7 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 	// Pass 1: Build per-group active proven pools (excluding DEAD/QUARANTINED/IDLE),
 	// live best healthy priority per group, and per-group cold-start coverage flags.
 	rawPools := make(map[string][]V2TierCandidate)
+	groupActiveP := map[string]int{}
 	groupBestHealthyP := make(map[string]int)
 	groupHasProvenHealthy := make(map[string]bool)
 	groupHasProbeEvidence := make(map[string]bool)
@@ -128,6 +132,9 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 		if inActivePool {
 			for _, k := range keys {
 				rawPools[k] = append(rawPools[k], c)
+				if p := c.Account.Priority; c.Eval.Health.IsProven && p > 0 && (groupActiveP[k] == 0 || p < groupActiveP[k]) {
+					groupActiveP[k] = p
+				}
 			}
 		}
 
@@ -150,22 +157,28 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 	// Compute per-group empirical medians, short-board eligibility, and quantile tier cutoffs.
 	groupPools := make(map[string]*v2GroupPoolInfo, len(rawPools))
 	for k, members := range rawPools {
-		groupPools[k] = v2BuildGroupPoolInfo(members, groupCfg(k), pureProbeMode)
+		groupPools[k] = v2BuildGroupPoolInfo(members, groupCfg(k), pureProbeMode, cfg.EffectiveAntiNoiseV2().OnlineProvenMinSamples)
 	}
 
 	// Pass 2: Assign discrete tier slot per account.
 	out := make(map[int64]V2TierAssignment, len(candidates))
 	for _, c := range candidates {
 		keys := groupKeysFor(c)
-		bestPeerP := 0
+		bestPeerP, activeP := 0, 0
 		var maxLeader float64
 		for _, k := range keys {
+			if p := groupActiveP[k]; p > 0 && (activeP == 0 || p < activeP) {
+				activeP = p
+			}
 			if bp := groupBestHealthyP[k]; bp > 0 && (bestPeerP == 0 || bp < bestPeerP) {
 				bestPeerP = bp
 			}
 			if gp := groupPools[k]; gp != nil && gp.LeaderScore > maxLeader {
 				maxLeader = gp.LeaderScore
 			}
+		}
+		if activeP == 0 {
+			activeP = bestPeerP
 		}
 		var maxLeaderPtr *float64
 		if maxLeader > 0 {
@@ -181,7 +194,7 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 				Tier:                TierDead,
 				TargetPriority:      tiers.Dead,
 				GroupLeaderScore:    maxLeaderPtr,
-				GroupBestHealthyPri: bestPeerP,
+				GroupBestHealthyPri: bestPeerP, GroupHighestActivePri: activeP,
 			}
 			continue
 		case HealthStateQuarantined:
@@ -190,7 +203,7 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 				Tier:                TierQuarantine,
 				TargetPriority:      tiers.Quarantine,
 				GroupLeaderScore:    maxLeaderPtr,
-				GroupBestHealthyPri: bestPeerP,
+				GroupBestHealthyPri: bestPeerP, GroupHighestActivePri: activeP,
 			}
 			continue
 		case HealthStateIdle:
@@ -213,8 +226,8 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 				Tier:                TierStandby,
 				TargetPriority:      tiers.Standby,
 				GroupLeaderScore:    maxLeaderPtr,
-				GroupBestHealthyPri: bestPeerP,
-				ColdStartEqualize:   coldEq,
+				GroupBestHealthyPri: bestPeerP, GroupHighestActivePri: activeP,
+				ColdStartEqualize: coldEq,
 			}
 			continue
 		}
@@ -283,11 +296,11 @@ func AssignV2GroupTiers(candidates []V2TierCandidate, cfg telemetry.ScoringConfi
 			Tier:                bestTier,
 			TargetPriority:      bestPrio,
 			GroupLeaderScore:    leaderPtr,
-			GroupBestHealthyPri: bestPeerP,
-			GroupRank:           bestRank,
-			GroupPoolSize:       bestPoolSize,
-			GroupPercentile:     pct,
-			TierReasons:         bestReasons,
+			GroupBestHealthyPri: bestPeerP, GroupHighestActivePri: activeP,
+			GroupRank:       bestRank,
+			GroupPoolSize:   bestPoolSize,
+			GroupPercentile: pct,
+			TierReasons:     bestReasons,
 		}
 	}
 
@@ -307,7 +320,11 @@ func v2CandidateHasOnlineEvidence(c V2TierCandidate) bool {
 	return false
 }
 
-func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pureProbeMode bool) *v2GroupPoolInfo {
+func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pureProbeMode bool, groupMin ...int) *v2GroupPoolInfo {
+	minOnline := 5
+	if len(groupMin) > 0 {
+		minOnline = groupMin[0]
+	}
 	members := make([]V2TierCandidate, len(raw))
 	copy(members, raw)
 	sort.SliceStable(members, func(i, j int) bool {
@@ -334,7 +351,7 @@ func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pure
 	for idx, m := range members {
 		info.RankByID[m.Account.ID] = idx + 1
 		scores = append(scores, m.Eval.Eval.DynamicScore)
-		if m.Eval.Health.State == HealthStateHealthy && v2CandidateHasOnlineEvidence(m) {
+		if m.Eval.Health.State == HealthStateHealthy && v2CandidateHasOnlineEvidence(m) && m.Eval.Eval.Breakdown.EffectiveSamples >= float64(minOnline) {
 			info.HasOnlineProven = true
 		}
 		b := m.Eval.Eval.Breakdown
@@ -403,11 +420,28 @@ func v2BuildGroupPoolInfo(raw []V2TierCandidate, v2 telemetry.ScoringV2Cfg, pure
 			if len(reasons) == 1 && reasons[0] == "t1_shortboard_cache_rate" &&
 				m.Account.Schedulable && !m.IsPinned && !m.CircuitBroken && v2CandidateHasOnlineEvidence(m) &&
 				m.Eval.Eval.DynamicScore >= v2.HeadMinScore && v2CacheOnlyHealthy(m.Eval) &&
-				!m.Eval.RecentCacheLoss && b.CacheHitRatePct != nil && *b.CacheHitRatePct >= 40 {
+				!m.Eval.RecentCacheLoss && !m.Eval.cacheFallbackUnsafe && b.CacheHitRatePct != nil && *b.CacheHitRatePct >= 40 {
 				info.FallbackID = m.Account.ID
 				eligibleT1 = append(eligibleT1, m)
 				break
 			}
+		}
+	}
+	// Members already use score DESC and ID ASC. Retain that order for equal shares.
+	if len(eligibleT1) == 0 {
+		var best V2TierCandidate
+		for _, m := range members {
+			reasons := info.Shortboard[m.Account.ID]
+			if len(reasons) != 1 || reasons[0] != "t1_shortboard_model_tearing" || m.IsPinned || m.CircuitBroken || !m.Account.Schedulable || m.Eval.Health.State != HealthStateHealthy || m.Eval.Health.OperationalDegraded || m.Eval.Eval.DynamicScore < v2.HeadMinScore || info.HasOnlineProven && !v2CandidateHasOnlineEvidence(m) {
+				continue
+			}
+			if best.Account.ID == 0 || m.Tearing.Share < best.Tearing.Share {
+				best = m
+			}
+		}
+		if best.Account.ID != 0 {
+			info.TearingFallbackID = best.Account.ID
+			eligibleT1 = append(eligibleT1, best)
 		}
 	}
 	t1BaseCount := 0
@@ -481,6 +515,9 @@ func v2CheckT1Shortboard(
 		}
 	}
 	var reasons []string
+	if len(c.Tearing.Evidence) > 0 {
+		reasons = append(reasons, "t1_shortboard_model_tearing")
+	}
 	if !pureProbeMode && poolHasOnlineProven && !v2CandidateHasOnlineEvidence(c) {
 		reasons = append(reasons, "t1_unverified_online")
 	}
@@ -561,6 +598,9 @@ func v2ResolvePoolTierInGroup(
 		return TierDegraded, tiers.Degraded, nil
 	}
 
+	if info.TearingFallbackID != 0 && info.TearingFallbackID == c.Account.ID {
+		return TierPrimary, tiers.Primary, []string{GuardTagT1TearingFallbackLeader}
+	}
 	if info.FallbackID != 0 && info.FallbackID == c.Account.ID {
 		return TierPrimary, tiers.Primary, []string{"t1_fallback_group_best"}
 	}
@@ -585,6 +625,9 @@ func v2ResolvePoolTierInGroup(
 	}
 	t2Floor := math.Max(60.0, info.T2Cut-stayBonus2)
 	if score >= t2Floor {
+		if c.Tearing.Severe {
+			return TierStandby, tiers.Standby, append(append([]string{}, shortboardReasons...), "t2_cap_severe_model_tearing")
+		}
 		reasons := append([]string(nil), shortboardReasons...)
 		if len(reasons) == 1 && reasons[0] == "t1_shortboard_cache_rate" && info.HasT1 && score < info.T1Cut-stayBonus2 {
 			reasons = append(reasons, "t1_below_group_cut")

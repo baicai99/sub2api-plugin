@@ -2,7 +2,7 @@
   'use strict';
 
   var PLUGIN_ID = 'account-quality';
-  var PLUGIN_VERSION = '1.9.0';
+  var PLUGIN_VERSION = '1.10.0';
   var API_BASE = '/api/plugins/' + PLUGIN_ID;
   var SETTINGS_HASH = '#plugin-account-quality';
   var DIAGNOSTICS_MIN_INTERVAL_MS = 15000;
@@ -248,7 +248,7 @@
     { key: 'account_auth_dead', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '账号鉴权彻底失效', desc: '连续 401/403 凭证失效或进入鉴权死锁，无法继续承接流量' },
     { key: 'account_balance_exhausted', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '账号余额 / 额度耗尽', desc: '上游返回余额或配额不足错误，需及时充值或切换主力账号' },
     { key: 'ttft_circuit_break', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: 'TTFT 慢响应自动熔断', desc: '首字延迟持续超阈触发 V2 熔断隔离，避免拖慢用户响应' },
-    { key: 'group_capacity_risk', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '分组可用容量告急', desc: '调度分组内健康可用账号占比跌破安全阈值，存在雪崩风险' },
+    { key: 'group_capacity_risk', badge: 'P0', badgeCls: 's2p-aq-alert-sev-p0', label: '分组可用容量告急', desc: '分组可用容量低于安全阈值，默认连续 2 tick 确认，防单次 429 瞬时误报' },
     { key: 'burst_hard_error', badge: 'P1', badgeCls: 's2p-aq-alert-sev-p1', label: '短窗硬错误突发', desc: '短时间窗口内 5xx 或上游超时错误率异常飙升' },
     { key: 'auto_apply_failure', badge: 'P1', badgeCls: 's2p-aq-alert-sev-p1', label: '后台自动回填失败', desc: 'auto 模式下同步优先级或调度开关至 Sub2API 失败' },
     { key: 'recovery_notify', badge: '恢复', badgeCls: 's2p-aq-alert-sev-resolved', label: '故障恢复通知', desc: '此前触发告警的账号或分组恢复健康后推送恢复确认消息', isPolicyFlag: true }
@@ -272,6 +272,8 @@
     schema_version: 1,
     enabled: false,
     cooldown_minutes: 30,
+    reminder_backoff_multiplier: 2,
+    max_reminders_per_incident: 5,
     max_alerts_per_hour: 30,
     send_recovery: true,
     batch_aggregate: true,
@@ -315,7 +317,7 @@
     },
     finops_cache_collapse: {
       label: '破缓存隐性烧钱',
-      desc: '连续两轮命中率塌方后通知',
+      desc: '连续两轮命中率塌方后通知，已剔除大冷启与非缓存模型，无流量不发假恢复',
       defaults: {
         min_baseline_hit_pct: 40,
         collapse_hit_pct: 15,
@@ -481,7 +483,65 @@
       .replace(/'/g, '&#39;');
   }
 
+  // [key, caption, default, min, max, optional decimal step]
+  var antiNoiseGroups = [
+    ['模型撕裂反哺 T1 门禁', [
+      ['model_tearing_t1_gate_enabled', '启用模型撕裂门禁', true],
+      ['model_tearing_min_revenue_share_pct', '营收占比门槛 (%)', 15, 1, 100, 0.1],
+      ['model_tearing_min_request_share_pct', '请求占比门槛 (%)', 15, 1, 100, 0.1],
+      ['model_tearing_min_reqs', '24h 模型最小请求数', 10, 1, 1000],
+      ['model_tearing_severe_revenue_share_pct', '多模型封顶 T3 营收占比 (%)', 50, 10, 100, 0.1]
+    ], '复用模型健康快照，超龄 15 分钟自动放行。全组撕裂保留最优 1 个 T1。'],
+    ['主力防饿死与优质记忆', [
+      ['proven_good_memory_enabled', '启用优质记忆', true],
+      ['proven_good_memory_hours', '优质记忆时长 (h)', 72, 6, 336],
+      ['proven_good_min_score', '优质最低分', 85, 60, 99, 0.1],
+      ['explore_idle_cooldown_minutes', '无错探索冷却 (min)', 45, 10, 360],
+      ['explore_idle_extension_enabled', '稀疏流量无错延展一次 (+10m)', true]
+    ]],
+    ['多模型缓存同口径与低样本保护', [
+      ['cache_token_weighted_baseline_enabled', '按有效 Token 加权基线', true],
+      ['cache_smooth_damping_enabled', '冷启平滑阻尼', true],
+      ['online_proven_min_samples', '组内在线验证最小样本', 5, 2, 50],
+      ['relative_ttft_min_samples', '相对 TTFT 最小样本', 3, 2, 30],
+      ['ema_reset_gap_minutes', 'EMA 重置间隔 (min)', 120, 30, 720]
+    ]],
+    ['零流量僵尸探针阻尼', [
+      ['zero_traffic_probe_damping_enabled', '启用僵尸探针阻尼', true],
+      ['zero_traffic_probe_min_hold_minutes', '最小停留时长 (min)', 30, 10, 240],
+      ['zero_traffic_probe_confirm_ticks', '升降档确认次数', 3, 2, 10]
+    ]]
+  ];
+  function antiNoiseConfig(raw, legacy) {
+    var config = {};
+    antiNoiseGroups.forEach(function (group) {
+      group[1].forEach(function (f) {
+        config[f[0]] = legacy && f[2] === true ? false : raw && raw[f[0]] != null ? raw[f[0]] : f[2];
+      });
+    });
+    if (legacy) {
+      config.online_proven_min_samples = 2;
+      config.relative_ttft_min_samples = 2;
+      config.ema_reset_gap_minutes = 30;
+    }
+    return config;
+  }
+  function antiNoiseError(cfg) {
+    if (!cfg) return '';
+    for (var i = 0; i < antiNoiseGroups.length; i++) {
+      var fields = antiNoiseGroups[i][1];
+      for (var j = 0; j < fields.length; j++) {
+        var f = fields[j], value = cfg[f[0]];
+        if (f[2] !== true && (value == null || !isFinite(value) || value < f[3] || value > f[4] || (!f[5] && Math.floor(value) !== value))) {
+          return f[1] + ' 须在 ' + f[3] + ' 到 ' + f[4] + ' 之间' + (f[5] ? '' : '且为整数');
+        }
+      }
+    }
+    return cfg.model_tearing_severe_revenue_share_pct < cfg.model_tearing_min_revenue_share_pct ? '封顶 T3 的营收占比不可低于门禁营收占比' : '';
+  }
+
   var DEFAULT_SCORING_CONFIG = {
+    anti_noise_v2: antiNoiseConfig(),
     enabled: true,
     algorithm_version: 'v2',
     preset: 'balanced',
@@ -1114,6 +1174,7 @@
   function cloneScoringConfig(raw) {
     var base = JSON.parse(JSON.stringify(DEFAULT_SCORING_CONFIG));
     if (!raw || typeof raw !== 'object') return base;
+    base.anti_noise_v2 = antiNoiseConfig(raw.anti_noise_v2);
     base.group_policies=JSON.parse(JSON.stringify(raw.group_policies||{}));
     if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled;
     if (typeof raw.algorithm_version === 'string') {
@@ -1663,6 +1724,8 @@
 
   function validateScoringConfig(sc) {
     if (!sc || typeof sc !== 'object') return null;
+    var noiseError = antiNoiseError(sc.anti_noise_v2);
+    if (noiseError) return noiseError;
     var dims = normalizeDimensionsObj(sc.dimensions);
     var weights = sc.weights || DEFAULT_SCORING_CONFIG.weights;
     var enabledCount = 0;
@@ -5477,6 +5540,213 @@
       return value === true ? '启用' : value === false ? '停用' : '—';
     }
 
+    // R10. One guard dictionary for filters, audit, current evidence and What-If.
+    var guardFamilies = [
+      ['', '全部', ''],
+      ['tear', '模型撕裂拦 T1', 'model_tearing_blocked_t1,model_tearing_capped_t3', '撕裂拦T1'],
+      ['starve', '防饿死恢复', 'proven_good_explore_aligned,proven_good_explore_extended', '防饿死保护'],
+      ['cache', '缓存抗噪', 'cache_cold_start_damped,cache_model_exempted', '缓存去噪'],
+      ['zombie', '僵尸阻尼', 'zero_traffic_probe_damped', '僵尸阻尼'],
+      ['cb', '熔断', 'ttft_circuit_break'],
+      ['manual', '人工干预与回滚', 'manual_intervention,manual_rollback,manual_pin']
+    ];
+    var guardLabels = {
+      model_tearing_blocked_t1: '撕裂拦 T1', model_tearing_capped_t3: '多模型封顶 T3',
+      t1_tearing_fallback_leader: '组内保底 T1', proven_good_explore_aligned: '防饿死探索对齐',
+      proven_good_explore_extended: '探索无错延展', cache_cold_start_damped: '缓存冷启去噪',
+      cache_model_exempted: '非缓存模型豁免', zero_traffic_probe_damped: '僵尸探针阻尼',
+      ttft_circuit_break: '首字熔断', group_sla_floor_protected: '分组容量护底',
+      dwell_confirmed: '驻留确认', cutover_ramp_deferred: '切换期限速延后',
+      manual_intervention: '人工干预', manual_rollback: '人工回滚', manual_pin: '人工固定',
+      t1_shortboard_model_tearing: '主力模型严重撕裂，拦截升 T1', t2_cap_severe_model_tearing: '多模型严重撕裂，封顶 T3',
+      score_demoted: '动态评分下降，降低优先级', score_promoted: '动态评分上升，提高优先级'
+    };
+    function causalText(value) {
+      var text = String(value == null ? '' : value);
+      if (Object.prototype.hasOwnProperty.call(guardLabels, text)) text = guardLabels[text];
+      return escapeHtml(itvCleanReason({ reason: wiReason(text).replace(/(https?:\/\/)[^/\s@]+@/gi, '$1***@') }));
+    }
+    function guardFamily(tag) {
+      return guardFamilies.slice(1).filter(function (f) { return f[2].split(',').indexOf(tag) >= 0; })[0];
+    }
+    function guardChip(tags) {
+      if (!tags || !tags.length) return '';
+      var group = guardFamily(tags[0]);
+      return '<span class="s2p-aq-r10-chip s2p-aq-r10-' + (group ? group[0] : 'degraded') + '">' +
+        causalText(tags[0]) + '</span>' + (tags.length > 1 ? ' <small>+' + (tags.length - 1) + '</small>' : '');
+    }
+    function finiteValue(n) { return typeof n === 'number' && isFinite(n); }
+    function points(n, decimals, unit) {
+      return finiteValue(n) ? n.toFixed(decimals == null ? 2 : decimals) + (unit || '') : '—';
+    }
+    function diffNum(before, after) {
+      return finiteValue(before) && finiteValue(after) ? after - before : null;
+    }
+    function signedPoints(v, decimals) {
+      if (!finiteValue(v)) return '—';
+      return '<b class="s2p-aq-r10-' + (v > 0 ? 'up' : v < 0 ? 'down' : 'muted') + '">' +
+        (v > 0 ? '+' : '') + points(v, decimals) + '</b>';
+    }
+    function causalBar(value, tone) {
+      var width = Math.max(0, Math.min(100, Number(value) || 0)).toFixed(1);
+      return '<svg class="s2p-aq-r10-bar-svg s2p-aq-r10-' + tone + '" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">' +
+        '<rect class="s2p-aq-r10-bar-track" x="0" y="0" width="100" height="6" rx="3"/>' +
+        '<rect class="s2p-aq-r10-bar-fill" x="0" y="0" width="' + width + '" height="6" rx="3"/></svg>';
+    }
+    function causalSnapshot(ch) {
+      var c = ch && ch.causal;
+      return c && c.schema_version >= 2 && c.after ? c : null;
+    }
+    function causalWaterfall(c) {
+      var a = c.after, b = c.before || {}, gap = diffNum(a.score, c.reconciled_score);
+      var aligned = gap !== null && Math.abs(gap) <= 0.100000001;
+      var rows = (c.contributions || []).map(function (d) {
+        var active = d.enabled && d.available;
+        var weight = finiteValue(d.effective_weight) ? d.effective_weight * 100 : 0;
+        return '<div class="s2p-aq-r10-wf-row"><strong>' + causalText(d.label || d.dim) + '</strong>' +
+          (active ? '<span>' + points(weight, 1, '%') + '</span><span>' + points(d.raw_score, 1) + '</span>' +
+            causalBar(d.weighted_points * 100 / Math.max(weight, 1), d.raw_score >= 80 ? 'up' : d.raw_score >= 60 ? 'cap-warn' : 'down') +
+            '<strong>+' + points(d.weighted_points) + '</strong><span>' + signedPoints(d.delta_vs_prev) + '</span>'
+            : '<span class="s2p-aq-r10-missing">' + (d.enabled ? '无数据' : '未启用') + '</span>') + '</div>';
+      }).join('');
+      var adjustments = [
+        ['偏科修正', c.imbalance_delta], ['先验收缩（' + points(c.prior_score, 1) + '）', c.bayes_shrinkage_delta],
+        ['运行态罚分', -c.runtime_penalty], ['低 TPS 罚分', -c.tps_penalty], ['高 TTFT 罚分', -c.ttft_penalty],
+        ['底线归零', c.floor_clamp_delta], ['硬封顶', c.hard_cap_delta], ['EMA 平滑差', c.ema_smoothing_delta]
+      ].filter(function (pair) { return finiteValue(pair[1]) && Math.abs(pair[1]) >= 0.01; }).map(function (pair) {
+        return '<span>' + pair[0] + ' ' + signedPoints(pair[1]) + '</span>';
+      }).join('');
+      return '<section class="s2p-aq-r10-wf-card"><div class="s2p-aq-r10-flex"><b>5 维加权因果瀑布</b>' +
+        '<span class="s2p-aq-r10-math-badge s2p-aq-r10-' + (aligned ? 'up' : 'degraded') + '">' +
+        (gap === null ? '暂无验算数据' : (aligned ? '✓ 验算对齐 · 差 ' : '≈ 验算差异 ') + points(Math.abs(gap))) + '</span></div>' +
+        '<div class="s2p-aq-r10-wf-row s2p-aq-r10-wf-label"><span>维度</span><span>权重</span><span>原始分</span><span>加权贡献</span><span>分值</span><span>较上次 Δ</span></div>' +
+        rows + '<div class="s2p-aq-r10-adjust"><strong>加权合计 ' + points(c.weighted_sum) + '</strong>' + adjustments + '</div>' +
+        '<div class="s2p-aq-r10-flex s2p-aq-r10-drw-math-foot"><span>最终动态分 <small>原始分 ' + points(a.raw_score) +
+        ' · EMA ' + points(a.ema_score) + '</small></span><span>∑ ' + points(c.reconciled_score) + (aligned ? ' ≈ ' : ' / ') +
+        '<strong>' + points(a.score) + '</strong> ' + signedPoints(diffNum(b.score, a.score)) + '</span></div></section>';
+    }
+    function tearingEvidence(c) {
+      var items = c.model_tearing_evidence || [];
+      if (!items.length) return '';
+      return '<div class="s2p-aq-r10-tear-box s2p-aq-r10-tear"><strong>主力模型撕裂拦截证据（Top-3）</strong>' +
+        items.slice(0, 3).map(function (m) {
+          return '<div><b>' + causalText(m.model) + '</b> · p95 ' + points(m.ttft_p95_ms == null ? null : m.ttft_p95_ms / 1000, 1, 's') +
+            ' · 错率 ' + points(m.error_rate_pct, 1, '%') + '<br>24h 营收占比 ' + points(m.revenue_share_pct, 1, '%') +
+            ' / 请求 ' + points(m.request_share_pct, 1, '%') + '</div>';
+        }).join('') + '</div>';
+    }
+    function causalDiff(c) {
+      var a = c.after, b = c.before || {};
+      function row(name, format, delta) {
+        return '<tr><th>' + name + '</th><td>' + (c.before ? format(b) : '—') + '</td><td>' + format(a) + '</td><td>' + delta + '</td></tr>';
+      }
+      function rank(p) { return '#' + points(p.group_rank, 0) + '/' + points(p.group_size, 0) + ' (顶 ' + points(p.group_leader_score, 1) + ')'; }
+      function rates(p) { return points(p.error_rate_pct, 1, '%') + ' / ' + points(p.cache_hit_rate_pct, 1, '%'); }
+      return '<table class="s2p-aq-r10-diff-table"><thead><tr><th>指标</th><th>变更前</th><th>变更后</th><th>变化</th></tr></thead><tbody>' +
+        row('优先级 / 档位', function (p) { return 'P' + points(p.priority, 0) + ' · ' + causalText(p.tier); }, signedPoints(diffNum(a.priority, b.priority), 0)) +
+        row('组内排名', rank, signedPoints(diffNum(a.group_rank, b.group_rank), 0)) +
+        row('TTFT p95', function (p) { return points(p.ttft_p95_ms, 0, 'ms'); },
+          b.ttft_p95_ms > 0 && finiteValue(a.ttft_p95_ms) ? points((a.ttft_p95_ms / b.ttft_p95_ms - 1) * 100, 1, '%') : '—') +
+        row('错率 / 缓存率', rates, points(diffNum(b.error_rate_pct, a.error_rate_pct), 1) + ' / ' + points(diffNum(b.cache_hit_rate_pct, a.cache_hit_rate_pct), 1) + ' pp') +
+        '</tbody></table>';
+    }
+    function causalReason(ch) {
+      var c = causalSnapshot(ch) || ch;
+      return causalText((c.reasons || [])[0] || (ch.reasons || [])[0] || ch.reason || '系统自动调权');
+    }
+    function causalPanel(ch, rollback) {
+      var c = causalSnapshot(ch);
+      if (c && sched.auditLoading) {
+        var bar = '<i class="s2p-aq-skeleton"></i>';
+        return '<div class="s2p-aq-r10-causal-panel s2p-aq-r10-panel-skel" role="status" aria-label="因果快照刷新中"><div>' +
+          [bar, bar, bar, bar, bar].join('') + '</div><div>' + [bar, bar, bar, bar].join('') + '</div></div>';
+      }
+      if (!c) return '<div class="s2p-aq-r10-legacy-card"><b>v1.9 历史记录</b> · 记录不含 5 维加权拆解，已保留原始快照。<p>触发原因：' +
+        causalReason(ch) + ' · ' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</p>' + rollback + '</div>';
+      var reasons = (c.reasons || []).map(function (r) { return '<li>' + causalText(r) + '</li>'; });
+      return '<div class="s2p-aq-r10-causal-panel">' + causalWaterfall(c) + '<div class="s2p-aq-r10-diff-col">' +
+        causalDiff(c) + tearingEvidence(c) + '<ul>' + (reasons.slice(0, 4).join('') || '<li>' + causalReason(ch) + '</li>') + '</ul>' +
+        (reasons.length > 4 ? '<details><summary>展开全部 ' + reasons.length + ' 条</summary><ul>' + reasons.slice(4).join('') + '</ul></details>' : '') +
+        '<div class="s2p-aq-r10-flex"><button type="button" class="s2p-aq-btn" data-s2p-sched-open-detail="' + escapeHtml(ch.account_id) +
+        '">打开单账号诊断 →</button>' + rollback + '</div></div></div>';
+    }
+
+    function bridgeNotice(data, drawer) {
+      var stale = data && data.bridge_status === 'stale_bypassed';
+      var busy = data && data.stale || !drawer && sched.overviewBusy;
+      if (!stale && !(data && data.bridge_degraded) && !busy) return '';
+      var msg = busy ? '只读分析库当前繁忙，正展示最近缓存快照，下轮自动重试。' :
+        (stale ? '模型撕裂快照已超龄（>15m）' : '模型撕裂快照暂不可用') + '，T1 撕裂门禁已安全 Fail-Open 降级放行，不影响常规评分与手动回滚。';
+      return '<div role="status" class="s2p-aq-r10-degraded-bar s2p-aq-r10-degraded"><span>' + msg +
+        '</span><button type="button" class="s2p-aq-btn" ' + (drawer ? 'data-s2p-itv-retry-audit' : 'data-s2p-ov-refresh') + '="1">刷新</button></div>';
+    }
+    function guardDetails(c, kind, memory) {
+      var tags = c.guard_tags || [], parts = [];
+      if (kind === 'tear') {
+        if (tags.indexOf('model_tearing_capped_t3') >= 0) parts.push('多个主力模型严重撕裂，已封顶 T3。');
+        else if (tags.indexOf('model_tearing_blocked_t1') >= 0) parts.push('主力模型撕裂，已拦截升 T1。');
+        if (tags.indexOf('t1_tearing_fallback_leader') >= 0) parts.push('组内保底 T1，全组模型撕裂时暂放行最优账号。');
+        parts.push(tearingEvidence(c));
+      } else if (kind === 'starve') {
+        if (memory && memory.active) parts.push('优质记忆 ' + points(memory.score, 1) + ' 分 · 剩余 ' + points(memory.remaining_hours, 1, 'h'));
+        if (tags.indexOf('proven_good_explore_aligned') >= 0) parts.push('防饿死探索已对齐活跃档');
+        if (tags.indexOf('proven_good_explore_extended') >= 0 || memory && memory.explore_extended) parts.push('稀疏流量无错，探索延展 10 分钟');
+      } else if (kind === 'cache') {
+        if (tags.indexOf('cache_model_exempted') >= 0) parts.push('同行中位缓存率低于 25%，非缓存模型豁免');
+        if (tags.indexOf('cache_cold_start_damped') >= 0) parts.push('缓存抗噪生效，大上下文冷启影响已平滑');
+        var hit = c.after ? c.after.cache_hit_rate_pct : (c.score_breakdown || {}).scoring_cache_hit_rate_pct;
+        if (finiteValue(hit)) parts.push('缓存命中率 ' + points(hit, 1, '%'));
+      } else if (kind === 'zombie') {
+        var cfg = state.config && state.config.scoring && state.config.scoring.anti_noise_v2 || {};
+        parts.push('7d 零真实流量，僵尸或高失败率探针最少停留 ' + points(cfg.zero_traffic_probe_min_hold_minutes || 30, 0) + 'm，连续 ' +
+          points(cfg.zero_traffic_probe_confirm_ticks || 3, 0) + ' 次确认。');
+      }
+      return parts.filter(Boolean).join(' · ');
+    }
+    function activeGuards(c, memory, compact) {
+      var tags = c.guard_tags || [];
+      var html = guardFamilies.slice(1, 5).map(function (f) {
+        var kind = f[0];
+        if (!tags.some(function (t) { return f[2].split(',').indexOf(t) >= 0; }) &&
+            !(kind === 'tear' && (tags.indexOf('t1_tearing_fallback_leader') >= 0 || (c.model_tearing_evidence || []).length)) &&
+            !(kind === 'starve' && memory && memory.active)) return '';
+        var fallback = kind === 'tear' && tags.indexOf('t1_tearing_fallback_leader') >= 0;
+        var tone = ' s2p-aq-r10-' + (fallback ? 'degraded' : kind);
+        return compact ? '<button type="button" class="s2p-aq-r10-gbadge s2p-aq-r10-gbadge-' + kind + tone +
+          '" aria-expanded="false" aria-haspopup="dialog" data-s2p-r10-guard-pop="' + escapeHtml(c.account_id) + ':' + kind + '">' +
+          (fallback ? '组内保底 T1' : f[3]) + '</button>' : '<div class="s2p-aq-r10-guard' + tone + '"><b>' + f[1] + '</b> · ' +
+          guardDetails(c, kind, memory) + '</div>';
+      }).join('');
+      if (!compact) tags.forEach(function (tag) {
+        var f = guardFamily(tag);
+        if (tag !== 't1_tearing_fallback_leader' && (!f || !f[3])) html += guardChip([tag]);
+      });
+      return html ? '<div class="s2p-aq-r10-guard-' + (compact ? 'row' : 'strip') + '">' + html + '</div>' : '';
+    }
+    function currentCausalHtml(timeline, summary) {
+      var c = timeline.current, a = c.after;
+      return bridgeNotice(timeline, true) + '<div class="s2p-aq-r10-drw-score-head"><div><strong>' + points(a.score, 1) +
+        '</strong> <span class="s2p-aq-v2-tier-chip">' + causalText(a.tier) + '</span> ' + causalText(a.health_state) +
+        '<div>组内 #' + points(a.group_rank, 0) + '/' + points(a.group_size, 0) + ' · 距组顶 ' +
+        points(diffNum(a.group_leader_score, a.score), 1) + ' 分</div></div><div>' +
+        formatPriorityProjHtml(summary && summary.current_priority, a.priority) + '<div>置信度 ' + points(c.confidence * 100, 0, '%') +
+        '</div></div></div>' + activeGuards(c, timeline.proven_good_memory, false) + causalWaterfall(c);
+    }
+    function causalTimelineEvent(ev) {
+      var run = escapeHtml(ev.run_id || ''), b = (ev.causal || {}).before || {}, a = (ev.causal || {}).after || {};
+      var label = ev.status === 'blocked_transition' ? '拦截' : ev.trigger === 'auto' ? '自动' : ev.trigger === 'rollback' ? '回滚' : '人工';
+      var tone = label === '拦截' ? 'tear' : label !== '自动' ? 'manual' : ev.priority_delta < 0 ? 'up' : ev.priority_delta > 0 ? 'down' : 'muted';
+      return '<div class="s2p-aq-r10-tl-item s2p-aq-itv-audit-row s2p-aq-r10-' + tone + '"><div class="s2p-aq-r10-flex"><time>' +
+        escapeHtml(formatAuditTimestamp(ev.executed_at).shortText) + '</time><b>' + label + '</b><span>P' + points(ev.old_priority, 0) + ' ' +
+        causalText(ev.tier_before || b.tier) + ' → P' + points(ev.new_priority, 0) + ' ' + causalText(ev.tier_after || a.tier) + '</span>' +
+        signedPoints(ev.score_delta == null ? diffNum(b.score, a.score) : ev.score_delta, 1) + '</div>' +
+        '<div class="s2p-aq-r10-summary">' + guardChip(ev.guard_tags || (ev.causal || {}).guard_tags) + '<div>' + causalReason(ev) + '</div></div>' +
+        (run ? '<div class="s2p-aq-r10-flex"><button type="button" class="s2p-aq-btn s2p-aq-r10-tl-act-btn" data-s2p-r10-jump-run="' +
+          run + '">定位批次</button>' + (ev.rollbackable && ev.status !== 'blocked_transition' && !state.authPaused ?
+          '<button type="button" class="s2p-aq-btn s2p-aq-r10-tl-act-btn" data-s2p-rb-preview-row="' + run + '" data-s2p-rb-account-id="' +
+          escapeHtml(state.drawerAccountId) + '">单号回滚</button>' : '') + '</div>' : '') + '</div>';
+    }
+
     function drawerAuditRow(entry) {
       var ch = (entry.changes || []).filter(function (c) { return String(c.account_id) === state.drawerAccountId; })[0] || {};
       var reason = entry.reason || entry.manual_drain_reason || ch.reason;
@@ -5490,19 +5760,22 @@
       if (entry.trigger !== 'pin' && hasAuditSchedChange(ch) && ch.schedulable_applied !== false) tags += itvTag(ch.new_schedulable ? 'ok' : 'auth', itvSched(ch.old_schedulable) + ' → ' + itvSched(ch.new_schedulable));
       return '<div class="s2p-aq-itv-audit-row"><div class="s2p-aq-itv-line"><time title="' + escapeHtml(entry.executed_at) + '">' +
         escapeHtml(formatAlertRelativeTime(entry.executed_at)) + '</time>' + tags + '</div>' +
-        (reason ? '<div class="s2p-aq-itv-ellipsis" title="' + escapeHtml(reason) + '">' + escapeHtml(reason) + '</div>' : '') + '</div>';
+        (reason ? '<div class="s2p-aq-itv-ellipsis" title="' + causalText(reason) + '">' + causalText(reason) + '</div>' : '') + '</div>';
     }
 
     function renderDrawerAuditSlot() {
       var slot = state.drawerEl && state.drawerEl.querySelector('[data-s2p-itv-slot="drawer-audit"]');
       var audit = state.drawerAudit;
       if (!slot || !audit) return;
-      var body = audit.entries.map(drawerAuditRow).join('') || '<div class="s2p-aq-itv-audit-row">该账号暂无调度或应急处置记录</div>';
-      if (audit.loading) body = '<i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i>';
+      var body = audit.timeline ? '' : audit.entries.map(drawerAuditRow).join('') || '<div class="s2p-aq-itv-audit-row">该账号暂无调度或应急处置记录</div>';
+      if (audit.timeline) body = audit.entries.length ? '<div class="s2p-aq-r10-tl-list">' +
+        audit.entries.map(causalTimelineEvent).join('') + '</div>' : '<div class="s2p-aq-itv-audit-row">暂无历史调权记录，当前实时 5 维得分拆解如上。</div>';
+      if (audit.loading) body = '<div class="s2p-aq-r10-tl-skel" role="status" aria-label="时间线加载中">' +
+        [1, 2, 3].map(function () { return '<div><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i></div>'; }).join('') + '</div>';
       if (audit.error) body = '<div class="s2p-aq-itv-audit-row">' + escapeHtml(audit.error) + itvButton('retry-audit', '重试') + '</div>';
       slot.innerHTML = '<div class="s2p-aq-itv-audit-card"><div class="s2p-aq-itv-audit-head">' +
         '<button type="button" data-s2p-itv-toggle-drawer-audit="1" aria-expanded="' + (!audit.collapsed) + '">' +
-        (audit.collapsed ? '▸ ' : '▾ ') + '近期处置与调度审计 · 近 ' + escapeHtml(audit.entries.length) + ' 条</button>' +
+        (audit.collapsed ? '▸ ' : '▾ ') + (audit.timeline ? '最近 10 条因果变迁时间线' : '近期处置与调度审计') + ' · 近 ' + escapeHtml(audit.entries.length) + ' 条</button>' +
         itvButton('open-audit', '查看完整审计 →', 's2p-aq-itv-link', state.drawerAccountId) + '</div>' + (audit.collapsed ? '' : body) + '</div>';
     }
 
@@ -5520,16 +5793,23 @@
       audit.loading = true;
       audit.error = '';
       renderDrawerAuditSlot();
-      apiFetch('/scheduling/audit?account_id=' + encodeURIComponent(state.drawerAccountId) + '&limit=5', {
-        signal: audit.abortCtrl && audit.abortCtrl.signal, ignore404: true
+      var id = encodeURIComponent(state.drawerAccountId);
+      var options = { signal: audit.abortCtrl && audit.abortCtrl.signal, ignore404: true };
+      function active() { return state.drawerAudit === audit && seq === audit.reqSeq; }
+      apiFetch('/accounts/' + id + '/causal-timeline?limit=10&window=7d', options).catch(function (err) {
+        if (!active() || !err || err.code !== 404 || err.reason === 'PLUGIN_DISABLED') throw err;
+        return apiFetch('/scheduling/audit?account_id=' + id + '&limit=5', options);
       }).then(function (data) {
-        if (state.drawerAudit !== audit || seq !== audit.reqSeq) return;
-        audit.entries = data && Array.isArray(data.entries) ? data.entries.filter(Boolean).slice(0, 5) : [];
+        if (!active()) return;
+        audit.timeline = data && Array.isArray(data.events) ? data : null;
+        audit.entries = audit.timeline ? data.events.filter(Boolean).slice(0, 10) :
+          data && Array.isArray(data.entries) ? data.entries.filter(Boolean).slice(0, 5) : [];
         audit.loading = false;
-        renderDrawerAuditSlot();
+        if (audit.timeline && audit.timeline.current) renderDrawer();
+        else renderDrawerAuditSlot();
       }).catch(function (err) {
-        if (state.drawerAudit !== audit || seq !== audit.reqSeq) return;
-        audit.error = (err && err.message) || '审计加载失败';
+        if (!active()) return;
+        audit.error = causalError(err);
         audit.loading = false;
         renderDrawerAuditSlot();
       });
@@ -6358,7 +6638,9 @@
     }
 
     function renderDrawerScoreBreakdownHtml(s) {
-      if (!s || !s.score_breakdown) return '';
+      var timeline = state.drawerAudit && state.drawerAudit.timeline;
+      var current = timeline && timeline.current && timeline.current.after ? currentCausalHtml(timeline, s) : '';
+      if (!s || !s.score_breakdown) return current || bridgeNotice(timeline, true);
       var b = s.score_breakdown;
       var dimRows = extractDimBreakdownRows(b, state.config && state.config.scoring);
       var barsHtml = dimRows.map(function (d) {
@@ -6453,12 +6735,13 @@
             cacheHeadHtml +
             (s.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>建议复检</span>' : '') +
           '</div>' +
-          '<div class="s2p-aq-breakdown-bars">' + barsHtml + '</div>' +
+          (current || bridgeNotice(timeline, true) + '<div class="s2p-aq-breakdown-bars">' + barsHtml + '</div>') +
           tpsAlertHtml +
-          '<div class="s2p-aq-breakdown-foot">' +
-            '<span>原始分 ' + escapeHtml(Number(b.raw_score || 0).toFixed(1)) + ' · EMA ' + escapeHtml(Number(b.ema_score || 0).toFixed(1)) + penText + '</span>' +
-            '<span>置信度 ' + escapeHtml(confPct) + '</span>' +
-          '</div>' +
+          (current ? (penText ? '<div class="s2p-aq-breakdown-foot">' + escapeHtml(penText.slice(3)) + '</div>' : '') :
+            '<div class="s2p-aq-breakdown-foot">' +
+              '<span>原始分 ' + escapeHtml(Number(b.raw_score || 0).toFixed(1)) + ' · EMA ' + escapeHtml(Number(b.ema_score || 0).toFixed(1)) + penText + '</span>' +
+              '<span>置信度 ' + escapeHtml(confPct) + '</span>' +
+            '</div>') +
         '</div>' +
       '</div>';
     }
@@ -7104,6 +7387,17 @@
       if (action) return openIntervention(drawerAccount(), action.getAttribute('data-s2p-itv-action'), action);
       var pin = target.closest('[data-s2p-grp-pin-id]');
       if (pin) return toggleAccountPin(state.drawerAccountId, !drawerAccount().pinned, drawerAccount().name);
+      var jump = target.closest('[data-s2p-r10-jump-run]');
+      if (jump) {
+        var item = drawerAccount();
+        closeDiagnosticDrawer();
+        return openSchedPanel('audit', { auditAccountId: Number(item.account_id), auditAccountName: item.name,
+          auditJumpRun: jump.getAttribute('data-s2p-r10-jump-run') });
+      }
+      var rb = target.closest('[data-s2p-rb-preview-row]');
+      if (rb && !rb.disabled && !state.authPaused && Number(state.drawerAccountId) > 0) {
+        return openRollbackModal(rb.getAttribute('data-s2p-rb-preview-row'), [Number(state.drawerAccountId)], '', rb);
+      }
       if (target.closest('[data-s2p-itv-retry-audit]')) return loadDrawerAudit();
       if (target.closest('[data-s2p-itv-toggle-drawer-audit]')) {
         state.drawerAudit.collapsed = !state.drawerAudit.collapsed;
@@ -7204,6 +7498,10 @@
       auditAccount: '',
       auditQuery: '',
       auditTrigger: 'all',
+      auditChangesOnly: true,
+      auditGuardTag: '',
+      auditJumpRun: '',
+      causalExpanded: Object.create(null),
       auditOnlyReal: false,
       auditOnlyIssues: false,
       auditExpandedRuns: Object.create(null),
@@ -8054,7 +8352,7 @@
         return (
           '<div class="s2p-aq-wd-bar">' +
           (sched.wdLoading
-            ? '巡检快照加载中…'
+            ? '<div class="s2p-aq-r10-wd-skel" role="status" aria-label="巡检快照加载中"><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i></div>'
             : '巡检快照暂不可用 <button type="button" class="s2p-aq-btn" data-wd-refresh="1">重试</button>') +
           '</div>'
         );
@@ -8297,6 +8595,8 @@
       base.policy_version = raw.policy_version || 1;
       base.enabled = !!raw.enabled;
       if (isFinite(Number(raw.cooldown_minutes))) base.cooldown_minutes = Number(raw.cooldown_minutes);
+      if (finiteValue(raw.reminder_backoff_multiplier)) base.reminder_backoff_multiplier = raw.reminder_backoff_multiplier;
+      if (finiteValue(raw.max_reminders_per_incident)) base.max_reminders_per_incident = raw.max_reminders_per_incident;
       if (isFinite(Number(raw.max_alerts_per_hour))) base.max_alerts_per_hour = Number(raw.max_alerts_per_hour);
       if (typeof raw.send_recovery === 'boolean') base.send_recovery = raw.send_recovery;
       if (typeof raw.batch_aggregate === 'boolean') base.batch_aggregate = raw.batch_aggregate;
@@ -8623,6 +8923,9 @@
       if (!isFinite(cd) || cd < 5 || cd > 1440 || Math.floor(cd) !== cd) {
         return '同类告警冷却时长须为 5~1440 之间的整数分钟';
       }
+      if (!finiteValue(p.reminder_backoff_multiplier) || p.reminder_backoff_multiplier < 1 || p.reminder_backoff_multiplier > 4) return '复报退避倍率须在 1 至 4 之间';
+      var cap = p.max_reminders_per_incident;
+      if (!finiteValue(cap) || cap < 0 || cap > 50 || Math.floor(cap) !== cap) return '单次事故复报上限须为 0 至 50 次的整数';
       var maxH = Number(p.max_alerts_per_hour);
       if (!isFinite(maxH) || maxH < 5 || maxH > 300 || Math.floor(maxH) !== maxH) {
         return '每小时推送上限须为 5~300 之间的整数';
@@ -8648,6 +8951,8 @@
       var payload = {
         enabled: !!p.enabled,
         cooldown_minutes: Number(p.cooldown_minutes),
+        reminder_backoff_multiplier: p.reminder_backoff_multiplier,
+        max_reminders_per_incident: p.max_reminders_per_incident,
         max_alerts_per_hour: Number(p.max_alerts_per_hour),
         send_recovery: !!p.send_recovery,
         batch_aggregate: p.batch_aggregate !== false,
@@ -8810,8 +9115,30 @@
       });
     }
 
+    function reminderPreview(p) {
+      var seq = [], n = p.max_reminders_per_incident, factor = p.reminder_backoff_multiplier;
+      if (!(n >= 0 && n <= 50 && Math.floor(n) === n && factor >= 1 && factor <= 4 && p.cooldown_minutes >= 5 && p.cooldown_minutes <= 1440)) return '请检查退避参数';
+      for (var i = 0; i < n; i++) seq.push(Number(Math.min(1440, p.cooldown_minutes * Math.pow(factor, i)).toFixed(2)) + 'm');
+      return '<b>复报节奏预览</b><div>' + (seq.join(' → ') || '仅首次告警') + '</div>共 ' + n + ' 次后转入静默待恢复（重启不重置计数）';
+    }
+    function reminderFields(p) {
+      function field(key, label, min, max, step, presets, unit) {
+        return '<div class="s2p-aq-alert-storm-card"><label>' + label +
+          '<input class="s2p-aq-input" type="number" data-s2p-alert-policy="' + key + '" min="' + min + '" max="' + max +
+          '" step="' + step + '" value="' + escapeHtml(p[key]) + '"></label><div class="s2p-aq-r10-flex">' + presets.map(function (v) {
+            return '<button type="button" class="s2p-aq-alert-cd-chip" data-s2p-r10-reminder="' + key + '" value="' + v + '">' +
+              points(v, step === 1 ? 0 : 1, unit) + '</button>';
+          }).join('') + '</div></div>';
+      }
+      return '<div class="s2p-aq-r10-backoff-grid">' +
+        field('reminder_backoff_multiplier', '复报退避倍率', 1, 4, 0.5, [1, 1.5, 2, 3], 'x') +
+        field('max_reminders_per_incident', '单次事故复报上限', 0, 50, 1, [3, 5, 8, 10], ' 次') +
+        '<div class="s2p-aq-r10-backoff-preview" aria-live="polite" data-s2p-r10-preview="1">' + reminderPreview(p) + '</div></div>';
+    }
     function updateAlertPolicyFooterInPlace() {
       if (!settings.panelEl) return;
+      var preview = settings.panelEl.querySelector('[data-s2p-r10-preview]');
+      if (preview) preview.innerHTML = reminderPreview(alerts.policyDraft);
       var pErr = validateAlertPolicyDraft(alerts.policyDraft);
       var stEl = settings.panelEl.querySelector('[data-s2p-alert-policy-status="1"]');
       var saveBtn = settings.panelEl.querySelector('[data-s2p-alert-policy-save="1"]');
@@ -9752,6 +10079,7 @@
               '<span class="s2p-aq-alert-storm-hint">单次巡检同事件多账号异常合并为 1 条摘要卡（面板展示 Top 5 明细）。</span>' +
             '</div>' +
           '</div>' +
+          reminderFields(pol) +
           policyConflict() +
           '<div class="s2p-aq-alert-rules-foot">' +
             '<span class="' + polStCls + '" data-s2p-alert-policy-status="1">' + escapeHtml(polStTxt) + '</span>' +
@@ -10522,6 +10850,7 @@
         var hasPayload = Array.isArray(data.groups) || Array.isArray(data.group_topology) || Array.isArray(data.accounts) || data.group_topology_degraded === true;
         if (!hasPayload) return;
         sched.overviewData = data;
+        sched.overviewBusy = false;
         renderToolbar();
         if (sched.open && sched.tab === 'overview') {
           renderSchedPanel();
@@ -10715,6 +11044,9 @@
       sched.open = true;
       if (opts && opts.auditAccountId) {
         sched.auditTrigger = 'all';
+        sched.auditGuardTag = '';
+        sched.auditChangesOnly = true;
+        sched.auditJumpRun = opts.auditJumpRun || '';
         sched.auditOnlyReal = sched.auditOnlyIssues = false;
         setAuditAccount(String(opts.auditAccountId), opts.auditAccountName);
       }
@@ -10744,6 +11076,7 @@
     }
 
     function closeSchedPanel() {
+      closeGuardPopover(true);
       clearModelHealth();
       if (sched.wdAbort) sched.wdAbort.abort();
       sched.wdAbort = null;
@@ -10933,6 +11266,7 @@
         sched.overviewLoading = false;
         syncConfigVersion(data && data.config_version);
         sched.overviewData = data;
+        sched.overviewBusy = false;
         renderToolbar();
         if (sched.open) {
           renderSchedPanel();
@@ -10950,7 +11284,8 @@
           renderSchedPanel();
           return;
         }
-        sched.overviewError = (err && err.message) ? err.message : '加载动态评分概览失败';
+        sched.overviewBusy = !!(err && err.code === 503);
+        sched.overviewError = causalError(err);
         renderSchedPanel();
       });
     }
@@ -11159,6 +11494,8 @@
 
       var qs = 'limit=' + AUDIT_PAGE_LIMIT + '&offset=' + offset + '&trigger=' + encodeURIComponent(sched.auditTrigger || 'all');
       if (sched.auditAccountId) qs += '&account_id=' + encodeURIComponent(sched.auditAccountId);
+      qs += '&changes_only=' + sched.auditChangesOnly;
+      if (sched.auditGuardTag) qs += '&guard_tag=' + encodeURIComponent(sched.auditGuardTag);
       apiFetch('/scheduling/audit?' + qs, {
         signal: controller ? controller.signal : undefined,
         ignore404: true
@@ -11190,6 +11527,7 @@
         var hasMore = (data && typeof data.has_more === 'boolean') ? data.has_more : (merged.length < totalAvail);
 
         sched.auditData = {
+          heartbeat: data && data.heartbeat,
           entries: merged,
           total_available: totalAvail,
           has_more: hasMore,
@@ -11202,6 +11540,12 @@
           sched.auditExpandedRuns = Object.create(null);
           sched.auditExpandedRuns[merged[0].run_id] = true;
           sched.auditDefaultExpandedDone = true;
+        }
+        if (sched.auditJumpRun) {
+          var jump = sched.auditJumpRun;
+          sched.auditJumpRun = '';
+          jumpToAuditRunCard(jump);
+          return;
         }
         renderSchedPanel();
       }).catch(function (err) {
@@ -11231,7 +11575,7 @@
         }
         sched.auditError = {
           code: (err && err.code) || 500,
-          message: (err && err.message) ? err.message : '加载变更审计时间线失败'
+          message: causalError(err)
         };
         renderSchedPanel();
       });
@@ -11298,30 +11642,52 @@
       return '<span class="s2p-aq-audit-sched-on">已恢复</span>';
     }
 
+    function causalError(err) {
+      var status = Number(err && err.code);
+      if (status === 401 || status === 403) return '管理员会话已失效，请重新登录';
+      if (status === 503) return '只读分析库当前繁忙，请稍后重试';
+      return status ? '暂无法拉取因果数据（HTTP ' + status + '）' : '审计加载失败';
+    }
     function renderAuditRowStatusHtml(ch) {
-      var st = String(ch.status || '');
-      if (st === 'applied') {
-        var codeText = ch.http_status ? (String(ch.http_status) + ' 成功') : '200 成功';
-        return '<span class="s2p-aq-audit-st-ok">' + escapeHtml(codeText) + '</span>';
-      }
-      if (st === 'dry_run') {
-        return '<span class="s2p-aq-audit-st-muted">预演</span>';
-      }
-      if (st === 'skipped') {
-        var skipTitle = ch.reason ? ('跳过：' + ch.reason) : '跳过';
-        return '<span class="s2p-aq-audit-st-muted" title="' + escapeHtml(skipTitle) + '">跳过</span>';
-      }
-      if (st === 'partial_failed') {
-        var pfReason = ch.reason || '部分步骤写入成功，支持回滚';
-        var pfTip = '部分生效: ' + pfReason;
-        return '<span class="s2p-aq-diag-st-partial" title="' + escapeHtml(pfTip) + '">部分生效</span>' +
-          '<span class="s2p-aq-audit-st-err-msg" title="' + escapeHtml(pfTip) + '">' + escapeHtml(pfReason) + '</span>';
-      }
-      var errCodeLabel = ch.http_status ? ('HTTP ' + ch.http_status) : '失败';
-      var errReason = ch.reason || '执行失败';
-      var fullTip = errCodeLabel + ': ' + errReason;
-      return '<span class="s2p-aq-audit-st-err-badge" title="' + escapeHtml(fullTip) + '">' + escapeHtml(errCodeLabel) + '</span>' +
-        '<span class="s2p-aq-audit-st-err-msg" title="' + escapeHtml(fullTip) + '">' + escapeHtml(errReason) + '</span>';
+      var st = ch.status;
+      var label = st === 'applied' ? '生效' : st === 'dry_run' ? '预演' : st === 'partial_failed' ? '部分生效' :
+        st === 'blocked_transition' ? '已拦截' : st === 'skipped' ? '跳过' : '失败';
+      var tone = st === 'applied' ? 'manual' : st === 'dry_run' ? 'cache' : st === 'skipped' ? 'muted' :
+        st === 'partial_failed' || st === 'blocked_transition' ? 'degraded' : 'tear';
+      var code = ch.http_status || (st === 'applied' ? 200 : null);
+      return '<span class="s2p-aq-r10-chip s2p-aq-r10-' + tone + (st === 'partial_failed' ? ' s2p-aq-diag-st-partial' : '') + '">' + label + '</span>' +
+        (code ? '<small>HTTP ' + escapeHtml(code) + '</small>' : '');
+    }
+    function auditHeartbeat(mode) {
+      var h = sched.auditData && sched.auditData.heartbeat;
+      if (!h) return sched.auditLoading ? '<div class="s2p-aq-r10-hb-bar" role="status" aria-label="巡检心跳加载中">' +
+        '<i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i><i class="s2p-aq-skeleton"></i></div>' : '';
+      var age = Date.now() - Date.parse(h.last_tick_at), hours = Number(h.retention_span_hours) || 0;
+      var tone = mode !== 'auto' || !h.last_tick_at ? 'muted' : age <= 180000 ? 'up' : 'cap-warn';
+      var pct = h.audit_max_bytes > 0 ? h.audit_file_bytes / h.audit_max_bytes * 100 : 0;
+      var span = hours < 24 ? points(hours, 1, 'h') : Math.floor(hours / 24) + 'd ' + Math.floor(hours % 24) + 'h';
+      return '<div class="s2p-aq-r10-hb-bar"><div class="s2p-aq-r10-flex"><i class="s2p-aq-r10-hb-dot s2p-aq-r10-' + tone +
+        '"></i><strong>最近巡检 ' + (h.last_tick_at ? escapeHtml(formatAlertRelativeTime(h.last_tick_at)) : '暂无') +
+        '</strong><small>' + escapeHtml(formatAuditTimestamp(h.last_tick_at).shortText.slice(-8)) +
+        '</small><span class="s2p-aq-r10-hb-noop">已折叠 ' + points(h.noop_ticks_since_last_change, 0) + ' 次无变更心跳</span></div>' +
+        '<span>留存跨度 <b>' + span + '</b></span><div class="s2p-aq-r10-cap"><div class="s2p-aq-r10-flex"><span>' +
+        points(h.audit_file_bytes / 1048576, 1) + ' / ' + points(h.audit_max_bytes / 1048576, 1, ' MiB') + '</span><b>' + points(pct, 1, '%') +
+        '</b></div>' + causalBar(pct, pct >= 90 ? 'cap-high' : pct >= 70 ? 'cap-warn' : 'cap-ok') + '</div></div>';
+    }
+    function auditGuardPills() {
+      return '<div class="s2p-aq-r10-tag-bar" role="group" aria-label="按因果标签筛选">' + guardFamilies.map(function (f) {
+        return '<button type="button" class="s2p-aq-r10-tag-pill s2p-aq-r10-' + (f[0] || 'manual') + '" data-s2p-r10-guard-filter="' +
+          f[2] + '" aria-pressed="' + (sched.auditGuardTag === f[2]) + '">' + f[1] + '</button>';
+      }).join('') + '</div>';
+    }
+    function auditEmpty(mode) {
+      var dry = mode === 'dry_run', h = sched.auditData && sched.auditData.heartbeat;
+      return '<div class="s2p-aq-r10-empty-card" data-s2p-audit-empty="initial"><b>' +
+        (dry ? '当前调度处于预演模式（dry_run）' : '系统运行平稳，暂无调权变更') + '</b><p>' +
+        (dry ? '引擎只计算建议优先级，不会写入真实变更。新版预演记录单独保存，不计入此审计列表。' : h ? '已折叠 ' + points(h.noop_ticks_since_last_change, 0) + ' 次无变更巡检心跳。' : '暂无调度变更记录') + '</p>' +
+        (sched.auditChangesOnly ? '<button type="button" class="s2p-aq-btn" data-s2p-r10-audit-changes-only="1">' +
+          '切换查看全部批次' + '</button>' : '') +
+        (dry ? '<button type="button" class="s2p-aq-btn" data-s2p-r10-settings="1">前往设置</button>' : '') + '</div>';
     }
 
     function setAuditAccount(value, name) {
@@ -11407,6 +11773,7 @@
       var toolbarHtml = '<div class="s2p-aq-audit-toolbar">' +
         segHtml +
         '<div class="s2p-aq-audit-toolbar-right">' +
+          '<button type="button" class="s2p-aq-audit-filter-chip" data-s2p-r10-audit-changes-only="1" aria-pressed="' + sched.auditChangesOnly + '">仅看真实变更</button>' +
           '<button type="button" class="s2p-aq-audit-filter-chip" data-s2p-audit-toggle-real="1" aria-pressed="' + (sched.auditOnlyReal ? 'true' : 'false') + '">仅真实写入</button>' +
           '<button type="button" class="s2p-aq-audit-filter-chip" data-s2p-audit-toggle-issues="1" aria-pressed="' + (sched.auditOnlyIssues ? 'true' : 'false') + '">仅失败/熔断</button>' +
           '<button type="button" class="s2p-aq-btn" data-s2p-audit-refresh="1"' + (sched.auditLoading ? ' disabled' : '') + '>' +
@@ -11415,7 +11782,7 @@
         '</div>' +
       '</div>';
 
-      var hasFilters = sched.auditAccount || sched.auditTrigger !== 'all' || sched.auditOnlyReal || sched.auditOnlyIssues;
+      var hasFilters = sched.auditGuardTag || sched.auditAccount || sched.auditTrigger !== 'all' || sched.auditOnlyReal || sched.auditOnlyIssues;
       toolbarHtml += '<div class="s2p-aq-audit-acc-bar"><input type="search" data-s2p-audit-account="1" placeholder="按账号 ID 或名称筛选..." value="' +
         escapeHtml(sched.auditQuery) + '"><button type="button" class="s2p-aq-itv-chip" data-s2p-audit-search="1">筛选</button>' +
         (sched.auditAccount ? '<button type="button" class="s2p-aq-itv-chip s2p-aq-itv-ellipsis" data-s2p-audit-clear-account="1">账号：' +
@@ -11444,11 +11811,7 @@
             (sched.auditData && sched.auditData.has_more ? '<button type="button" class="s2p-aq-btn" data-s2p-audit-load-more="1"' + (sched.auditLoadingMore ? ' disabled' : '') + '>加载更多</button>' : '') +
           '</div>';
         } else {
-          bodyHtml = '<div class="s2p-aq-empty-box" data-s2p-audit-empty="initial">' +
-            '<div class="s2p-aq-empty-title">暂无调度变更记录</div>' +
-            '<div class="s2p-aq-empty-desc">执行手动优先级同步或开启后台自动调权后，每批变更与回滚记录将实时沉淀在此。</div>' +
-            '<button type="button" class="s2p-aq-btn" data-s2p-sched-tab="overview">前往实时评分</button>' +
-          '</div>';
+          bodyHtml = auditEmpty(curMode);
         }
       } else {
         var cardsHtml = filteredEntries.map(function (entry) {
@@ -11515,10 +11878,10 @@
           var batchBtnCls = 's2p-aq-btn s2p-aq-audit-rb-btn' + (linkedBy ? ' s2p-aq-audit-rb-btn-secondary' : '');
 
           var reasonHtml = entry.reason
-            ? '<div class="s2p-aq-audit-reason" title="' + escapeHtml(entry.reason) + '">原因：' + escapeHtml(entry.reason) + '</div>'
+            ? '<div class="s2p-aq-audit-reason" title="' + causalText(entry.reason) + '">原因：' + causalText(entry.reason) + '</div>'
             : '';
 
-          if (entry.manual_drain_reason) reasonHtml += '<div class="s2p-aq-audit-reason">' + escapeHtml(entry.manual_drain_reason) + '</div>';
+          if (entry.manual_drain_reason) reasonHtml += '<div class="s2p-aq-audit-reason">' + causalText(entry.manual_drain_reason) + '</div>';
           var rowsHtml = '';
           if (isExpanded) {
             var chList = Array.isArray(entry.changes) ? entry.changes : [];
@@ -11528,9 +11891,10 @@
               rowsHtml = '<div class="s2p-aq-audit-rows">' +
                 '<div class="s2p-aq-audit-rows-head">' +
                   '<span>账号</span>' +
-                  '<span>优先级变化</span>' +
-                  '<span>调度启停</span>' +
-                  '<span>执行状态与错误</span>' +
+                  '<span>优先级与档位跃迁</span>' +
+                  '<span>分数与排名 Δ</span>' +
+                  '<span>核心因果摘要</span>' +
+                  '<span>执行状态</span>' +
                   '<span>操作</span>' +
                 '</div>' +
                 chList.map(function (ch) {
@@ -11543,19 +11907,24 @@
                     : (state.authPaused
                       ? '当前无管理员写权限'
                       : (entry.dry_run || !rowRollbackable ? '该行非真实成功写入，无需回滚' : '预览并回滚此账号'));
-                  var schedColCls = 's2p-aq-audit-col-sched' + (hasAuditSchedChange(ch) ? '' : ' s2p-aq-audit-sched-empty');
+                  var rollback = (hideRollback ? '' : '<button type="button" class="s2p-aq-btn s2p-aq-audit-row-rb-btn" data-s2p-rb-preview-row="' + escapeHtml(runId) + '" data-s2p-rb-account-id="' + escapeHtml(accId) + '" data-s2p-rb-account-name="' + escapeHtml(accName) + '"' + (rowDisabled ? ' disabled' : '') + ' title="' + escapeHtml(rowTitle) + '">单号回滚</button>');
+                  var c = causalSnapshot(ch), b = c && c.before || {}, a = c && c.after || {};
+                  var key = runId + ':' + accId, expanded = !!sched.causalExpanded[key];
                   return '<div class="s2p-aq-audit-row" data-s2p-audit-row-acc="' + escapeHtml(accId) + '">' +
                     '<div class="s2p-aq-audit-col-acc">' +
                       '<button type="button" class="s2p-aq-acc-link s2p-aq-audit-acc-name" data-s2p-sched-open-detail="' + escapeHtml(accId) + '" title="' + escapeHtml(accName) + '">' + escapeHtml(accName) + '</button>' +
-                      '<span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + '</span>' +
-                    '</div>' +
-                    '<div class="s2p-aq-audit-col-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) + '</div>' +
-                    '<div class="' + schedColCls + '">' + renderAuditSchedBadgeHtml(ch, trigger === 'intervention') + '</div>' +
+                      '<span class="s2p-aq-audit-acc-id">#' + escapeHtml(accId) + ' · ' + escapeHtml(ch.platform || '') + '</span></div>' +
+                    '<div class="s2p-aq-audit-col-prio">' + formatPriorityProjHtml(ch.old_priority, ch.new_priority, ch.priority_delta) +
+                      (c ? '<div class="s2p-aq-r10-tier-pill">' + causalText(b.tier || '—') + ' → ' + causalText(a.tier || '—') + '</div>' : '') +
+                      (hasAuditSchedChange(ch) ? renderAuditSchedBadgeHtml(ch, trigger === 'intervention') : '') + '</div>' +
+                    '<div class="s2p-aq-r10-score">' + (c ? points(b.score, 1) + ' → ' + points(a.score, 1) + ' ' +
+                      signedPoints(diffNum(b.score, a.score), 1) + '<small>#' + points(b.group_rank, 0) + ' → #' + points(a.group_rank, 0) + ' / ' + points(a.group_size, 0) + '</small>'
+                      : finiteValue(ch.dynamic_score) ? '动态分 ' + points(ch.dynamic_score, 1) : '—') + '</div>' +
+                    '<div class="s2p-aq-r10-summary">' + guardChip((c || ch).guard_tags) + '<div>' + causalReason(ch) + '</div></div>' +
                     '<div class="s2p-aq-audit-col-status">' + renderAuditRowStatusHtml(ch) + '</div>' +
-                    '<div class="s2p-aq-audit-col-act">' +
-                      (hideRollback ? '' : '<button type="button" class="s2p-aq-btn s2p-aq-audit-row-rb-btn" data-s2p-rb-preview-row="' + escapeHtml(runId) + '" data-s2p-rb-account-id="' + escapeHtml(accId) + '" data-s2p-rb-account-name="' + escapeHtml(accName) + '"' + (rowDisabled ? ' disabled' : '') + ' title="' + escapeHtml(rowTitle) + '">单号回滚</button>') +
-                    '</div>' +
-                  '</div>';
+                    '<div class="s2p-aq-audit-col-act"><button type="button" class="s2p-aq-btn s2p-aq-r10-toggle-btn" data-s2p-r10-toggle-causal="' +
+                      escapeHtml(key) + '" aria-expanded="' + expanded + '">' + (expanded ? '收起 ▴' : c ? '瀑布 ▾' : '详情 ▾') +
+                      '</button>' + rollback + '</div></div>' + (expanded ? causalPanel(ch, rollback) : '');
                 }).join('') +
               '</div>';
             }
@@ -11603,8 +11972,8 @@
       }
 
       return '<div class="s2p-aq-audit-panel" id="s2p-aq-panel-audit" role="tabpanel">' +
-        bannerHtml +
-        toolbarHtml +
+        bannerHtml + auditHeartbeat(curMode) +
+        toolbarHtml + auditGuardPills() +
         bodyHtml +
       '</div>';
     }
@@ -11796,6 +12165,10 @@
           guardrailWarnings: (res && Array.isArray(res.guardrail_warnings)) ? res.guardrail_warnings.slice() : []
         };
         sched.auditDefaultExpandedDone = false;
+        if (state.drawerAudit && state.drawerAccountId) {
+          fetchDrawerDetail(state.drawerAccountId);
+          loadDrawerAudit();
+        }
         closeRollbackModal(true);
         if (sched.open && sched.tab === 'audit') {
           loadAuditList(true, false);
@@ -13937,6 +14310,7 @@
     }
 
     function renderSchedPanel() {
+      closeGuardPopover(true);
       if (!sched.open) return;
       var portal = ensurePortal();
       if (!sched.el || !sched.el.isConnected) {
@@ -15160,6 +15534,51 @@
       '</button>';
     }
 
+    var guardPopover = null;
+    function closeGuardPopover(restore) {
+      if (!guardPopover) return;
+      var pop = guardPopover;
+      guardPopover = null;
+      pop.button.setAttribute('aria-expanded', 'false');
+      pop.el.remove();
+      if (restore && pop.button.isConnected && pop.button.focus) pop.button.focus();
+    }
+    function toggleGuardPopover(button) {
+      var same = guardPopover && guardPopover.button === button;
+      closeGuardPopover(true);
+      if (same) return;
+      var parts = button.getAttribute('data-s2p-r10-guard-pop').split(':');
+      var account = ((sched.overviewData || {}).accounts || []).filter(function (a) { return String(a.account_id) === parts[0]; })[0];
+      var family = guardFamilies.filter(function (f) { return f[0] === parts[1]; })[0];
+      if (!account || !family) return;
+      var el = document.createElement('div');
+      el.className = 's2p-aq-r10-guard-pop s2p-aq-r10-' + family[0];
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-label', family[1]);
+      el.setAttribute('data-s2p-plugin', PLUGIN_ID);
+      el.innerHTML = '<div class="s2p-aq-r10-flex"><strong>' + family[1] + '</strong>' +
+        '<button type="button" class="s2p-aq-btn s2p-aq-r10-guard-pop-close" aria-label="关闭" data-s2p-r10-guard-close="1">×</button></div>' +
+        '<div class="s2p-aq-r10-guard">' + guardDetails(account, family[0], account.proven_good_memory) + '</div>' +
+        '<button type="button" class="s2p-aq-btn" data-s2p-r10-detail="1">打开单账号因果诊断 →</button>';
+      el.addEventListener('click', function (e) {
+        if (e.target.closest('[data-s2p-r10-guard-close]')) closeGuardPopover(true);
+        if (e.target.closest('[data-s2p-r10-detail]')) {
+          closeSchedPanel();
+          openDiagnosticDrawer(parts[0]);
+        }
+      });
+      ensurePortal().appendChild(el);
+      guardPopover = { button: button, el: el };
+      button.setAttribute('aria-expanded', 'true');
+      if (window.innerWidth >= 768) {
+        var rect = button.getBoundingClientRect(), height = el.getBoundingClientRect().height;
+        el.style.left = Math.max(12, Math.min(rect.left, window.innerWidth - 332)) + 'px';
+        el.style.top = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - height - 12)) + 'px';
+      }
+      var close = el.querySelector('[data-s2p-r10-guard-close]');
+      if (close && close.focus) close.focus();
+    }
+
     function renderSchedOverviewResultsHtml(ov, allAccs, filteredAccs, filterCtx) {
       var ovCfg = (ov.config_snapshot && typeof ov.config_snapshot === 'object')
         ? ov.config_snapshot
@@ -15211,7 +15630,7 @@
       var emptyRowHtml = '';
       if (filteredAccs.length === 0) {
         if (hasGroupFilter && hasNameFilter) {
-          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:22px;color:var(--s2p-text-muted)">' +
+          emptyRowHtml = '<tr><td colspan="7" class="s2p-aq-empty-cell">' +
             '<div>当前分组与搜索条件下无匹配账号</div>' +
             '<div class="s2p-aq-grp-empty-actions">' +
               '<button type="button" class="s2p-aq-btn" data-s2p-grp-clear-filter="1">清除分组筛选</button>' +
@@ -15219,14 +15638,14 @@
             '</div>' +
           '</td></tr>';
         } else if (hasGroupFilter) {
-          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:22px;color:var(--s2p-text-muted)">' +
+          emptyRowHtml = '<tr><td colspan="7" class="s2p-aq-empty-cell">' +
             '<div>当前筛选分组下暂无匹配账号</div>' +
             '<div class="s2p-aq-grp-empty-actions">' +
               '<button type="button" class="s2p-aq-btn" data-s2p-grp-clear-filter="1">清除分组筛选</button>' +
             '</div>' +
           '</td></tr>';
         } else {
-          emptyRowHtml = '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--s2p-text-muted)">' + (hasNameFilter ? '当前筛选条件下无匹配账号' : '暂无活跃账号数据') + '</td></tr>';
+          emptyRowHtml = '<tr><td colspan="7" class="s2p-aq-empty-cell">' + (hasNameFilter ? '当前筛选条件下无匹配账号' : '暂无活跃账号数据') + '</td></tr>';
         }
       }
 
@@ -15242,7 +15661,7 @@
             var deltaLabel = (!isMissingHold && a.priority_delta != null && a.priority_delta !== 0)
               ? (' (' + (a.priority_delta > 0 ? '+' : '') + a.priority_delta + ')')
               : '';
-            var scoreCol = isMissingHold ? 'var(--s2p-text-muted)' : getScoreColor(a.dynamic_score);
+            var scoreTone = a.dynamic_score == null ? 'neutral' : a.dynamic_score >= 80 ? 'healthy' : a.dynamic_score >= 60 ? 'degraded' : 'unhealthy';
             var ovTierMeta = getV2TierMeta(a.assigned_tier || bd.assigned_tier);
             var ovHsMeta = getV2HealthStateMeta(a.health_state || bd.health_state);
 
@@ -15311,22 +15730,22 @@
               ? '<span class="s2p-aq-sub-pill" title="T1 实战门控：仅测速无真实流量，在已有实战主力分组中先放 T2 待验证">待实战验证</span>'
               : '');
             var ovTierRowHtml = ovTierMeta
-              ? '<div style="margin-top:3px;display:flex;flex-wrap:wrap;gap:4px;align-items:center">' +
+              ? '<div class="s2p-aq-tier-meta">' +
                   '<span class="s2p-aq-v2-tier-chip ' + ovTierMeta.cls + '" title="Engine v2 同组池分位离散档位">' + escapeHtml(ovTierMeta.label) + '</span>' +
-                  (Number(a.group_rank) > 0 && Number(a.group_pool_size) > 0 ? '<span style="font-size:10px;color:var(--s2p-text-muted)" title="在所属路由分组活跃池内的综合排名">组内 #' + escapeHtml(a.group_rank) + '/' + escapeHtml(a.group_pool_size) + '</span>' : '') +
-                  (a.group_leader_score != null ? '<span style="font-size:10px;color:var(--s2p-text-muted)" title="同组健康最高分参考">组顶 ' + escapeHtml(Number(a.group_leader_score).toFixed(1)) + '</span>' : '') +
+                  (Number(a.group_rank) > 0 && Number(a.group_pool_size) > 0 ? '<span class="s2p-aq-sub-label" title="在所属路由分组活跃池内的综合排名">组内 #' + escapeHtml(a.group_rank) + '/' + escapeHtml(a.group_pool_size) + '</span>' : '') +
+                  (a.group_leader_score != null ? '<span class="s2p-aq-sub-label" title="同组健康最高分参考">组顶 ' + escapeHtml(Number(a.group_leader_score).toFixed(1)) + '</span>' : '') +
                   shortboardChipHtml +
                 '</div>'
               : '';
 
             var prioColHtml = (isMissingHold
-              ? ('<div><span class="s2p-aq-prio-same">P' + escapeHtml(a.current_priority) + '</span> <span style="font-size:10.5px;color:var(--s2p-text-muted)">(保持)</span></div>')
+              ? ('<div><span class="s2p-aq-prio-same">P' + escapeHtml(a.current_priority) + '</span> <span class="s2p-aq-sub-value">(保持)</span></div>')
               : ('<div>' + formatPriorityProjHtml(a.current_priority, a.projected_priority, a.priority_delta) +
-                  '<span style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(deltaLabel) + '</span></div>')) + ovTierRowHtml;
+                  '<span class="s2p-aq-sub-value">' + escapeHtml(deltaLabel) + '</span></div>')) + ovTierRowHtml;
 
             var scoreColHtml = isMissingHold
-              ? '<span style="font-size:12px;color:var(--s2p-text-muted)">—</span>'
-              : '<strong style="font-size:13px;color:' + scoreCol + '">' + escapeHtml(Number(a.dynamic_score || 0).toFixed(1)) + '</strong>';
+              ? '<span class="s2p-aq-sub-empty">—</span>'
+              : '<strong class="s2p-aq-ov-score s2p-aq-val-' + scoreTone + '">' + escapeHtml(Number(a.dynamic_score || 0).toFixed(1)) + '</strong>';
 
             var canaryBadgeHtml = '';
             if (a.canary_state && a.canary_state !== 'none') {
@@ -15358,35 +15777,35 @@
 
             var ovIsDeleted = !!(a.is_deleted || a.status === 'deleted');
             var ovAccNameHtml = ovIsDeleted
-              ? '<span class="s2p-aq-acc-name-deleted" style="font-weight:600;color:var(--s2p-text-muted);cursor:default" title="该账号已软删除，无法查看实时详情">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</span>'
+              ? '<span class="s2p-aq-acc-name-deleted s2p-aq-removed" title="该账号已软删除，无法查看实时详情">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</span>'
               : '<button type="button" class="s2p-aq-acc-link" data-s2p-sched-open-detail="' + escapeHtml(a.account_id) + '">' + escapeHtml(a.name || ('账号 #' + a.account_id)) + '</button>';
 
             return '<tr>' +
-              '<td>' +
+              '<td data-label="账号">' +
                 ovAccNameHtml +
-                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + (ovIsDeleted ? ' <span class="s2p-aq-chip s2p-aq-chip-other">已删除</span>' : '') + '</div>' +
+                '<div class="s2p-aq-sub-value">#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform || '') + (ovIsDeleted ? ' <span class="s2p-aq-chip s2p-aq-chip-other">已删除</span>' : '') + '</div>' +
                 renderAccountInlineGroupTagsHtml(a, topo, selectedCan) +
               '</td>' +
-              '<td>' + prioColHtml + '</td>' +
-              '<td>' + scoreColHtml + '</td>' +
-              '<td><div class="s2p-aq-sub-pills">' + subPillsHtml + '</div></td>' +
-              '<td>' +
-                '<div style="font-weight:600">' + escapeHtml(latVal) + '</div>' +
-                '<div style="font-size:10.5px;color:var(--s2p-text-muted)">' + escapeHtml(latSrc + (latAge ? ' · ' + latAge : '')) + '</div>' +
+              '<td data-label="优先级">' + prioColHtml + '</td>' +
+              '<td data-label="动态分">' + scoreColHtml + '</td>' +
+              '<td data-label="5 维子分"><div class="s2p-aq-sub-pills">' + subPillsHtml + '</div></td>' +
+              '<td data-label="测速来源">' +
+                '<div class="s2p-aq-strong">' + escapeHtml(latVal) + '</div>' +
+                '<div class="s2p-aq-sub-value">' + escapeHtml(latSrc + (latAge ? ' · ' + latAge : '')) + '</div>' +
                 (a.scheduled_test_pass_rate_pct != null && isFinite(Number(a.scheduled_test_pass_rate_pct))
-                  ? '<div style="font-size:10px;color:var(--s2p-text-muted)" title="' + escapeHtml('窗口内全部定时测速通过率' + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? ('（含余额不足失败 ' + a.scheduled_test_balance_fail_count + ' 次；已豁免故障死号误判 / 日评已豁免）') : '')) + '">通过率 ' + escapeHtml(Number(a.scheduled_test_pass_rate_pct).toFixed(1) + '%') + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? (' · 余额错' + escapeHtml(a.scheduled_test_balance_fail_count)) : '') + '</div>'
+                  ? '<div class="s2p-aq-sub-label" title="' + escapeHtml('窗口内全部定时测速通过率' + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? ('（含余额不足失败 ' + a.scheduled_test_balance_fail_count + ' 次；已豁免故障死号误判 / 日评已豁免）') : '')) + '">通过率 ' + escapeHtml(Number(a.scheduled_test_pass_rate_pct).toFixed(1) + '%') + ((Number(a.scheduled_test_balance_fail_count) || 0) > 0 ? (' · 余额错' + escapeHtml(a.scheduled_test_balance_fail_count)) : '') + '</div>'
                   : '') +
               '</td>' +
-              '<td>' +
-                '<div style="display:flex;flex-wrap:wrap;gap:4px">' +
+              '<td data-label="滞回 / 状态">' +
+                '<div class="s2p-aq-status-group">' +
                   (ovHsMeta ? '<span class="s2p-aq-v2-hs-chip ' + ovHsMeta.cls + '">' + escapeHtml(ovHsMeta.label) + '</span>' : '') +
                   '<span class="s2p-aq-chip ' + hyst.cls + '">' + escapeHtml(hyst.label) + '</span>' +
                   schedBadgeHtml +
                   canaryBadgeHtml +
                   (a.probe_recommended ? '<span class="s2p-aq-probe-pill"><span class="s2p-aq-probe-dot"></span>待复检</span>' : '') +
-                '</div>' +
+                '</div>' + activeGuards(a, a.proven_good_memory, true) +
               '</td>' +
-              '<td class="s2p-aq-grp-td-op">' +
+              '<td class="s2p-aq-grp-td-op" data-label="操作">' +
                 '<div class="s2p-aq-itv-op-stack">' + renderAccountPinButtonHtml(a, ovIsDeleted) +
                 (ovIsDeleted ? '' : itvButton('overview', verb, 's2p-aq-itv-t2-btn' + accent, a.account_id, !action || itvBlocked(a) || state.authPaused)) + '</div>' +
               '</td>' +
@@ -15394,7 +15813,7 @@
           }).join('');
 
       return missingWarnHtml + kpiHtml +
-        '<div class="s2p-aq-eval-table-wrap">' +
+        '<div class="s2p-aq-eval-table-wrap s2p-aq-r10-cards">' +
           '<table class="s2p-aq-eval-table">' +
             '<thead><tr><th class="s2p-aq-grp-th-acc">账号 / 平台 / 分组</th><th>当前 P → 建议 P</th><th>动态分</th><th>5 维子分</th><th>LatencyMS 来源</th><th>滞回 / 状态</th><th class="s2p-aq-grp-th-op">操作</th></tr></thead>' +
             '<tbody>' + rowsHtml + '</tbody>' +
@@ -15418,7 +15837,7 @@
       }
       if (sched.overviewError && !ov) {
         return '<div class="s2p-aq-empty-box">' +
-          '<div style="margin-bottom:8px">' + escapeHtml(sched.overviewError) + '</div>' +
+          '<div class="s2p-aq-spaced">' + escapeHtml(sched.overviewError) + '</div>' +
           '<button type="button" class="s2p-aq-btn" data-s2p-ov-refresh="1">重新加载</button>' +
         '</div>';
       }
@@ -15451,8 +15870,8 @@
 
       var applyBarHtml =
         '<div class="s2p-aq-apply-bar">' +
-          '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">' + algVerBadge + modeBadge + readyBadge + '</div>' +
-          '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">' +
+          '<div class="s2p-aq-toolbar-group">' + algVerBadge + modeBadge + readyBadge + '</div>' +
+          '<div class="s2p-aq-toolbar-group">' +
             '<button type="button" class="s2p-aq-btn" data-s2p-ov-refresh="1"' + (sched.overviewLoading ? ' disabled' : '') + '>↻ 刷新</button>' +
             '<button type="button" class="s2p-aq-btn" data-s2p-apply-dry="1"' + (sched.applying ? ' disabled' : '') + '>预演同步 (Dry-Run)</button>' +
             liveApplyControl +
@@ -15469,7 +15888,7 @@
           return '<span class="s2p-aq-ov-dim-pill s2p-aq-ov-dim-pill-off">' + escapeHtml(def.shortLabel) + ' 关</span>';
         }
         return '<span class="s2p-aq-ov-dim-pill">' +
-          '<span class="s2p-aq-dot" style="background:' + def.color + '"></span>' +
+          '<span class="s2p-aq-dot s2p-aq-dim-' + def.key + '"></span>' +
           escapeHtml(def.label + ' ' + Math.round(ovEff.pct[def.key]) + '%') +
         '</span>';
       }).join('');
@@ -15522,7 +15941,7 @@
       var topologyBandHtml = renderGroupTopologyBandHtml(ov, filterCtx);
       var activeFilterBarHtml = '<div class="s2p-aq-grp-filter-slot" data-s2p-grp-active-filter-slot="1">' + renderActiveGroupFilterBarHtml(filterCtx) + '</div>';
 
-      return applyBarHtml + dimsBarHtml + resultBannerHtml +
+      return bridgeNotice(ov, false) + applyBarHtml + dimsBarHtml + resultBannerHtml +
         topologyBandHtml +
         renderSchedSearchBarHtml('overview', sched.overviewSearch, filterCtx.filteredAccs.length, filterCtx.groupAccs.length) +
         activeFilterBarHtml +
@@ -15650,6 +16069,8 @@
         sched.finExportOpen = false;
         updateFinExportUIInPlace();
       }
+      var popButton = target.closest('[data-s2p-r10-guard-pop]');
+      if (popButton) return toggleGuardPopover(popButton);
       if (mhClick(target)) return;
       if (watchdogClick(e, target)) return;
       if (target === sched.el || target.closest('[data-s2p-sched-close]')) {
@@ -15904,6 +16325,24 @@
         setAuditAccount(target.closest('[data-s2p-audit-clear-account]') ? '' : sched.el.querySelector('[data-s2p-audit-account]').value);
         return loadAuditList(true, false);
       }
+      var pill = target.closest('[data-s2p-r10-guard-filter]');
+      if (pill || target.closest('[data-s2p-r10-audit-changes-only]')) {
+        if (pill) sched.auditGuardTag = pill.getAttribute('data-s2p-r10-guard-filter');
+        else sched.auditChangesOnly = !sched.auditChangesOnly;
+        sched.auditDefaultExpandedDone = false;
+        sched.auditData = null;
+        return loadAuditList(false, false);
+      }
+      var toggle = target.closest('[data-s2p-r10-toggle-causal]');
+      if (toggle) {
+        var causalKey = toggle.getAttribute('data-s2p-r10-toggle-causal');
+        sched.causalExpanded[causalKey] = !sched.causalExpanded[causalKey];
+        return renderSchedPanel();
+      }
+      if (target.closest('[data-s2p-r10-settings]')) {
+        closeSchedPanel();
+        return navigateToRoute(HOST_DOM.routes.settings, SETTINGS_HASH);
+      }
       var auditTriggerBtn = target.closest('[data-s2p-audit-trigger]');
       if (auditTriggerBtn) {
         var nextTrig = auditTriggerBtn.getAttribute('data-s2p-audit-trigger') || 'all';
@@ -15929,7 +16368,8 @@
         return;
       }
       if (target.closest('[data-s2p-audit-reset-filters]')) {
-        var trigChanged = sched.auditTrigger !== 'all' || sched.auditAccount;
+        var trigChanged = sched.auditTrigger !== 'all' || sched.auditAccount || sched.auditGuardTag;
+        sched.auditGuardTag = '';
         if (trigChanged) setAuditAccount('');
         sched.auditTrigger = 'all';
         sched.auditOnlyReal = false;
@@ -16412,6 +16852,7 @@
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
 
+      if (guardPopover && !target.closest('[data-s2p-r10-guard-pop]') && !guardPopover.el.contains(target)) closeGuardPopover(true);
       // Inline retry button inside failed quality cells / mobile error bars
       var retryBtn = target.closest('[data-s2p-cell-retry="1"]');
       if (retryBtn) {
@@ -16514,6 +16955,7 @@
         return;
       }
       if (e.key !== 'Escape') return;
+      if (guardPopover) return closeGuardPopover(true);
       if (state.intervention) {
         if (e.preventDefault) e.preventDefault();
         closeIntervention(false);
@@ -16940,7 +17382,19 @@
         var cls = pen > 0 ? ' s2p-aq-tps-penalized' : '';
         return '<span class="s2p-aq-tps-preview-item' + cls + '">' + escapeHtml(v) + ' TPS → ' + (pen > 0 ? ('-' + escapeHtml(pen.toFixed(1)) + '分') : '不扣分') + '</span>';
       }).join('');
-      return '<div class="s2p-aq-tps-preview-strip"><span style="width:100%;font-size:10.5px;color:var(--s2p-text-muted)">满置信度参考扣分（≥' + escapeHtml(warn) + ' TPS 扣 0 分；样本较少时按置信度平滑折算）：</span>' + items + '</div>';
+      return '<div class="s2p-aq-tps-preview-strip"><span class="s2p-aq-tps-preview-label">满置信度参考扣分（≥' + escapeHtml(warn) + ' TPS 扣 0 分；样本较少时按置信度平滑折算）：</span>' + items + '</div>';
+    }
+
+    function zoneBar(zones) {
+      var offset = 0;
+      return '<svg class="s2p-aq-zone-bar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">' +
+        zones.map(function (zone) {
+          var width = Math.max(0, Math.min(100, Number(zone[1]) || 0));
+          var rect = '<rect class="s2p-aq-zone-' + zone[0] + '" x="' + offset.toFixed(1) +
+            '" width="' + width.toFixed(1) + '" height="10"/>';
+          offset += width;
+          return rect;
+        }).join('') + '</svg>';
     }
 
     function renderZoneVisualHtml(kind, goodVal, warnVal) {
@@ -16956,15 +17410,11 @@
           if (!isFinite(v)) return '—';
           return (Math.round(v * 10) % 10 === 0 ? String(Math.round(v)) : v.toFixed(1)) + ' TPS';
         };
-        return '<div class="s2p-aq-zone-bar">' +
-            '<div class="s2p-aq-zone-bad" style="width:' + badW.toFixed(1) + '%"></div>' +
-            (obsW > 0.1 ? '<div class="s2p-aq-zone-observe" style="width:' + obsW.toFixed(1) + '%"></div>' : '') +
-            '<div class="s2p-aq-zone-good" style="width:' + okW.toFixed(1) + '%"></div>' +
-          '</div>' +
+        return zoneBar([['bad', badW], ['observe', obsW], ['good', okW]]) +
           '<div class="s2p-aq-zone-labels">' +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>偏慢扣分 &lt; ' + escapeHtml(fmtT(tw)) + '</span>' +
-            (tg > tw ? '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#0ea5e9"></span>观察缓冲 ' + escapeHtml(fmtT(tw)) + ' ~ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' : '') +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#10b981"></span>正常流畅 ≥ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-bad"></span>偏慢扣分 &lt; ' + escapeHtml(fmtT(tw)) + '</span>' +
+            (tg > tw ? '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-observe"></span>观察缓冲 ' + escapeHtml(fmtT(tw)) + ' ~ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' : '') +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-good"></span>正常流畅 ≥ ' + escapeHtml(fmtT(tg)) + ' (不扣分)</span>' +
           '</div>';
       }
       if (kind === 'cache') {
@@ -16983,17 +17433,12 @@
         var wLabel = fmtPctLbl(wNum);
         var gLabel = fmtPctLbl(gNum);
         var mLabel = fmtPctLbl(midHigh);
-        return '<div class="s2p-aq-zone-bar">' +
-            '<div class="s2p-aq-zone-bad" style="width:' + badW.toFixed(1) + '%"></div>' +
-            '<div class="s2p-aq-zone-warn" style="width:' + warnW.toFixed(1) + '%"></div>' +
-            '<div class="s2p-aq-zone-good" style="width:' + goodW.toFixed(1) + '%"></div>' +
-            '<div class="s2p-aq-zone-elite" style="width:' + eliteW.toFixed(1) + '%"></div>' +
-          '</div>' +
+        return zoneBar([['bad', badW], ['warn', warnW], ['good', goodW], ['elite', eliteW]]) +
           '<div class="s2p-aq-zone-labels">' +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>偏低 &lt; ' + escapeHtml(wLabel) + '</span>' +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#f59e0b"></span>观察 ' + escapeHtml(wLabel) + ' ~ ' + escapeHtml(gLabel) + '</span>' +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#14b8a6"></span>优良 ' + escapeHtml(gLabel) + ' ~ ' + escapeHtml(mLabel) + '</span>' +
-            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#059669"></span>极佳 ≥ ' + escapeHtml(mLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-bad"></span>偏低 &lt; ' + escapeHtml(wLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-warn"></span>观察 ' + escapeHtml(wLabel) + ' ~ ' + escapeHtml(gLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-good"></span>优良 ' + escapeHtml(gLabel) + ' ~ ' + escapeHtml(mLabel) + '</span>' +
+            '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-elite"></span>极佳 ≥ ' + escapeHtml(mLabel) + '</span>' +
           '</div>';
       }
       var isTtft = kind === 'ttft';
@@ -17003,15 +17448,11 @@
         : { good: '33.3', warn: '33.3', bad: '33.4' };
       var gText = isTtft ? formatLatency(goodVal) : (isFinite(goodVal) ? goodVal + '%' : '—');
       var wText = isTtft ? formatLatency(warnVal) : (isFinite(warnVal) ? warnVal + '%' : '—');
-      return '<div class="s2p-aq-zone-bar">' +
-          '<div class="s2p-aq-zone-good" style="width:' + w.good + '%"></div>' +
-          '<div class="s2p-aq-zone-warn" style="width:' + w.warn + '%"></div>' +
-          '<div class="s2p-aq-zone-bad" style="width:' + w.bad + '%"></div>' +
-        '</div>' +
+      return zoneBar([['good', w.good], ['warn', w.warn], ['bad', w.bad]]) +
         '<div class="s2p-aq-zone-labels">' +
-          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#10b981"></span>健康 &lt; ' + escapeHtml(gText) + '</span>' +
-          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#f59e0b"></span>降级 ' + escapeHtml(gText) + ' ~ ' + escapeHtml(wText) + '</span>' +
-          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot" style="background:#ef4444"></span>异常 ≥ ' + escapeHtml(wText) + '</span>' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-good"></span>健康 &lt; ' + escapeHtml(gText) + '</span>' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-warn"></span>降级 ' + escapeHtml(gText) + ' ~ ' + escapeHtml(wText) + '</span>' +
+          '<span class="s2p-aq-zone-lbl"><span class="s2p-aq-dot s2p-aq-zone-bad"></span>异常 ≥ ' + escapeHtml(wText) + '</span>' +
         '</div>';
     }
 
@@ -17079,8 +17520,8 @@
     function wiName(name) {
       return '<strong class="s2p-aq-wi-name" title="'+escapeHtml(name)+'">'+escapeHtml(name)+'</strong>';
     }
-    function wiTable(head,rows) {
-      return '<div class="s2p-aq-sla-table-wrap"><table class="s2p-aq-sla-table"><thead><tr><th>'+head.join('</th><th>')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+    function wiTable(head,rows,cards) {
+      return '<div class="s2p-aq-sla-table-wrap' + (cards ? ' s2p-aq-r10-cards' : '') + '"><table class="s2p-aq-sla-table"><thead><tr><th>'+head.join('</th><th>')+'</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
     }
     function slaActive() {
       var ov=settings.slaOverview;
@@ -17107,8 +17548,8 @@
             '</div></td><td>'+(dead?'':wiButton('edit','编辑策略',k))+(m[k]?wiButton('reset',dead?'清理':'恢复继承',k):'')+'</td></tr>';
         }).join('')) )+'</div>';
     }
-    function wiPayload(sc,key) {
-      return {algorithm_version:sc.algorithm_version,v2:sc.v2,curve:sc.curve,dimensions:sc.dimensions,weights:sc.weights,cache_rate:sc.cache_rate,tps:sc.tps,ttft_penalty:sc.ttft_penalty,
+    function wiPayload(sc,key,legacy) {
+      return {anti_noise_v2:antiNoiseConfig(sc.anti_noise_v2,legacy),algorithm_version:sc.algorithm_version,v2:sc.v2,curve:sc.curve,dimensions:sc.dimensions,weights:sc.weights,cache_rate:sc.cache_rate,tps:sc.tps,ttft_penalty:sc.ttft_penalty,
         allow_duration_fallback:sc.latency.allow_duration_fallback,missing_active_data_policy:sc.scheduling.missing_active_data_policy,scheduling_mode:sc.scheduling.mode,
         group_policies:sc.group_policies||{},group_key_filter:key||'',include_accounts:!key,step:2};
     }
@@ -17125,7 +17566,7 @@
       ctx.wiTimer=window.setTimeout(function(){
         var sc=ctx.draft.scoring;
         ctx.wiAbort=typeof AbortController!=='undefined'?new AbortController():null;
-        apiFetch('/scoring/what-if',{method:'POST',body:wiPayload(sc,ctx.key),signal:ctx.wiAbort&&ctx.wiAbort.signal,ignore404:true}).then(function(data){
+        apiFetch('/scoring/what-if',{method:'POST',body:wiPayload(sc,ctx.key,ctx===settings && ctx.compareV19 && sc.algorithm_version==='v2'),signal:ctx.wiAbort&&ctx.wiAbort.signal,ignore404:true}).then(function(data){
           if(seq!==ctx.wiSeq)return;
           ctx.wiData=data;ctx.wiError='';ctx.wiPending=false;wiPaint(ctx);
         }).catch(function(e){
@@ -17203,20 +17644,66 @@
       };
       return Object.prototype.hasOwnProperty.call(names,code)?names[code]:String(code).replace(/^step_clamped_max_(\d+)$/, '单次调整上限 $1');
     }
+    function guardChanges(a) {
+      var before = a.baseline_guard_tags || [], after = a.candidate_guard_tags || [];
+      function changes(from, to, prefix) {
+        return to.filter(function (tag) { return from.indexOf(tag) < 0; }).map(function (tag) {
+          return '<span>' + prefix + guardChip([tag]) + '</span>';
+        }).join('');
+      }
+      return changes(before, after, '新增 ') + changes(after, before, '解除 ');
+    }
     function wiAccounts(d) {
-      var rows=d.account_diffs.filter(function(a){return (!wiOnly||a.changed_fields.length)&&(!wiGroup||a.group_keys.indexOf(wiGroup)!==-1);});
-      return '<div class="s2p-aq-wi-toolbar"><div class="s2p-aq-wi-filters"><label><input type="checkbox" data-wi-filter="accounts" '+(wiOnly?'checked':'')+'> 仅看净变动账号</label> <select class="s2p-aq-select" data-wi-filter="group"><option value="">全部分组</option>'+
-        d.group_sla_diffs.map(function(g){return '<option value="'+escapeHtml(g.group_key)+'" '+(wiGroup===g.group_key?'selected':'')+'>'+escapeHtml(g.display_name)+' ('+g.net_account_changes_in_group+')</option>';}).join('')+'</select></div><span>显示 '+rows.length+' / 共 '+d.account_diff_summary.total_accounts+' 个账号</span></div>'+
-        (d.accounts_truncated?'<div class="s2p-aq-wi-trunc-banner">ⓘ '+(rows.length>=500?'明细按影响严重度优先展示前 500 条账号。上方 KPI、分组与门控均基于全池计算。':'全池超 500 账号，接口已按高危优先级截断前 500 条，当前筛选命中 '+rows.length+' 条。KPI 与门控均基于全池计算。')+'</div>':'')+
-        (!rows.length?'<p>当前筛选下无净变动账号 '+wiButton('all','切换查看全部基线账号')+'</p>':wiTable(['账号','归属分组','优先级 · 基线 → 草稿','分数与 Tier 跃迁','熔断与原因'],rows.map(function(a){
-          var reasons=a.candidate_reasons||[],delta=a.net_priority_delta;
-          return '<tr><td>'+wiName(a.name)+'<small>#'+a.account_id+' · '+escapeHtml(a.platform)+' · 并发 '+(a.concurrency_known?a.concurrency:'—')+(a.pinned?' Pin 免疫':a.manual_drained?' 人工 Drain':'')+'</small></td><td>'+wiName((a.group_names||a.group_keys).join(' / '))+'<small>'+escapeHtml(a.matched_policy_group_key||'')+'</small></td><td>'+wiDelta('P'+a.baseline_priority,'P'+a.candidate_priority)+' <b class="'+(delta>0?'s2p-aq-wi-red':'s2p-aq-wi-green')+'">'+(delta?(delta>0?'↓':'↑')+Math.abs(delta):'不变')+'</b><small>线上现状 P'+a.current_priority+'</small></td><td>'+wiDelta(a.baseline_score,a.candidate_score)+' ('+a.net_score_delta+')<small>'+wiTier(a.baseline_tier)+' → '+(a.tier_changed?'<span class="s2p-aq-sla-chip s2p-aq-sla-custom">'+wiTier(a.candidate_tier)+'</span>':wiTier(a.candidate_tier))+'</small></td><td>'+(a.cb_status_changed?(a.candidate_cb_planned?'新增熔断':'解除熔断'):a.cb_blocked_by_floor?'护底拦截':'')+'<small title="'+escapeHtml(reasons.join(', '))+'">'+escapeHtml(reasons.slice(0,2).map(wiReason).join(' · '))+'</small></td></tr>';
-        }).join('')));
+      var filter = settings.wiDiffFilter || '';
+      var base = (d.account_diffs || []).filter(function (a) { return !wiGroup || (a.group_keys || []).indexOf(wiGroup) !== -1; });
+      function matches(a, key) {
+        if (key === 'up') return a.net_priority_delta < 0;
+        if (key === 'down') return a.net_priority_delta > 0;
+        if (key === 'guards') return a.guard_tags_changed || a.cb_status_changed || (a.cb_blocked_by_floor && (a.changed_fields || []).length);
+        return (a.changed_fields || []).length > 0 || a.guard_tags_changed;
+      }
+      var rows = base.filter(function (a) { return !wiOnly || matches(a, filter); });
+      var pills = [['', '全部净变动'], ['up', '↑ 升级提权'], ['down', '↓ 降级降权'], ['guards', '护栏拦截与保护变化']];
+      var toolbar = '<div class="s2p-aq-r10-wi-diff-bar">' + pills.map(function (pair) {
+        return '<button type="button" class="s2p-aq-btn s2p-aq-r10-wi-diff-pill" aria-pressed="' + (wiOnly && filter === pair[0]) +
+          '" data-s2p-r10-wi-diff="' + pair[0] + '">' + pair[1] + ' (' +
+          base.filter(function (a) { return matches(a, pair[0]); }).length + ')</button>';
+      }).join('') + '</div><div class="s2p-aq-wi-toolbar"><div class="s2p-aq-wi-filters"><label><input type="checkbox" data-wi-filter="accounts" ' +
+        (wiOnly ? 'checked' : '') + '> 仅看净变动账号</label> <select class="s2p-aq-select" data-wi-filter="group"><option value="">全部分组</option>' +
+        d.group_sla_diffs.map(function (g) {
+          return '<option value="' + escapeHtml(g.group_key) + '" ' + (wiGroup === g.group_key ? 'selected' : '') + '>' +
+            escapeHtml(g.display_name) + ' (' + escapeHtml(g.net_account_changes_in_group) + ')</option>';
+        }).join('') + '</select></div><span>显示 ' + rows.length + ' / 共 ' + escapeHtml(d.account_diff_summary.total_accounts || base.length) + ' 个账号</span></div>' +
+        (d.accounts_truncated ? '<div class="s2p-aq-wi-trunc-banner">明细按影响严重度优先展示前 500 条账号，当前筛选命中 ' + rows.length + ' 条。上方 KPI、分组与门控均基于全池计算。</div>' : '');
+      if (!rows.length) return toolbar + '<p>当前筛选下无净变动账号 ' + wiButton('all','切换查看全部基线账号') + '</p>';
+      return toolbar + wiTable(['账号','归属分组','优先级 · 当前 → 候选','分数与 Tier 跃迁','熔断与原因'], rows.map(function (a) {
+        var reasons = a.candidate_reasons || [], delta = a.net_priority_delta;
+        var change = delta > 0 ? '<b class="s2p-aq-r10-down">↓ 降级 ' + Math.abs(delta) + '</b>' :
+          delta < 0 ? '<b class="s2p-aq-r10-up">↑ 升级 ' + Math.abs(delta) + '</b>' : '不变';
+        return '<tr><td data-label="账号">' + wiName(a.name) + '<small>#' + escapeHtml(a.account_id) + ' · ' + escapeHtml(a.platform) +
+          ' · 并发 ' + (a.concurrency_known ? escapeHtml(a.concurrency) : '—') + (a.pinned ? ' Pin 免疫' : a.manual_drained ? ' 人工 Drain' : '') +
+          '</small></td><td data-label="归属分组">' + wiName((a.group_names || a.group_keys || []).join(' / ')) + '<small>' +
+          escapeHtml(a.matched_policy_group_key || '') + '</small></td><td data-label="当前 → 候选">' +
+          wiDelta('P' + a.baseline_priority, 'P' + a.candidate_priority) + ' ' + change + '<small>线上现状 P' +
+          escapeHtml(a.current_priority) + '</small></td><td data-label="分数与档位">' + wiDelta(a.baseline_score, a.candidate_score) +
+          ' (' + signedPoints(a.net_score_delta) + ')<small>' + wiTier(a.baseline_tier) + ' → ' +
+          (a.tier_changed ? '<span class="s2p-aq-sla-chip s2p-aq-sla-custom">' + wiTier(a.candidate_tier) + '</span>' : wiTier(a.candidate_tier)) +
+          '</small></td><td data-label="护栏与原因">' + guardChanges(a) +
+          (a.cb_status_changed ? (a.candidate_cb_planned ? '新增熔断' : '解除熔断') : a.cb_blocked_by_floor ? '护底拦截' : '') +
+          '<small>' + reasons.map(function (r) { return causalText(wiReason(r)); }).join(' · ') + '</small></td></tr>';
+      }).join(''), true);
     }
     function wiSandbox(ctx) {
       var auto=ctx.draft.scoring.scheduling.mode==='auto';
-      var d=ctx.wiData, header='<div class="s2p-aq-wi-head"><div class="s2p-aq-wi-title-group"><b>What-If 双态沙箱对比（基线 → 新草稿）</b><span class="s2p-aq-wi-mode '+(auto?'s2p-aq-wi-auto':'')+'">'+(auto?'自动生效模式':'预演模式')+'</span></div>'+wiButton('retry','重新测算')+'</div>';
-      if(ctx.wiPending)return header+'<div class="s2p-aq-wi-loading">测算中...</div>';
+      var v2 = ctx.draft.scoring.algorithm_version === 'v2', legacy = v2 && !!ctx.compareV19;
+      var d = ctx.wiData, header = '<div class="s2p-aq-wi-head"><div class="s2p-aq-wi-title-group"><b>What-If 双态沙箱对比（' +
+        (legacy ? '当前 → 模拟 v1.9' : '基线 → 新草稿') + '）</b><span class="s2p-aq-wi-mode ' + (auto ? 's2p-aq-wi-auto' : '') +
+        '">' + (auto ? '自动生效模式' : '预演模式') + '</span></div>' +
+        (v2 ? '<button type="button" class="s2p-aq-btn s2p-aq-r10-toggle-btn" data-s2p-r10-wi-compare-v19="1" aria-pressed="' +
+          legacy + '">对比 v1.9（关闭抗噪 2.0）</button>' : '') + wiButton('retry','重新测算') + '</div>' +
+        (legacy ? '<p>候选使用草稿的其他设置，关闭抗噪 2.0 模拟 v1.9。保存时会重新评估实际草稿。</p>' :
+          '<p>当前线上策略 → 候选草稿</p>') +
+        (ctx.wiPending ? '<div class="s2p-aq-r10-wi-skel s2p-aq-skeleton" aria-busy="true" aria-label="正在测算"></div>' : '');
       if(!d)return header+wiWarning(ctx);
       var s=d.account_diff_summary,gs=d.group_sla_diffs, changed=gs.filter(function(g){return g.policy_changed||g.net_account_changes_in_group||g.risk_worsened||g.risk_improved;});
       var worsened=gs.filter(function(g){return g.risk_worsened;}).length,only=changed.length&&!wiShowAll;
@@ -17227,7 +17714,10 @@
         }).join(''));
       return header+'基线 v'+d.baseline_config_version+' · 快照 '+escapeHtml(new Date(d.snapshot_at).toLocaleTimeString())+
         (wiWarning(ctx)||(!changed.length&&!s.net_changed_count?'<p class="s2p-aq-wi-green">✓ 当前草稿零净影响，可切换查看基线曲线与号池分布。</p>':''))+
-        '<div style="opacity:'+(ctx.wiError?'0.6':'1')+'"><div class="s2p-aq-wi-kpi-strip">'+
+        '<div class="s2p-aq-r10-wi-results" aria-busy="' + !!ctx.wiPending + '" data-stale="' + !!ctx.wiError + '">' +
+        (v2 ? '<div>撕裂拦 T1 ' + wiDelta(s.t1_tearing_blocked_before || 0, s.t1_tearing_blocked_after || 0) +
+          ' · 僵尸阻尼 ' + wiDelta(s.zombie_damped_before || 0, s.zombie_damped_after || 0) + '</div>' : '') +
+        '<div class="s2p-aq-wi-kpi-strip">'+
         wiCard('净变动账号',s.net_changed_count,'爆炸半径 '+s.blast_radius_pct+'%',s.blast_radius_pct>=30&&s.net_changed_count>=3?'s2p-aq-wi-red':'')+
         wiCard('净提权 / 净降权','↑'+s.net_promoted_count+' / ↓'+s.net_demoted_count,'Tier 跃迁 '+s.tier_changed_count+' 个')+
         wiCard('净新增熔断',s.newly_circuit_broken_count,'解除熔断 '+s.circuit_break_released_count+' 个',s.newly_circuit_broken_count?'s2p-aq-wi-red':'')+
@@ -17251,7 +17741,7 @@
         else Object.keys(m).forEach(function(id){if(!slaActive().some(function(g){return id===g.group_key;}))delete m[id];});
         settings.dirty=true;scheduleCurvePreview();updateSettingsLiveFeedbackInPlace();return;
       }
-      if(act==='all'){wiOnly=false;wiGroup='';}
+      if(act==='all'){wiOnly=false;wiGroup='';settings.wiDiffFilter='';}
       if(act==='tab')wiTab=Number(k);
       wiPaint(settings);
     }
@@ -17828,7 +18318,7 @@
 
     function renderNormWeightBarHtml(sc) {
       var eff = computeEffectiveWeights(sc);
-      var segs = [];
+      var segs = [], offset = 0;
       var parts = [];
       for (var i = 0; i < DIMENSION_DEFS.length; i++) {
         var def = DIMENSION_DEFS[i];
@@ -17836,14 +18326,17 @@
         var pctVal = eff.pct[def.key];
         var pctRound = Math.round(pctVal);
         if (pctVal > 0) {
-          segs.push('<div class="s2p-aq-norm-seg" style="width:' + pctVal.toFixed(2) + '%;background:' + def.color + '" title="' + escapeHtml(def.label + ' ' + pctRound + '%') + '"></div>');
+          var width = Math.max(0, Math.min(100, Number(pctVal) || 0));
+          segs.push('<rect x="' + offset.toFixed(2) + '" width="' + width.toFixed(2) + '" height="8" fill="' + def.color + '">' +
+            '<title>' + escapeHtml(def.label + ' ' + pctRound + '%') + '</title></rect>');
+          offset += width;
         }
-        parts.push('<span class="s2p-aq-norm-item"><span class="s2p-aq-dot" style="background:' + def.color + '"></span>' + escapeHtml(def.label + ' ' + pctRound + '%') + '</span>');
+        parts.push('<span class="s2p-aq-norm-item"><span class="s2p-aq-dot s2p-aq-dim-' + def.key + '"></span>' + escapeHtml(def.label + ' ' + pctRound + '%') + '</span>');
       }
       var textSummary = parts.length > 0
         ? ('<span class="s2p-aq-norm-prefix">生效权重：</span>' + parts.join('<span class="s2p-aq-norm-sep">·</span>'))
         : '<span class="s2p-aq-val-unhealthy">请至少启用 1 个评分维度</span>';
-      return '<div class="s2p-aq-norm-bar">' + (segs.length ? segs.join('') : '<div class="s2p-aq-norm-seg" style="width:100%;background:var(--s2p-border)"></div>') + '</div>' +
+      return '<svg class="s2p-aq-norm-bar" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">' + segs.join('') + '</svg>' +
         '<div class="s2p-aq-norm-legend">' + textSummary + '</div>';
     }
 
@@ -17869,14 +18362,14 @@
         var locked = on && eff.enabledCount <= 1;
         var pctRound = Math.round(eff.pct[def.key]);
         var pctBadge = on
-          ? '<span class="s2p-aq-dim-pct-badge" data-s2p-sp-dim-pct="' + def.key + '" style="color:' + def.color + '">' + pctRound + '%</span>'
+          ? '<span class="s2p-aq-dim-pct-badge s2p-aq-dim-' + def.key + '" data-s2p-sp-dim-pct="' + def.key + '">' + pctRound + '%</span>'
           : '<span class="s2p-aq-dim-pct-badge s2p-aq-dim-pct-off" data-s2p-sp-dim-pct="' + def.key + '">已关闭</span>';
         var lockTitle = locked ? ' title="至少启用 1 个评分维度"' : '';
         var wideCls = idx === 4 ? ' s2p-aq-dim-switch-wide' : '';
         return '<div class="s2p-aq-dim-switch-card' + wideCls + (!on ? ' s2p-aq-dim-switch-off' : '') + (locked ? ' s2p-aq-dim-switch-locked' : '') + '"' + lockTitle + '>' +
           '<div class="s2p-aq-dim-switch-info">' +
             '<div class="s2p-aq-dim-switch-head">' +
-              '<span class="s2p-aq-dot" style="background:' + (on ? def.color : 'var(--s2p-neutral-border)') + '"></span>' +
+              '<span class="s2p-aq-dot s2p-aq-dim-' + (on ? def.key : 'off') + '"></span>' +
               '<label class="s2p-aq-dim-switch-name" for="s2p-sp-dim-' + def.key + '">' + escapeHtml(def.fullLabel) + '</label>' +
               pctBadge +
             '</div>' +
@@ -18072,7 +18565,7 @@
           '<span class="s2p-aq-thresh-title">错误扣分口径（可靠性评分与周期评估共用）</span>' +
           '<span class="s2p-aq-section-hint">权重 0 = 不扣分，范围 0 ~ 20</span>' +
         '</div>' +
-        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+        '<div class="s2p-aq-sp-row s2p-aq-compact-row">' +
           '<div class="s2p-aq-sp-row-info">' +
             '<label class="s2p-aq-sp-row-label" for="s2p-sp-rel-exempt">自动豁免非上游错误</label>' +
             '<p class="s2p-aq-sp-row-hint">余额不足、404模型不支持、客户端参数错、内容审核拦截不计入错误率与扣分（仍保留已豁免计数可观测）。</p>' +
@@ -18142,7 +18635,7 @@
           '<span class="s2p-aq-thresh-title">输出速度 (TPS · Tokens/s) 检测与低速扣分</span>' +
           '<span class="s2p-aq-section-hint">只扣不加：正常 ≥' + escapeHtml(tpsCfg.good_tps) + ' TPS，低于 ' + escapeHtml(tpsCfg.warn_tps) + ' TPS 触发连续扣分</span>' +
         '</div>' +
-        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+        '<div class="s2p-aq-sp-row s2p-aq-compact-row">' +
           '<div class="s2p-aq-sp-row-info">' +
             '<label class="s2p-aq-sp-row-label" for="s2p-sp-tps-enabled">启用低 TPS 自动扣分</label>' +
             '<p class="s2p-aq-sp-row-hint">基于流式解码速度 output_tokens / (duration_ms - first_token_ms) 统计，对推理模型或缓冲伪流式自动回退端到端 E2E 口径（过滤 &lt;32 output tokens 短回复与图视频请求）；高于扣分线不加不减，低于扣分线自动扣分降权。</p>' +
@@ -18154,7 +18647,7 @@
             '</label>' +
           '</div>' +
         '</div>' +
-        '<div class="s2p-aq-sp-form-grid-4"' + (!tpsEnabled ? ' style="opacity:0.6"' : '') + '>' +
+        '<div class="s2p-aq-sp-form-grid-4"' + (!tpsEnabled ? ' data-s2p-controls-muted="1"' : '') + '>' +
           '<div class="s2p-aq-field">' +
             '<label for="s2p-sp-tps-good">正常基线 good_tps</label>' +
             '<input id="s2p-sp-tps-good" type="number" min="1" max="500" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.tps.good_tps" value="' + escapeHtml(tpsCfg.good_tps) + '" />' +
@@ -18186,7 +18679,7 @@
           '<span class="s2p-aq-thresh-title">首字延迟 (TTFT Avg) 绝对红线强制扣分</span>' +
           '<span class="s2p-aq-section-hint">只扣不加：TTFT 均值 &gt; ' + escapeHtml(formatLatency(tpCfg.warn_ms || 10000)) + ' 即强制从总分直接扣分并禁占 T1 主力</span>' +
         '</div>' +
-        '<div class="s2p-aq-sp-row" style="padding:4px 0 8px;">' +
+        '<div class="s2p-aq-sp-row s2p-aq-compact-row">' +
           '<div class="s2p-aq-sp-row-info">' +
             '<label class="s2p-aq-sp-row-label" for="s2p-sp-tp-enabled">启用高 TTFT 强制扣分 (scoring.ttft_penalty.enabled)</label>' +
             '<p class="s2p-aq-sp-row-hint">首字均值超红线后直接从综合总分连续扣减（不被同模型比烂或 0 错误/高缓存洗白）；扣分 ≥15 分时自动降入 T4 降级档，≥15s 触发硬熔断。</p>' +
@@ -18198,7 +18691,7 @@
             '</label>' +
           '</div>' +
         '</div>' +
-        '<div class="s2p-aq-sp-form-grid-3"' + (!tpEnabled ? ' style="opacity:0.6"' : '') + '>' +
+        '<div class="s2p-aq-sp-form-grid-3"' + (!tpEnabled ? ' data-s2p-controls-muted="1"' : '') + '>' +
           '<div class="s2p-aq-field">' +
             '<label for="s2p-sp-tp-warn">扣分触发红线 warn_ms (ms)</label>' +
             '<input id="s2p-sp-tp-warn" type="number" min="2000" max="60000" step="500" class="s2p-aq-input" data-s2p-sp-field="scoring.ttft_penalty.warn_ms" value="' + escapeHtml(tpCfg.warn_ms || 10000) + '"' + (!tpEnabled ? ' disabled' : '') + ' />' +
@@ -18251,7 +18744,7 @@
           '<div class="s2p-aq-field"><label for="s2p-sp-v2-t5">T5 隔离槽</label><input id="s2p-sp-v2-t5" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.quarantine" value="' + escapeHtml(v2Tiers.quarantine) + '" /></div>' +
           '<div class="s2p-aq-field"><label for="s2p-sp-v2-t6">T6 熔断槽</label><input id="s2p-sp-v2-t6" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.tiers.dead" value="' + escapeHtml(v2Tiers.dead) + '" /></div>' +
         '</div>' +
-        '<div class="s2p-aq-sp-form-grid-3" style="margin-top:10px">' +
+        '<div class="s2p-aq-sp-form-grid-3 s2p-aq-rule-options">' +
           '<div class="s2p-aq-field">' +
             '<label for="s2p-sp-v2-gap">组内平顶聚簇分差 (head_gap_points)</label>' +
             '<input id="s2p-sp-v2-gap" type="number" min="0" max="30" step="0.5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.head_gap_points" value="' + escapeHtml(v2Cfg.head_gap_points) + '" />' +
@@ -18272,7 +18765,7 @@
       var canaryEnabled = v2Cfg.canary_enabled !== false;
       var exploreDisabled = v2Cfg.cold_start_explore_enabled === false;
 
-      return '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+      return '<div class="s2p-aq-sp-row s2p-aq-rule-row">' +
         '<div class="s2p-aq-sp-row-info">' +
           '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-canary">启用有界金丝雀探活 (canary_enabled)</label>' +
           '<p class="s2p-aq-sp-row-hint">隔离号冷却期满后仅允许以低于组内最优健康号的优先级短暂试探（熔断号严禁探活）；试探失败自动指数退避，绝不会出现死号反超健康主力。</p>' +
@@ -18284,7 +18777,7 @@
           '</label>' +
         '</div>' +
       '</div>' +
-      '<div class="s2p-aq-sp-form-grid-3"' + (!canaryEnabled ? ' style="opacity:0.55;"' : '') + '>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (!canaryEnabled ? ' data-s2p-controls-muted="1"' : '') + '>' +
         '<div class="s2p-aq-field">' +
           '<label for="s2p-sp-v2-ccooldown">隔离冷却等待期 (分钟)</label>' +
           '<input id="s2p-sp-v2-ccooldown" type="number" min="5" max="1440" step="5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.quarantine_wait_minutes" value="' + escapeHtml(v2Cfg.quarantine_wait_minutes) + '"' + (!canaryEnabled ? ' disabled' : '') + ' />' +
@@ -18298,7 +18791,7 @@
           '<input id="s2p-sp-v2-cmax" type="number" min="1" max="5" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.max_canaries_per_group" value="' + escapeHtml(v2Cfg.max_canaries_per_group) + '"' + (!canaryEnabled ? ' disabled' : '') + ' />' +
         '</div>' +
       '</div>' +
-      '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+      '<div class="s2p-aq-sp-row s2p-aq-rule-row">' +
         '<div class="s2p-aq-sp-row-info">' +
           '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-explore">未开测速账号冷启动自适应调度 (cold_start_explore_enabled)</label>' +
           '<p class="s2p-aq-sp-row-hint">针对未开通 Sub2API 定时测速且无流量的健康账号：全组冷启动时自动归齐起跑线均摊首批流量；已有主力时每组单槽轮流短暂探索，采满少量请求即刻定级，零额外 Token 成本。</p>' +
@@ -18310,7 +18803,7 @@
           '</label>' +
         '</div>' +
       '</div>' +
-      '<div class="s2p-aq-sp-form-grid-3"' + (exploreDisabled ? ' style="opacity:0.55;"' : '') + '>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (exploreDisabled ? ' data-s2p-controls-muted="1"' : '') + '>' +
         '<div class="s2p-aq-field">' +
           '<label for="s2p-sp-v2-exp-dur">单槽探索超时 (2~60 分钟)</label>' +
           '<input id="s2p-sp-v2-exp-dur" type="number" min="2" max="60" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.explore_duration_minutes" value="' + escapeHtml(v2Cfg.explore_duration_minutes || 10) + '"' + (exploreDisabled ? ' disabled' : '') + ' />' +
@@ -18329,7 +18822,7 @@
     function renderSettingsV2TTFTCircuitBreakHtml(v2Cfg) {
       var cbDisabled = v2Cfg.ttft_circuit_break_enabled === false;
 
-      return '<div class="s2p-aq-sp-row" style="padding:10px 0 8px;margin-top:8px;border-top:1px solid var(--s2p-aq-border, rgba(148,163,184,0.18));">' +
+      return '<div class="s2p-aq-sp-row s2p-aq-rule-row">' +
         '<div class="s2p-aq-sp-row-info">' +
           '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-ttft-cb">启用高 TTFT 均值防误杀硬熔断 (ttft_circuit_break_enabled)</label>' +
           '<p class="s2p-aq-sp-row-hint">仅当 15m 窗持续满足【样本数达标 + 均值超阈值 + 多笔真实超慢请求 + 跨度达标 + 中位数/占比过慢 + 近5m仍慢】且连续确认 N 周期后，才由 T4 升级为 T5 隔离并可选停用调度；偶发抖动仅扣分降权不误杀，且受同组最大熔断比例上限保护。</p>' +
@@ -18341,7 +18834,7 @@
           '</label>' +
         '</div>' +
       '</div>' +
-      '<div class="s2p-aq-sp-row" style="padding:6px 0 8px;' + (cbDisabled ? 'opacity:0.55;' : '') + '">' +
+      '<div class="s2p-aq-sp-row" data-s2p-cb-disabled="' + cbDisabled + '">' +
         '<div class="s2p-aq-sp-row-info">' +
           '<label class="s2p-aq-sp-row-label" for="s2p-sp-v2-ttft-cb-dis">熔断时同步停用调度 (schedulable=false)</label>' +
           '<p class="s2p-aq-sp-row-hint">仅插件主动停用的账号会在隔离期满后自动渐进恢复，绝不误开人工手动停用账号；触及同组上限时仅打至 T5(P600) 垫底。</p>' +
@@ -18353,7 +18846,7 @@
           '</label>' +
         '</div>' +
       '</div>' +
-      '<div class="s2p-aq-sp-form-grid-3"' + (cbDisabled ? ' style="opacity:0.55;"' : '') + '>' +
+      '<div class="s2p-aq-sp-form-grid-3"' + (cbDisabled ? ' data-s2p-controls-muted="1"' : '') + '>' +
         '<div class="s2p-aq-field">' +
           '<label for="s2p-sp-v2-ttft-cb-ms">TTFT 均值熔断阈值 (ms)</label>' +
           '<input id="s2p-sp-v2-ttft-cb-ms" type="number" min="3000" max="120000" step="1000" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_avg_ms" value="' + escapeHtml(v2Cfg.ttft_circuit_break_avg_ms || 15000) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
@@ -18382,7 +18875,7 @@
           '<label for="s2p-sp-v2-ttft-cb-min">熔断隔离时长 (分钟)</label>' +
           '<input id="s2p-sp-v2-ttft-cb-min" type="number" min="5" max="1440" step="5" class="s2p-aq-input" data-s2p-sp-field="scoring.v2.ttft_circuit_break_minutes" value="' + escapeHtml(v2Cfg.ttft_circuit_break_minutes || 60) + '"' + (cbDisabled ? ' disabled' : '') + ' />' +
         '</div>' +
-        '<div class="s2p-aq-field s2p-aq-field-full" style="grid-column:1 / -1">' +
+        '<div class="s2p-aq-field s2p-aq-field-full s2p-aq-full-row">' +
           '<label for="s2p-sp-pinned">固定保护账号 ID（逗号分隔，跳过所有自动与手动调权）</label>' +
           '<input id="s2p-sp-pinned" type="text" placeholder="例如: 101, 105, 208" class="s2p-aq-input" data-s2p-sp-field="scoring.scheduling.pinned_account_ids" value="' + escapeHtml(settings.pinnedInputText) + '" />' +
         '</div>' +
@@ -18483,16 +18976,36 @@
             '<label for="s2p-sp-stepup">单次最大提权步长 (max_step_up)</label>' +
             '<input id="s2p-sp-stepup" type="number" min="1" max="1000" step="10" class="s2p-aq-input" data-s2p-sp-field="scoring.hysteresis.max_step_up" value="' + escapeHtml(sc.hysteresis.max_step_up) + '" />' +
           '</div>' +
-          '<div class="s2p-aq-field"' + (sc.anti_starvation.enabled === false ? ' style="opacity:0.55;"' : '') + '>' +
+          '<div class="s2p-aq-field"' + (sc.anti_starvation.enabled === false ? ' data-s2p-controls-muted="1"' : '') + '>' +
             '<label for="s2p-sp-probep">反饥饿探测优先级 (probe_priority)</label>' +
             '<input id="s2p-sp-probep" type="number" min="1" max="1000" step="1" class="s2p-aq-input" data-s2p-sp-field="scoring.anti_starvation.probe_priority" value="' + escapeHtml(sc.anti_starvation.probe_priority) + '"' + (sc.anti_starvation.enabled === false ? ' disabled' : '') + ' />' +
           '</div>' +
-          '<div class="s2p-aq-field s2p-aq-field-full" style="grid-column:1 / -1">' +
+          '<div class="s2p-aq-field s2p-aq-field-full s2p-aq-full-row">' +
             '<label for="s2p-sp-pinned">固定保护账号 ID（逗号分隔，跳过所有自动与手动调权）</label>' +
             '<input id="s2p-sp-pinned" type="text" placeholder="例如: 101, 105, 208" class="s2p-aq-input" data-s2p-sp-field="scoring.scheduling.pinned_account_ids" value="' + escapeHtml(settings.pinnedInputText) + '" />' +
           '</div>' +
         '</div>' +
       '</div>';
+    }
+
+    function antiNoiseCount(cfg) {
+      return '已开启 ' + antiNoiseGroups.filter(function (group) {
+        return !!cfg[group[1][0][0]] || (group[1][0][0] === 'cache_token_weighted_baseline_enabled' && cfg.cache_smooth_damping_enabled);
+      }).length + '/4 项';
+    }
+    function antiNoiseSettings(cfg) {
+      return '<details class="s2p-aq-r10-antinoisy-box" data-s2p-sp-antinoisy-v2="1"' + (settings.antiNoiseV2Open ? ' open' : '') +
+        '><summary data-s2p-r10-anti-toggle="1">抗噪稳定性 2.0（模型撕裂门禁 · 主力防饿死 · 缓存同口径 · 僵尸阻尼）' +
+        '<span class="s2p-aq-r10-chip s2p-aq-r10-manual" data-s2p-r10-count="1">' + antiNoiseCount(cfg) +
+        '</span></summary><div class="s2p-aq-r10-params">' + antiNoiseGroups.map(function (group, idx) {
+          return '<div class="s2p-aq-r10-param-group"><b>' + 'ABCD'.charAt(idx) + ' · ' + group[0] + '</b>' +
+            group[1].map(function (f) {
+              var value = cfg[f[0]], attrs = ' data-s2p-sp-field="scoring.anti_noise_v2.' + f[0] + '"';
+              return '<label>' + f[1] + (f[2] === true ? '<input type="checkbox"' + attrs + (value ? ' checked' : '') + '>' :
+                '<input type="number" class="s2p-aq-input" min="' + f[3] + '" max="' + f[4] + '" step="' + (f[5] || 1) +
+                '"' + attrs + ' value="' + (finiteValue(value) ? value : '') + '">') + '</label>';
+            }).join('') + (group[2] ? '<small>' + group[2] + '</small>' : '') + '</div>';
+        }).join('') + '</div></details>';
     }
 
     function renderSettingsCard4Html(sc) {
@@ -18532,6 +19045,7 @@
           renderSettingsTTFTPenaltyBlockHtml(sc) +
           renderSettingsPresetsBlockHtml(sc) +
           strategyParamsHtml +
+          (isV2 ? antiNoiseSettings(sc.anti_noise_v2 || antiNoiseConfig()) : '') +
           (settings.draft.config_version ? '<div data-s2p-sp-group-sla-matrix="1">'+slaMatrix()+'</div><div class="s2p-aq-wi-sandbox" data-s2p-wi-slot>'+wiSandbox(settings)+'</div>' :
             '<div data-s2p-sp-curve-preview="1">' + renderCurvePreviewSectionHtml() + '</div>') +
         '</div>' +
@@ -19057,7 +19571,7 @@
       var filter=e.target&&e.target.getAttribute&&e.target.getAttribute('data-wi-filter');
       if(filter){
         if(e.type==='input')return;
-        if(filter==='accounts')wiOnly=e.target.checked;
+        if(filter==='accounts'){wiOnly=e.target.checked;settings.wiDiffFilter='';}
         if(filter==='groups')wiShowAll=!e.target.checked;
         if(filter==='group')wiGroup=e.target.value;
         wiPaint(settings);return;
@@ -19091,8 +19605,8 @@
           renderSettingsPanel();
           return;
         }
-        if (alertPolField === 'cooldown_minutes' || alertPolField === 'max_alerts_per_hour') {
-          alerts.policyDraft[alertPolField] = target.value === '' ? NaN : parseInt(target.value, 10);
+        if (['cooldown_minutes', 'max_alerts_per_hour', 'reminder_backoff_multiplier', 'max_reminders_per_incident'].indexOf(alertPolField) >= 0) {
+          alerts.policyDraft[alertPolField] = target.value === '' ? NaN : Number(target.value);
           alerts.policyDirty = true;
           alerts.policyStatusType = 'warn';
           updateAlertPolicyFooterInPlace();
@@ -19148,6 +19662,16 @@
       settings.dirty = true;
       settings.statusType = 'warn';
 
+      if (field.indexOf('scoring.anti_noise_v2.') === 0) {
+        var key = field.split('.')[2], cfg = settings.draft.scoring.anti_noise_v2;
+        if (!Object.prototype.hasOwnProperty.call(cfg, key)) return;
+        cfg[key] = typeof cfg[key] === 'boolean' ? !!target.checked : target.value === '' ? NaN : Number(target.value);
+        var count = settings.panelEl.querySelector('[data-s2p-r10-count]');
+        if (count) count.textContent = antiNoiseCount(cfg);
+        updateSettingsLiveFeedbackInPlace();
+        scheduleCurvePreview();
+        return;
+      }
       if (field === 'include_recovered_failovers' || field === 'auth_error_immediate_unhealthy') {
         settings.draft[field] = !!target.checked;
       } else if (field === 'auto_refresh_seconds' || field === 'min_sample_count') {
@@ -19372,6 +19896,36 @@
       var target = e.target;
       if (!target || typeof target.closest !== 'function') return;
 
+      var reminder = target.closest('[data-s2p-r10-reminder]');
+      if (reminder) {
+        var reminderKey = reminder.getAttribute('data-s2p-r10-reminder');
+        if (reminderKey !== 'reminder_backoff_multiplier' && reminderKey !== 'max_reminders_per_incident') return;
+        var input = settings.panelEl.querySelector('[data-s2p-alert-policy="' + reminderKey + '"]');
+        if (input) {
+          input.value = reminder.value;
+          onSettingsPanelInput({ target: input, type: 'change' });
+        }
+        return;
+      }
+      var summary = target.closest('[data-s2p-r10-anti-toggle]');
+      if (summary) {
+        settings.antiNoiseV2Open = !summary.parentElement.open;
+        return;
+      }
+      if (target.closest('[data-s2p-r10-wi-compare-v19]')) {
+        settings.compareV19 = !settings.compareV19;
+        settings.wiDiffFilter = '';
+        wiTab = 1;
+        wiPreview(settings, true);
+        return;
+      }
+      var diff = target.closest('[data-s2p-r10-wi-diff]');
+      if (diff) {
+        settings.wiDiffFilter = diff.getAttribute('data-s2p-r10-wi-diff');
+        wiOnly = true;
+        wiPaint(settings);
+        return;
+      }
       var finBtn = target.closest('[data-fin-act]');
       if (finBtn) { finSettingsClick(finBtn); return; }
       var wi=target.closest('[data-s2p-wi]');
@@ -19987,6 +20541,7 @@
     }
 
     function unmount(opts) {
+      closeGuardPopover(false);
       clearModelHealth();
       mhResetFilters();
       sched.mhMatrixData = sched.mhProbesData = null;
@@ -19994,6 +20549,7 @@
       sched.mhView = 'models';
       sched.mhRecovered = true;
       document.removeEventListener('keydown',wiKey,true);
+      settings.compareV19 = false; settings.wiDiffFilter = ''; settings.antiNoiseV2Open = false;
       gateClose();slaClose();wiStop(settings);settings.busy=false;settings.conflict=null;settings.wiData=null;settings.wiPending=false;settings.wiError='';
       var preserveSettingsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.settings);
       var preserveAccountsNav = !!(opts && opts.isRouteTransition && opts.nextRoute === HOST_DOM.routes.accounts);
@@ -20122,6 +20678,10 @@
         sched.auditTrigger = 'all';
         sched.auditOnlyReal = false;
         sched.auditOnlyIssues = false;
+        sched.auditGuardTag = '';
+        sched.auditChangesOnly = true;
+        sched.auditJumpRun = '';
+        sched.causalExpanded = Object.create(null);
         sched.auditExpandedRuns = Object.create(null);
         sched.auditDefaultExpandedDone = false;
         sched.auditBanner = null;

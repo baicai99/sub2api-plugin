@@ -128,6 +128,7 @@ func main() {
 	watchdog := scoring.NewFinOpsWatchdog(scoringRepo, cfgStore, repo.Bulkhead(), pluginEnabledLockFreeFn, finopsAlertBridge{alertEngine})
 	modelHealthSvc := modelhealth.NewService(scoringRepo, cfgStore, repo.Bulkhead(), modelHealthAlertBridge{alertEngine})
 	modelHealthWatchdog := modelhealth.NewModelHealthWatchdog(modelHealthSvc, pluginEnabledLockFreeFn)
+	scoringSvc.SetModelHealthBridge(adaptModelHealthBridge(modelHealthWatchdog.BridgeSnapshot))
 	modelHealthChanged := func() {
 		modelHealthSvc.InvalidateCache()
 		modelHealthWatchdog.NotifyConfigChanged()
@@ -168,6 +169,7 @@ func main() {
 
 	pluginHandler := plugin.NewHandler(pluginMgr, repo)
 	providers := buildDiagnosticsProviders(scoringScheduler, scoringSvc, repo, alertEngine)
+	providers.ModelTearingBridge = scoringSvc.ModelTearingBridgeDiagnostics
 	providers.FinOpsWatchdog = func() plugin.FinOpsWatchdogDiagnostics {
 		s := watchdog.Snapshot()
 		return plugin.FinOpsWatchdogDiagnostics{Enabled: s.Enabled, Capability: s.Capability, LastRunAt: s.LastRunAt, LastStatus: s.LastStatus, OLAPDeferredCount: s.OLAPDeferredCount, ActiveAnomalies: len(s.ActiveAnomalies), Stale: s.Stale}
@@ -569,4 +571,27 @@ func (b modelHealthAlertBridge) FinOpsPolicy() telemetry.FinOpsPolicySnapshot {
 
 func (b modelHealthAlertBridge) EvaluateModelHealth(ev telemetry.ModelHealthEvaluation) {
 	b.engine.EvaluateModelHealth(ev)
+}
+
+// adaptModelHealthBridge binds the two DTOs without giving scoring a dependency
+// on modelhealth. The watchdog publishes immutable slices and metric pointers.
+func adaptModelHealthBridge(read func() modelhealth.BridgeSnapshotData) scoring.ModelHealthBridgeProvider {
+	return func() scoring.ModelHealthBridgeSnapshot {
+		src := read()
+		accounts := make(map[int64]scoring.AccountModelHealthSignal, len(src.Accounts))
+		for id, a := range src.Accounts {
+			models := make([]scoring.ModelTearingModelSignal, len(a.CriticalModels))
+			for i, cell := range a.CriticalModels {
+				models[i] = scoring.ModelTearingModelSignal(cell)
+			}
+			accounts[id] = scoring.AccountModelHealthSignal{
+				AccountID: a.AccountID, Total24hRequests: a.Total24hRequests, Total24hActualCostMicro: a.Total24hActualCostMicro,
+				HasRevenueBasis: a.HasRevenueBasis, CriticalModels: models,
+				Traffic7dSuccessKnown: a.Traffic7dSuccessKnown, Traffic7dSuccessTotal: a.Traffic7dSuccessTotal,
+				HasZombiePlan: a.HasZombiePlan, ZombieModels: a.ZombieModels,
+				ProbeTotal24h: a.ProbeTotal24h, ProbeFail24h: a.ProbeFail24h, ProbeFailRate24hPct: a.ProbeFailRate24hPct,
+			}
+		}
+		return scoring.ModelHealthBridgeSnapshot{GeneratedAt: src.GeneratedAt, LastStatus: src.LastStatus, Accounts: accounts}
+	}
 }

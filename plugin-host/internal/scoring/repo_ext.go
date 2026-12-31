@@ -2412,18 +2412,21 @@ LEFT JOIN UNNEST($4::BIGINT[], $5::TIMESTAMPTZ[]) AS wm(id,reset_at) ON wm.id=u.
 	q := `
 SELECT
   account_id,
-  COALESCE(NULLIF(model, ''), 'unknown') AS model,
+  COALESCE(NULLIF(BTRIM(model), ''), 'unknown') AS model,
   COUNT(*) AS req_count,
   COUNT(*) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0) AS ttft_sample_count,
   ROUND((percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p50_ms,
   ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE ` + fresh + `first_token_ms IS NOT NULL AND first_token_ms > 0))::numeric)::INT AS ttft_p95_ms,
-  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)), 0)::BIGINT AS cache_read_tokens,
+  COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens, 0), 0)) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_read_tokens,
   COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + `) AS cache_eligible_requests,
-  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens
+  COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + `), 0)::BIGINT AS cache_eligible_input_tokens,
+ COUNT(*) FILTER (WHERE ` + cacheEligiblePredSQL + ` AND ` + largeColdSQL + `) AS large_cold_start_requests,
+ COALESCE(SUM(` + cacheTotalInputTokensExprSQL + `) FILTER (WHERE ` + cacheEligiblePredSQL + ` AND ` + largeColdSQL + `),0)::BIGINT AS large_cold_start_input_tokens,
+ COALESCE(SUM(GREATEST(COALESCE(cache_read_tokens,0),0)) FILTER (WHERE ` + cacheEligiblePredSQL + ` AND ` + largeColdSQL + `),0)::BIGINT AS large_cold_start_read_tokens
 FROM usage_logs` + join + `
 WHERE account_id = ANY($1)
   AND created_at >= $2 AND created_at < $3
-GROUP BY account_id, COALESCE(NULLIF(model, ''), 'unknown')
+GROUP BY account_id, COALESCE(NULLIF(BTRIM(model), ''), 'unknown')
 ORDER BY account_id ASC, req_count DESC`
 
 	rows, err := qer.Query(ctx, q, args...)
@@ -2445,6 +2448,7 @@ ORDER BY account_id ASC, req_count DESC`
 			&row.CacheReadTokens,
 			&row.CacheEligibleRequests,
 			&row.CacheEligibleInputTokens,
+			&row.LargeColdStartRequests, &row.LargeColdStartInputTokens, &row.LargeColdStartReadTokens,
 		); err != nil {
 			return nil, err
 		}

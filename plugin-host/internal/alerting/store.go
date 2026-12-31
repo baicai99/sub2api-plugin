@@ -178,6 +178,9 @@ func (s *Store) LoadPolicy() (PolicyConfig, error) {
 	if err := validateModelHealthRules(&p); err != nil {
 		return DefaultPolicy(), err
 	}
+	if err := validateStormPolicy(&p); err != nil {
+		return DefaultPolicy(), err
+	}
 	if err := validateFinOpsRules(&p); err != nil {
 		return DefaultPolicy(), err
 	}

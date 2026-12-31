@@ -375,15 +375,16 @@ type ExactUsageQuantileRow struct {
 // AccountModelStatsRow holds per-(account_id, model) read-only usage aggregates
 // used for model-normalized TTFT and cache peer baseline evaluation (Engine v2).
 type AccountModelStatsRow struct {
-	AccountID                int64
-	Model                    string
-	RequestCount             int64
-	TTFTSampleCount          int64
-	TTFTP50Ms                *int
-	TTFTP95Ms                *int
-	CacheReadTokens          int64
-	CacheEligibleRequests    int64
-	CacheEligibleInputTokens int64
+	LargeColdStartRequests, LargeColdStartInputTokens, LargeColdStartReadTokens int64
+	AccountID                                                                   int64
+	Model                                                                       string
+	RequestCount                                                                int64
+	TTFTSampleCount                                                             int64
+	TTFTP50Ms                                                                   *int
+	TTFTP95Ms                                                                   *int
+	CacheReadTokens                                                             int64
+	CacheEligibleRequests                                                       int64
+	CacheEligibleInputTokens                                                    int64
 }
 
 // FeatureRepository extends telemetry.Repository with read-only scoring & daily report queries.
@@ -512,6 +513,10 @@ type AccountEvalInput struct {
 
 // ScoreBreakdown holds detailed explainable sub-scores and effective weights.
 type ScoreBreakdown struct {
+	ArithScore           float64  `json:"arith_score,omitempty"`
+	ImbalanceDelta       float64  `json:"imbalance_delta,omitempty"`
+	PriorScore           float64  `json:"prior_score,omitempty"`
+	PrevEMAScore         float64  `json:"prev_ema_score,omitempty"`
 	ReliabilityScore     float64  `json:"reliability_score"`
 	ReliabilityAvailable bool     `json:"reliability_available"`
 	ReliabilityEnabled   bool     `json:"reliability_enabled"`
@@ -637,6 +642,14 @@ type AccountEvalOutput struct {
 
 // AccountScoringState is persisted per account in PLUGIN_DATA_DIR/scoring/state.json.
 type AccountScoringState struct {
+	// Successful probe starts remain chargeable for one hour, even after graduation or abort.
+	ProbeStarts         []time.Time            `json:"probe_starts,omitempty"`
+	LastProvenGoodAt    *time.Time             `json:"last_proven_good_at,omitempty"`
+	LastProvenGoodScore float64                `json:"last_proven_good_score,omitempty"`
+	LastProvenGoodTier  string                 `json:"last_proven_good_tier,omitempty"`
+	ExploreExtended     bool                   `json:"explore_extended,omitempty"` // 标识本轮探索是否已使用唯一一次 +10m 延展
+	LastCausalBaseline  *AccountCausalBaseline `json:"last_causal_baseline,omitempty"`
+	ActiveEdgeGuardTags []string               `json:"active_edge_guard_tags,omitempty"`
 	// Single-account emergency intervention state & telemetry watermarks (R6 / v1.6.0)
 	AuthResetAt            *time.Time `json:"auth_reset_at,omitempty"`
 	TTFTCBResetAt          *time.Time `json:"ttft_cb_reset_at,omitempty"`
@@ -694,6 +707,7 @@ type AccountScoringState struct {
 
 // ScoringStateFile is the root JSON schema of PLUGIN_DATA_DIR/scoring/state.json.
 type ScoringStateFile struct {
+	AutoHeartbeat      *AutoHeartbeatState            `json:"auto_heartbeat,omitempty"`
 	SchemaVersion      int                            `json:"schema_version"`
 	UpdatedAt          time.Time                      `json:"updated_at"`
 	ScoringProfileHash string                         `json:"scoring_profile_hash,omitempty"`
@@ -834,6 +848,11 @@ type WindowSampleSummary struct {
 
 // AccountScoringOverviewItem is one row in GET /api/plugins/account-quality/scoring/overview.
 type AccountScoringOverviewItem struct {
+	GuardTags                      []string                   `json:"guard_tags,omitempty"`
+	ModelTearingEvidence           []ModelTearingEvidenceItem `json:"model_tearing_evidence,omitempty"`
+	ProvenGoodMemory               *ProvenGoodMemoryView      `json:"proven_good_memory,omitempty"`
+	Causal                         *CausalSnapshot            `json:"-"`
+	burstFastDemote                bool
 	MatchedPolicyGroupKey          string  `json:"matched_policy_group_key,omitempty"`
 	EffectiveTTFTCircuitBreakAvgMs *int    `json:"effective_ttft_circuit_break_avg_ms,omitempty"`
 	AuthLocked                     bool    `json:"auth_locked,omitempty"`
@@ -943,6 +962,8 @@ type ScoringOverviewSummary struct {
 
 // ScoringOverviewResponse is the response data for GET /api/plugins/account-quality/scoring/overview.
 type ScoringOverviewResponse struct {
+	BridgeStatus             string                       `json:"bridge_status"`
+	BridgeDegraded           bool                         `json:"bridge_degraded"`
 	ConfigVersion            int64                        `json:"config_version"`
 	GeneratedAt              string                       `json:"generated_at"`
 	AlgorithmVersion         string                       `json:"algorithm_version,omitempty"`
@@ -1633,6 +1654,8 @@ type ForwardedAuth struct {
 
 // PriorityChangePlan describes one planned priority (and optional schedulable) mutation before execution.
 type PriorityChangePlan struct {
+	Causal            *CausalSnapshot
+	emergency         bool
 	AccountID         int64
 	AccountName       string
 	OldPriority       int
@@ -1647,20 +1670,21 @@ type PriorityChangePlan struct {
 
 // PriorityApplyChange records the per-account outcome of a dry-run or live apply.
 type PriorityApplyChange struct {
-	AccountID          int64   `json:"account_id"`
-	AccountName        string  `json:"account_name"`
-	OldPriority        int     `json:"old_priority"`
-	NewPriority        int     `json:"new_priority"`
-	PriorityDelta      int     `json:"priority_delta"`
-	OldSchedulable     *bool   `json:"old_schedulable,omitempty"`
-	NewSchedulable     *bool   `json:"new_schedulable,omitempty"`
-	SchedulableChanged bool    `json:"schedulable_changed,omitempty"`
-	PriorityApplied    *bool   `json:"priority_applied,omitempty"`
-	SchedulableApplied *bool   `json:"schedulable_applied,omitempty"`
-	DynamicScore       float64 `json:"dynamic_score"`
-	Status             string  `json:"status"` // "applied" | "partial_failed" | "dry_run" | "skipped" | "failed"
-	Reason             string  `json:"reason"`
-	HTTPStatus         int     `json:"http_status"`
+	Causal             *CausalSnapshot `json:"causal,omitempty"`
+	AccountID          int64           `json:"account_id"`
+	AccountName        string          `json:"account_name"`
+	OldPriority        int             `json:"old_priority"`
+	NewPriority        int             `json:"new_priority"`
+	PriorityDelta      int             `json:"priority_delta"`
+	OldSchedulable     *bool           `json:"old_schedulable,omitempty"`
+	NewSchedulable     *bool           `json:"new_schedulable,omitempty"`
+	SchedulableChanged bool            `json:"schedulable_changed,omitempty"`
+	PriorityApplied    *bool           `json:"priority_applied,omitempty"`
+	SchedulableApplied *bool           `json:"schedulable_applied,omitempty"`
+	DynamicScore       float64         `json:"dynamic_score"`
+	Status             string          `json:"status"` // "applied" | "partial_failed" | "dry_run" | "skipped" | "failed"
+	Reason             string          `json:"reason"`
+	HTTPStatus         int             `json:"http_status"`
 }
 
 // PriorityApplyRequest is the POST body for /api/plugins/account-quality/scheduling/apply.
@@ -1684,6 +1708,8 @@ type PriorityAuditSummary struct {
 
 // PriorityAuditRecord is returned by POST /scheduling/apply and appended to priority-audit.jsonl.
 type PriorityAuditRecord struct {
+	SchemaVersion       int      `json:"schema_version,omitempty"`
+	AlgorithmVersion    string   `json:"algorithm_version,omitempty"`
 	ForcedFloorOverride bool     `json:"forced_floor_override,omitempty"`
 	ConfigVersionBefore *int64   `json:"config_version_before,omitempty"`
 	ConfigVersionAfter  *int64   `json:"config_version_after,omitempty"`
@@ -1729,15 +1755,20 @@ type AuditRollbackState struct {
 
 // AuditListOptions filters and paginates GET /api/plugins/account-quality/scheduling/audit.
 type AuditListOptions struct {
-	AccountID *int64
-	Limit     int
-	Offset    int
-	Trigger   string // "" | "all" | "auto" | "manual" | "rollback"
+	ChangesOnly bool
+	GuardTag    string
+	AccountID   *int64
+	Limit       int
+	Offset      int
+	Trigger     string // "" | "all" | "auto" | "manual" | "rollback"
 }
 
 // AuditListResult holds paginated audit entries along with total match count and pagination metadata.
 type AuditListResult struct {
-	AccountID *int64 `json:"account_id,omitempty"`
+	ChangesOnly bool                `json:"changes_only"`
+	GuardTag    string              `json:"guard_tag,omitempty"`
+	Heartbeat   *AuditHeartbeatInfo `json:"heartbeat,omitempty"`
+	AccountID   *int64              `json:"account_id,omitempty"`
 
 	Limit          int                   `json:"limit"`
 	Offset         int                   `json:"offset"`

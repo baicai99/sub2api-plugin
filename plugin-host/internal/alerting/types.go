@@ -254,6 +254,8 @@ func EventDisplayName(eventType string) string {
 // -----------------------------------------------------------------------------
 
 type RuleConfig struct {
+	ConfirmTicks           *int     `json:"confirm_ticks,omitempty"`
+	StaleExpireHours       *int     `json:"stale_expire_hours,omitempty"`
 	ErrorRatePct           *float64 `json:"error_rate_pct,omitempty"`
 	MinErrors              *int     `json:"min_errors,omitempty"`
 	TTFTP95Ms              *int     `json:"ttft_p95_ms,omitempty"`
@@ -297,21 +299,24 @@ type RulesConfig struct {
 }
 
 type PolicyConfig struct {
-	PolicyVersion    int64       `json:"policy_version"`
-	SchemaVersion    int         `json:"schema_version"`
-	Enabled          bool        `json:"enabled"`
-	CooldownMinutes  int         `json:"cooldown_minutes"`
-	MaxAlertsPerHour int         `json:"max_alerts_per_hour"`
-	SendRecovery     bool        `json:"send_recovery"`
-	BatchAggregate   *bool       `json:"batch_aggregate,omitempty"`
-	SilencedUntil    *time.Time  `json:"silenced_until"`
-	Rules            RulesConfig `json:"rules"`
-	UpdatedAt        time.Time   `json:"updated_at"`
+	ReminderBackoffMultiplier *float64    `json:"reminder_backoff_multiplier,omitempty"`
+	MaxRemindersPerIncident   *int        `json:"max_reminders_per_incident,omitempty"`
+	PolicyVersion             int64       `json:"policy_version"`
+	SchemaVersion             int         `json:"schema_version"`
+	Enabled                   bool        `json:"enabled"`
+	CooldownMinutes           int         `json:"cooldown_minutes"`
+	MaxAlertsPerHour          int         `json:"max_alerts_per_hour"`
+	SendRecovery              bool        `json:"send_recovery"`
+	BatchAggregate            *bool       `json:"batch_aggregate,omitempty"`
+	SilencedUntil             *time.Time  `json:"silenced_until"`
+	Rules                     RulesConfig `json:"rules"`
+	UpdatedAt                 time.Time   `json:"updated_at"`
 }
 
 func DefaultPolicy() PolicyConfig {
 	agg := true
 	return PolicyConfig{PolicyVersion: 1,
+		ReminderBackoffMultiplier: valuePtr(2.0), MaxRemindersPerIncident: valuePtr(5),
 		SchemaVersion:    SchemaVersion,
 		Enabled:          false,
 		CooldownMinutes:  30,
@@ -324,7 +329,7 @@ func DefaultPolicy() PolicyConfig {
 			ProbeZombieStorm:     RuleConfig{Enabled: true, Severity: SeverityHigh, MinConsecutiveFailures: valuePtr(10)},
 			FinOpsNegativeMargin: RuleConfig{Enabled: true, Severity: SeverityHigh, MinRequests: valuePtr(10), MinLossUSD: valuePtr(2.0)},
 			FinOpsCostBurnSpike:  RuleConfig{Enabled: true, Severity: SeverityHigh, SpikeMultiplier: valuePtr(3.0), MinSpikeCostUSD: valuePtr(5.0), MinActiveHours: valuePtr(4), BudgetWarnPct: valuePtr(80.0)},
-			FinOpsCacheCollapse:  RuleConfig{Enabled: true, Severity: SeverityHigh, MinBaselineHitPct: valuePtr(40.0), CollapseHitPct: valuePtr(15.0), MinDropPP: valuePtr(25.0), MinEligibleReqs: valuePtr(15), MinEligibleTokens: valuePtr(50000)},
+			FinOpsCacheCollapse:  RuleConfig{StaleExpireHours: valuePtr(6), Enabled: true, Severity: SeverityHigh, MinBaselineHitPct: valuePtr(40.0), CollapseHitPct: valuePtr(15.0), MinDropPP: valuePtr(25.0), MinEligibleReqs: valuePtr(15), MinEligibleTokens: valuePtr(50000)},
 
 			AccountAuthDead: RuleConfig{
 				Enabled:  true,
@@ -339,6 +344,7 @@ func DefaultPolicy() PolicyConfig {
 				Severity: SeverityCritical,
 			},
 			GroupCapacityRisk: RuleConfig{
+				ConfirmTicks:         valuePtr(2),
 				Enabled:              true,
 				Severity:             SeverityCritical,
 				MinAvailableAccounts: 1,
@@ -360,6 +366,18 @@ func DefaultPolicy() PolicyConfig {
 
 func (p PolicyConfig) Clone() PolicyConfig {
 	cp := p
+	if v := p.ReminderBackoffMultiplier; v != nil {
+		cp.ReminderBackoffMultiplier = valuePtr(*v)
+	}
+	if v := p.MaxRemindersPerIncident; v != nil {
+		cp.MaxRemindersPerIncident = valuePtr(*v)
+	}
+	if v := p.Rules.GroupCapacityRisk.ConfirmTicks; v != nil {
+		cp.Rules.GroupCapacityRisk.ConfirmTicks = valuePtr(*v)
+	}
+	if v := p.Rules.FinOpsCacheCollapse.StaleExpireHours; v != nil {
+		cp.Rules.FinOpsCacheCollapse.StaleExpireHours = valuePtr(*v)
+	}
 	if v := p.Rules.AccountModelDegraded.ErrorRatePct; v != nil {
 		cp.Rules.AccountModelDegraded.ErrorRatePct = valuePtr(*v)
 	}
@@ -503,12 +521,43 @@ func validateFinOpsRules(p *PolicyConfig) error {
 	return nil
 }
 
+func validateStormPolicy(p *PolicyConfig) error {
+	if p.ReminderBackoffMultiplier == nil {
+		p.ReminderBackoffMultiplier = valuePtr(2.0)
+	}
+	if p.MaxRemindersPerIncident == nil {
+		p.MaxRemindersPerIncident = valuePtr(5)
+	}
+	if p.Rules.GroupCapacityRisk.ConfirmTicks == nil {
+		p.Rules.GroupCapacityRisk.ConfirmTicks = valuePtr(2)
+	}
+	if p.Rules.FinOpsCacheCollapse.StaleExpireHours == nil {
+		p.Rules.FinOpsCacheCollapse.StaleExpireHours = valuePtr(6)
+	}
+	if v := *p.ReminderBackoffMultiplier; !(v >= 1 && v <= 4) {
+		return fmt.Errorf("%w: reminder_backoff_multiplier must be in [1, 4]", ErrInvalidAlertConfig)
+	}
+	if v := *p.MaxRemindersPerIncident; v < 0 || v > 50 {
+		return fmt.Errorf("%w: max_reminders_per_incident must be in [0, 50]", ErrInvalidAlertConfig)
+	}
+	if v := *p.Rules.GroupCapacityRisk.ConfirmTicks; v < 1 || v > 10 {
+		return fmt.Errorf("%w: confirm_ticks must be in [1, 10]", ErrInvalidAlertConfig)
+	}
+	if v := *p.Rules.FinOpsCacheCollapse.StaleExpireHours; v < 1 || v > 48 {
+		return fmt.Errorf("%w: stale_expire_hours must be in [1, 48]", ErrInvalidAlertConfig)
+	}
+	return nil
+}
+
 // ValidatePolicy validates and normalizes a PolicyConfig against strict production bounds.
 func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 	if p == nil {
 		return fmt.Errorf("%w: policy is nil", ErrInvalidAlertConfig)
 	}
 	p.SchemaVersion = SchemaVersion
+	if err := validateStormPolicy(p); err != nil {
+		return err
+	}
 	if p.CooldownMinutes < 5 || p.CooldownMinutes > 1440 {
 		return fmt.Errorf("%w: cooldown_minutes must be in [5, 1440]", ErrInvalidAlertConfig)
 	}
@@ -575,19 +624,23 @@ func ValidatePolicy(p *PolicyConfig, now time.Time) error {
 
 // PolicyUpdateRequest is the partial/full overlay payload for PUT /alerts/config.
 type PolicyUpdateRequest struct {
-	ExpectedPolicyVersion *int64                    `json:"expected_policy_version,omitempty"`
-	Enabled               *bool                     `json:"enabled,omitempty"`
-	CooldownMinutes       *int                      `json:"cooldown_minutes,omitempty"`
-	MaxAlertsPerHour      *int                      `json:"max_alerts_per_hour,omitempty"`
-	SendRecovery          *bool                     `json:"send_recovery,omitempty"`
-	BatchAggregate        *bool                     `json:"batch_aggregate,omitempty"`
-	SilencedUntilRaw      json.RawMessage           `json:"silenced_until,omitempty"`
-	SilencedUntilSet      bool                      `json:"-"`
-	SilencedUntil         *string                   `json:"-"`
-	Rules                 map[string]RulePatchInput `json:"rules,omitempty"`
+	ReminderBackoffMultiplier *float64                  `json:"reminder_backoff_multiplier,omitempty"`
+	MaxRemindersPerIncident   *int                      `json:"max_reminders_per_incident,omitempty"`
+	ExpectedPolicyVersion     *int64                    `json:"expected_policy_version,omitempty"`
+	Enabled                   *bool                     `json:"enabled,omitempty"`
+	CooldownMinutes           *int                      `json:"cooldown_minutes,omitempty"`
+	MaxAlertsPerHour          *int                      `json:"max_alerts_per_hour,omitempty"`
+	SendRecovery              *bool                     `json:"send_recovery,omitempty"`
+	BatchAggregate            *bool                     `json:"batch_aggregate,omitempty"`
+	SilencedUntilRaw          json.RawMessage           `json:"silenced_until,omitempty"`
+	SilencedUntilSet          bool                      `json:"-"`
+	SilencedUntil             *string                   `json:"-"`
+	Rules                     map[string]RulePatchInput `json:"rules,omitempty"`
 }
 
 type RulePatchInput struct {
+	ConfirmTicks           *int     `json:"confirm_ticks,omitempty"`
+	StaleExpireHours       *int     `json:"stale_expire_hours,omitempty"`
 	ErrorRatePct           *float64 `json:"error_rate_pct,omitempty"`
 	MinErrors              *int     `json:"min_errors,omitempty"`
 	TTFTP95Ms              *int     `json:"ttft_p95_ms,omitempty"`
@@ -762,6 +815,9 @@ type ConfigResponse struct {
 // -----------------------------------------------------------------------------
 
 type EntityAlertState struct {
+	ReminderCount           int        `json:"reminder_count,omitempty"`
+	NextReminderAt          *time.Time `json:"next_reminder_at,omitempty"`
+	StaleSince              *time.Time `json:"stale_since,omitempty"`
 	Model                   string     `json:"model,omitempty"`
 	LastObservedMetricInt64 *int64     `json:"last_observed_metric_int64,omitempty"`
 	LastObservedDayKey      string     `json:"last_observed_day_key,omitempty"`
@@ -813,6 +869,12 @@ func (s StateFile) Clone() StateFile {
 	}
 	for k, v := range s.Entities {
 		vc := v
+		if v.NextReminderAt != nil {
+			vc.NextReminderAt = valuePtr(*v.NextReminderAt)
+		}
+		if v.StaleSince != nil {
+			vc.StaleSince = valuePtr(*v.StaleSince)
+		}
 		vc.GroupKeys = append([]string(nil), v.GroupKeys...)
 		if v.LastObservedMetricInt64 != nil {
 			vc.LastObservedMetricInt64 = valuePtr(*v.LastObservedMetricInt64)

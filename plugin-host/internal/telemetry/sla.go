@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -181,10 +182,18 @@ type GateConflict struct {
 
 func (e *GateConflict) Error() string { return e.Gate.Summary }
 
+type antiNoiseArgumentError struct{ err error }
+
+func (e *antiNoiseArgumentError) Error() string { return e.err.Error() }
+func (e *antiNoiseArgumentError) Unwrap() error { return ErrInvalidArgument }
+
 func WriteConflict(w http.ResponseWriter, err error) bool {
+	var invalid *antiNoiseArgumentError
 	var v *ConfigVersionConflictError
 	var g *GateConflict
 	switch {
+	case errors.As(err, &invalid):
+		httpx.WriteError(w, 400, "INVALID_ARGUMENT", invalid.Error())
 	case errors.As(err, &v):
 		httpx.WriteErrorData(w, 409, "CONFIG_VERSION_CONFLICT", v.Error(), v)
 	case errors.As(err, &g):
@@ -204,6 +213,8 @@ type ConfigChangeAuditor interface {
 }
 
 type UpdateConfigOptions struct {
+	AuditGeneration       *uint64 `json:"-"`
+	checkAntiNoise        bool
 	ExpectedConfigVersion *int64 `json:"expected_config_version"`
 	EnforceWhatIfGate     bool   `json:"enforce_what_if_gate"`
 	HighRiskAck           bool   `json:"high_risk_ack"`
@@ -230,6 +241,10 @@ func safeChange(a, b ScoringConfig) bool {
 // the final write to the exact baseline evaluated, even for unversioned clients.
 func (s *ConfigStore) CommitConfigChange(ctx context.Context, o UpdateConfigOptions, gate ConfigRiskGateEvaluator, audit ConfigChangeAuditor, mutate func(*AccountQualityConfig) error) (AccountQualityConfig, error) {
 	var zero AccountQualityConfig
+	if source, ok := audit.(interface{ ConfigAuditGeneration() uint64 }); ok {
+		gen := source.ConfigAuditGeneration()
+		o.AuditGeneration = &gen
+	}
 	expected, err := ResolveExpectedConfigVersion(o.ExpectedConfigVersion, "", o.IfMatch)
 	if err != nil {
 		return zero, err
@@ -237,7 +252,7 @@ func (s *ConfigStore) CommitConfigChange(ctx context.Context, o UpdateConfigOpti
 	if utf8.RuneCountInString(o.ChangeReason) > 200 {
 		return zero, fmt.Errorf("%w: reason too long", ErrInvalidArgument)
 	}
-	if o.EnforceWhatIfGate && !o.HighRiskAck {
+	if (o.EnforceWhatIfGate || o.checkAntiNoise) && !o.HighRiskAck {
 		before := s.Get()
 		if expected != nil && *expected != before.ConfigVersion {
 			return zero, &ConfigVersionConflictError{*expected, before.ConfigVersion}
@@ -254,7 +269,10 @@ func (s *ConfigStore) CommitConfigChange(ctx context.Context, o UpdateConfigOpti
 		if err := ValidateConfig(cand); err != nil {
 			return zero, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
-		if !safeChange(before.EffectiveScoring(), cand.EffectiveScoring()) {
+		if o.checkAntiNoise && !reflect.DeepEqual(before.EffectiveScoring().EffectiveAntiNoiseV2(), cand.EffectiveScoring().EffectiveAntiNoiseV2()) {
+			o.EnforceWhatIfGate = true
+		}
+		if o.EnforceWhatIfGate && !safeChange(before.EffectiveScoring(), cand.EffectiveScoring()) {
 			var g RiskGate
 			if gate != nil {
 				g, err = gate.EvaluateConfigRiskGate(ctx, before, cand)
@@ -298,13 +316,40 @@ func (s *Service) UpdateConfigJSONWithOptions(ctx context.Context, raw []byte, o
 			}
 		}
 	}
+	// Prevent an explicit false gate from bypassing an actual anti-noise policy change.
+	for k, body := range m {
+		if !strings.EqualFold(k, "scoring") {
+			continue
+		}
+		var scoring map[string]json.RawMessage
+		if json.Unmarshal(body, &scoring) != nil {
+			return AccountQualityConfig{}, ErrInvalidJSON
+		}
+		for key := range scoring {
+			if strings.EqualFold(key, "anti_noise_v2") {
+				o.checkAntiNoise = true
+			}
+		}
+	}
 	clean, _ := json.Marshal(m)
 	saved, e := s.configStore.CommitConfigChange(ctx, o, s.gate, s.auditor, func(c *AccountQualityConfig) error {
 		if _, ok := sc["group_policies"]; ok && c.Scoring != nil {
 			c.Scoring.GroupPolicies = nil
 		}
+		if o.checkAntiNoise && c.Scoring != nil {
+			v := c.Scoring.EffectiveAntiNoiseV2()
+			c.Scoring.AntiNoiseV2 = &v
+		}
 		if err := json.Unmarshal(clean, c); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+		}
+		if o.checkAntiNoise {
+			if c.Scoring == nil || c.Scoring.AntiNoiseV2 == nil {
+				return &antiNoiseArgumentError{errors.New("anti_noise_v2 cannot be null")}
+			}
+			if err := ValidateAntiNoiseV2Config(*c.Scoring.AntiNoiseV2); err != nil {
+				return &antiNoiseArgumentError{err}
+			}
 		}
 		return nil
 	})

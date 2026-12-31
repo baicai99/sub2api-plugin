@@ -31,14 +31,19 @@ func evaluatePoolFromSnapshotV2(
 	targetFilter map[int64]bool,
 	steady bool,
 	stateLoadDegraded bool,
-	stateLoadErr error,
+	stateLoadErr error, bridges ...resolvedModelHealthBridge,
 
 ) (*poolEvalResult, error) {
+	bridge := resolvedModelHealthBridge{Status: "unwired"}
+	if len(bridges) > 0 {
+		bridge = bridges[0]
+	}
 	exemptEnabled := scCfg.Reliability.EffectiveExemptNonUpstream()
 	pinnedSet := toPinnedSet(scCfg.Scheduling.PinnedAccountIDs)
 	v2Cfg := scCfg.EffectiveV2()
 	probeBudgetRemaining := computeRemainingProbeBudget(stateFile, scCfg.AntiStarvation.ProbeBudgetPerHour, now)
-	modelBaselines := ComputeModelPeerBaselines(modelStatsRows)
+	anti := scCfg.EffectiveAntiNoiseV2()
+	modelBaselines := ComputeModelPeerBaselines(modelStatsRows, anti)
 
 	type preparedAcc struct {
 		acc            telemetry.AccountRuntimeRow
@@ -220,7 +225,7 @@ func evaluatePoolFromSnapshotV2(
 			groupKeys:      gKeys,
 		})
 
-		tierCandidates = append(tierCandidates, V2TierCandidate{
+		tierCandidates = append(tierCandidates, V2TierCandidate{Tearing: assessTearing(bridge.Accounts[acc.ID], anti),
 			Account:       acc,
 			GroupIDs:      groupMap[acc.ID],
 			Eval:          v2Out,
@@ -315,7 +320,17 @@ func evaluatePoolFromSnapshotV2(
 		// Fair LRU ordering for unprobed IDLE exploration candidates.
 		idleA := pa.evalOut.Health.State == HealthStateIdle && !pa.evalOut.Eval.Breakdown.ProbeAvailable
 		idleB := pb.evalOut.Health.State == HealthStateIdle && !pb.evalOut.Eval.Breakdown.ProbeAvailable
+		if idleA != idleB {
+			return idleA
+		}
 		if idleA && idleB {
+			goodA, goodB := hasValidProvenGoodMemory(pa.prevState, anti, now), hasValidProvenGoodMemory(pb.prevState, anti, now)
+			if goodA != goodB {
+				return goodA
+			}
+			if goodA && pa.prevState.LastProvenGoodScore != pb.prevState.LastProvenGoodScore {
+				return pa.prevState.LastProvenGoodScore > pb.prevState.LastProvenGoodScore
+			}
 			aNever := pa.prevState.LastExploredAt == nil
 			bNever := pb.prevState.LastExploredAt == nil
 			if aNever != bNever {
@@ -324,7 +339,7 @@ func evaluatePoolFromSnapshotV2(
 			if !aNever && !bNever && !pa.prevState.LastExploredAt.Equal(*pb.prevState.LastExploredAt) {
 				return pa.prevState.LastExploredAt.Before(*pb.prevState.LastExploredAt)
 			}
-			if pa.prevState.EMAScore != pb.prevState.EMAScore {
+			if !goodA && pa.prevState.EMAScore != pb.prevState.EMAScore {
 				return pa.prevState.EMAScore > pb.prevState.EMAScore
 			}
 		}
@@ -393,7 +408,10 @@ func evaluatePoolFromSnapshotV2(
 		if steady && p.evalOut.Health.SevereTTFTCircuitBreak {
 			p.afterEvalState.PendingTTFTCircuitBreakTicks = max(3, v2Cfg.TTFTCircuitBreakConfirmTicks)
 		}
-		ctrlOut, finalState := ApplyV2Control(V2ControlInput{
+		tearing := tierCandidates[i].Tearing
+		tearingBlocked := len(tearing.Evidence) > 0 && !sliceContainsString(assign.TierReasons, GuardTagT1TearingFallbackLeader)
+		damped := isZeroTrafficZombieProbeDamped(anti, bridge, acc.ID, p.shortWin, p.longWin, p.evalOut.Eval.Breakdown.ProbeAvailable, schedTestMap[acc.ID]) && !sliceContainsString(p.evalOut.Eval.Reasons, "confirmed_auth_error")
+		ctrlOut, finalState := ApplyV2Control(V2ControlInput{ZeroTrafficProbeDamped: damped, ModelTearingBlocked: tearingBlocked,
 			EffectiveTTFTCBEnabled: &ap.TTFTCircuitBreakEnabled, EffectiveTTFTCBAvgMs: ap.TTFTCircuitBreakAvgMs, EffectiveTTFTCBDisableSched: &ap.TTFTCircuitBreakDisableSchedulable, GroupHasCanarySlot: &hasSlot, GroupCBBlockingReasons: blocked,
 			AccountID:                    acc.ID,
 			CurrentPriority:              acc.Priority,
@@ -430,6 +448,14 @@ func evaluatePoolFromSnapshotV2(
 		if inTarget {
 			if ctrlOut.Hysteresis.ConsumedProbeBudget && probeBudgetRemaining > 0 {
 				probeBudgetRemaining--
+				// Only finalState commits a new probe. A skipped or failed write consumes no future budget.
+				var starts []time.Time
+				for _, at := range p.prevState.ProbeStarts {
+					if !at.Before(now.Add(-time.Hour)) {
+						starts = append(starts, at)
+					}
+				}
+				finalState.ProbeStarts = append(starts, now)
 			}
 			if ctrlOut.ConsumedSlot && p.prevState.CanaryStartedAt == nil && p.prevState.ExploreStartedAt == nil {
 				for _, gk := range p.groupKeys {
@@ -475,6 +501,17 @@ func evaluatePoolFromSnapshotV2(
 		finalState.AccountID = acc.ID
 		finalState.LastSeenActiveAt = &seenAt
 		finalState.LastHeadTierIndex = v2HeadTierIndex(displayTier)
+		health := p.evalOut.Health
+		switch {
+		case shortHardErrs > 0 || p.eRow.BurstHardErrorCount > 0 || p.longWin.ErrorAuthCount > 0 || p.medWin.ErrorAuthCount > 0 || health.ConfirmedAuthDead || health.SevereTTFTCircuitBreak || finalState.CircuitBrokenByPlugin || ctrlOut.CanaryState == "explore_aborted" || finalState.ManualDrainedAt != nil || displayHealthState == HealthStateDead || displayHealthState == HealthStateQuarantined:
+			clearProvenGood(&finalState)
+		case anti.EffectiveProvenGoodMemoryEnabled() && !tearingBlocked && displayHealthState == HealthStateHealthy && !health.OperationalDegraded && p.evalOut.Eval.DynamicScore >= anti.ProvenGoodMinScore && (p.shortWin.SuccessCount > 0 || health.OnlineProven && p.evalOut.Eval.Breakdown.EffectiveSamples >= 2):
+			finalState.LastProvenGoodAt = &seenAt
+			finalState.LastProvenGoodScore = round2(p.evalOut.Eval.DynamicScore)
+			finalState.LastProvenGoodTier = displayTier
+		case finalState.LastProvenGoodAt != nil && now.Sub(*finalState.LastProvenGoodAt) > time.Duration(anti.ProvenGoodMemoryHours)*time.Hour:
+			clearProvenGood(&finalState)
+		}
 		hystStates[acc.ID] = finalState
 
 		// For partial manual apply (len(targetFilter) > 0), never mutate stateFile.Accounts
@@ -485,6 +522,10 @@ func evaluatePoolFromSnapshotV2(
 			// confirmation progress, circuit-break confirmation progress, manual override clears, and
 			// demoted tracking WITHOUT prematurely committing simulated LastPriorityChangeAt / new CircuitBrokenByPlugin.
 			obsState := p.afterEvalState
+			obsState.LastProvenGoodAt, obsState.LastProvenGoodScore, obsState.LastProvenGoodTier = finalState.LastProvenGoodAt, finalState.LastProvenGoodScore, finalState.LastProvenGoodTier
+			if !ctrlOut.Hysteresis.Changed {
+				obsState.ExploreExtended = finalState.ExploreExtended
+			}
 			obsState.AccountID = acc.ID
 			obsState.HealthState = displayHealthState
 			if obsState.LastProjectedPriority <= 0 {
@@ -685,6 +726,16 @@ func evaluatePoolFromSnapshotV2(
 			Reasons:                       mergeStringSlices(mergeStringSlices(p.evalOut.Eval.Reasons, assign.TierReasons), ctrlOut.Hysteresis.Reasons),
 		}
 
+		item := &items[i]
+		item.burstFastDemote = health.BurstFastDemote
+		item.GuardTags = collectGuardTags(item.Reasons, damped, item.CircuitBrokenByPlugin || health.SevereTTFTCircuitBreak)
+		item.ModelTearingEvidence = tearing.Evidence
+		item.ProvenGoodMemory = memoryView(finalState, anti, now)
+		item.Causal = BuildCausalSnapshot(*item, p.prevState)
+		item.Causal.setWindowMetrics(p.longWin)
+		if item.Causal.Before.Tier == "" {
+			item.Causal.Before.Tier = v2InferTierFromPriority(item.CurrentPriority, v2Cfg.Tiers)
+		}
 		setControls(&items[i], p.afterEvalState, p.evalOut.Health.ConfirmedAuthDead, scCfg, now)
 		var cbResumeCopy *time.Time
 		if finalState.CircuitBreakResumeAt != nil {
@@ -776,7 +827,7 @@ func evaluatePoolFromSnapshotV2(
 	}
 	topoGroups, topoSummary := BuildGroupSLATopology(topoInputs, groupsByID, scCfg, now)
 
-	return &poolEvalResult{
+	return &poolEvalResult{bridge: bridge,
 		items:                 items,
 		groups:                topoGroups,
 		topoInputs:            topoInputs,
@@ -818,4 +869,88 @@ func v2DeferredTransition(priority int, target string, out V2ControlOutput, tier
 		return nil
 	}
 	return &telemetry.TierTransition{Effective: effective, Target: target, Status: h.HysteresisStatus, RemainingSec: h.CooldownRemainingSec, Progress: out.DwellProgress}
+}
+
+type tearingAssessment struct {
+	Share    float64
+	Severe   bool
+	Evidence []ModelTearingEvidenceItem
+}
+
+func assessTearing(sig AccountModelHealthSignal, c telemetry.AntiNoiseV2Config) tearingAssessment {
+	var out tearingAssessment
+	if !c.EffectiveModelTearingT1GateEnabled() {
+		return out
+	}
+	for _, m := range sig.CriticalModels {
+		if m.CellStatus != "critical" || m.Requests24h < int64(c.ModelTearingMinReqs) || !(sig.HasRevenueBasis && m.RevenueSharePct >= c.ModelTearingMinRevenueSharePct || m.RequestSharePct >= c.ModelTearingMinRequestSharePct) {
+			continue
+		}
+		if sig.HasRevenueBasis {
+			out.Share += m.RevenueSharePct
+		} else {
+			out.Share += m.RequestSharePct
+		}
+		if len(out.Evidence) < 3 {
+			out.Evidence = append(out.Evidence, ModelTearingEvidenceItem{Model: sanitizeCausalText(m.Model, 120), Requests24h: m.Requests24h, RequestSharePct: round2(m.RequestSharePct), RevenueSharePct: round2(m.RevenueSharePct), TTFTP95Ms: m.TTFTP95Ms, ErrorRatePct: m.ErrorRatePct, Flags: cleanStrings(m.Flags)})
+		}
+	}
+	out.Severe = len(out.Evidence) >= 2 && out.Share >= c.ModelTearingSevereRevenueSharePct
+	return out
+}
+func isZeroTrafficZombieProbeDamped(c telemetry.AntiNoiseV2Config, b resolvedModelHealthBridge, id int64, short, long WindowTelemetry, probe bool, test ScheduledTestAggRow) bool {
+	if !c.EffectiveZeroTrafficProbeDampingEnabled() || short.TotalRequests() != 0 || long.TotalRequests() != 0 {
+		return false
+	}
+	if b.Active {
+		sig := b.Accounts[id]
+		return sig.Traffic7dSuccessKnown && sig.Traffic7dSuccessTotal == 0 && (sig.HasZombiePlan || sig.ProbeTotal24h >= 4 && (sig.ProbeFailRate24hPct >= 50 || sig.ProbeFail24h*2 >= sig.ProbeTotal24h))
+	}
+	return probe && test.WindowTotalCount >= 5 && test.WindowFailCount*2 >= test.WindowTotalCount
+}
+func clearProvenGood(st *AccountScoringState) {
+	st.LastProvenGoodAt = nil
+	st.LastProvenGoodScore = 0
+	st.LastProvenGoodTier = ""
+}
+func hasValidProvenGoodMemory(st AccountScoringState, c telemetry.AntiNoiseV2Config, now time.Time) bool {
+	if !c.EffectiveProvenGoodMemoryEnabled() || st.LastProvenGoodAt == nil || st.LastProvenGoodScore < c.ProvenGoodMinScore {
+		return false
+	}
+	age := now.Sub(*st.LastProvenGoodAt)
+	return age >= 0 && age <= time.Duration(c.ProvenGoodMemoryHours)*time.Hour
+}
+func memoryView(st AccountScoringState, c telemetry.AntiNoiseV2Config, now time.Time) *ProvenGoodMemoryView {
+	if st.LastProvenGoodAt == nil {
+		return nil
+	}
+	return &ProvenGoodMemoryView{Active: hasValidProvenGoodMemory(st, c, now), LastProvenGoodAt: formatTimeOpt(st.LastProvenGoodAt), Score: st.LastProvenGoodScore, Tier: st.LastProvenGoodTier, RemainingHours: round2(max(0, float64(c.ProvenGoodMemoryHours)-now.Sub(*st.LastProvenGoodAt).Hours())), ExploreExtended: st.ExploreExtended}
+}
+func collectGuardTags(reasons []string, damped, broken bool) []string {
+	tags := map[string]bool{}
+	for _, r := range reasons {
+		if _, ok := AllValidGuardTags[r]; ok {
+			tags[r] = true
+		}
+		switch r {
+		case "t1_shortboard_model_tearing":
+			tags[GuardTagModelTearingBlockedT1] = true
+		case "t2_cap_severe_model_tearing":
+			tags[GuardTagModelTearingCappedT3] = true
+		case "group_account_floor_protected", "group_concurrency_floor_protected", "group_concurrency_ratio_protected":
+			tags[GuardTagGroupSLAFloorProtected] = true
+		}
+	}
+	if damped {
+		tags[GuardTagZeroTrafficProbeDamped] = true
+	}
+	if broken {
+		tags[GuardTagTTFTCircuitBreak] = true
+	}
+	out := make([]string, 0, len(tags))
+	for tag := range tags {
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+	return out
 }

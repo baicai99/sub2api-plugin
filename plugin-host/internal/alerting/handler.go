@@ -66,6 +66,20 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pointer fields distinguish an omitted setting from a numeric zero.
+	// Explicit null must not silently succeed as a no-op update.
+	var storm struct {
+		Multiplier json.RawMessage `json:"reminder_backoff_multiplier"`
+		Maximum    json.RawMessage `json:"max_reminders_per_incident"`
+		Rules      map[string]struct {
+			Confirm json.RawMessage `json:"confirm_ticks"`
+			Expire  json.RawMessage `json:"stale_expire_hours"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(body, &storm); err != nil || string(storm.Multiplier) == "null" || string(storm.Maximum) == "null" || string(storm.Rules[EventGroupCapacityRisk].Confirm) == "null" || string(storm.Rules[EventFinOpsCacheCollapse].Expire) == "null" {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "alert storm thresholds cannot be null")
+		return
+	}
 	if err := validateModelRuleJSON(body); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_ALERT_CONFIG", "model health rules and thresholds cannot be null")
 		return

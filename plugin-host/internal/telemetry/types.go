@@ -523,6 +523,7 @@ func (v ScoringV2Cfg) EffectiveColdStartExploreEnabled() bool {
 
 // ScoringConfig holds all incremental dynamic scoring, priority curve, and daily report settings.
 type ScoringConfig struct {
+	AntiNoiseV2      *AntiNoiseV2Config                `json:"anti_noise_v2,omitempty"`
 	GroupPolicies    map[string]GroupSLAPolicyOverride `json:"group_policies"`
 	Enabled          bool                              `json:"enabled"`
 	AlgorithmVersion string                            `json:"algorithm_version,omitempty"` // "v2" (default) | "v1" (rollback)
@@ -546,6 +547,7 @@ type ScoringConfig struct {
 
 // DefaultScoringConfig returns the signed-off balanced scoring configuration.
 func DefaultScoringConfig() ScoringConfig {
+	anti := ScoringConfig{}.EffectiveAntiNoiseV2()
 	v2 := DefaultScoringV2Cfg()
 	return ScoringConfig{
 		GroupPolicies:    map[string]GroupSLAPolicyOverride{},
@@ -659,7 +661,7 @@ func DefaultScoringConfig() ScoringConfig {
 			AuthLockMinutes:          120,
 			ProbeCooldownHours:       6,
 		},
-		V2: &v2,
+		V2: &v2, AntiNoiseV2: &anti,
 		Scheduling: SchedulingSyncCfg{
 			Mode:                    "dry_run",
 			IntervalSeconds:         30,
@@ -682,6 +684,10 @@ func DefaultScoringConfig() ScoringConfig {
 // Clone returns a deep copy of ScoringConfig so slices and pointers cannot alias across callers.
 func (sc ScoringConfig) Clone() ScoringConfig {
 	cp := sc
+	if sc.AntiNoiseV2 != nil {
+		v := sc.EffectiveAntiNoiseV2()
+		cp.AntiNoiseV2 = &v
+	}
 	cp.GroupPolicies = make(map[string]GroupSLAPolicyOverride, len(sc.GroupPolicies))
 	for k, p := range sc.GroupPolicies {
 		p.TTFTCircuitBreakEnabled = copySLA(p.TTFTCircuitBreakEnabled)
@@ -1495,4 +1501,118 @@ type AccountDetailResponse struct {
 	ErrorBreakdown   []ErrorBreakdownItem `json:"error_breakdown"`
 	ModelBreakdown   []ModelBreakdownItem `json:"model_breakdown"`
 	RecentErrors     []RecentErrorItem    `json:"recent_errors"`
+}
+
+type AntiNoiseV2Config struct {
+	// 1. R9 模型撕裂 → T1 门禁
+	ModelTearingT1GateEnabled         *bool   `json:"model_tearing_t1_gate_enabled,omitempty"`          // 默认 true
+	ModelTearingMinReqs               int     `json:"model_tearing_min_reqs,omitempty"`                 // 默认 10, [1, 1000]
+	ModelTearingMinRevenueSharePct    float64 `json:"model_tearing_min_revenue_share_pct,omitempty"`    // 默认 15.0, [1, 100]
+	ModelTearingMinRequestSharePct    float64 `json:"model_tearing_min_request_share_pct,omitempty"`    // 默认 15.0, [1, 100]
+	ModelTearingSevereRevenueSharePct float64 `json:"model_tearing_severe_revenue_share_pct,omitempty"` // 默认 50.0, [10, 100] (>= MinRevenueSharePct)
+
+	// 2. 主力防饿死 2.0 (72h 优质记忆 + 延展 + 45m 无错冷却)
+	ProvenGoodMemoryEnabled     *bool   `json:"proven_good_memory_enabled,omitempty"`     // 默认 true
+	ProvenGoodMemoryHours       int     `json:"proven_good_memory_hours,omitempty"`       // 默认 72, [6, 336]
+	ProvenGoodMinScore          float64 `json:"proven_good_min_score,omitempty"`          // 默认 85.0, [60, 99]
+	ExploreIdleExtensionEnabled *bool   `json:"explore_idle_extension_enabled,omitempty"` // 默认 true
+	ExploreIdleCooldownMinutes  int     `json:"explore_idle_cooldown_minutes,omitempty"`  // 默认 45, [10, 360]
+
+	// 3. 多模型缓存同口径 & 低样本 & EMA 平滑
+	CacheTokenWeightedBaselineEnabled *bool `json:"cache_token_weighted_baseline_enabled,omitempty"` // 默认 true
+	CacheSmoothDampingEnabled         *bool `json:"cache_smooth_damping_enabled,omitempty"`          // 默认 true
+	OnlineProvenMinSamples            int   `json:"online_proven_min_samples,omitempty"`             // 默认 5, [2, 50]
+	RelativeTTFTMinSamples            int   `json:"relative_ttft_min_samples,omitempty"`             // 默认 3, [2, 30]
+	EMAResetGapMinutes                int   `json:"ema_reset_gap_minutes,omitempty"`                 // 默认 120, [30, 720]
+
+	// 4. 零流量僵尸探针阻尼
+	ZeroTrafficProbeDampingEnabled *bool `json:"zero_traffic_probe_damping_enabled,omitempty"`  // 默认 true
+	ZeroTrafficProbeMinHoldMinutes int   `json:"zero_traffic_probe_min_hold_minutes,omitempty"` // 默认 30, [10, 240]
+	ZeroTrafficProbeConfirmTicks   int   `json:"zero_traffic_probe_confirm_ticks,omitempty"`    // 默认 3, [2, 10]
+}
+
+func (sc ScoringConfig) EffectiveAntiNoiseV2() AntiNoiseV2Config {
+	var c AntiNoiseV2Config
+	if sc.AntiNoiseV2 != nil {
+		c = *sc.AntiNoiseV2
+	}
+	{
+		v := c.EffectiveModelTearingT1GateEnabled()
+		c.ModelTearingT1GateEnabled = &v
+	}
+	if c.ModelTearingMinReqs == 0 {
+		c.ModelTearingMinReqs = 10
+	}
+	if c.ModelTearingMinRevenueSharePct == 0 {
+		c.ModelTearingMinRevenueSharePct = 15
+	}
+	if c.ModelTearingMinRequestSharePct == 0 {
+		c.ModelTearingMinRequestSharePct = 15
+	}
+	if c.ModelTearingSevereRevenueSharePct == 0 {
+		c.ModelTearingSevereRevenueSharePct = 50
+	}
+	{
+		v := c.EffectiveProvenGoodMemoryEnabled()
+		c.ProvenGoodMemoryEnabled = &v
+	}
+	if c.ProvenGoodMemoryHours == 0 {
+		c.ProvenGoodMemoryHours = 72
+	}
+	if c.ProvenGoodMinScore == 0 {
+		c.ProvenGoodMinScore = 85
+	}
+	{
+		v := c.EffectiveExploreIdleExtensionEnabled()
+		c.ExploreIdleExtensionEnabled = &v
+	}
+	if c.ExploreIdleCooldownMinutes == 0 {
+		c.ExploreIdleCooldownMinutes = 45
+	}
+	{
+		v := c.EffectiveCacheTokenWeightedBaselineEnabled()
+		c.CacheTokenWeightedBaselineEnabled = &v
+	}
+	{
+		v := c.EffectiveCacheSmoothDampingEnabled()
+		c.CacheSmoothDampingEnabled = &v
+	}
+	if c.OnlineProvenMinSamples == 0 {
+		c.OnlineProvenMinSamples = 5
+	}
+	if c.RelativeTTFTMinSamples == 0 {
+		c.RelativeTTFTMinSamples = 3
+	}
+	if c.EMAResetGapMinutes == 0 {
+		c.EMAResetGapMinutes = 120
+	}
+	{
+		v := c.EffectiveZeroTrafficProbeDampingEnabled()
+		c.ZeroTrafficProbeDampingEnabled = &v
+	}
+	if c.ZeroTrafficProbeMinHoldMinutes == 0 {
+		c.ZeroTrafficProbeMinHoldMinutes = 30
+	}
+	if c.ZeroTrafficProbeConfirmTicks == 0 {
+		c.ZeroTrafficProbeConfirmTicks = 3
+	}
+	return c
+}
+func (c AntiNoiseV2Config) EffectiveModelTearingT1GateEnabled() bool {
+	return c.ModelTearingT1GateEnabled == nil || *c.ModelTearingT1GateEnabled
+}
+func (c AntiNoiseV2Config) EffectiveProvenGoodMemoryEnabled() bool {
+	return c.ProvenGoodMemoryEnabled == nil || *c.ProvenGoodMemoryEnabled
+}
+func (c AntiNoiseV2Config) EffectiveExploreIdleExtensionEnabled() bool {
+	return c.ExploreIdleExtensionEnabled == nil || *c.ExploreIdleExtensionEnabled
+}
+func (c AntiNoiseV2Config) EffectiveCacheTokenWeightedBaselineEnabled() bool {
+	return c.CacheTokenWeightedBaselineEnabled == nil || *c.CacheTokenWeightedBaselineEnabled
+}
+func (c AntiNoiseV2Config) EffectiveCacheSmoothDampingEnabled() bool {
+	return c.CacheSmoothDampingEnabled == nil || *c.CacheSmoothDampingEnabled
+}
+func (c AntiNoiseV2Config) EffectiveZeroTrafficProbeDampingEnabled() bool {
+	return c.ZeroTrafficProbeDampingEnabled == nil || *c.ZeroTrafficProbeDampingEnabled
 }
